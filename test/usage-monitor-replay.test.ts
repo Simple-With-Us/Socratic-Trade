@@ -642,6 +642,50 @@ describe("usage monitor durable replay", () => {
     expect(captured.map((request) => request.rawBody)).toEqual(firstRaw);
   });
 
+  it("caps each rollup POST at 100 events, keeps every key unique, and retries a failed pass with identical keys", async () => {
+    // 250 distinct users in ONE closed window = 250 rollup groups (each its own event identity).
+    // Many Qdrant calls per user still collapse to a single event per group.
+    for (let user = 0; user < 250; user += 1) {
+      for (let call = 0; call < 3; call += 1) {
+        insertQdrantRag({
+          id: `cap-${user}-${call}`,
+          createdAt: `2026-07-10T16:0${call + 1}:00.000Z`,
+          operation: "query",
+          records: 4,
+          userId: `user-${user}`
+        });
+      }
+    }
+    insertRag({ id: "cap-next", createdAt: "2026-07-10T16:10:00.000Z", costUsd: 0.001 });
+    const nowMs = Date.parse("2026-07-10T17:00:00.000Z");
+
+    // First pass: the monitor is down.  Nothing may be acknowledged, so the watermark must not move.
+    const down: CapturedRequest[] = [];
+    push.__setUsageMonitorFetch(fetchStub(down, false));
+    const failed = await replay.runUsageMonitorReplay({ nowMs });
+    expect(failed.rag.failed).toBe(true);
+    expect(storedWatermark(replay.USAGE_MONITOR_REPLAY_WATERMARK_KEYS.rag)).toBeNull();
+    const failedKeys = down.flatMap((request) => request.body.events).map((e) => String(e.idempotencyKey ?? e.eventId));
+
+    // Retry once the breaker allows it: 750 Qdrant rows collapse to 250 events.
+    push.__resetUsageMonitorState();
+    const up: CapturedRequest[] = [];
+    push.__setUsageMonitorFetch(fetchStub(up));
+    const ok = await replay.runUsageMonitorReplay({ nowMs });
+    expect(ok.rag).toEqual({ sent: 251, complete: true, failed: false });
+    // 250 Qdrant groups in 100 + 100 + 50, then the later window's single event in its own POST.
+    expect(up.map((request) => request.body.events.length)).toEqual([100, 100, 50, 1]);
+    const events = up.flatMap((request) => request.body.events);
+    const keys = events.map((e) => String(e.idempotencyKey ?? e.eventId));
+    expect(new Set(keys).size).toBe(251);
+    const qdrantEvents = events.filter((e) => e.provider === "qdrant");
+    expect(qdrantEvents).toHaveLength(250);
+    expect(qdrantEvents.every((e) => e.requests === 3)).toBe(true);
+    // The retry reuses the identities the failed attempt offered (no duplicate rows on replay).
+    for (const key of failedKeys) expect(keys).toContain(key);
+    expect(storedWatermark(replay.USAGE_MONITOR_REPLAY_WATERMARK_KEYS.rag)?.id).toBe("cap-next");
+  });
+
   it("seeds the rollup watermark on first start so already-delivered rows are not counted again", async () => {
     getDb().prepare("DELETE FROM settings WHERE key LIKE '%rollup_cutover%'").run();
     insertRag({ id: "rag-live-1", createdAt: "2026-07-10T18:01:00.000Z", costUsd: 0.001 });
