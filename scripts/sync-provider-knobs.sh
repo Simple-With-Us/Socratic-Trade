@@ -8,7 +8,7 @@
 # smart quotes / em dashes / arrows. Check: grep -nP '[^\x00-\x7F]' scripts/*.sh
 #
 # WHAT IT DOES
-#   1. GET https://usage.jays.services/api/subscriptions  (Bearer USAGE_READ_TOKEN
+#   1. GET https://usage.jays.services/api/subscriptions  (using USAGE_READ_TOKEN
 #      from env, else Infisical /usage-monitor via fleet-secrets, falling back to
 #      USAGE_INGEST_TOKEN).
 #      Prod UM denies ingest-token reads (Wave C). Bare JSON array; each element has
