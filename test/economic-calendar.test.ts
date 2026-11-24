@@ -96,9 +96,36 @@ describe("economic-calendar ingest (handoff 3.5)", () => {
 
   it("prompt read path: returns [] when the cache has nothing in the horizon (block omitted)", async () => {
     const { getUpcomingEconomicEventsForPrompt } = await import("../src/lib/economic-calendar");
-    // Far future: nothing ingested for this window, no fetcher => no fetch, empty read.
-    const events = await getUpcomingEconomicEventsForPrompt("local", new Date("2027-01-04T12:00:00.000Z"));
+    // Quiet mid-month window with no FOMC, CPI, or NFP scheduled (2027-01-18 .. 2027-01-23).
+    const events = await getUpcomingEconomicEventsForPrompt("local", new Date("2027-01-18T12:00:00.000Z"));
     expect(events).toEqual([]);
+  });
+
+  it("wires default FOMC/CPI/NFP macro calendar seed provider into refreshEconomicCalendarIfStale and getUpcomingEconomicEventsForPrompt", async () => {
+    const { getUpcomingEconomicEventsForPrompt, fetchMacroSeedCalendar } = await import("../src/lib/economic-calendar");
+    // 2027-01-04 .. 2027-01-09 spans the first Friday of Jan 2027 (2027-01-08 Nonfarm Payrolls).
+    // In winter (EST, UTC-5), 08:30 ET is 13:30:00 UTC.
+    const events = await getUpcomingEconomicEventsForPrompt("local", new Date("2027-01-04T12:00:00.000Z"));
+    expect(events.map((e) => e.event)).toContain("Nonfarm Payrolls");
+    expect(events[0]?.date).toBe("2027-01-08 13:30:00");
+
+    // Test DST-awareness: In summer (EDT, UTC-4), 08:30 ET is 12:30:00 UTC and 14:00 ET is 18:00:00 UTC
+    const summerEvents = await fetchMacroSeedCalendar("2026-07-01", "2026-07-31");
+    const summerCpi = summerEvents.find((e) => e.event.includes("CPI"));
+    expect(summerCpi?.date).toBe("2026-07-14 12:30:00");
+    const summerFomc = summerEvents.find((e) => e.event.includes("FOMC"));
+    expect(summerFomc?.date).toBe("2026-07-29 18:00:00");
+
+    // Test NFP holiday shift: In July 2025, July 4 is Friday (federal holiday); NFP moves to Thursday July 3
+    const july2025Events = await fetchMacroSeedCalendar("2025-07-01", "2025-07-06");
+    const july2025Nfp = july2025Events.find((e) => e.event === "Nonfarm Payrolls");
+    expect(july2025Nfp?.date).toBe("2025-07-03 12:30:00");
+
+    // Test CPI fallback on other years (e.g. 2027): second Wednesday (day 8..14, dow 3)
+    const cpi2027Events = await fetchMacroSeedCalendar("2027-05-01", "2027-05-20");
+    const may2027Cpi = cpi2027Events.find((e) => e.event.includes("CPI"));
+    // May 2027: May 1 is Sat, May 5 is 1st Wed, May 12 is 2nd Wed
+    expect(may2027Cpi?.date).toBe("2027-05-12 12:30:00");
   });
 });
 
