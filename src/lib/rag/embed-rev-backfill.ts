@@ -210,7 +210,10 @@ export interface EmbedRevSliceResult {
 }
 
 /** `(maxDocs) => Promise<sliceResult | null>`; returning null means the durable lease was busy
- *  (another RAG_REINDEX operation owns it) and the driver must stop, not retry-loop. */
+ *  (another RAG_REINDEX operation owns it) and the driver must stop, not retry-loop. A runner
+ *  that aborts on a SQLite busy error MAY attach `partialSlice` — the embedded / reused / failed
+ *  counts it had already made durable — to the thrown error; the driver carries those into the
+ *  run totals so they stay reconciled with the rowsConsumed ledger movement. */
 export type EmbedRevSliceRunner = (maxDocs: number) => Promise<EmbedRevSliceResult | null>;
 
 export interface EmbedRevRunBudget {
@@ -343,6 +346,15 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
         // is already durable and the next slice resumes from it. Retry, then stop cleanly with
         // the partial slice's progress counted. Anything that is not a lock error is raised.
         if (!isSqliteBusy(err)) throw err;
+        // The aborted attempt's finished items are durable, and rowsConsumed (derived from
+        // ledger movement below) already counts them; carry any partial counts the runner
+        // reported on the error into the run totals before retrying or stopping.
+        const partial = (err as { partialSlice?: Partial<EmbedRevSliceResult> }).partialSlice;
+        if (partial) {
+          embedded += partial.embedded ?? 0;
+          reused += partial.reused ?? 0;
+          failed += partial.failed ?? 0;
+        }
         if (attempt >= budget.sliceBusyRetries) {
           lockExhausted = true;
           break;
