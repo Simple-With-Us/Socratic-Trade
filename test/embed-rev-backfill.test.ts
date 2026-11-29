@@ -349,7 +349,10 @@ describe("runEmbedRevBackfill driver", () => {
         if (attempts === 1) {
           // The real slice embedded 15 filings on 2026-11-29 before audit() threw.
           getDb().prepare("UPDATE vector_ingest_commits SET embed_revision = ? WHERE id = (SELECT id FROM vector_ingest_commits ORDER BY rowid LIMIT 1)").run(target);
-          throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+          throw Object.assign(new Error("database is locked"), {
+            code: "SQLITE_BUSY",
+            partialSlice: { embedded: 1, reused: 0, failed: 0 }
+          });
         }
         getDb().prepare("UPDATE vector_ingest_commits SET embed_revision = ? WHERE CAST(substr(embed_revision, 2) AS INTEGER) < 4").run(target);
         return { embedded: 2, reused: 0, failed: 0, completed: true, stoppedForBudget: false };
@@ -360,6 +363,7 @@ describe("runEmbedRevBackfill driver", () => {
     expect(outcome.reason).toBe("exhausted");
     expect(outcome.slices).toBe(1);
     expect(outcome.rowsConsumed).toBe(3);
+    expect(outcome.embedded).toBe(3);
     expect(outcome.finalPlan.coverableStaleRows).toBe(0);
   });
 
