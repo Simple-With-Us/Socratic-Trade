@@ -6,8 +6,10 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
+const originalDatabaseUrl = process.env.DATABASE_URL;
+const originalEncryptionKey = process.env.ENCRYPTION_KEY;
 process.env.DATABASE_URL = `file:${join(tmpdir(), `socratic-prune-inventory-${randomUUID()}.db`)}`;
 process.env.ENCRYPTION_KEY = "0".repeat(64);
 
@@ -15,6 +17,13 @@ beforeAll(async () => {
   const { getDb } = await import("../src/lib/db");
   getDb();
 }, 180_000);
+
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
+  if (originalEncryptionKey === undefined) delete process.env.ENCRYPTION_KEY;
+  else process.env.ENCRYPTION_KEY = originalEncryptionKey;
+});
 
 const HTML_TEXT = "<!DOCTYPE html><html><body>" + "<div>x</div>".repeat(20) + "</body></html>";
 const BODY_TEXT = "We raised full-year revenue guidance to 12 percent growth on data-center demand.";
@@ -116,12 +125,14 @@ async function seedCensus(): Promise<void> {
   await insertOccurrence({ id: "10k-shared-hash", hash: "h6", symbol: "AMD", accession: `${FORM_10K}:2:amd-20250628.htm` });
   await insertOccurrence({ id: "other-source", hash: "h3", symbol: "AMD", source: "earningscalls-dev", accession: FORM_10K });
 
-  // A side-index row left behind after FTS5 reused its rowid for a different chunk.
+  // Two side-index rows for one chunk triple. The first (by key) is left behind after FTS5
+  // reused its rowid for a different chunk; the second still owns the chunk.
   const otherChunk = await insertChunk("h9", "AMD", "sec-edgar", FORM_10K, EXHIBIT_TEXT);
   (await db()).prepare(`
     INSERT INTO document_chunks_fts_index (content_hash, symbol, source, accession, fts_rowid)
     VALUES ('h5', 'STALE', 'sec-edgar', ?, ?)
   `).run(FORM_10K, otherChunk);
+  await insertChunk("h5", "STALE", "sec-edgar", "zzz-live-copy.htm", BODY_TEXT);
   await insertOccurrence({ id: "stale-rowid", hash: "h5", symbol: "STALE", accession: FORM_10K });
 }
 
@@ -160,8 +171,23 @@ describe("inventoryPruneCandidatesFromLocal (ST-4691)", () => {
     // census still does not.
     expect(byId.get("10k-trailing")?.metadata.doc_type).toBe("");
     expect(byId.get("10k-unknown-filing")?.metadata.doc_type).toBe("");
-    // The side-index rowid now belongs to another chunk: no text, never that chunk's text.
-    expect(byId.get("stale-rowid")?.text).toBeUndefined();
+    // The first index rowid belongs to another chunk: its text is never read, and the live
+    // row behind the second one is.
+    expect(byId.get("stale-rowid")?.text).toBe(BODY_TEXT);
+  });
+
+  it("reads no text from an index row whose chunk is gone", async () => {
+    const database = await db();
+    await insertFiling(FORM_10K, "10-K");
+    const otherChunk = await insertChunk("h9", "AMD", "sec-edgar", FORM_10K, EXHIBIT_TEXT);
+    database.prepare(`
+      INSERT INTO document_chunks_fts_index (content_hash, symbol, source, accession, fts_rowid)
+      VALUES ('h5', 'NVDA', 'sec-edgar', ?, ?)
+    `).run(FORM_10K, otherChunk);
+    await insertOccurrence({ id: "stale-only", hash: "h5", symbol: "NVDA", accession: FORM_10K });
+
+    const { inventoryPruneCandidatesFromLocal } = await import("../src/lib/rag/operational-index-prune");
+    expect(inventoryPruneCandidatesFromLocal().find((row) => row.id === "stale-only")?.text).toBeUndefined();
   });
 
   it("honors the row limit", async () => {
@@ -193,6 +219,8 @@ describe("buildLocalFilingCopyLookup (ST-4691)", () => {
   const ARTIFACT_ONLY = "0000006666-26-000006";
   const TRANSCRIPT_ONLY = "0000007777-26-000007";
   const NOWHERE = "0000008888-26-000008";
+  const STALE_INDEX_ONLY = "0000009999-26-000009";
+  const COLON_VALUE = "evt:42";
 
   beforeEach(async () => {
     const database = await db();
@@ -220,13 +248,21 @@ describe("buildLocalFilingCopyLookup (ST-4691)", () => {
       INSERT INTO earningscalls_transcripts (symbol, fiscal_year, fiscal_quarter, content, fetched_at, source_meta, plaintext_length)
       VALUES ('GGG', 2026, 2, 'short', ?, ?, 10)
     `).run(now, `provider:earningscalls accession=${NOWHERE}`);
+    // A side-index row whose chunk is gone. It is not a copy: in the planner this answer
+    // licenses a DELETE.
+    database.prepare(`
+      INSERT INTO document_chunks_fts_index (content_hash, symbol, source, accession, fts_rowid)
+      VALUES ('h-stale', 'III', 'sec-edgar', ?, 999999)
+    `).run(STALE_INDEX_ONLY);
+    await insertChunk("c5", "JJJ", "sec-edgar", `sec:${COLON_VALUE}:body`, BODY_TEXT);
   });
 
   it("agrees with hasLocalFilingCopy across every source and accession shape", async () => {
     const { buildLocalFilingCopyLookup } = await import("../src/lib/rag/operational-index-prune");
     const { hasLocalFilingCopy } = await import("../src/lib/rag/persist-local-complete");
     const candidates = [
-      EXACT, LEADING, MIDDLE, TRAILING, ABSTRACT_ONLY, ARTIFACT_ONLY, TRANSCRIPT_ONLY, NOWHERE
+      EXACT, LEADING, MIDDLE, TRAILING, ABSTRACT_ONLY, ARTIFACT_ONLY, TRANSCRIPT_ONLY, NOWHERE,
+      STALE_INDEX_ONLY, COLON_VALUE
     ];
     const hasCopy = buildLocalFilingCopyLookup(candidates);
     for (const candidate of candidates) {
@@ -240,6 +276,8 @@ describe("buildLocalFilingCopyLookup (ST-4691)", () => {
     expect(hasCopy(ARTIFACT_ONLY)).toBe(true);
     expect(hasCopy(TRANSCRIPT_ONLY)).toBe(true);
     expect(hasCopy(NOWHERE)).toBe(false);
+    expect(hasCopy(STALE_INDEX_ONLY)).toBe(false);
+    expect(hasCopy(COLON_VALUE)).toBe(true);
     // The planner hands over whatever accessionOfVector pinned, in either shape.
     expect(hasCopy(`sec-edgar:${LEADING}:body`)).toBe(true);
     expect(hasCopy(`${TRAILING}:1:x.htm`)).toBe(false);

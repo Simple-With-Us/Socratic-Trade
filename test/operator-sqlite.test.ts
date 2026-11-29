@@ -4,8 +4,10 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+const originalDatabaseUrl = process.env.DATABASE_URL;
+const originalEncryptionKey = process.env.ENCRYPTION_KEY;
 process.env.DATABASE_URL = `file:${join(tmpdir(), `socratic-operator-sqlite-${randomUUID()}.db`)}`;
 process.env.ENCRYPTION_KEY = "0".repeat(64);
 
@@ -13,6 +15,13 @@ beforeAll(async () => {
   const { getDb } = await import("../src/lib/db");
   getDb();
 }, 180_000);
+
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
+  if (originalEncryptionKey === undefined) delete process.env.ENCRYPTION_KEY;
+  else process.env.ENCRYPTION_KEY = originalEncryptionKey;
+});
 
 async function busyTimeout(): Promise<number> {
   const { getDb } = await import("../src/lib/db");

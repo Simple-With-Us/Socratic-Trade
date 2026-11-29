@@ -236,15 +236,15 @@ interface PruneOccurrenceRow {
 /**
  * Chunk text for an occurrence, through the FTS rowid side index. The side index is keyed on
  * (content_hash, symbol, source, accession), so the former join's three-column match is a
- * primary-key prefix. The live row is re-checked: FTS5 reuses rowids after a DELETE, and a stale
- * index row must read as "no text", never as another chunk's text.
+ * primary-key prefix. Every index row for the triple is tried until one still owns the chunk:
+ * FTS5 reuses rowids after a DELETE, and a stale index row must read as "no text", never as
+ * another chunk's text and never ahead of a live row for the same chunk.
  */
 function occurrenceTextLookup(db: ReturnType<typeof getDb>): (row: PruneOccurrenceRow) => string | null {
   const indexed = db.prepare(`
     SELECT fts_rowid
     FROM document_chunks_fts_index
     WHERE content_hash = ? AND symbol = ? AND source = ?
-    LIMIT 1
   `);
   const chunk = db.prepare(`
     SELECT text, content_hash, symbol, source
@@ -252,15 +252,17 @@ function occurrenceTextLookup(db: ReturnType<typeof getDb>): (row: PruneOccurren
     WHERE rowid = ?
   `);
   return (row) => {
-    const hit = indexed.get(row.content_hash, row.symbol, row.source) as { fts_rowid: number } | undefined;
-    if (!hit) return null;
-    const live = chunk.get(hit.fts_rowid) as
-      | { text: string | null; content_hash: string; symbol: string; source: string }
-      | undefined;
-    if (!live || live.content_hash !== row.content_hash || live.symbol !== row.symbol || live.source !== row.source) {
-      return null;
+    const hits = indexed.all(row.content_hash, row.symbol, row.source) as Array<{ fts_rowid: number }>;
+    for (const hit of hits) {
+      const live = chunk.get(hit.fts_rowid) as
+        | { text: string | null; content_hash: string; symbol: string; source: string }
+        | undefined;
+      if (!live || live.content_hash !== row.content_hash || live.symbol !== row.symbol || live.source !== row.source) {
+        continue;
+      }
+      return live.text ?? null;
     }
-    return live.text ?? null;
+    return null;
   };
 }
 
@@ -284,12 +286,46 @@ function filingFormLookup(db: ReturnType<typeof getDb>): (accession: string) => 
 }
 
 /**
- * `hasLocalFilingCopy` for a whole census in a handful of set-based reads. The per-call form
- * scans the full FTS table once per accession, which is hours at census size. Same four sources
- * and the same three FTS accession shapes; the shapes come from the rowid side index (a narrow
- * B-tree) rather than the virtual table. A side-index row whose FTS row is gone can only answer
- * "has a copy", which keeps a vector: the safe direction. Resolved on first use, so a census
- * with nothing to check never pays for the reads.
+ * The FTS half of `hasLocalFilingCopy`, answered from the inverted index. The three accession
+ * shapes are that function's own. The MATCH term is implied by each of them (a shape holds only
+ * when the row's accession holds the bare accession as one unbroken token run), so it changes
+ * no answer; it turns a scan of every chunk into a seek. On the 2026-11-29 production ledger the
+ * plain shapes took 2.7 to 19 s per accession and this form 974 ms for 1,144.
+ */
+const FTS_LOCAL_COPY_INDEXED = `
+  SELECT 1 FROM document_chunks_fts
+  WHERE document_chunks_fts MATCH ?
+    AND (
+      accession = ?
+      OR accession GLOB ('*:' || ? || ':*')
+      OR accession GLOB (? || ':*')
+    )
+  LIMIT 1
+`;
+
+/** The same shapes without the MATCH term, for a value that has no tokens to match. */
+const FTS_LOCAL_COPY_PLAIN = `
+  SELECT 1 FROM document_chunks_fts
+  WHERE accession = ?
+    OR accession GLOB ('*:' || ? || ':*')
+    OR accession GLOB (? || ':*')
+  LIMIT 1
+`;
+
+/** The bare accession as a quoted FTS5 phrase over its own tokens, or null when it holds no
+ *  letters or digits (an empty phrase is a syntax error, and the plain shapes stay exact). */
+function ftsAccessionPhrase(bare: string): string | null {
+  if (!/[^\W_]/.test(bare)) return null;
+  return `accession:"${bare.replace(/"/g, '""')}"`;
+}
+
+/**
+ * `hasLocalFilingCopy` for a whole census. The per-call form scans the full FTS table once per
+ * accession, which is hours at census size. Same four sources, and for FTS the same three
+ * accession shapes on the live table: the answer licenses a DELETE in
+ * `planOperationalIndexPrune`, so it must never come from an index row whose chunk is gone.
+ * Abstracts and artifacts are read in batches and the transcripts table once, for whatever is
+ * still unresolved. Resolved on first use, so a census with nothing to check never pays.
  */
 export function buildLocalFilingCopyLookup(
   accessions: Iterable<string>
@@ -311,26 +347,14 @@ function resolveLocalFilingCopies(accessions: Iterable<string>): (accession: str
   const found = new Set<string>();
   if (wanted.size === 0) return () => false;
 
-  const whole = new Set<string>();
-  const leading = new Set<string>();
-  const middle = new Set<string>();
-  for (const row of db.prepare("SELECT DISTINCT symbol, source, accession FROM document_chunks_fts_index").iterate()) {
-    const accession = String((row as { accession: unknown }).accession ?? "");
-    if (!accession) continue;
-    whole.add(accession);
-    const segments = accession.split(":");
-    for (let index = 0; index < segments.length; index += 1) {
-      if (index === 0 && segments.length > 1) leading.add(segments[index]);
-      else if (index > 0 && index < segments.length - 1) middle.add(segments[index]);
-    }
-  }
+  const indexed = db.prepare(FTS_LOCAL_COPY_INDEXED);
+  const plain = db.prepare(FTS_LOCAL_COPY_PLAIN);
   for (const bare of wanted) {
-    // A wanted value that is not a bare SEC accession can itself hold colons, where the GLOB
-    // shapes matched substrings rather than segments.
-    const literal = bare.includes(":")
-      ? [...whole].some((value) => value === bare || value.startsWith(`${bare}:`) || value.includes(`:${bare}:`))
-      : false;
-    if (literal || whole.has(bare) || leading.has(bare) || middle.has(bare)) found.add(bare);
+    const phrase = ftsAccessionPhrase(bare);
+    const hit = phrase === null
+      ? plain.get(bare, bare, bare)
+      : indexed.get(phrase, bare, bare, bare);
+    if (hit) found.add(bare);
   }
 
   const remaining = () => [...wanted].filter((bare) => !found.has(bare));

@@ -11,9 +11,9 @@ Jay approved the OD-6 and OD-7 recommendations on 2026-11-24, each with a receip
 `src/lib/rag/operational-index-prune.ts`
 
 - `inventoryPruneCandidatesFromLocal` no longer joins `document_chunks_fts` and `sec_filings` from `chunk_occurrences`.  It reads the occurrence rows once, then resolves chunk text through `document_chunks_fts_index` (primary-key prefix on `content_hash, symbol, source`) to the FTS rowid, and the filing form by primary-key lookups on each colon segment of the accession.
-- The live FTS row is re-checked against the side-index triple, because FTS5 reuses rowids after a DELETE.  A stale side-index row reads as no text, never as another chunk's text.
+- The live FTS row is re-checked against the side-index triple, because FTS5 reuses rowids after a DELETE.  A stale side-index row reads as no text, never as another chunk's text, and never ahead of a live row for the same chunk: every index row for the triple is tried until one still owns the chunk.
 - Segment eligibility for the filing form mirrors the three former GLOB shapes exactly: the whole string, a leading segment, or a middle segment.  A filing accession that ends a multi-part key was never matched before and still is not.
-- New `buildLocalFilingCopyLookup` answers `hasLocalFilingCopy` for a whole census in a handful of set-based reads: one covering-index scan of the side index for the three FTS accession shapes, batched `IN` lookups for abstracts and artifacts, and one pass over the transcripts table for whatever remains. `planOperationalIndexPrune` uses it by default, resolved lazily on first use.
+- New `buildLocalFilingCopyLookup` answers `hasLocalFilingCopy` for a whole census: the same three FTS accession shapes on the live table, restricted by an FTS `MATCH` on the bare accession so the inverted index answers instead of a scan of every chunk; then batched `IN` lookups for abstracts and artifacts, and one pass over the transcripts table for whatever remains.  `planOperationalIndexPrune` uses it by default, resolved lazily on first use.
 
 `src/lib/operator-sqlite.ts` (new)
 
@@ -38,7 +38,7 @@ Docs: `STATUS.md`, this note, the receipts row in `docs/rollouts/2026-11-25-zc-o
 ## 3. Decisions & Trade-offs
 
 - Same classification, faster, was the bar for the census rewrite.  The fixture test runs the old SQL beside the new code, including the cases where the old join was odd (a trailing filing accession never matched, and an occurrence mirrored under two accessions was returned twice).  The duplicate row is the one deliberate difference: the census now returns one row per occurrence.
-- The only-copy check reads FTS accession shapes from the side index, not the virtual table.  A side-index row whose FTS row is gone can only answer "has a copy", which keeps a vector.  That is the safe direction and it is documented in the code.
+- The only-copy answer licenses a `DELETE` in the planner, so it comes from the live `document_chunks_fts` table.  The `MATCH` term is implied by each of the three shapes (a shape holds only when the row's accession holds the bare accession as one unbroken token run), so it changes no answer.  A first draft read the rowid side index instead and argued that a stale index row could only keep a vector.  That was backwards, and the Kody review caught it: a stale row would have deleted the only copy.
 - A 60 s lock wait is per-connection and cannot reach the serving process.  It does not add a new class of lock holder: the script runs the same short ledger transactions the app runs.
 - The tokens-per-row estimate (600) in the backfill planner is left alone.  The ledger shows about 163 tokens per embed input, so the planner's estimate is conservative by roughly 3.7x.  It is a budget, not a bill.
 
@@ -56,8 +56,8 @@ npx vitest run test/operational-index-prune-inventory.test.ts test/operational-i
 Production, read-only (2026-11-29 07:00 to 07:50 UTC, app container, `query_only` connections):
 
 - The merged census query plans as `SCAN o` / `SCAN f VIRTUAL TABLE INDEX 0` / `SCAN sf`: one full scan of the 7,621,498-row FTS5 table and of the 20,670-row `sec_filings` table per occurrence row.  The dry run was stopped after 21 minutes at 1.3 TB of logical reads with an empty report. `hasLocalFilingCopy` then adds one more full FTS scan per low-value accession.
-- Every rewritten statement plans as a primary-key or covering-index search, except the FTS rowid lookup (`VIRTUAL TABLE INDEX 0:=`, the direct rowid path) and the single transcripts pass.
-- Timing preview of the rewritten lookups over the real 20,000-row census population: occurrences 81 ms, text plus form for all rows 4,975 ms, the one-time side-index pass 8,784 ms.  Text resolves for 11,925 rows, the filing form for 19,893.  A separate probe confirmed those 11,925 are exactly the rows the old three-column join would have matched: of the other 8,075, 7,998 have no FTS row with that content hash and 77 have one under a different symbol or source.
+- Every rewritten statement plans as a primary-key or covering-index search, except the two FTS5 paths that are meant to be used (`VIRTUAL TABLE INDEX 0:=`, the direct rowid lookup, and `INDEX 0:M5`, the `MATCH` seek) and the single transcripts pass.
+- Timing preview of the rewritten lookups over the real 20,000-row census population: occurrences 81 ms, text plus form for all rows 4,975 ms.  Text resolves for 11,925 rows, the filing form for 19,893.  The copy lookup's FTS half answered 1,144 distinct accessions in 974 ms (639 with a copy); the plain three-shape query took 2.7 to 19 s per accession on the same ledger.
 
 OD-6 dry run (2026-11-29 07:14 UTC, first attempt, completed in seconds):
 
@@ -82,7 +82,13 @@ CI: `verify` on the PR is the full gate (lint, tsc, vitest, build).  No iOS fil
 4. OD-6: rerun the bounded execute with the lock budget in place; verify the coverable count shrinks and a sample vector carries `embed_revision = v4-...` with the `[TICKER | FORM PERIOD | SECTION]` header.
 5. Owner decision, not this PR: the coverable drain is 2,011,644 rows.  At the shared daily embed fuse (40,000 per day) it is a multi-week campaign whichever way it is driven.  The options and their cost go to Jay with the bounded-run receipts.
 
-## 6. Zero-Code Findings
+## 6. Kody review fixes (PR #5507)
+
+- Copy lookup and stale index rows (two high findings): the FTS half of the copy lookup now asks the live table through an FTS `MATCH` instead of reading side-index membership." + G + "The first draft's "safe direction" argument was wrong, see section 3." + G + "The quadratic colon-literal branch is gone with it (one medium finding).
+- Chunk text lookup (high): every side-index row for a chunk triple is tried until one still owns the chunk, so a stale row can neither supply another chunk's text nor hide the live row behind it.
+- Both new test files restore `DATABASE_URL` and `ENCRYPTION_KEY` in `afterAll`.
+
+## 7. Zero-Code Findings
 
 - The census tool had no test against a real table shape before this PR: `test/operational-index-prune.test.ts` covers the pure planner only, which is how a join that cannot finish on a 7.6M-row FTS5 table reached production.
 - Operator scripts inherit the serving process's 100 ms busy pin by default.  Any script that writes to the live database from a second process needs the lock budget, and until this PR only `scripts/rotate-encryption-key.ts` set it.
