@@ -22,6 +22,17 @@
 //       Bounded execute: slices until budgets/watermark say stop. Resumable — the settings-table
 //       watermark (`embedRevBackfill:progress`) tracks lifetime totals per target revision.
 //
+// Inside the app container the Infisical environment supplies its own NODE_OPTIONS, which
+// replaces one passed from outside, and tsx relaunches node without forwarding a `--conditions`
+// flag. Append the condition to the environment's value instead:
+//
+//   node scripts/infisical-run.mjs -- sh -c \
+//     'NODE_OPTIONS="$NODE_OPTIONS --conditions=react-server" node_modules/.bin/tsx scripts/backfill-embed-rev.ts --db /app/data/app.db'
+//
+// A slice that loses the live database's write-lock race is retried, then stops with reason
+// `sqlite-busy`; rerun to resume. The script waits up to 60s per write for that lock
+// (src/lib/operator-sqlite.ts), so it never fails on a lock the serving process holds briefly.
+//
 // Env knobs (all optional; the DRY RUN prints the effective values):
 //   BACKFILL_EMBED_REV_MAX_ROWS        max stale rows this invocation may consume (default 5000)
 //   BACKFILL_EMBED_REV_MAX_TOKENS      max estimated embedding tokens this invocation (default 2000000)
@@ -93,8 +104,13 @@ if (execute && backend !== "qdrant") {
     `[backfill-embed-rev] REFUSED: --execute requires the Qdrant write backend (detected: ${backend ?? "qdrant-misconfigured"}). ` +
       "The retired Pinecone-only lane must never be touched."
   );
-  process.exit(2);
-}
+    process.exit(2);
+  }
+
+// This script is a second writer on a live database: wait for the serving process's write
+// lock instead of failing on it (src/lib/operator-sqlite.ts).
+const { applyOperatorSqliteLockBudget } = await import("../src/lib/operator-sqlite");
+applyOperatorSqliteLockBudget();
 
 const budget = {
   ...defaultEmbedRevBudget(),

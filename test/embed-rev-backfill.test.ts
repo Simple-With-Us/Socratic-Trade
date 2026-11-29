@@ -10,7 +10,8 @@
 //      estimated embed inputs/tokens.
 //   4. Driver — dry-run touches nothing; bounded execute stops on row budget; resume accumulates
 //      the settings-table watermark across runs; a watermark under a different target revision is
-//      discarded; embed-error cap and lease-busy stop reasons.
+//      discarded; embed-error cap and lease-busy stop reasons; a slice that loses the live
+//      database's write-lock race is retried, then stops cleanly as sqlite-busy.
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -331,5 +332,57 @@ describe("runEmbedRevBackfill driver", () => {
     expect(called).toBe(0);
     expect(outcome.reason).toBe("exhausted");
     expect(outcome.slices).toBe(0);
+  });
+
+  it("retries a slice that lost the live database's write-lock race and counts its partial work (ST-4691)", async () => {
+    const target = await freshTargetRevision();
+    for (let i = 0; i < 3; i += 1) {
+      await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    }
+    const { runEmbedRevBackfill } = await import("../src/lib/rag/embed-rev-backfill");
+    const { getDb } = await import("../src/lib/db");
+    let attempts = 0;
+    const outcome = await runEmbedRevBackfill({
+      execute: true,
+      runner: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          // The real slice embedded 15 filings on 2026-11-29 before audit() threw.
+          getDb().prepare("UPDATE vector_ingest_commits SET embed_revision = ? WHERE id = (SELECT id FROM vector_ingest_commits ORDER BY rowid LIMIT 1)").run(target);
+          throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+        }
+        getDb().prepare("UPDATE vector_ingest_commits SET embed_revision = ? WHERE CAST(substr(embed_revision, 2) AS INTEGER) < 4").run(target);
+        return { embedded: 2, reused: 0, failed: 0, completed: true, stoppedForBudget: false };
+      },
+      budget: { maxRows: 10, maxEstimatedTokens: 100_000, maxEmbedErrors: 5, batchDocs: 10, sliceBusyRetries: 2, sliceBusyRetryDelayMs: 1 }
+    });
+    expect(attempts).toBe(2);
+    expect(outcome.reason).toBe("exhausted");
+    expect(outcome.slices).toBe(1);
+    expect(outcome.rowsConsumed).toBe(3);
+    expect(outcome.finalPlan.coverableStaleRows).toBe(0);
+  });
+
+  it("stops cleanly on sqlite-busy when the lock never frees, and raises anything else", async () => {
+    const target = await freshTargetRevision();
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { runEmbedRevBackfill, readEmbedRevWatermark } = await import("../src/lib/rag/embed-rev-backfill");
+    let attempts = 0;
+    const outcome = await runEmbedRevBackfill({
+      execute: true,
+      runner: async () => {
+        attempts += 1;
+        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      },
+      budget: { sliceBusyRetries: 2, sliceBusyRetryDelayMs: 1 }
+    });
+    expect(outcome.reason).toBe("sqlite-busy");
+    expect(outcome.slices).toBe(1);
+    expect(attempts).toBe(3);
+    expect(readEmbedRevWatermark(target)?.lastReason).toBe("sqlite-busy");
+
+    await expect(
+      runEmbedRevBackfill({ execute: true, runner: async () => { throw new TypeError("boom"); } })
+    ).rejects.toThrow("boom");
   });
 });

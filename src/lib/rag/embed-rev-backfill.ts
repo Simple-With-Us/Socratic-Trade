@@ -32,6 +32,7 @@
 // with a mocked embed path and no network.
 
 import { audit, getDb, getInternalSetting, setInternalSetting } from "../db";
+import { isSqliteBusy } from "../sqlite-event-loop";
 import {
   activeEmbeddingModel,
   currentManagedEmbedRevisionForModel,
@@ -222,6 +223,10 @@ export interface EmbedRevRunBudget {
   maxEmbedErrors: number;
   /** Candidates handed to the embed path per slice. */
   batchDocs: number;
+  /** Times a slice that lost a SQLite write-lock race is retried before the error is raised. */
+  sliceBusyRetries: number;
+  /** Base delay before the first retry; grows linearly with each retry. */
+  sliceBusyRetryDelayMs: number;
 }
 
 export interface RunEmbedRevBackfillOptions {
@@ -240,8 +245,9 @@ export interface RunEmbedRevBackfillOptions {
 
 export interface EmbedRevRunOutcome {
   dryRun: boolean;
-  /** Why the driver stopped: nothing-to-do | lease-busy | budget-rows | budget-tokens |
-   *  embed-error-limit | no-progress | exhausted | error (never thrown past this boundary). */
+  /** Why the driver stopped: nothing-to-do | lease-busy | sqlite-busy | budget-rows |
+   *  budget-tokens | embed-error-limit | no-progress | exhausted | error. `sqlite-busy`: a
+   *  slice kept losing the live database's write-lock race after its retries. */
   reason: string;
   slices: number;
   embedded: number;
@@ -259,7 +265,9 @@ export function defaultEmbedRevBudget(): EmbedRevRunBudget {
     maxRows: 5_000,
     maxEstimatedTokens: 2_000_000,
     maxEmbedErrors: 5,
-    batchDocs: 100
+    batchDocs: 100,
+    sliceBusyRetries: 5,
+    sliceBusyRetryDelayMs: 2_000
   };
 }
 
@@ -321,18 +329,40 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     // maxDocs is a DOCUMENT count: budget.batchDocs bounds docs, so cap by coverable
     // COMMITS, never by vector rows (one commit can carry many vectors, which would
     // overshoot the docs budget and skew the token estimate; Kody 68AxaW).
-    const slice = await opts.runner(Math.min(budget.batchDocs, plan.coverableStaleCommits));
-    slices += 1;
-    if (slice === null) { reason = "lease-busy"; break; }
-    embedded += slice.embedded;
-    reused += slice.reused;
-    failed += slice.failed;
-
+    const maxDocs = Math.min(budget.batchDocs, plan.coverableStaleCommits);
     const staleBefore = plan.coverableStaleRows;
+    let slice: EmbedRevSliceResult | null = null;
+    let lockExhausted = false;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        slice = await opts.runner(maxDocs);
+        break;
+      } catch (err) {
+        // The operator script is a second writer on the live database. One write that loses
+        // the lock race used to reject the whole run, although every item the slice finished
+        // is already durable and the next slice resumes from it. Retry, then stop cleanly with
+        // the partial slice's progress counted. Anything that is not a lock error is raised.
+        if (!isSqliteBusy(err)) throw err;
+        if (attempt >= budget.sliceBusyRetries) {
+          lockExhausted = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, budget.sliceBusyRetryDelayMs * (attempt + 1)));
+      }
+    }
+    slices += 1;
+
     plan = planEmbedRevBackfill({ ...opts.planOptions, userId });
     const rowsConsumedThisSlice = Math.max(0, staleBefore - plan.coverableStaleRows);
     rowsConsumed += rowsConsumedThisSlice;
     estimatedTokensConsumed += rowsConsumedThisSlice * plan.tokensPerRow;
+    if (slice === null) {
+      reason = lockExhausted ? "sqlite-busy" : "lease-busy";
+      break;
+    }
+    embedded += slice.embedded;
+    reused += slice.reused;
+    failed += slice.failed;
     opts.onSlice?.({ slice: slices, result: slice, rowsConsumedThisSlice, plan });
 
     setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative("running"));

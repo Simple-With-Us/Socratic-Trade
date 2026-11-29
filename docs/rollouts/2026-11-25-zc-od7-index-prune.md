@@ -51,7 +51,7 @@ No console (`app/console/**`) files touched, so `copy-rules-lint` has nothing to
 
 | Step | Command | Result |
 |---|---|---|
-| 1. dry-run counts | `npx tsx scripts/od7-vector-prune.ts` | PENDING - paste JSON report here |
+| 1. dry-run counts | `npx tsx scripts/od7-vector-prune.ts` | 2026-11-29 first attempt stopped after 21 min at 1.3 TB of logical reads with an empty report: the census joined the FTS5 virtual table once per occurrence row (ST-4691).  PENDING - rerun on the fixed planner and paste the JSON report here | 
 | 2. live junk delete | `npx tsx scripts/od7-vector-prune.ts --apply --confirm=prune-operational-junk` | PENDING - paste JSON report here |
 | 3. weekly soft-archive | scheduler lane `soft-archive-sweep` + audit event `soft_archive_sweep` | PENDING - first-pass scanned/archived counts here |
 
