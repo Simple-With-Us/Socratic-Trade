@@ -31,8 +31,6 @@ export interface LlmCatalogEntry {
   provider: CatalogProviderId;
   label: string;
   tier: CatalogTier;
-  recommendedGreen?: boolean;
-  recommendedRed?: boolean;
   /** Older persisted / OpenRouter / native ids that must resolve to this row. */
   aliases: readonly string[];
   /** Model CLASS identifier (e.g. "openai-sol", "anthropic-sonnet", "google-hydrogen"). Stats only ever
@@ -80,10 +78,6 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     provider: "openai",
     label: "gpt-6.1-sol — frontier professional reasoning",
     tier: "$$$",
-    // Both recommendation chips moved here from gpt-5.6-sol (2026-11-04): same class, newer
-    // generation, $2/$10 on OpenRouter (gpt-5.6-sol now lists $4/$20).
-    recommendedGreen: true,
-    recommendedRed: true,
     aliases: ["gpt-sol-latest", "openai/gpt-6.1-sol"],
     lineage: "openai-sol",
     predecessors: ["gpt-5.6-sol", "gpt-5.5", "gpt-5.6"]
@@ -117,7 +111,6 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     provider: "anthropic",
     label: "claude-haiku-latest (5.5) — fast low-cost Claude",
     tier: "$",
-    recommendedGreen: true,
     aliases: [
       "claude-haiku-5-5",
       "claude-haiku-5.5",
@@ -145,7 +138,6 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     provider: "anthropic",
     label: "claude-sonnet-latest (5.5) — balanced Claude analysis",
     tier: "$$",
-    recommendedRed: true,
     aliases: [
       "claude-sonnet-5-5",
       "claude-sonnet-5.5",
@@ -237,7 +229,6 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     provider: "gemini",
     label: "gemini-4-hydrogen — Gemini 4 agentic workhorse, successor to Flash",
     tier: "$$",
-    recommendedGreen: true,
     aliases: [
       "gemini-flash-latest",
       "google/gemini-flash-latest",
@@ -264,7 +255,6 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     provider: "gemini",
     label: "gemini-4-neon — Gemini 4 mid-tier, successor to Pro",
     tier: "$$$",
-    recommendedRed: true,
     aliases: [
       "gemini-pro-latest",
       "google/gemini-pro-latest",
@@ -456,8 +446,8 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
  * (owner 2026-11-04).  They keep their own OpenRouter / native slugs, price and model class, so a
  * stored selection is served exactly as before and its stats stay its own (they feed the newer
  * same-class row only as a labelled predecessor estimate).  They are NOT in LLM_MODEL_CATALOG, so
- * they never appear in picker groups, the rotation pool, stats seeding or the recommendation
- * chips.  Stored selections are not migrated automatically.
+ * they never appear in picker groups, the rotation pool or stats seeding.  Stored selections are
+ * not migrated automatically.
  */
 export const RETIRED_LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
   {
