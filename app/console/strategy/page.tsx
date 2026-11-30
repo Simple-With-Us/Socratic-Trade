@@ -60,7 +60,7 @@ import { Sheet } from "../ui/sheet";
 import { OverlaysPanel } from "./overlays-panel";
 import { RotationModelChecklist } from "./rotation-models";
 import { TuningDryRunPanel } from "./tuning-dry-run";
-import { indexPickerStats, pickerOptionLabel, type PickerModelStat } from "./model-picker-label";
+import { parsePickerStatsResponse, pickerOptionLabel, type PickerModelStat } from "./model-picker-label";
 
 /** Shipped default weights (src/lib/defaults.ts) — shown as ghost reference. */
 const DEFAULT_WEIGHTS: ScoringWeights = {
@@ -132,15 +132,16 @@ function modelProviderLabel(model: string | undefined): string {
 }
 
 /** Per-seat cost and results for the Green / Red Team picker options (ST-4693), fetched once per
- *  page from the stats drawer's endpoint.  undefined while loading;  an empty map when the fetch
- *  fails, so every option then reads TBD instead of a number nobody measured. */
+ *  page from the narrow picker-stats endpoint.  undefined while loading;  an empty map when the
+ *  fetch or the response shape fails, so every option then reads TBD instead of a number nobody
+ *  measured. */
 function usePickerModelStats(): ReadonlyMap<string, PickerModelStat> | undefined {
   const [stats, setStats] = useState<ReadonlyMap<string, PickerModelStat> | undefined>(undefined);
   useEffect(() => {
     const ac = new AbortController();
-    fetch("/api/llm-usage/model-stats", { signal: ac.signal })
+    fetch("/api/llm-usage/model-picker-stats", { signal: ac.signal })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
-      .then((body: { stats?: PickerModelStat[] }) => setStats(indexPickerStats(Array.isArray(body.stats) ? body.stats : [])))
+      .then((raw: unknown) => setStats(parsePickerStatsResponse(raw)))
       .catch(() => {
         if (!ac.signal.aborted) setStats(new Map());
       });
