@@ -260,6 +260,32 @@ export interface EmbedRevRunOutcome {
   finalPlan: EmbedRevPlan;
 }
 
+/**
+ * Run one write that can lose the live database's write-lock race. Returns false when the write
+ * could not be persisted after its retries, so the caller can report the stop reason instead of
+ * losing it: the terminal watermark and the run audit are the only record of why a run stopped.
+ */
+export async function persistWithBusyRetry(
+  write: () => void,
+  options: { retries: number; delayMs: number; label: string }
+): Promise<boolean> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      write();
+      return true;
+    } catch (err) {
+      if (!isSqliteBusy(err) || attempt >= options.retries) {
+        console.error(
+          `[backfill-embed-rev] could not persist ${options.label}: ` +
+            `${err instanceof Error ? err.message : String(err)}`
+        );
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, options.delayMs * (attempt + 1)));
+    }
+  }
+}
+
 export function defaultEmbedRevBudget(): EmbedRevRunBudget {
   return {
     maxRows: 5_000,
@@ -365,7 +391,10 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     failed += slice.failed;
     opts.onSlice?.({ slice: slices, result: slice, rowsConsumedThisSlice, plan });
 
-    setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative("running"));
+    await persistWithBusyRetry(
+      () => setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative("running")),
+      { retries: budget.sliceBusyRetries, delayMs: budget.sliceBusyRetryDelayMs, label: "the running watermark" }
+    );
 
     if (slice.failed > 0 && failed >= budget.maxEmbedErrors) { reason = "embed-error-limit"; break; }
     // No ledger movement AND no per-candidate accounting → the runner cannot make progress on
@@ -377,12 +406,25 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
   }
 
   // Persist the terminal reason (a loop that never reached a successful slice still records why,
-  // under this revision only).
-  setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative(reason));
-  audit("embed_rev_backfill_run", {
-    slices, rowsConsumed, estimatedTokensConsumed, embedded, reused, failed, reason,
-    targetEmbedRevision: watermarkKey, remainingCoverableStaleRows: plan.coverableStaleRows
-  }, userId);
+  // under this revision only). A locked ledger must not erase the reason: the writes retry, and
+  // a write that still cannot land is reported and the run returns its outcome anyway.
+  const terminalPersisted = await persistWithBusyRetry(
+    () => setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative(reason)),
+    { retries: budget.sliceBusyRetries, delayMs: budget.sliceBusyRetryDelayMs, label: "the terminal watermark" }
+  );
+  const audited = await persistWithBusyRetry(
+    () => audit("embed_rev_backfill_run", {
+      slices, rowsConsumed, estimatedTokensConsumed, embedded, reused, failed, reason,
+      targetEmbedRevision: watermarkKey, remainingCoverableStaleRows: plan.coverableStaleRows
+    }, userId),
+    { retries: budget.sliceBusyRetries, delayMs: budget.sliceBusyRetryDelayMs, label: "the run audit" }
+  );
+  if (!terminalPersisted || !audited) {
+    console.error(
+      `[backfill-embed-rev] the run stopped (reason=${reason}) but its terminal record could not be ` +
+        "persisted; the numbers above are what this run did."
+    );
+  }
   return {
     dryRun: false,
     reason,

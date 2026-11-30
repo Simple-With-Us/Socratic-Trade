@@ -363,6 +363,43 @@ describe("runEmbedRevBackfill driver", () => {
     expect(outcome.finalPlan.coverableStaleRows).toBe(0);
   });
 
+  it("keeps the stop reason when a terminal write cannot land (ST-4691)", async () => {
+    const { persistWithBusyRetry } = await import("../src/lib/rag/embed-rev-backfill");
+    const busy = () => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); };
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (message: string) => { errors.push(String(message)); };
+    try {
+      let attempts = 0;
+      const recovered = await persistWithBusyRetry(
+        () => { attempts += 1; if (attempts < 3) busy(); },
+        { retries: 5, delayMs: 1, label: "the watermark" }
+      );
+      expect(recovered).toBe(true);
+      expect(attempts).toBe(3);
+
+      let refused = 0;
+      const failed = await persistWithBusyRetry(
+        () => { refused += 1; busy(); },
+        { retries: 2, delayMs: 1, label: "the watermark" }
+      );
+      expect(failed).toBe(false);
+      expect(refused).toBe(3);
+      expect(errors.join(" ")).toContain("the watermark");
+
+      // A write that fails for any other reason is reported, not retried.
+      let other = 0;
+      const broken = await persistWithBusyRetry(
+        () => { other += 1; throw new TypeError("boom"); },
+        { retries: 5, delayMs: 1, label: "the audit" }
+      );
+      expect(broken).toBe(false);
+      expect(other).toBe(1);
+    } finally {
+      console.error = originalError;
+    }
+  });
+
   it("stops cleanly on sqlite-busy when the lock never frees, and raises anything else", async () => {
     const target = await freshTargetRevision();
     await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });

@@ -389,8 +389,10 @@ function resolveLocalFilingCopies(accessions: Iterable<string>): (accession: str
     // optional source
   }
   try {
-    // transcript cache may be absent. LIKE is case-insensitive for ASCII, so the substring
-    // test is too.
+    // transcript cache may be absent. LIKE is case-insensitive for ASCII, so the substring test
+    // is too. The rows are read once and each source_meta is lowercased once; the needles are
+    // then tested against a Set (symbol) and one lowercased blob (substring), instead of
+    // rescanning every transcript row for every unresolved accession.
     const pending = remaining();
     if (pending.length > 0) {
       const rows = db.prepare(`
@@ -402,12 +404,25 @@ function resolveLocalFilingCopies(accessions: Iterable<string>): (accession: str
             OR (plaintext_length IS NULL AND length(content) > 80)
           )
       `).all() as Array<{ symbol: string | null; source_meta: string | null }>;
+      const symbols = new Set<string>();
+      const metas: string[] = [];
+      for (const row of rows) {
+        if (row.symbol) symbols.add(row.symbol);
+        const meta = String(row.source_meta ?? "").toLowerCase();
+        if (meta) metas.push(meta);
+      }
+      // One blob, joined on a character that cannot occur inside an accession, so a needle can
+      // never match across the join. A needle that does contain it is tested row by row.
+      const SEPARATOR = "\n";
+      const blob = metas.join(SEPARATOR);
       for (const bare of pending) {
         const needle = bare.toLowerCase();
-        const hit = rows.some(
-          (row) => row.symbol === needle || String(row.source_meta ?? "").toLowerCase().includes(needle)
-        );
-        if (hit) found.add(bare);
+        if (symbols.has(needle)) { found.add(bare); continue; }
+        if (needle.includes(SEPARATOR)) {
+          if (metas.some((meta) => meta.includes(needle))) found.add(bare);
+          continue;
+        }
+        if (blob.includes(needle)) found.add(bare);
       }
     }
   } catch {

@@ -86,7 +86,7 @@ CI: `verify` on the PR is the full gate (lint, tsc, vitest, build).  No iOS fil
 
 - Copy lookup and stale index rows (two high findings): the FTS half of the copy lookup now asks the live table through an FTS `MATCH` instead of reading side-index membership." + G + "The first draft's "safe direction" argument was wrong, see section 3." + G + "The quadratic colon-literal branch is gone with it (one medium finding).
 - Chunk text lookup (high): every side-index row for a chunk triple is tried until one still owns the chunk, so a stale row can neither supply another chunk's text nor hide the live row behind it.
-- Both new test files restore `DATABASE_URL` and `ENCRYPTION_KEY` in `afterAll`.
+- Both new test files restore `DATABASE_URL` and `ENCRYPTION_KEY` in `afterAll`.  - Terminal writes (the running watermark, the terminal watermark and the run audit) are guarded by the same busy handling as the slice loop: they retry, and a write that still cannot land is reported instead of erasing the stop reason.  The transcripts fallback lowercases each `source_meta` once and tests the needles against a symbol `Set` and one lowercased blob, instead of rescanning every transcript row for every unresolved accession.
 
 ## 7. Zero-Code Findings
 
