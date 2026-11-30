@@ -3678,6 +3678,22 @@ const MIGRATIONS: Migration[] = [
           ON memory_write_outbox (next_attempt_at, created_at);
       `);
     }
+  },
+  {
+    // ST-4693: the run that issued an LLM call, stamped on late replies ("strategy-late" /
+    // "red-team-late").  A late reply can land after the next strategy run on the account has
+    // started, so its timestamp alone cannot say which run paid for it;  the Strategy page's
+    // average cost per run reads this column to charge the reply to the run that made the call.
+    // Nullable:  on-time rows and every row written before this column keep NULL and are matched
+    // by time as before.
+    version: 108,
+    name: "llm_usage_run_id",
+    up: (database) => {
+      if (!tableExists(database, "llm_usage")) return;
+      if (!columnExists(database, "llm_usage", "run_id")) {
+        database.exec("ALTER TABLE llm_usage ADD COLUMN run_id TEXT");
+      }
+    }
   }
 ];
 
