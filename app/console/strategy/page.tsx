@@ -60,6 +60,7 @@ import { Sheet } from "../ui/sheet";
 import { OverlaysPanel } from "./overlays-panel";
 import { RotationModelChecklist } from "./rotation-models";
 import { TuningDryRunPanel } from "./tuning-dry-run";
+import { indexPickerStats, pickerOptionLabel, type PickerModelStat } from "./model-picker-label";
 
 /** Shipped default weights (src/lib/defaults.ts) — shown as ghost reference. */
 const DEFAULT_WEIGHTS: ScoringWeights = {
@@ -130,6 +131,24 @@ function modelProviderLabel(model: string | undefined): string {
   return group?.label ?? "Custom Provider";
 }
 
+/** Per-seat cost and results for the Green / Red Team picker options (ST-4693), fetched once per
+ *  page from the stats drawer's endpoint.  undefined while loading;  an empty map when the fetch
+ *  fails, so every option then reads TBD instead of a number nobody measured. */
+function usePickerModelStats(): ReadonlyMap<string, PickerModelStat> | undefined {
+  const [stats, setStats] = useState<ReadonlyMap<string, PickerModelStat> | undefined>(undefined);
+  useEffect(() => {
+    const ac = new AbortController();
+    fetch("/api/llm-usage/model-stats", { signal: ac.signal })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((body: { stats?: PickerModelStat[] }) => setStats(indexPickerStats(Array.isArray(body.stats) ? body.stats : [])))
+      .catch(() => {
+        if (!ac.signal.aborted) setStats(new Map());
+      });
+    return () => ac.abort();
+  }, []);
+  return stats;
+}
+
 function ModelSelect({
   id,
   value,
@@ -140,7 +159,8 @@ function ModelSelect({
   allowBlank,
   blankLabel,
   blankDisabled,
-  role
+  role,
+  stats
 }: {
   id: string;
   value: string | undefined;
@@ -160,8 +180,11 @@ function ModelSelect({
    *  making an unconfigured seat look like rotation is on even though nothing was ever chosen. */
   blankDisabled?: boolean;
   role: "proposer" | "red-team";
+  /** Per-seat average cost per run and closed-trade results; undefined while loading. */
+  stats: ReadonlyMap<string, PickerModelStat> | undefined;
 }) {
   const selectValue = modelSelectValue(value);
+  const seat = role === "proposer" ? "green" : "red";
   const custom = selectValue === CUSTOM_MODEL_OPTION;
   const customCurrent = value && !isCuratedModel(value) && value !== CUSTOM_MODEL_OPTION && value !== ROTATE_ALL_MODELS_ID ? value : null;
   return (
@@ -205,18 +228,11 @@ function ModelSelect({
         )}
         {CURATED_LLM_MODEL_GROUPS.map((group) => (
           <optgroup key={group.provider} label={group.label}>
-            {group.options.map((option) => {
-              const label = role === "proposer" && option.recommendedGreen
-                ? `${option.label} (Rec Green Team)`
-                : role === "red-team" && option.recommendedRed
-                ? `${option.label} (Rec Red Team)`
-                : option.label;
-              return (
-                <option key={option.value} value={option.value}>
-                  {label}
-                </option>
-              );
-            })}
+            {group.options.map((option) => (
+              <option key={option.value} value={option.value}>
+                {pickerOptionLabel(option.label, option.value, seat, stats)}
+              </option>
+            ))}
           </optgroup>
         ))}
         <option value={CUSTOM_MODEL_OPTION}>Custom Model ID...</option>
@@ -458,6 +474,7 @@ function AccountScopedStrategyPage() {
   const [localReasoningEffort, setLocalReasoningEffort] = useState<LlmReasoningEffort | null>(null);
   const [localRedTeamReasoningEffort, setLocalRedTeamReasoningEffort] = useState<LlmReasoningEffort | "cleared" | null>(null);
   const autoSaveModels = useAutoSave();
+  const pickerStats = usePickerModelStats();
   // Scoring weights: local text while typing each factor, persist on blur (per-field patch —
   // the server deep-merges scoringWeights, see commitWeight below).
   const [weightsDrafts, setWeightsDrafts] = useState<Partial<Record<keyof ScoringWeights, string>>>({});
@@ -725,6 +742,7 @@ function AccountScopedStrategyPage() {
                     id="llm-model"
                     value={proposerModel}
                     role="proposer"
+                    stats={pickerStats}
                     allowBlank
                     blankDisabled
                     blankLabel="Not set — choose a model"
@@ -785,6 +803,7 @@ function AccountScopedStrategyPage() {
                     allowBlank
                     blankLabel="Not set"
                     role="red-team"
+                    stats={pickerStats}
                     disabled={autoSaveModels.saving}
                     onPick={(model) => commitRedTeamModel(model, redTeamModel)}
                     onCustomTextChange={(text) => setLocalRedTeamModel(text)}
