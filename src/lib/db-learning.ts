@@ -14,6 +14,8 @@ export type ListAuditKindFilter = {
   excludeKinds?: readonly string[];
   /** Only these kinds (applied in SQL, before LIMIT). */
   onlyKinds?: readonly string[];
+  /** Only rows created at or after this ISO timestamp (applied in SQL, before LIMIT). */
+  sinceCreatedAt?: string;
 };
 
 export function listAudit(
@@ -28,8 +30,9 @@ export function listAudit(
   if (only && only.length === 0) return [];
   const kindSql =
     (exclude.length > 0 ? ` AND kind NOT IN (${exclude.map(() => "?").join(", ")})` : "") +
-    (only ? ` AND kind IN (${only.map(() => "?").join(", ")})` : "");
-  const kindArgs = [...exclude, ...(only ?? [])];
+    (only ? ` AND kind IN (${only.map(() => "?").join(", ")})` : "") +
+    (kindFilter.sinceCreatedAt ? " AND created_at >= ?" : "");
+  const kindArgs = [...exclude, ...(only ?? []), ...(kindFilter.sinceCreatedAt ? [kindFilter.sinceCreatedAt] : [])];
   const rows = (connectedAccountId
     ? getDb()
       .prepare(

@@ -71,7 +71,7 @@ describe("listActivityAudit", () => {
     const userId = `activity-telemetry-${randomUUID()}`;
     const accountId = `acct-${randomUUID()}`;
     const runId = randomUUID();
-    const base = Date.parse("2026-11-30T09:00:00.000Z");
+    const base = Date.now() - 10 * 60 * 1000;
     insertAudit(db, { kind: "strategy_run", payload: { runId }, userId, accountId, createdAt: new Date(base).toISOString() });
     for (let i = 1; i <= 150; i += 1) {
       insertAudit(db, { kind: "llm_call_latency", payload: { n: i }, userId, accountId, createdAt: new Date(base + i * 1000).toISOString() });
@@ -79,6 +79,19 @@ describe("listActivityAudit", () => {
     const rows = listActivityAudit(userId, accountId);
     expect(rows.filter((e) => e.kind === "strategy_run").map((e) => (e.payload as { runId?: string }).runId)).toEqual([runId]);
     expect(new Set(rows.map((e) => e.id)).size).toBe(rows.length);
+  });
+
+  it("does not resurface a run older than the run window once the decisions window has moved on", async () => {
+    const db = await import("../src/lib/db");
+    const { listActivityAudit } = await import("../src/lib/dashboard");
+    const userId = `activity-stale-${randomUUID()}`;
+    const accountId = `acct-${randomUUID()}`;
+    const base = Date.now() - 3 * 24 * 60 * 60 * 1000;
+    insertAudit(db, { kind: "strategy_run", payload: { runId: "stale" }, userId, accountId, createdAt: new Date(base).toISOString() });
+    for (let i = 1; i <= 150; i += 1) {
+      insertAudit(db, { kind: "llm_call_latency", payload: { n: i }, userId, accountId, createdAt: new Date(base + i * 1000).toISOString() });
+    }
+    expect(listActivityAudit(userId, accountId).some((e) => e.kind === "strategy_run")).toBe(false);
   });
 
   it("does not leak another account's rows and still includes user-wide decision rows", async () => {

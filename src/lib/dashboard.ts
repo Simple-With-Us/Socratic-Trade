@@ -249,8 +249,10 @@ export const ACTIVITY_AUDIT_LIMIT = 100;
 export const ACTIVITY_OPS_AUDIT_LIMIT = 25;
 /** Positive guarantee for run cards: the decisions window excludes only OPS kinds, so another
  *  telemetry flood (llm_call_latency, signal_snapshot, ...) could still fill it.  The newest runs
- *  are read by kind (an index-friendly IN) so a completed Run once always reaches Activity. */
-export const ACTIVITY_RUN_AUDIT_LIMIT = 25;
+ *  are read by kind (an index-friendly IN), bounded to the last day and a handful of rows so the
+ *  extra read never parses more than a few strategy_run payloads and never resurfaces stale runs. */
+export const ACTIVITY_RUN_AUDIT_LIMIT = 5;
+export const ACTIVITY_RUN_AUDIT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const ACTIVITY_RUN_AUDIT_KINDS = ["strategy_run"] as const;
 export function listActivityAudit(
   userId: string,
@@ -264,7 +266,8 @@ export function listActivityAudit(
     onlyKinds: opsKinds
   });
   const runs = listAudit(ACTIVITY_RUN_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
-    onlyKinds: ACTIVITY_RUN_AUDIT_KINDS
+    onlyKinds: ACTIVITY_RUN_AUDIT_KINDS,
+    sinceCreatedAt: new Date(Date.now() - ACTIVITY_RUN_AUDIT_WINDOW_MS).toISOString()
   });
   const seen = new Set<string>();
   const merged = [...decisions, ...runs, ...ops].filter((e) => (seen.has(e.id) ? false : (seen.add(e.id), true)));
