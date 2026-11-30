@@ -83,6 +83,11 @@ has no model defaults; these are role recommendations shown before an explicit c
 and Sol's Red recommendation chips are provisional until realized account-scoped outcomes establish
 superiority.
 
+> **Superseded 2026-11-30 (ST-4693):** the Strategy pickers carry no recommendation chips.  Each
+> Green / Red option shows the model's average cost per run from recorded runs (TBD when none)
+> and its closed-trade results at 20+ closed trades.  See
+> `docs/rollouts/2026-11-30-picker-cost-per-run.md`.
+
 The broader cross-provider analysis below remains useful, but this section supersedes its older
 OpenAI rows and any paper-only evaluation wording.
 
