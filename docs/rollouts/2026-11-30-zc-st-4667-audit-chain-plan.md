@@ -15,7 +15,7 @@ The first attempt at that (PR #5514) added a tip table, and the review showed wh
 - Migration 109 `audit_events_user_index`: `CREATE INDEX IF NOT EXISTS idx_audit_events_user ON audit_events (user_id)`.
 - The chain tip lookup is unchanged in behavior and now says what it depends on: `idx_audit_events_user` carries rowid as the implicit trailing key of the index, so `(user_id, rowid)` is a range seek and the newest entry for the user is reached in one step.  The comment names the test that pins the plan.
 
-`test/audit-chain-plan.test.ts` (new, 2)
+`test/audit-chain-plan.test.ts` (new, 3)
 
 - The plan for the tip lookup must be an index seek, never a scan of `audit_events`, and never a temporary B-tree sort (`USE TEMP B-TREE FOR ORDER BY`), because an index that cannot provide the rowid order makes SQLite sort the user's rows.  The fixture has a 6,000-row user and a 40-row user, so a plan change would show, and the test also asserts that the migration created the index.
 - The tip is the newest CHAINED row: a row written before the chain columns existed (no `chain_hash`) is stepped over.
@@ -31,7 +31,7 @@ The first attempt at that (PR #5514) added a tip table, and the review showed wh
 
 ```bash
 npx tsc --noEmit     # clean
-npx vitest run test/audit-chain-plan.test.ts test/audit-chain.test.ts   # 4 passed
+npx vitest run test/audit-chain-plan.test.ts test/audit-chain.test.ts   # 5 passed
 ```
 
 The plan the test pins, on the fixture and on the production ledger, is the same:
