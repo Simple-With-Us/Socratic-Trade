@@ -3997,6 +3997,18 @@ export function audit(kind: string, payload: unknown, userId: string = "local", 
   const payloadJson = JSON.stringify(payload);
   const accountId = connectedAccountId ?? null;
 
+  // The chain tip is the newest chained row of this user. The lookup is a single index seek,
+  // not a scan: `idx_audit_events_user` carries rowid as the implicit trailing key of the
+  // index, so `(user_id, rowid)` is a range seek and the newest entry for the user is reached
+  // in one step. `chain_hash IS NOT NULL` can step back over rows written before the chain
+  // columns existed, which are the only rows without one. The plan is pinned by
+  // test/audit-chain-plan.test.ts, so a planner change that turns this into a scan of
+  // `audit_events` fails in CI instead of in production.
+  //
+  // ST-4667 item 4 considered carrying this tip in its own table. It was not worth it: the tip
+  // read costs the same seek as this one, and every way of making a stored tip trustworthy
+  // (a write-fence allow-list entry, a delete trigger, a stored rowid with a newer-row check)
+  // costs more than the dependency it removes. See the rollout note for the measurements.
   let prevHash = "GENESIS";
   try {
     const tip = db
