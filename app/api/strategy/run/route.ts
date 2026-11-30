@@ -78,7 +78,13 @@ export async function POST(request: Request) {
   // Persist first, then return.  Unlike a detached in-process promise, this request survives an
   // app restart and has a real run id the client can poll.  The route only kicks a worker;
   // scheduler ticks drain any queued request left behind by a crash/redeploy.
-  const queued = queueStrategyRunRequest({ userId, manual: body?.manual === true });
+  // Pin the request to the account the owner clicked on, so the dedupe below is per account: a run
+  // in progress on Tradier Sandbox must not swallow a Run once on Alpaca Paper.
+  const queued = queueStrategyRunRequest({
+    userId,
+    manual: body?.manual === true,
+    ...(policy.connectedAccountId ? { connectedAccountId: policy.connectedAccountId } : {})
+  });
   // Immediate kick starts gather/Green in this process.  `after()` keeps a
   // second kick after the 202 so Next request teardown cannot leave a claimed
   // `running` row with no worker (live Roth `9d71dda4`: drain only selected
@@ -99,7 +105,7 @@ export async function POST(request: Request) {
       runId: queued.request.id,
       status: "queued",
       summary: queued.deduped
-        ? "A manual run is already queued or in progress.  Check Activity for progress."
+        ? "A manual run is already queued or in progress for this account.  Check Activity for progress."
         : "Run queued — execution can take a few minutes.  Check Activity for progress.",
       proposals: []
     },
