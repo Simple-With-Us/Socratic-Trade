@@ -1,3 +1,9 @@
+## 2026-11-30 [ZC:   RR.3.S] ST-4667 item 4: the audit chain tip moves into its own table
+
+**What.** The last backend residual of the ST-4662 wave. `audit()` found the previous chain hash by walking that user's audit rows backwards; on a 2,516,251-row production table that lookup was a property of the table's size and of SQLite's index choice rather than a bounded read.  Migration 109 adds `audit_chain_tip(user_id, chain_hash, updated_at)`: the tip is one primary-key row, the audit row and the tip row are written in one transaction, a user with no tip row yet falls back to the old scan for that one write, and the table is registered for account deletion.  No backfill in the migration, because a multi-second write transaction during a deploy is the wrong place for one. `verifyAuditChain` still reads `audit_events`, so the tamper-evidence property does not depend on the tip table.  Tests: `test/audit-chain-tip.test.ts` (5) plus 58 existing audit and deletion tests.  Rollout: `docs/rollouts/2026-11-30-zc-st-4667-audit-chain-tip.md`.
+
+**Next.** Merge, confirm the deploy, and close ST-4667: items 1 to 3 are absorbed by ST-4689 and ST-4676, item 5 is an owner call on the iOS STOP micro-label, item 6 is filed elsewhere.
+
 ## 2026-11-28 Codex — ST-4690 PR #5493 base refresh
 
 Merged freshly fetched `origin/main` (`170a8e3b927e4a35e7bfa267accebf7bfc2dc559`) into `zc/4690-backend-batch-2`; Git merged cleanly with no manual conflict resolutions. The original `datetime(...)` hourly-cap predicate and the reviewed manifest implementation are preserved. Verification: lint passed (0 errors), TypeScript passed, 16 targeted suites / 170 tests passed with `NODE_ENV=test`, and the production build passed with `NODE_ENV=production`. Details are recorded in `docs/rollouts/2026-11-28-st-4690-merge-main.md`. Next: owner review and merge of the existing PR; ST-4690 remains In Progress.

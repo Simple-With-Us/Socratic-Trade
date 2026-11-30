@@ -65,6 +65,9 @@ const DELETE_TABLES_BY_USER_ID = [
   "user_proxy_settings",
   "broker_protective_stops",
   "audit_events",
+  // Added 2026-11-30 (ST-4667): the per-user audit chain tip. One row per user, holding the
+  // chain hash the next audit row for that user must point at.
+  "audit_chain_tip",
   // Added by the G9(b) coverage cross-check (2026-07-01) — previously missing:
   "api_health_log",
   "mobile_commands",

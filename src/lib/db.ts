@@ -3680,6 +3680,26 @@ const MIGRATIONS: Migration[] = [
     }
   },
   {
+    // ST-4667 (item 4): the per-user audit chain tip. `audit()` used to find the previous
+    // chain hash by walking that user's audit rows backwards (the plan depended on how the
+    // index was chosen, and it got worse as the audit table grew). This table holds the tip
+    // directly. No backfill here on purpose: a full-table backfill would take the write lock
+    // for seconds during a deploy, where the outgoing container is still serving. A user with
+    // no row yet is served by the old scan for that one write, and the row is written from
+    // then on.
+    version: 109,
+    name: "audit_chain_tip",
+    up: (database) => {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS audit_chain_tip (
+          user_id TEXT PRIMARY KEY,
+          chain_hash TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+    }
+  },
+  {
     // ST-4693: the run that issued an LLM call, stamped on late replies ("strategy-late" /
     // "red-team-late").  A late reply can land after the next strategy run on the account has
     // started, so its timestamp alone cannot say which run paid for it;  the Strategy page's
@@ -3997,16 +4017,27 @@ export function audit(kind: string, payload: unknown, userId: string = "local", 
   const payloadJson = JSON.stringify(payload);
   const accountId = connectedAccountId ?? null;
 
+  // ST-4667 (item 4): the chain tip comes from `audit_chain_tip`, one row per user, so a write
+  // never has to walk the user's audit history backwards to find the last hash. The scan over
+  // `audit_events` is kept as the fallback for a user with no tip row yet (every user that
+  // existed before the table was created), and for minimal schemas without chain columns.
   let prevHash = "GENESIS";
   try {
     const tip = db
-      .prepare(
-        `SELECT chain_hash FROM audit_events
-         WHERE user_id = ? AND chain_hash IS NOT NULL
-         ORDER BY rowid DESC LIMIT 1`
-      )
+      .prepare("SELECT chain_hash FROM audit_chain_tip WHERE user_id = ?")
       .get(userId) as { chain_hash: string } | undefined;
-    if (tip?.chain_hash) prevHash = tip.chain_hash;
+    if (tip?.chain_hash) {
+      prevHash = tip.chain_hash;
+    } else {
+      const scanned = db
+        .prepare(
+          `SELECT chain_hash FROM audit_events
+           WHERE user_id = ? AND chain_hash IS NOT NULL
+           ORDER BY rowid DESC LIMIT 1`
+        )
+        .get(userId) as { chain_hash: string } | undefined;
+      if (scanned?.chain_hash) prevHash = scanned.chain_hash;
+    }
   } catch {
     // Pre-migration / minimal schema in unit tests without chain columns.
   }
@@ -4023,12 +4054,21 @@ export function audit(kind: string, payload: unknown, userId: string = "local", 
     })
   );
 
-  try {
+  // The audit row and the tip row land together: a tip that points at a row the write did not
+  // make would break the chain for every later row of that user.
+  const writeChainRow = db.transaction(() => {
     db.prepare(
       `INSERT INTO audit_events
         (id, user_id, connected_account_id, created_at, kind, payload, chain_hash, prev_chain_hash)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(id, userId, accountId, createdAt, kind, payloadJson, chainHash, prevHash === "GENESIS" ? null : prevHash);
+    db.prepare(
+      `INSERT INTO audit_chain_tip (user_id, chain_hash, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET chain_hash = excluded.chain_hash, updated_at = excluded.updated_at`
+    ).run(userId, chainHash, createdAt);
+  });
+  try {
+    writeChainRow();
   } catch {
     // Fallback when chain columns are absent (tests that skipped migrations).
     db.prepare(
