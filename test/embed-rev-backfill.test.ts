@@ -405,6 +405,37 @@ describe("runEmbedRevBackfill driver", () => {
     }
   });
 
+  it("reports an unpersisted terminal record when the live database keeps the write lock (ST-4691)", async () => {
+    const { runEmbedRevBackfill } = await import("../src/lib/rag/embed-rev-backfill");
+    const { getDb } = await import("../src/lib/db");
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+
+    // A second connection that holds the write lock: every write from this process loses the
+    // race, exactly as it does against the serving container during a busy minute.
+    const Database = (await import("better-sqlite3")).default;
+    const dbPath = String(process.env.DATABASE_URL ?? "").replace(/^file:/, "");
+    const blocker = new Database(dbPath);
+    blocker.pragma("busy_timeout = 100");
+    blocker.exec("BEGIN IMMEDIATE");
+    try {
+      const outcome = await runEmbedRevBackfill({
+        execute: true,
+        runner: async () => {
+          // A write that cannot get the lock: the driver sees SQLITE_BUSY, retries, and stops.
+          getDb().prepare("UPDATE vector_ingest_commits SET updated_at = updated_at WHERE id = ?")
+            .run("vcommit:test:sec-edgar:1");
+          return { embedded: 0, reused: 0, failed: 0, completed: false, stoppedForBudget: false };
+        },
+        budget: { sliceBusyRetries: 1, sliceBusyRetryDelayMs: 1 }
+      });
+      expect(outcome.reason).toBe("sqlite-busy");
+      expect(outcome.terminalRecordPersisted).toBe(false);
+    } finally {
+      blocker.exec("ROLLBACK");
+      blocker.close();
+    }
+  });
+
   it("stops cleanly on sqlite-busy when the lock never frees, and raises anything else", async () => {
     const target = await freshTargetRevision();
     await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });

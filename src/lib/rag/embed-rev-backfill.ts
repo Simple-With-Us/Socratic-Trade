@@ -428,17 +428,39 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
   // Persist the terminal reason (a loop that never reached a successful slice still records why,
   // under this revision only). A locked ledger must not erase the reason: the writes retry, and
   // a write that still cannot land is reported and the run returns its outcome anyway.
-  const terminalPersisted = await persistWithBusyRetry(
+  // Each terminal write is guarded on its own, so a fault in one cannot suppress the other: the
+  // run audit IS the receipt, and it must still be attempted when the watermark write fails. The
+  // captured fault is raised after both attempts, so the operator sees it and the exit code is
+  // non-zero.
+  let terminalFault: unknown;
+  let hasTerminalFault = false;
+  const terminalWrite = async (write: () => void, label: string): Promise<boolean> => {
+    try {
+      return await persistWithBusyRetry(write, {
+        retries: budget.sliceBusyRetries,
+        delayMs: budget.sliceBusyRetryDelayMs,
+        label
+      });
+    } catch (err) {
+      if (!hasTerminalFault) {
+        hasTerminalFault = true;
+        terminalFault = err;
+      }
+      return false;
+    }
+  };
+  const terminalPersisted = await terminalWrite(
     () => setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative(reason)),
-    { retries: budget.sliceBusyRetries, delayMs: budget.sliceBusyRetryDelayMs, label: "the terminal watermark" }
+    "the terminal watermark"
   );
-  const audited = await persistWithBusyRetry(
+  const audited = await terminalWrite(
     () => audit("embed_rev_backfill_run", {
       slices, rowsConsumed, estimatedTokensConsumed, embedded, reused, failed, reason,
       targetEmbedRevision: watermarkKey, remainingCoverableStaleRows: plan.coverableStaleRows
     }, userId),
-    { retries: budget.sliceBusyRetries, delayMs: budget.sliceBusyRetryDelayMs, label: "the run audit" }
+    "the run audit"
   );
+  if (hasTerminalFault) throw terminalFault;
   if (!terminalPersisted || !audited) {
     console.error(
       `[backfill-embed-rev] the run stopped (reason=${reason}) but its terminal record could not be ` +
