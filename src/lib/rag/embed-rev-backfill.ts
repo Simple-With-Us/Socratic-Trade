@@ -32,6 +32,7 @@
 // with a mocked embed path and no network.
 
 import { audit, getDb, getInternalSetting, setInternalSetting } from "../db";
+import { isSqliteBusy } from "../sqlite-event-loop";
 import {
   activeEmbeddingModel,
   currentManagedEmbedRevisionForModel,
@@ -209,7 +210,10 @@ export interface EmbedRevSliceResult {
 }
 
 /** `(maxDocs) => Promise<sliceResult | null>`; returning null means the durable lease was busy
- *  (another RAG_REINDEX operation owns it) and the driver must stop, not retry-loop. */
+ *  (another RAG_REINDEX operation owns it) and the driver must stop, not retry-loop. A runner
+ *  that aborts on a SQLite busy error MAY attach `partialSlice` — the embedded / reused / failed
+ *  counts it had already made durable — to the thrown error; the driver carries those into the
+ *  run totals so they stay reconciled with the rowsConsumed ledger movement. */
 export type EmbedRevSliceRunner = (maxDocs: number) => Promise<EmbedRevSliceResult | null>;
 
 export interface EmbedRevRunBudget {
@@ -222,6 +226,10 @@ export interface EmbedRevRunBudget {
   maxEmbedErrors: number;
   /** Candidates handed to the embed path per slice. */
   batchDocs: number;
+  /** Times a slice that lost a SQLite write-lock race is retried before the error is raised. */
+  sliceBusyRetries: number;
+  /** Base delay before the first retry; grows linearly with each retry. */
+  sliceBusyRetryDelayMs: number;
 }
 
 export interface RunEmbedRevBackfillOptions {
@@ -240,8 +248,9 @@ export interface RunEmbedRevBackfillOptions {
 
 export interface EmbedRevRunOutcome {
   dryRun: boolean;
-  /** Why the driver stopped: nothing-to-do | lease-busy | budget-rows | budget-tokens |
-   *  embed-error-limit | no-progress | exhausted | error (never thrown past this boundary). */
+  /** Why the driver stopped: nothing-to-do | lease-busy | sqlite-busy | budget-rows |
+   *  budget-tokens | embed-error-limit | no-progress | exhausted | error. `sqlite-busy`: a
+   *  slice kept losing the live database's write-lock race after its retries. */
   reason: string;
   slices: number;
   embedded: number;
@@ -252,6 +261,39 @@ export interface EmbedRevRunOutcome {
   /** Lifetime totals including prior resumptions under the same target revision. */
   watermark: EmbedRevWatermark | undefined;
   finalPlan: EmbedRevPlan;
+  /** False when the terminal watermark or the run audit could not be persisted because the live
+   *  database kept the write lock. The run still reports its reason; the operator script exits
+   *  non-zero, because the receipt is exactly that watermark and that audit row. */
+  terminalRecordPersisted: boolean;
+}
+
+/**
+ * Run one write that can lose the live database's write-lock race. A lock error is retried and
+ * then reported as false, so the caller keeps the stop reason instead of losing it: the terminal
+ * watermark and the run audit are the only record of why a run stopped. Any other error is a
+ * fault, not contention, and is raised: a swallowed fault would leave an exhausted run looking
+ * successful (the same contract as sqliteYieldRetry).
+ */
+export async function persistWithBusyRetry(
+  write: () => void,
+  options: { retries: number; delayMs: number; label: string }
+): Promise<boolean> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      write();
+      return true;
+    } catch (err) {
+      if (!isSqliteBusy(err)) throw err;
+      if (attempt >= options.retries) {
+        console.error(
+          `[backfill-embed-rev] could not persist ${options.label}: ` +
+            `${err instanceof Error ? err.message : String(err)}`
+        );
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, options.delayMs * (attempt + 1)));
+    }
+  }
 }
 
 export function defaultEmbedRevBudget(): EmbedRevRunBudget {
@@ -259,7 +301,9 @@ export function defaultEmbedRevBudget(): EmbedRevRunBudget {
     maxRows: 5_000,
     maxEstimatedTokens: 2_000_000,
     maxEmbedErrors: 5,
-    batchDocs: 100
+    batchDocs: 100,
+    sliceBusyRetries: 5,
+    sliceBusyRetryDelayMs: 2_000
   };
 }
 
@@ -290,7 +334,8 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
       slices: 0, embedded: 0, reused: 0, failed: 0,
       rowsConsumed: 0, estimatedTokensConsumed: 0,
       watermark: readEmbedRevWatermark(watermarkKey),
-      finalPlan: plan
+      finalPlan: plan,
+      terminalRecordPersisted: true
     };
   }
 
@@ -321,21 +366,55 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     // maxDocs is a DOCUMENT count: budget.batchDocs bounds docs, so cap by coverable
     // COMMITS, never by vector rows (one commit can carry many vectors, which would
     // overshoot the docs budget and skew the token estimate; Kody 68AxaW).
-    const slice = await opts.runner(Math.min(budget.batchDocs, plan.coverableStaleCommits));
-    slices += 1;
-    if (slice === null) { reason = "lease-busy"; break; }
-    embedded += slice.embedded;
-    reused += slice.reused;
-    failed += slice.failed;
-
+    const maxDocs = Math.min(budget.batchDocs, plan.coverableStaleCommits);
     const staleBefore = plan.coverableStaleRows;
+    let slice: EmbedRevSliceResult | null = null;
+    let lockExhausted = false;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        slice = await opts.runner(maxDocs);
+        break;
+      } catch (err) {
+        // The operator script is a second writer on the live database. One write that loses
+        // the lock race used to reject the whole run, although every item the slice finished
+        // is already durable and the next slice resumes from it. Retry, then stop cleanly with
+        // the partial slice's progress counted. Anything that is not a lock error is raised.
+        if (!isSqliteBusy(err)) throw err;
+        // The aborted attempt's finished items are durable, and rowsConsumed (derived from
+        // ledger movement below) already counts them; carry any partial counts the runner
+        // reported on the error into the run totals before retrying or stopping.
+        const partial = (err as { partialSlice?: Partial<EmbedRevSliceResult> }).partialSlice;
+        if (partial) {
+          embedded += partial.embedded ?? 0;
+          reused += partial.reused ?? 0;
+          failed += partial.failed ?? 0;
+        }
+        if (attempt >= budget.sliceBusyRetries) {
+          lockExhausted = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, budget.sliceBusyRetryDelayMs * (attempt + 1)));
+      }
+    }
+    slices += 1;
+
     plan = planEmbedRevBackfill({ ...opts.planOptions, userId });
     const rowsConsumedThisSlice = Math.max(0, staleBefore - plan.coverableStaleRows);
     rowsConsumed += rowsConsumedThisSlice;
     estimatedTokensConsumed += rowsConsumedThisSlice * plan.tokensPerRow;
+    if (slice === null) {
+      reason = lockExhausted ? "sqlite-busy" : "lease-busy";
+      break;
+    }
+    embedded += slice.embedded;
+    reused += slice.reused;
+    failed += slice.failed;
     opts.onSlice?.({ slice: slices, result: slice, rowsConsumedThisSlice, plan });
 
-    setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative("running"));
+    await persistWithBusyRetry(
+      () => setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative("running")),
+      { retries: budget.sliceBusyRetries, delayMs: budget.sliceBusyRetryDelayMs, label: "the running watermark" }
+    );
 
     if (slice.failed > 0 && failed >= budget.maxEmbedErrors) { reason = "embed-error-limit"; break; }
     // No ledger movement AND no per-candidate accounting → the runner cannot make progress on
@@ -347,12 +426,47 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
   }
 
   // Persist the terminal reason (a loop that never reached a successful slice still records why,
-  // under this revision only).
-  setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative(reason));
-  audit("embed_rev_backfill_run", {
-    slices, rowsConsumed, estimatedTokensConsumed, embedded, reused, failed, reason,
-    targetEmbedRevision: watermarkKey, remainingCoverableStaleRows: plan.coverableStaleRows
-  }, userId);
+  // under this revision only). A locked ledger must not erase the reason: the writes retry, and
+  // a write that still cannot land is reported and the run returns its outcome anyway.
+  // Each terminal write is guarded on its own, so a fault in one cannot suppress the other: the
+  // run audit IS the receipt, and it must still be attempted when the watermark write fails. The
+  // captured fault is raised after both attempts, so the operator sees it and the exit code is
+  // non-zero.
+  let terminalFault: unknown;
+  let hasTerminalFault = false;
+  const terminalWrite = async (write: () => void, label: string): Promise<boolean> => {
+    try {
+      return await persistWithBusyRetry(write, {
+        retries: budget.sliceBusyRetries,
+        delayMs: budget.sliceBusyRetryDelayMs,
+        label
+      });
+    } catch (err) {
+      if (!hasTerminalFault) {
+        hasTerminalFault = true;
+        terminalFault = err;
+      }
+      return false;
+    }
+  };
+  const terminalPersisted = await terminalWrite(
+    () => setInternalSetting(EMBED_REV_BACKFILL_WATERMARK_KEY, cumulative(reason)),
+    "the terminal watermark"
+  );
+  const audited = await terminalWrite(
+    () => audit("embed_rev_backfill_run", {
+      slices, rowsConsumed, estimatedTokensConsumed, embedded, reused, failed, reason,
+      targetEmbedRevision: watermarkKey, remainingCoverableStaleRows: plan.coverableStaleRows
+    }, userId),
+    "the run audit"
+  );
+  if (hasTerminalFault) throw terminalFault;
+  if (!terminalPersisted || !audited) {
+    console.error(
+      `[backfill-embed-rev] the run stopped (reason=${reason}) but its terminal record could not be ` +
+        "persisted; the numbers above are what this run did."
+    );
+  }
   return {
     dryRun: false,
     reason,
@@ -363,6 +477,7 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     rowsConsumed,
     estimatedTokensConsumed,
     watermark: readEmbedRevWatermark(watermarkKey),
-    finalPlan: plan
+    finalPlan: plan,
+    terminalRecordPersisted: terminalPersisted && audited
   };
 }
