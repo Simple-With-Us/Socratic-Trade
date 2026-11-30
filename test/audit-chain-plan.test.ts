@@ -27,12 +27,12 @@ afterAll(() => {
   else process.env.ENCRYPTION_KEY = originalEncryptionKey;
 });
 
-/** The exact statement `audit()` uses to find the chain tip. */
-const TIP_QUERY = `
-  SELECT chain_hash FROM audit_events
-  WHERE user_id = ? AND chain_hash IS NOT NULL
-  ORDER BY rowid DESC LIMIT 1
-`;
+/** The statement `audit()` uses to find the chain tip, exported by db.ts so the test plans the
+ *  statement production runs and not a copy of it. */
+async function tipQuery(): Promise<string> {
+  const { AUDIT_CHAIN_TIP_QUERY } = await import("../src/lib/db");
+  return AUDIT_CHAIN_TIP_QUERY;
+}
 
 async function db() {
   const { getDb } = await import("../src/lib/db");
@@ -57,7 +57,7 @@ describe("audit chain tip plan (ST-4667)", () => {
     });
     seed();
 
-    const plan = database.prepare(`EXPLAIN QUERY PLAN ${TIP_QUERY}`).all("heavy-user") as Array<{
+    const plan = database.prepare(`EXPLAIN QUERY PLAN ${await tipQuery()}`).all("heavy-user") as Array<{
       detail: string;
     }>;
     const details = plan.map((row) => row.detail);
@@ -72,11 +72,29 @@ describe("audit chain tip plan (ST-4667)", () => {
     // index range) would make every audit write walk that user's history.
     expect(details.some((detail) => /USING (COVERING )?INDEX/i.test(detail))).toBe(true);
     expect(details.some((detail) => /SCAN audit_events/i.test(detail))).toBe(false);
-    expect(details.some((detail) => /USING INDEX/i.test(detail))).toBe(true);
-    // The seek must also answer the ORDER BY. An index that cannot provide the rowid order
-    // makes SQLite sort the user's rows in a temporary B-tree, which is the walk this test
-    // exists to prevent.
+    // The index has to be the one that provides the rowid order. Every other `user_id` index
+    // in the schema is ordered by created_at or id, and SQLite then sorts the user's rows in
+    // a temporary B-tree, which is the walk this test exists to prevent.
+    expect(details.some((detail) => /idx_audit_events_user/i.test(detail))).toBe(true);
     expect(details.some((detail) => /TEMP B-TREE/i.test(detail))).toBe(false);
+  });
+
+  it("would fail the guard without that index: the plan then sorts the user's rows", async () => {
+    const database = await db();
+    // The control for the assertion above: with the index gone, the same statement falls back
+    // to an index that cannot provide the rowid order and sorts the user's rows. The drop and
+    // the plan read happen in one transaction that is rolled back, so the fixture keeps the
+    // index for the other cases.
+    const query = await tipQuery();
+    const control = database.transaction(() => {
+      database.exec("DROP INDEX idx_audit_events_user");
+      const plan = database.prepare(`EXPLAIN QUERY PLAN ${query}`).all("heavy-user") as Array<{
+        detail: string;
+      }>;
+      return plan.map((row) => row.detail);
+    });
+    const details = control();
+    expect(details.some((detail) => /TEMP B-TREE/i.test(detail))).toBe(true);
   });
 
   it("takes the newest chained row, skipping rows written before the chain columns existed", async () => {
@@ -93,7 +111,7 @@ describe("audit chain tip plan (ST-4667)", () => {
       "INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload) VALUES (?, ?, NULL, ?, 'k', '{}')"
     ).run("unchained-3", "user-x", now);
 
-    const tip = database.prepare(TIP_QUERY).get("user-x") as { chain_hash: string } | undefined;
+    const tip = database.prepare(await tipQuery()).get("user-x") as { chain_hash: string } | undefined;
     expect(tip?.chain_hash).toBe("hash-2");
   });
 });

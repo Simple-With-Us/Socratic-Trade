@@ -44,6 +44,11 @@ Production, read-only on 2026-11-29: the audit table holds 2,516,251 rows, 2,125
 
 CI: `verify` on the PR is the full gate (lint, tsc, vitest, build).  No iOS files changed.
 
+## 4a. The audit's own prescription, and the owner's sign-off
+
+- F8 in `docs/audits/2026-11-21-zc-backend-perf.md` prescribed a `chain_tip(user_id, chain_hash)` table and recorded that the lookup could not be served by an index as written.  That row is updated with the 2026-11-29 measurement and the reason the prescription is dropped: an index on `user_id` ALONE carries rowid as its implicit trailing key, so it does serve the rowid order.  The audit's own note is corrected in the same file.  - The audit's measurement was right about a database without `idx_audit_events_user`, which is every fresh database, and it missed the production database, which has had that index since 2026.  The difference between those two databases is the whole item.
+- **Owner sign-off pending.** ST-4667 item 4 is implemented, but the item is not closed as done until Jay signs off on dropping the `chain_tip` prescription.  The Linear comment on ST-4667 carries the reasoning and the measurements.
+
 ## 5. Next Steps & Blockers
 
 1. Merge and confirm the deploy (`bash scripts/verify-deploy-sha.sh`).

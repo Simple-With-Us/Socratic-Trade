@@ -3696,6 +3696,9 @@ const MIGRATIONS: Migration[] = [
     version: 109,
     name: "audit_events_user_index",
     up: (database) => {
+      // A database that never ran the baseline has no audit_events table, and every comparable
+      // migration guards the same way (v103, v106, v108).
+      if (!tableExists(database, "audit_events")) return;
       database.exec(
         "CREATE INDEX IF NOT EXISTS idx_audit_events_user ON audit_events (user_id)"
       );
@@ -3855,6 +3858,15 @@ export function applyVersionedMigrations(database: Database.Database): number {
   return version;
 }
 
+/**
+ * The highest version in the migration chain: what `applyVersionedMigrations` returns on a
+ * current database. Tests assert against it instead of a hardcoded number, so a new migration
+ * does not have to be copied into every assertion.
+ */
+export function latestMigrationVersion(): number {
+  return MIGRATIONS.reduce((max, migration) => Math.max(max, migration.version), SCHEMA_BASELINE);
+}
+
 /** Current schema version (PRAGMA user_version). */
 export function getSchemaVersion(database: Database.Database = getDb()): number {
   return Number(database.pragma("user_version", { simple: true })) || 0;
@@ -4007,6 +4019,25 @@ export function verifyAuditChain(
 }
 
 /**
+ * The statement that finds a user's chain tip: the newest CHAINED row, ordered by rowid.
+ *
+ * Exported so the plan test plans the statement production runs, not a copy of it: a copied
+ * literal can drift (a dropped `AND chain_hash IS NOT NULL`, a changed ORDER BY, a dropped
+ * user scope) while the test stays green.
+ *
+ * The statement is one index seek only because `idx_audit_events_user` (user_id) exists: for a
+ * rowid table an index on `user_id` carries rowid as its implicit trailing key, so the rows of
+ * one user come out in rowid order and the ORDER BY needs no sorter. Every other `user_id`
+ * index in the schema is ordered by created_at or id and would make SQLite sort the user's rows
+ * in a temporary B-tree. Migration 109 creates that index for every database.
+ */
+export const AUDIT_CHAIN_TIP_QUERY = `
+  SELECT chain_hash FROM audit_events
+  WHERE user_id = ? AND chain_hash IS NOT NULL
+  ORDER BY rowid DESC LIMIT 1
+`;
+
+/**
  * Append one audit event.  Returns the new row's `id` (audit_events.id) so a caller that
  * also persists a durable copy of the same payload can point at it — ST-4641 uses this to
  * tie the `market_scan_latest` tape to the `market_scan` audit row that announced it.
@@ -4033,13 +4064,7 @@ export function audit(kind: string, payload: unknown, userId: string = "local", 
   // costs more than the dependency it removes. See the rollout note for the measurements.
   let prevHash = "GENESIS";
   try {
-    const tip = db
-      .prepare(
-        `SELECT chain_hash FROM audit_events
-         WHERE user_id = ? AND chain_hash IS NOT NULL
-         ORDER BY rowid DESC LIMIT 1`
-      )
-      .get(userId) as { chain_hash: string } | undefined;
+    const tip = db.prepare(AUDIT_CHAIN_TIP_QUERY).get(userId) as { chain_hash: string } | undefined;
     if (tip?.chain_hash) prevHash = tip.chain_hash;
   } catch {
     // Pre-migration / minimal schema in unit tests without chain columns.
