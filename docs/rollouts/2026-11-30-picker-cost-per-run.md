@@ -13,24 +13,30 @@ closed-trade results once there are enough closed trades.
 - Recommendation flags (`recommendedGreen` / `recommendedRed`) removed from the canonical catalog,
   the picker catalog type and the picker.  Nothing else read them.
 - New per-run spend query `getLlmUsageByStrategyRun` (`src/lib/llm-usage.ts`).  llm_usage has no
-  run id, so a usage row belongs to a run when it was written for the same user and connected
-  account (null matches null) between the run's `started_at` and `finished_at` (open while
-  running).  Contexts:  `strategy`, `strategy-late` (Green);  `strategy-bear`, `red-team`,
-  `red-team-late` (Red).  A failed call that cost nothing is excluded so a failover does not
-  count as a run the failed model served.
+  run id, so each usage row gets exactly one owner:  the latest run on the same user and connected
+  account (null matches null) that started at or before it.  A row after the owner finished counts
+  only when it is a late reply (`strategy-late`, `red-team-late`), which is metered when the
+  abandoned reply lands.  Contexts:  `strategy`, `strategy-late` (Green);  `strategy-bear`,
+  `red-team`, `red-team-late` (Red).  A failed call that cost nothing is excluded so a failover
+  does not count as a run the failed model served.  Two indexed range reads and an in-memory
+  sweep, so a run left open by a crash never claims later runs' spend.
 - `aggregateModelStats` takes `runUsageRows` and adds `runs` and `avgCostPerRunUsd` to every
-  (model, role) row.  `/api/llm-usage/model-stats` feeds it.  Own data only:  no benchmark or
-  predecessor estimate stands in for a per-run cost.
+  (model, role) row.  Own data only:  no benchmark or predecessor estimate stands in for a per-run
+  cost.
+- New narrow route `GET /api/llm-usage/model-picker-stats`:  per (model, seat) `runs`,
+  `avgCostPerRunUsd`, Green `perf` and Red `reviewerPerf` only, so a Strategy page visit does not
+  pay the stats drawer's full rollup.  The page parses it with a zod schema.
 - Picker option text (`app/console/strategy/model-picker-label.ts`):
-  `<model name> — $0.042/run · 25 trades: 60% win, +0.80% avg`.  The model name keeps its
+  `<model name> — $0.042/run · 25 trades: 60% win, +0.80% avg` (Green) or
+  `<model name> — $0.081/run · 21 vetoes: 52% avoided a loss` (Red).  The model name keeps its
   version hint and drops the catalog description.  Cost reads `TBD` when the model has no
   recorded run in that seat (or the stats fetch fails);  results show only at 20+ closed trades
-  (`MODEL_STATS_PERF_MIN`, the stats drawer's floor).  Green results are closed lots whose entry
-  that model proposed;  Red results are closed lots whose entry that model reviewed.
+  (Green) or matured vetoes (Red), `MODEL_STATS_PERF_MIN`, the stats drawer's floor and per-seat
+  convention.
 
 Files:
 - `src/lib/llm-model-catalog.ts`, `app/ui/llm-model-catalog.ts`
-- `src/lib/llm-usage.ts`, `src/lib/model-stats.ts`, `app/api/llm-usage/model-stats/route.ts`
+- `src/lib/llm-usage.ts`, `src/lib/model-stats.ts`, `app/api/llm-usage/model-picker-stats/route.ts` (new)
 - `app/console/strategy/model-picker-label.ts` (new), `app/console/strategy/page.tsx`
 - `test/model-picker-label.test.ts` (new), `test/model-stats-per-run.test.ts` (new),
   `test/openai-model-catalog.test.ts`
@@ -38,14 +44,12 @@ Files:
 
 ## 3. Decisions & Trade-offs
 
-- Results floor = 20 closed trades, the existing `MODEL_STATS_PERF_MIN`, so the picker and the
-  stats drawer never disagree on when a win rate means something.
+- Results floor = 20, the existing `MODEL_STATS_PERF_MIN`, and the drawer's per-seat measure
+  (Green closed trades, Red matured vetoes), so the picker and the drawer never disagree.
 - Per-run, not per-call:  a run can make several calls per seat (failover retries, one Red
   debate per proposal, a late reply).  Spend outside any run window (a manual Red Team retry
   from the proposal page, a reply metered after its run finished) is not part of a run and is
   left out.
-- Window attribution relies on runs serializing per account.  Two concurrent runs on the same
-  account would both claim the same rows;  the run lease prevents that today.
 - While the stats load, options show the model name alone rather than a TBD that flips a moment
   later.
 
