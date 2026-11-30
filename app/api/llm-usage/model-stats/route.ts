@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { listAuditByKind, listConnectedAccounts, listFillEvents } from "@/lib/db";
-import { getLlmUsageSummary } from "@/lib/llm-usage";
+import { getLlmUsageByStrategyRun, getLlmUsageSummary } from "@/lib/llm-usage";
 import { CATALOG_DISPLAY_SLUGS } from "@/lib/llm-model-catalog";
 import { aggregateModelStats, normalizeBenchmarkSummaries, type ClosedLotLike } from "@/lib/model-stats";
 import { calculatePnl, getRedTeamEfficacy, RED_TEAM_EFFICACY_DEFAULT_AUDIT_LIMIT } from "@/lib/performance";
@@ -93,6 +93,8 @@ export async function GET(request: Request) {
     ]),
     closedLots,
     reviewerPerfByModel,
+    // Green / Red spend per strategy run (ST-4693):  the Strategy pickers' average cost per run.
+    runUsageRows: getLlmUsageByStrategyRun({ userId, sinceIso }),
     // Seed every catalog display slug so zero-sample new models (e.g. gpt-6-astra) still enter
     // the lineage loop and can inherit predecessor baselines during cold start.
     models: [...CATALOG_DISPLAY_SLUGS]
