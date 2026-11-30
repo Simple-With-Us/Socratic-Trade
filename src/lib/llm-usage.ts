@@ -690,6 +690,60 @@ export function getLlmUsageSummary(opts: {
   }));
 }
 
+/** Strategy-loop llm_usage contexts that are spend of a Green or Red Team seat inside a run. */
+export const STRATEGY_RUN_USAGE_CONTEXTS = ["strategy", "strategy-late", "strategy-bear", "red-team", "red-team-late"] as const;
+
+/** One (run, model, context) spend row from {@link getLlmUsageByStrategyRun}. */
+export interface LlmUsageRunRow {
+  runId: string;
+  model: string | null;
+  context: string;
+  calls: number;
+  costUsd: number;
+}
+
+/**
+ * Green / Red Team spend grouped per strategy run (ST-4693, the model pickers' average cost per
+ * run).  llm_usage has no run id, so a usage row belongs to a run when it was written for the
+ * same user and the same connected account (both null counts as the same) between the run's
+ * start and its finish (still-running runs are open-ended).  A run serializes per account, so
+ * two runs never claim the same row.  Rows outside every run (a manual Red Team retry, a reply
+ * metered after its run finished) are left out:  they are not part of a run's cost.  A failed
+ * call that cost nothing (the seat then failed over to another model) is left out too, so it
+ * never counts as a run that model served.
+ */
+export function getLlmUsageByStrategyRun(opts: { userId: string; sinceIso?: string }): LlmUsageRunRow[] {
+  const contexts = STRATEGY_RUN_USAGE_CONTEXTS;
+  const params: unknown[] = [opts.userId, ...contexts];
+  let since = "";
+  if (opts.sinceIso) {
+    since = " AND r.started_at >= ?";
+    params.push(opts.sinceIso);
+  }
+  const rows = getDb()
+    .prepare(
+      `SELECT r.id AS run_id, lu.model AS model, lu.context AS context,
+              COUNT(*) AS calls, COALESCE(SUM(lu.cost_usd),0) AS cost_usd
+       FROM strategy_runs r
+       JOIN llm_usage lu
+         ON lu.user_id = r.user_id
+        AND lu.connected_account_id IS r.connected_account_id
+        AND lu.created_at >= r.started_at
+        AND (r.finished_at IS NULL OR lu.created_at <= r.finished_at)
+       WHERE r.user_id = ? AND lu.context IN (${contexts.map(() => "?").join(",")})
+         AND NOT (COALESCE(lu.status,'') IN ('error','timeout','canceled') AND COALESCE(lu.cost_usd,0) = 0)${since}
+       GROUP BY r.id, lu.model, lu.context`
+    )
+    .all(...params) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    runId: String(r.run_id),
+    model: r.model == null ? null : String(r.model),
+    context: String(r.context),
+    calls: Number(r.calls),
+    costUsd: Number(r.cost_usd)
+  }));
+}
+
 export interface KeyDescriptor {
   /** Irreversible, non-secret short fingerprint (first 8 hex chars of SHA-256(key)) — safe to ship
    *  to the client. NEVER a prefix/suffix of the raw key: Connections promises a key is never
