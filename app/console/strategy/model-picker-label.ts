@@ -27,19 +27,25 @@ export interface PickerModelStat {
   reviewerPerf?: { maturedVetoes: number; vetoValueAddRate: number } | null;
 }
 
-/** /api/llm-usage/model-picker-stats is boundary data:  parsed, never trusted by annotation. */
-const PickerStatsResponseSchema = z.object({
-  stats: z.array(
-    z.object({
-      model: z.string(),
-      role: z.string(),
-      runs: z.number().optional(),
-      avgCostPerRunUsd: z.number().nullable().optional(),
-      perf: z.object({ closedTrades: z.number(), winRate: z.number(), avgPnlPct: z.number() }).nullable().optional(),
-      reviewerPerf: z.object({ maturedVetoes: z.number(), vetoValueAddRate: z.number() }).nullable().optional()
-    })
-  )
-});
+/** /api/llm-usage/model-picker-stats is boundary data:  parsed, never trusted by annotation.  The
+ *  route is ours, so every level is strict:  a key the route adds or renames fails the parse and
+ *  the pickers fall back to TBD, rather than the drift being stripped silently. */
+const PickerStatsResponseSchema = z
+  .object({
+    stats: z.array(
+      z
+        .object({
+          model: z.string(),
+          role: z.string(),
+          runs: z.number().optional(),
+          avgCostPerRunUsd: z.number().nullable().optional(),
+          perf: z.object({ closedTrades: z.number(), winRate: z.number(), avgPnlPct: z.number() }).strict().nullable().optional(),
+          reviewerPerf: z.object({ maturedVetoes: z.number(), vetoValueAddRate: z.number() }).strict().nullable().optional()
+        })
+        .strict()
+    )
+  })
+  .strict();
 
 /** Parse the picker-stats response into the seat + model index;  a malformed body yields an
  *  empty index, so every option reads TBD rather than a number built from a bad payload. */
