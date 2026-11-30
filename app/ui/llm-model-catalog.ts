@@ -16,8 +16,6 @@ export interface ModelOption {
   value: string;
   label: string;
   tier: "" | "$" | "$$" | "$$$";
-  recommendedGreen?: boolean;
-  recommendedRed?: boolean;
 }
 
 export interface ModelGroup {
@@ -74,9 +72,7 @@ export const CURATED_LLM_MODEL_GROUPS: ModelGroup[] = PROVIDER_ORDER.map((provid
   options: LLM_MODEL_CATALOG.filter((row) => row.provider === provider).map((row) => ({
     value: row.displaySlug,
     label: row.label,
-    tier: row.tier,
-    recommendedGreen: row.recommendedGreen,
-    recommendedRed: row.recommendedRed
+    tier: row.tier
   }))
 }));
 

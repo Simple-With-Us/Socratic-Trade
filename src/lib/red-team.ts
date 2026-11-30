@@ -528,7 +528,12 @@ export async function debateProposal(
    */
   policyOverride?: TradingPolicy,
   /** R7 evidence context + §3.4 finalized-size facts from the strategy loop. */
-  review?: { context?: RedTeamReviewContext; sizing?: RedTeamFinalizedSizing }
+  review?: {
+    context?: RedTeamReviewContext;
+    sizing?: RedTeamFinalizedSizing;
+    /** The strategy run this review belongs to, stamped on a late reviewer reply's ledger row. */
+    runId?: string;
+  }
 ): Promise<RedTeamDebateResult> {
   const policy = policyOverride ?? getPolicy(userId);
   // The account under review is the one THIS policy trades (`policy.connectedAccountId`), never
@@ -797,6 +802,7 @@ export async function debateProposal(
                 // spot of the class.  See src/lib/llm-late-usage.ts.
                 onOutcome: (o) =>
                   void recordLlmCallOutcome(o, {
+                    runId: review?.runId,
                     userId,
                     step: "red",
                     provider: attempt.provider,
