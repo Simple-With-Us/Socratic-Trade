@@ -100,6 +100,8 @@ describe("runMigrations — versioned schema migrations", () => {
       upsertConnectedAccount
     } = await import("../src/lib/db");
     const db = getDb();
+    // One concrete head expectation: a merge that drops or renumbers a migration must fail here.
+    expect(latestMigrationVersion()).toBe(109);
     expect(getSchemaVersion(db)).toBe(latestMigrationVersion());
 
     upsertConnectedAccount({
