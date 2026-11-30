@@ -3,9 +3,12 @@
 // Live delete requires --apply --confirm=prune-operational-junk.
 // Never deletes experience-memory, lessons, or useful full-body only-copies.
 // Does not charge Stripe. Does not flip RAG_PINECONE_WRITE_CLASS.
+// A second writer on the live database (the audit row): waits for the serving process's write
+// lock instead of failing on it (src/lib/operator-sqlite.ts).
 
 import { applyOperationalIndexPrune, PRUNE_CONFIRM_TOKEN } from "../src/lib/rag/operational-index-prune";
 import { purgeVectorRecordIds } from "../src/lib/vector-db";
+import { applyOperatorSqliteLockBudget } from "../src/lib/operator-sqlite";
 
 function arg(name: string): string | undefined {
   const prefix = `${name}=`;
@@ -16,6 +19,7 @@ function arg(name: string): string | undefined {
 async function main(): Promise<void> {
   const apply = process.argv.includes("--apply");
   const confirm = arg("--confirm");
+  applyOperatorSqliteLockBudget();
   const result = await applyOperationalIndexPrune({
     dryRun: !apply,
     confirm,
