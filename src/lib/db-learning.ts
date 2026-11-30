@@ -9,25 +9,40 @@ import type { LearnedContextRow, LearnedContextPendingRow, LearnedContextPending
 
 // ── Audit-event helpers ────────────────────────────────────────────────────────
 
+export type ListAuditKindFilter = {
+  /** Leave these kinds out of the window (applied in SQL, before LIMIT). */
+  excludeKinds?: readonly string[];
+  /** Only these kinds (applied in SQL, before LIMIT). */
+  onlyKinds?: readonly string[];
+};
+
 export function listAudit(
   limit = 100,
   userId: string = "local",
   connectedAccountId?: string,
-  includeUserWide = false
+  includeUserWide = false,
+  kindFilter: ListAuditKindFilter = {}
 ): Array<{ id: string; createdAt: string; kind: string; payload: unknown; connectedAccountId?: string }> {
+  const exclude = kindFilter.excludeKinds ?? [];
+  const only = kindFilter.onlyKinds;
+  if (only && only.length === 0) return [];
+  const kindSql =
+    (exclude.length > 0 ? ` AND kind NOT IN (${exclude.map(() => "?").join(", ")})` : "") +
+    (only ? ` AND kind IN (${only.map(() => "?").join(", ")})` : "");
+  const kindArgs = [...exclude, ...(only ?? [])];
   const rows = (connectedAccountId
     ? getDb()
       .prepare(
         `SELECT id, connected_account_id, created_at, kind, payload
          FROM audit_events
-         WHERE user_id = ? AND (connected_account_id = ?${includeUserWide ? " OR connected_account_id IS NULL" : ""})
+         WHERE user_id = ? AND (connected_account_id = ?${includeUserWide ? " OR connected_account_id IS NULL" : ""})${kindSql}
          ORDER BY created_at DESC
          LIMIT ?`
       )
-      .all(userId, connectedAccountId, limit)
+      .all(userId, connectedAccountId, ...kindArgs, limit)
     : getDb()
-      .prepare("SELECT id, connected_account_id, created_at, kind, payload FROM audit_events WHERE user_id = ? ORDER BY created_at DESC LIMIT ?")
-      .all(userId, limit)) as Array<{ id: string; connected_account_id: string | null; created_at: string; kind: string; payload: string }>;
+      .prepare(`SELECT id, connected_account_id, created_at, kind, payload FROM audit_events WHERE user_id = ?${kindSql} ORDER BY created_at DESC LIMIT ?`)
+      .all(userId, ...kindArgs, limit)) as Array<{ id: string; connected_account_id: string | null; created_at: string; kind: string; payload: string }>;
   return rows.map((row) => ({
     id: row.id,
     createdAt: row.created_at,

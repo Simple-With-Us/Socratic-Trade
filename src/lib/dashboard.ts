@@ -30,7 +30,7 @@ import {
   getRedTeamCriticFailureStats
 } from "./db";
 import { getSymbolLatestPrices } from "./db-fundamentals";
-import { buildAuditFeed, buildSymbolMetaBySymbol, buildUnifiedFeed } from "./dashboard-feed";
+import { buildAuditFeed, buildSymbolMetaBySymbol, buildUnifiedFeed, OPS_AUDIT_KINDS } from "./dashboard-feed";
 import { applyPositionPriceFallback } from "./dashboard-price-fallback";
 import type { StrategyDecisionLike } from "./dashboard-feed";
 import { currentMarketSession } from "./market-hours";
@@ -236,6 +236,31 @@ export function snapshotSectionWaitMs(
 function approveBlockingTimeouts(timedOutSections: readonly string[]): string[] {
   const blocking = new Set<string>(SNAPSHOT_APPROVE_BLOCKING_SECTIONS);
   return timedOutSections.filter((section) => blocking.has(section));
+}
+
+/** Audit rows behind the Activity Audit Log and the run cards.  Live 2026-11-30: background ingest
+ *  receipts (disclosure_rag_embed, roic_transcript_refresh, vector_store, due-jobs drains — all
+ *  OPS_AUDIT_KINDS, user-wide) logged 500+ rows in the four hours after two manual Run once runs,
+ *  so a single newest-100 window held only System-bucket noise and both runs' cards (strategy_run
+ *  and its runId group) never reached the feed — the owner saw "nothing in Activity".  Take the
+ *  decision window WITHOUT ops kinds, plus a small ops window so the collapsed System bucket still
+ *  renders, and merge newest-first. */
+export const ACTIVITY_AUDIT_LIMIT = 100;
+export const ACTIVITY_OPS_AUDIT_LIMIT = 25;
+export function listActivityAudit(
+  userId: string,
+  connectedAccountId?: string
+): ReturnType<typeof listAudit> {
+  const opsKinds = [...OPS_AUDIT_KINDS];
+  const decisions = listAudit(ACTIVITY_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
+    excludeKinds: opsKinds
+  });
+  const ops = listAudit(ACTIVITY_OPS_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
+    onlyKinds: opsKinds
+  });
+  return [...decisions, ...ops].sort((a, b) =>
+    a.createdAt === b.createdAt ? 0 : a.createdAt < b.createdAt ? 1 : -1
+  );
 }
 
 /** Advisory-audit rate limiter: the dashboard snapshot recomputes on every console load, so an
@@ -1442,9 +1467,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
   // review panel shows the whole backlog. Provenance is preserved via `connectedAccountId`.
   // This also matches the decision-detail page, which already fetched proposals user-wide.
   const socraticFrameworkProposals = listSocraticFrameworkProposals(userId, { limit: 25 });
-  const audit = policy.connectedAccountId
-    ? listAudit(100, userId, policy.connectedAccountId, true)
-    : listAudit(100, userId);
+  const audit = listActivityAudit(userId, policy.connectedAccountId);
 
   const advisoryAudits = audit
     .filter((e) =>
