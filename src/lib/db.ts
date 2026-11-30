@@ -3680,6 +3680,28 @@ const MIGRATIONS: Migration[] = [
     }
   },
   {
+    // ST-4667 (item 4): the index the audit chain tip lookup depends on.
+    //
+    // `audit()` finds the previous chain hash by reading the newest CHAINED row of the user,
+    // ordered by rowid. That is one index seek only when an index leads with `user_id` and
+    // carries rowid as its implicit trailing key: `idx_audit_events_user` (user_id). The
+    // production database has that index, left behind by the 2026 chain-hash security fix
+    // (v67), but no migration creates it, so a fresh or restored database instead used
+    // `idx_audit_events_user_chain` (user_id, created_at DESC, id DESC) and sorted the user's
+    // rows in a temporary B-tree: the backwards walk the item was filed about.
+    //
+    // `IF NOT EXISTS` makes this a no-op in production, where the index is already there, and
+    // creates it everywhere else. The plan it produces is pinned by
+    // test/audit-chain-plan.test.ts.
+    version: 109,
+    name: "audit_events_user_index",
+    up: (database) => {
+      database.exec(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_user ON audit_events (user_id)"
+      );
+    }
+  },
+  {
     // ST-4693: the run that issued an LLM call, stamped on late replies ("strategy-late" /
     // "red-team-late").  A late reply can land after the next strategy run on the account has
     // started, so its timestamp alone cannot say which run paid for it;  the Strategy page's

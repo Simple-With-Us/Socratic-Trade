@@ -62,11 +62,21 @@ describe("audit chain tip plan (ST-4667)", () => {
     }>;
     const details = plan.map((row) => row.detail);
     expect(details.length).toBeGreaterThan(0);
+    // The migration has to have created the index the seek depends on: a fresh database
+    // without it falls back to an index that cannot answer the rowid order.
+    const indexes = database.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'audit_events'"
+    ).all() as Array<{ name: string }>;
+    expect(indexes.map((row) => row.name)).toContain("idx_audit_events_user");
     // The lookup has to be driven by an index. A scan of the table (or of the user's whole
     // index range) would make every audit write walk that user's history.
     expect(details.some((detail) => /USING (COVERING )?INDEX/i.test(detail))).toBe(true);
     expect(details.some((detail) => /SCAN audit_events/i.test(detail))).toBe(false);
     expect(details.some((detail) => /USING INDEX/i.test(detail))).toBe(true);
+    // The seek must also answer the ORDER BY. An index that cannot provide the rowid order
+    // makes SQLite sort the user's rows in a temporary B-tree, which is the walk this test
+    // exists to prevent.
+    expect(details.some((detail) => /TEMP B-TREE/i.test(detail))).toBe(false);
   });
 
   it("takes the newest chained row, skipping rows written before the chain columns existed", async () => {
