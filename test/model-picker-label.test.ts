@@ -63,6 +63,15 @@ describe("parsePickerStatsResponse", () => {
     expect(parsePickerStatsResponse(null).size).toBe(0);
     expect(parsePickerStatsResponse({ stats: "nope" }).size).toBe(0);
   });
+
+  it("rejects keys the route does not send, at every level (the route is ours, so drift is an error)", () => {
+    const row = { model: "gpt-6-luna", role: "green", runs: 2, avgCostPerRunUsd: 0.01, perf: null, reviewerPerf: null };
+    expect(parsePickerStatsResponse({ stats: [{ ...row, costPerRun: 0.01 }] }).size).toBe(0);
+    expect(parsePickerStatsResponse({ stats: [row], extra: true }).size).toBe(0);
+    expect(
+      parsePickerStatsResponse({ stats: [{ ...row, perf: { closedTrades: 30, winRate: 50, avgPnlPct: 1, wins: 15 } }] }).size
+    ).toBe(0);
+  });
 });
 
 describe("pickerOptionLabel", () => {
