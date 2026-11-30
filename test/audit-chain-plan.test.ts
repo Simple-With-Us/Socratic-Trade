@@ -82,18 +82,20 @@ describe("audit chain tip plan (ST-4667)", () => {
   it("would fail the guard without that index: the plan then sorts the user's rows", async () => {
     const database = await db();
     // The control for the assertion above: with the index gone, the same statement falls back
-    // to an index that cannot provide the rowid order and sorts the user's rows. The drop and
-    // the plan read happen in one transaction that is rolled back, so the fixture keeps the
-    // index for the other cases.
+    // to an index that cannot provide the rowid order and sorts the user's rows. The index is
+    // rebuilt in a finally block: better-sqlite3 commits a transaction whose callback returns
+    // normally, so a drop inside one would persist for the rest of the file.
     const query = await tipQuery();
-    const control = database.transaction(() => {
+    let details: string[];
+    try {
       database.exec("DROP INDEX idx_audit_events_user");
       const plan = database.prepare(`EXPLAIN QUERY PLAN ${query}`).all("heavy-user") as Array<{
         detail: string;
       }>;
-      return plan.map((row) => row.detail);
-    });
-    const details = control();
+      details = plan.map((row) => row.detail);
+    } finally {
+      database.exec("CREATE INDEX IF NOT EXISTS idx_audit_events_user ON audit_events (user_id)");
+    }
     expect(details.some((detail) => /TEMP B-TREE/i.test(detail))).toBe(true);
   });
 
