@@ -17,16 +17,14 @@ describe("curated OpenAI model choices across LLM surfaces", () => {
   // sol now carries BOTH green and red chips.
   // ST-4589 (2026-11-04): four OpenAI CLASSES — Astra, Sol, Terra, Luna — one current row each.
   // gpt-6-astra-pro (astra in pro reasoning mode) and gpt-5.6-sol / gpt-5.6-luna left the picker
-  // as retired rows; both recommendation chips moved to gpt-6.1-sol.
-  it("offers the four curated OpenAI class rows: Astra + Sol (Green/Red) + Terra + Luna", () => {
+  // as retired rows.  ST-4693 (2026-11-30): the pickers carry no recommendation chips at all.
+  it("offers the four curated OpenAI class rows: Astra + Sol + Terra + Luna", () => {
     expect(openAi.options.map((option) => option.value)).toEqual([
       "gpt-6-astra",
       "gpt-6.1-sol",
       "gpt-6.1-terra",
       "gpt-6-luna"
     ]);
-    expect(openAi.options.find((option) => option.value === "gpt-6.1-sol")?.recommendedGreen).toBe(true);
-    expect(openAi.options.find((option) => option.value === "gpt-6.1-sol")?.recommendedRed).toBe(true);
     for (const retired of ["gpt-6-astra-pro", "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-terra"]) {
       expect(openAi.options.some((option) => option.value === retired), retired).toBe(false);
     }
