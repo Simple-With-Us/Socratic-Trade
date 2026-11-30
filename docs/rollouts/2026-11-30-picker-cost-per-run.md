@@ -12,9 +12,14 @@ closed-trade results once there are enough closed trades.
 
 - Recommendation flags (`recommendedGreen` / `recommendedRed`) removed from the canonical catalog,
   the picker catalog type and the picker.  Nothing else read them.
-- New per-run spend query `getLlmUsageByStrategyRun` (`src/lib/llm-usage.ts`).  llm_usage has no
-  run id, so each usage row gets exactly one owner:  the latest run on the same user and connected
-  account (null matches null) that started at or before it.  A row after the owner finished counts
+- Migration 108 (`llm_usage_run_id`) adds a nullable `run_id` column to llm_usage.  Late replies
+  (`strategy-late`, `red-team-late`) now stamp the run that issued the call:  the Green seat
+  already carried its run id, and the Red Team review now receives it from the strategy loop.
+- New per-run spend query `getLlmUsageByStrategyRun` (`src/lib/llm-usage.ts`).  A row stamped with
+  its run belongs to that run (same account only), so a late reply that lands after the next run
+  started is still charged to the run that made the call.  Every other row gets exactly one
+  owner:  the latest run on the same user and connected account (null matches null) that started
+  at or before it.  A row after the owner finished counts
   only when it is a late reply (`strategy-late`, `red-team-late`), which is metered when the
   abandoned reply lands.  Contexts:  `strategy`, `strategy-late` (Green);  `strategy-bear`,
   `red-team`, `red-team-late` (Red).  A failed call that cost nothing is excluded so a failover
@@ -64,5 +69,7 @@ the PR.  New unit tests:  `test/model-picker-label.test.ts`, `test/model-stats-
 
 - After deploy, open Strategy → Models and confirm the Green and Red dropdowns read
   `<model> — $x/run` or `<model> — TBD`, with no "Rec" text.
-- Optional follow-up:  persist a run id on llm_usage rows so per-run attribution no longer
-  depends on the run window.
+- On-time calls are still matched to their run by time.  Stamping `run_id` on every strategy and
+  Red Team ledger row would remove the window rule entirely;  optional follow-up.
+- Migration 108 is the next version after main's 107.  If another PR lands 108 first, renumber
+  before merge.
