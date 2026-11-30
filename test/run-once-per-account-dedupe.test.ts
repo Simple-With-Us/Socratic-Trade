@@ -1,15 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 // Live 2026-11-30 2:03am CT: a genuinely running Tradier Sandbox Run once made every Alpaca Paper
 // Run once click return "A manual run is already queued or in progress" with the Sandbox run's id,
 // because queueStrategyRunRequest deduped per USER.  Runs on different accounts serialize through
 // the per-account strategy run lock, so the request dedupe is per account.
 
+const previousDatabaseUrl = process.env.DATABASE_URL;
+
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-run-once-per-account-${randomUUID()}.db`)}`;
+});
+
+afterAll(() => {
+  if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = previousDatabaseUrl;
 });
 
 async function load() {
