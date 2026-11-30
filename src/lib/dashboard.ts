@@ -247,6 +247,11 @@ function approveBlockingTimeouts(timedOutSections: readonly string[]): string[] 
  *  renders, and merge newest-first. */
 export const ACTIVITY_AUDIT_LIMIT = 100;
 export const ACTIVITY_OPS_AUDIT_LIMIT = 25;
+/** Positive guarantee for run cards: the decisions window excludes only OPS kinds, so another
+ *  telemetry flood (llm_call_latency, signal_snapshot, ...) could still fill it.  The newest runs
+ *  are read by kind (an index-friendly IN) so a completed Run once always reaches Activity. */
+export const ACTIVITY_RUN_AUDIT_LIMIT = 25;
+const ACTIVITY_RUN_AUDIT_KINDS = ["strategy_run"] as const;
 export function listActivityAudit(
   userId: string,
   connectedAccountId?: string
@@ -258,7 +263,12 @@ export function listActivityAudit(
   const ops = listAudit(ACTIVITY_OPS_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
     onlyKinds: opsKinds
   });
-  return [...decisions, ...ops].sort((a, b) =>
+  const runs = listAudit(ACTIVITY_RUN_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
+    onlyKinds: ACTIVITY_RUN_AUDIT_KINDS
+  });
+  const seen = new Set<string>();
+  const merged = [...decisions, ...runs, ...ops].filter((e) => (seen.has(e.id) ? false : (seen.add(e.id), true)));
+  return merged.sort((a, b) =>
     a.createdAt === b.createdAt ? 0 : a.createdAt < b.createdAt ? 1 : -1
   );
 }
@@ -268,6 +278,8 @@ export function listActivityAudit(
  *  per refresh. One row per kind per window is plenty for an advisory; uses the stamp-only audit
  *  read (payload never parsed). Never throws into the snapshot path. */
 const ADVISORY_AUDIT_WINDOW_MS = 6 * 60 * 60 * 1000;
+/** Advisory audit rows older than this never become notification chips. */
+const ADVISORY_NOTIFICATION_WINDOW_MS = 24 * 60 * 60 * 1000;
 function auditAdvisoryRateLimited(kind: string, payload: unknown, userId: string, connectedAccountId?: string): void {
   try {
     const last = latestAuditStampByKind(kind, userId, connectedAccountId);
@@ -1469,7 +1481,11 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
   const socraticFrameworkProposals = listSocraticFrameworkProposals(userId, { limit: 25 });
   const audit = listActivityAudit(userId, policy.connectedAccountId);
 
+  // The decisions window is no longer an implicit "newest 100 of everything", so bound advisory
+  // chips explicitly: an old veto or anomaly must not render as a fresh "sent" notification.
+  const advisoryCutoffMs = Date.now() - ADVISORY_NOTIFICATION_WINDOW_MS;
   const advisoryAudits = audit
+    .filter((e) => Date.parse(e.createdAt) >= advisoryCutoffMs)
     .filter((e) =>
       [
         "deterministic_bear_veto",

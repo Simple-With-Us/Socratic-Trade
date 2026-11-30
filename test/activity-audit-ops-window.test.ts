@@ -65,6 +65,22 @@ describe("listActivityAudit", () => {
     expect([...stamps].sort().reverse()).toEqual(stamps);
   });
 
+  it("keeps the newest run even when a non-ops telemetry flood fills the decisions window", async () => {
+    const db = await import("../src/lib/db");
+    const { listActivityAudit } = await import("../src/lib/dashboard");
+    const userId = `activity-telemetry-${randomUUID()}`;
+    const accountId = `acct-${randomUUID()}`;
+    const runId = randomUUID();
+    const base = Date.parse("2026-11-30T09:00:00.000Z");
+    insertAudit(db, { kind: "strategy_run", payload: { runId }, userId, accountId, createdAt: new Date(base).toISOString() });
+    for (let i = 1; i <= 150; i += 1) {
+      insertAudit(db, { kind: "llm_call_latency", payload: { n: i }, userId, accountId, createdAt: new Date(base + i * 1000).toISOString() });
+    }
+    const rows = listActivityAudit(userId, accountId);
+    expect(rows.filter((e) => e.kind === "strategy_run").map((e) => (e.payload as { runId?: string }).runId)).toEqual([runId]);
+    expect(new Set(rows.map((e) => e.id)).size).toBe(rows.length);
+  });
+
   it("does not leak another account's rows and still includes user-wide decision rows", async () => {
     const db = await import("../src/lib/db");
     const { listActivityAudit } = await import("../src/lib/dashboard");
