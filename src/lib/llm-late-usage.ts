@@ -94,6 +94,9 @@ export function recordLlmCallOutcome(outcome: LlmCallOutcome, ctx: LateLlmCallCo
             keySource: ctx.keySource,
             keyRef: ctx.keyRef,
             connectedAccountId: ctx.connectedAccountId,
+            // The run that made the call, so its cost per run is charged to that run even when
+            // the reply lands after the next run started (ST-4693).
+            runId: ctx.runId,
             providerRequestId: providerRequestIdFromPayload(ctx.provider, payload),
             ...usage
           });
