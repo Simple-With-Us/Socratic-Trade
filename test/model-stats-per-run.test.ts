@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { aggregateModelStats, runRoleForUsageContext, type ModelRoleStats } from "../src/lib/model-stats";
 
 function statFor(stats: ModelRoleStats[], model: string, role: "green" | "red" | "strategist"): ModelRoleStats {
@@ -57,12 +57,17 @@ describe("aggregateModelStats per-run cost", () => {
 });
 
 describe("getLlmUsageByStrategyRun", () => {
+  const originalDatabaseUrl = process.env.DATABASE_URL;
   beforeEach(() => {
     vi.resetModules();
     process.env.DATABASE_URL = `file:${join(tmpdir(), `per-run-cost-${randomUUID()}.db`)}`;
   });
+  afterEach(() => {
+    if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = originalDatabaseUrl;
+  });
 
-  it("attributes Green / Red spend to the run on the same user and account in its window", async () => {
+  it("gives every usage row one owner:  the latest run on the same user and account started before it", async () => {
     const { getDb } = await import("../src/lib/db");
     const { getLlmUsageByStrategyRun } = await import("../src/lib/llm-usage");
     const db = getDb();
@@ -78,6 +83,8 @@ describe("getLlmUsageByStrategyRun", () => {
         )
         .run(randomUUID(), user, model, context, account, cost, status, at);
 
+    // r0 was left open by a crash:  it owns nothing once r1 starts on the same account.
+    run("r0", "acct-a", "2026-11-01T09:00:00.000Z", null);
     run("r1", "acct-a", "2026-11-01T10:00:00.000Z", "2026-11-01T10:05:00.000Z");
     run("r2", "acct-b", "2026-11-01T10:00:00.000Z", "2026-11-01T10:05:00.000Z");
     usage("acct-a", "strategy", "gpt-6.1-sol", 0.03, "2026-11-01T10:01:00.000Z");
@@ -88,13 +95,17 @@ describe("getLlmUsageByStrategyRun", () => {
     usage("acct-a", "strategy", "gpt-6.1-sol", 5, "2026-11-01T11:00:00.000Z");
     usage("acct-a", "chat", "gpt-6.1-sol", 5, "2026-11-01T10:02:00.000Z");
     usage("acct-a", "strategy", "gpt-6.1-sol", 5, "2026-11-01T10:02:00.000Z", "u2");
+    // A late reply metered after r1 finished still belongs to r1.
+    usage("acct-a", "strategy-late", "gpt-6.1-sol", 0.01, "2026-11-01T10:07:00.000Z");
     // A free failed call (the seat failed over) is not a run that model served.
     usage("acct-a", "strategy", "grok-latest", 0, "2026-11-01T10:00:30.000Z", "u1", "error");
 
-    const rows = getLlmUsageByStrategyRun({ userId: "u1" }).sort((a, b) => `${a.runId}${a.model}`.localeCompare(`${b.runId}${b.model}`));
+    const sortKey = (r: { runId: string; model: string | null; context: string }) => `${r.runId} ${r.model} ${r.context}`;
+    const rows = getLlmUsageByStrategyRun({ userId: "u1" }).sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : 1));
     expect(rows).toEqual([
       { runId: "r1", model: "claude-sonnet-latest", context: "red-team", calls: 2, costUsd: 0.04 },
       { runId: "r1", model: "gpt-6.1-sol", context: "strategy", calls: 1, costUsd: 0.03 },
+      { runId: "r1", model: "gpt-6.1-sol", context: "strategy-late", calls: 1, costUsd: 0.01 },
       { runId: "r2", model: "gpt-6-luna", context: "strategy", calls: 1, costUsd: 0.004 }
     ]);
     expect(getLlmUsageByStrategyRun({ userId: "u1", sinceIso: "2026-11-02T00:00:00.000Z" })).toEqual([]);
