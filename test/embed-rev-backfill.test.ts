@@ -391,13 +391,14 @@ describe("runEmbedRevBackfill driver", () => {
       expect(refused).toBe(3);
       expect(errors.join(" ")).toContain("the watermark");
 
-      // A write that fails for any other reason is reported, not retried.
+      // A write that fails for any other reason is a fault, not contention: it is raised.
       let other = 0;
-      const broken = await persistWithBusyRetry(
-        () => { other += 1; throw new TypeError("boom"); },
-        { retries: 5, delayMs: 1, label: "the audit" }
-      );
-      expect(broken).toBe(false);
+      await expect(
+        persistWithBusyRetry(
+          () => { other += 1; throw new TypeError("boom"); },
+          { retries: 5, delayMs: 1, label: "the audit" }
+        )
+      ).rejects.toThrow("boom");
       expect(other).toBe(1);
     } finally {
       console.error = originalError;

@@ -190,3 +190,6 @@ console.log(
     `remainingCoverableStaleRows=${outcome.finalPlan.coverableStaleRows}`
 );
 if (execute && outcome.reason !== "exhausted") process.exitCode = 1;
+// The receipt IS the terminal watermark plus the run audit. A run whose terminal record could
+// not land is not a clean run, whatever its reason says.
+if (execute && !outcome.terminalRecordPersisted) process.exitCode = 1;

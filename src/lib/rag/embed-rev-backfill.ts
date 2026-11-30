@@ -261,12 +261,18 @@ export interface EmbedRevRunOutcome {
   /** Lifetime totals including prior resumptions under the same target revision. */
   watermark: EmbedRevWatermark | undefined;
   finalPlan: EmbedRevPlan;
+  /** False when the terminal watermark or the run audit could not be persisted because the live
+   *  database kept the write lock. The run still reports its reason; the operator script exits
+   *  non-zero, because the receipt is exactly that watermark and that audit row. */
+  terminalRecordPersisted: boolean;
 }
 
 /**
- * Run one write that can lose the live database's write-lock race. Returns false when the write
- * could not be persisted after its retries, so the caller can report the stop reason instead of
- * losing it: the terminal watermark and the run audit are the only record of why a run stopped.
+ * Run one write that can lose the live database's write-lock race. A lock error is retried and
+ * then reported as false, so the caller keeps the stop reason instead of losing it: the terminal
+ * watermark and the run audit are the only record of why a run stopped. Any other error is a
+ * fault, not contention, and is raised: a swallowed fault would leave an exhausted run looking
+ * successful (the same contract as sqliteYieldRetry).
  */
 export async function persistWithBusyRetry(
   write: () => void,
@@ -277,7 +283,8 @@ export async function persistWithBusyRetry(
       write();
       return true;
     } catch (err) {
-      if (!isSqliteBusy(err) || attempt >= options.retries) {
+      if (!isSqliteBusy(err)) throw err;
+      if (attempt >= options.retries) {
         console.error(
           `[backfill-embed-rev] could not persist ${options.label}: ` +
             `${err instanceof Error ? err.message : String(err)}`
@@ -327,7 +334,8 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
       slices: 0, embedded: 0, reused: 0, failed: 0,
       rowsConsumed: 0, estimatedTokensConsumed: 0,
       watermark: readEmbedRevWatermark(watermarkKey),
-      finalPlan: plan
+      finalPlan: plan,
+      terminalRecordPersisted: true
     };
   }
 
@@ -447,6 +455,7 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     rowsConsumed,
     estimatedTokensConsumed,
     watermark: readEmbedRevWatermark(watermarkKey),
-    finalPlan: plan
+    finalPlan: plan,
+    terminalRecordPersisted: terminalPersisted && audited
   };
 }
