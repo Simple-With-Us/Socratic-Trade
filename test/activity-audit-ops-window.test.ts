@@ -1,14 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 // Live 2026-11-30: two manual Run once runs completed (0 proposals) at 1:19am and 2:15am CT, then
 // 500+ user-wide background ingest receipts (disclosure_rag_embed, roic_transcript_refresh, ...)
 // filled the Audit Log's newest-100 window, so neither run's card reached Activity.
 
+const previousDatabaseUrl = process.env.DATABASE_URL;
+
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-activity-audit-${randomUUID()}.db`)}`;
+});
+
+afterAll(() => {
+  if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = previousDatabaseUrl;
 });
 
 function insertAudit(
