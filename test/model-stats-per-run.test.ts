@@ -110,4 +110,48 @@ describe("getLlmUsageByStrategyRun", () => {
     ]);
     expect(getLlmUsageByStrategyRun({ userId: "u1", sinceIso: "2026-11-02T00:00:00.000Z" })).toEqual([]);
   });
+
+  it("charges a late reply stamped with its run to that run, even after the next run started", async () => {
+    const { getDb } = await import("../src/lib/db");
+    const { getLlmUsageByStrategyRun, recordLlmUsage } = await import("../src/lib/llm-usage");
+    const db = getDb();
+    const run = (id: string, account: string, start: string, end: string | null) =>
+      db
+        .prepare("INSERT INTO strategy_runs (id, user_id, connected_account_id, started_at, finished_at, status) VALUES (?, 'u1', ?, ?, ?, 'completed')")
+        .run(id, account, start, end);
+    run("r1", "acct-a", "2026-11-01T10:00:00.000Z", "2026-11-01T10:05:00.000Z");
+    run("r2", "acct-a", "2026-11-01T10:06:00.000Z", null);
+    run("rb", "acct-b", "2026-11-01T10:00:00.000Z", "2026-11-01T10:05:00.000Z");
+    const record = (model: string, context: string, at: string, runId?: string, account = "acct-a") =>
+      recordLlmUsage({
+        userId: "u1",
+        provider: "openai",
+        model,
+        context,
+        keySource: "user",
+        connectedAccountId: account,
+        promptTokens: 1000,
+        completionTokens: 0,
+        runId,
+        createdAtOverride: at
+      } as never);
+    // r1's Green call on Sol timed out;  its reply lands while r2 (on Luna) is running.
+    record("gpt-6.1-sol", "strategy", "2026-11-01T10:01:00.000Z");
+    record("gpt-6-luna", "strategy", "2026-11-01T10:07:00.000Z");
+    record("gpt-6.1-sol", "strategy-late", "2026-11-01T10:08:00.000Z", "r1");
+    // An id from another account cannot move spend there:  it falls back to the time owner.
+    record("gpt-6-luna", "strategy-late", "2026-11-01T10:09:00.000Z", "rb");
+
+    const stored = db.prepare("SELECT run_id FROM llm_usage WHERE context = 'strategy-late' ORDER BY created_at").all();
+    expect(stored).toEqual([{ run_id: "r1" }, { run_id: "rb" }]);
+    const owners = getLlmUsageByStrategyRun({ userId: "u1" })
+      .map((r) => `${r.runId} ${r.model} ${r.context} ${r.calls}`)
+      .sort();
+    expect(owners).toEqual([
+      "r1 gpt-6.1-sol strategy 1",
+      "r1 gpt-6.1-sol strategy-late 1",
+      "r2 gpt-6-luna strategy 1",
+      "r2 gpt-6-luna strategy-late 1"
+    ]);
+  });
 });
