@@ -20,9 +20,8 @@ The second half is the same failure in another shape: two of this seat's branche
 
 ## 4. Verification State
 
-- `node scripts/check-effective.mjs .github/workflows/auto-merge-prs.yml` (the helper logic, run against the real file): after #5504, the effective block is the job-level one and all five scopes resolve, including `issues: write`.
-- `npx vitest run test/branch-protection-gate.test.ts`: the caller-permissions case passes on the merged base.
-- The same helper run against the PRE-#5504 file resolves the workflow-level block and reports `issues: write` as missing, which is the failure mode the new assertion now catches.
+- `npx vitest run test/branch-protection-gate.test.ts` on the merged base (after #5504): 11 tests passed, including the caller-permissions case.
+- The helper's resolution was also checked by hand against both file versions with a throwaway script that is not part of the repo: on the pre-#5504 file it resolves the workflow-level block and reports `issues: write` as missing, and on the current file it resolves the job-level block with all five scopes.  The reproducible check is the test itself.
 
 ## 5. Next Steps & Blockers
 
