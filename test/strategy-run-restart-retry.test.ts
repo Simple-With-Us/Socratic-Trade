@@ -469,4 +469,17 @@ describe("restart-killed strategy run: one-time retry", () => {
     expect(call?.[1]).toEqual({ manual: true, runId: request.id });
     expect(requestsFor(db, userId)[0].status).toBe("completed");
   });
+
+  it("runs a Manual Run once pinned to an account on THAT account, still as a manual run", async () => {
+    const { processPendingStrategyRunRequests, queueStrategyRunRequest } = await import("../src/lib/strategy-run-requests");
+    const db = await import("../src/lib/db");
+    const userId = `manual-pinned-${randomUUID()}`;
+    const accountId = `acct-${randomUUID()}`;
+    const { request } = queueStrategyRunRequest({ userId, manual: true, connectedAccountId: accountId });
+    strategyMocks.runStrategyOnce.mockResolvedValue({ runId: request.id, status: "completed", summary: "ok", proposals: [] });
+    await processPendingStrategyRunRequests({ limit: 50 });
+    const call = strategyMocks.runStrategyOnce.mock.calls.find((c) => c[0] === userId);
+    expect(call?.[1]).toEqual({ manual: true, runId: request.id, connectedAccountId: accountId });
+    expect(requestsFor(db, userId)[0].status).toBe("completed");
+  });
 });

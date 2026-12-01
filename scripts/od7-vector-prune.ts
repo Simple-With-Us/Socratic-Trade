@@ -23,11 +23,17 @@
 //      exact id through purgeVectorRecordIds.
 // Never deletes experience-memory, lessons, coach notes, or head-generation vectors.
 // Does not flip RAG_PINECONE_WRITE_CLASS, does not charge Stripe, does not trade.
+//
+// Run inside the app container so the report can see the index (see scripts/backfill-embed-rev.ts
+// for the NODE_OPTIONS form the Infisical environment needs). This script is a second writer on
+// the live database in both modes (the census writes an audit row): it waits up to 60s per write
+// for the serving process's lock instead of failing on it (src/lib/operator-sqlite.ts).
 
 import { applyOperationalIndexPrune, PRUNE_CONFIRM_TOKEN } from "../src/lib/rag/operational-index-prune";
 import { runThirteenFVectorPrune } from "../src/lib/rag/thirteen-f-vector-prune";
 import { purgeVectorRecordIds, reconcileManagedVectorRecords } from "../src/lib/vector-db";
 import { getDb } from "../src/lib/db";
+import { applyOperatorSqliteLockBudget } from "../src/lib/operator-sqlite";
 
 function arg(name: string): string | undefined {
   const prefix = `${name}=`;
@@ -81,6 +87,7 @@ async function main(): Promise<void> {
     process.exitCode = 2;
     return;
   }
+  applyOperatorSqliteLockBudget();
 
   const report: Record<string, unknown> = {
     mode: apply ? "live" : "dry-run",
