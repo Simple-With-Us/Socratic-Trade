@@ -29,7 +29,11 @@
 // the live database in both modes (the census writes an audit row): it waits up to 60s per write
 // for the serving process's lock instead of failing on it (src/lib/operator-sqlite.ts).
 
-import { applyOperationalIndexPrune, PRUNE_CONFIRM_TOKEN } from "../src/lib/rag/operational-index-prune";
+import {
+  applyOperationalIndexPrune,
+  countLivePruneCandidates,
+  PRUNE_CONFIRM_TOKEN
+} from "../src/lib/rag/operational-index-prune";
 import { runThirteenFVectorPrune } from "../src/lib/rag/thirteen-f-vector-prune";
 import { purgeVectorRecordIds, reconcileManagedVectorRecords } from "../src/lib/vector-db";
 import { getDb } from "../src/lib/db";
@@ -95,12 +99,33 @@ async function main(): Promise<void> {
   };
 
   // Section 1: local-ledger operational prune (Form 4 XML / junk / raw-html / low-value).
+  //
+  // ST-4696: this section was a dry run in BOTH modes, so the owner's "live junk delete" receipt
+  // deleted nothing of the operational junk it counted. It now performs the delete under the same
+  // confirm token, and it only deletes ids the provider still serves (a ledger row can outlive its
+  // provider vector). The report says how many live occurrences exist, how many the census
+  // sampled, and how many candidates the provider no longer holds.
   try {
-    const operational = await applyOperationalIndexPrune({ dryRun: true });
+    const operational = await applyOperationalIndexPrune({
+      dryRun: !apply,
+      confirm,
+      existingIds: async (ids) => {
+        const { fetchExistingVectorRecordIds } = await import("../src/lib/vector-db");
+        return fetchExistingVectorRecordIds({ ids, namespace: "managed" });
+      },
+      deleteIds: async (ids) => {
+        const { purgeVectorRecordIds } = await import("../src/lib/vector-db");
+        const purged = await purgeVectorRecordIds({ ids, namespace: "managed" });
+        return purged.deleted;
+      }
+    });
     report.operationalPrune = {
       deleteCount: operational.deleteIds.length,
       keepCount: operational.keepIds.length,
-      counts: operational.counts
+      counts: operational.counts,
+      ...(operational.absentIds.length > 0 ? { providerAbsentCount: operational.absentIds.length } : {}),
+      ...(apply ? { deleted: operational.deleted } : {}),
+      livePopulation: countLivePruneCandidates()
     };
   } catch (err) {
     report.operationalPrune = { error: err instanceof Error ? err.message : String(err) };
