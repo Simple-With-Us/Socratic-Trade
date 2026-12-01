@@ -23,10 +23,15 @@ export type PruneReason =
   | "keep-processed"
   | "keep-signal"
   | "keep-useful-body"
-  | "keep-only-copy";
+  | "keep-only-copy"
+  // ST-4696: the chunk text could not be resolved locally, so the row cannot be judged. It is
+  // KEPT, never deleted: a missing local mirror is not evidence that the vector is junk.
+  | "keep-unresolved-text";
 
 export interface OperationalVectorRow {
   id: string;
+  /** The chunk text, when it could be resolved. Absent means UNRESOLVED, never "empty":
+   *  `classifyOperationalVector` keeps an unresolved row instead of deleting it (ST-4696). */
   text?: string;
   metadata: Record<string, unknown>;
 }
@@ -101,7 +106,17 @@ export function classifyOperationalVector(row: OperationalVectorRow): {
   if (isProcessedDocType(docType)) {
     return { action: "keep", reason: "keep-processed" };
   }
-  const text = row.text ?? String(row.metadata.text ?? row.metadata.parent_text ?? "");
+  // ST-4696: a row with NO resolvable text cannot be judged. It is not junk: the local mirror
+  // of that chunk was never written, and 40% of the production census population is in that
+  // state (the `sec-8k` / `sec-edgar` occurrences whose FTS row does not exist locally).
+  // Reading the missing text as an empty string made `isJunkText` true and put every one of
+  // them on the delete list, so the live prune would have removed roughly 8,000 real vectors
+  // for lack of data rather than for lack of value.
+  const resolvedText = row.text ?? row.metadata.text ?? row.metadata.parent_text;
+  if (typeof resolvedText !== "string") {
+    return { action: "keep", reason: "keep-unresolved-text" };
+  }
+  const text = resolvedText;
   if (looksLikeRawHtml(text)) {
     return { action: "delete", reason: "raw-html" };
   }
@@ -133,7 +148,8 @@ function emptyCounts(): Record<PruneReason, number> {
     "keep-processed": 0,
     "keep-signal": 0,
     "keep-useful-body": 0,
-    "keep-only-copy": 0
+    "keep-only-copy": 0,
+    "keep-unresolved-text": 0
   };
 }
 
@@ -432,6 +448,16 @@ function resolveLocalFilingCopies(accessions: Iterable<string>): (accession: str
   return (accession) => found.has(pinBareSecAccession(accession));
 }
 
+/**
+ * The census population: the LIVE managed occurrences of the two SEC sources, in the order the
+ * provider holds them.
+ *
+ * ST-4696: the former query read `chunk_occurrences` with a bare `LIMIT`, so it took the OLDEST
+ * rows of the table (the legacy `v1:` generations, whose vectors the provider no longer holds: 0 of
+ * 300 retrieved). It also mixed in the superseded generations. The census now joins the ledger to
+ * the committed commit and to the document head, so every row is a vector the provider currently
+ * serves, and it counts the population it did not sample.
+ */
 export function inventoryPruneCandidatesFromLocal(limit = 20_000): OperationalVectorRow[] {
   const db = getDb();
   const occurrences = db.prepare(`
@@ -443,7 +469,15 @@ export function inventoryPruneCandidatesFromLocal(limit = 20_000): OperationalVe
       o.symbol AS symbol,
       o.source AS source
     FROM chunk_occurrences o
-    WHERE o.source IN ('sec-edgar', 'sec-8k')
+    JOIN vector_ingest_commits c ON c.id = o.commit_id
+    JOIN vector_document_heads h
+      ON h.commit_id = c.id
+      AND h.tenant_scope = c.tenant_scope
+      AND h.source = c.source
+      AND h.accession = c.document_key
+    WHERE c.state = 'committed'
+      AND o.receipt_state IN ('pending', 'committed')
+      AND o.source IN ('sec-edgar', 'sec-8k')
     LIMIT ?
   `).all(limit) as PruneOccurrenceRow[];
   const textOf = occurrenceTextLookup(db);
@@ -461,13 +495,38 @@ export function inventoryPruneCandidatesFromLocal(limit = 20_000): OperationalVe
   }));
 }
 
+/**
+ * How many live occurrences the census could offer, so a receipt can say what it sampled and
+ * what it did not.
+ */
+export function countLivePruneCandidates(): number {
+  const row = getDb().prepare(`
+    SELECT COUNT(*) AS n
+    FROM chunk_occurrences o
+    JOIN vector_ingest_commits c ON c.id = o.commit_id
+    JOIN vector_document_heads h
+      ON h.commit_id = c.id
+      AND h.tenant_scope = c.tenant_scope
+      AND h.source = c.source
+      AND h.accession = c.document_key
+    WHERE c.state = 'committed'
+      AND o.receipt_state IN ('pending', 'committed')
+      AND o.source IN ('sec-edgar', 'sec-8k')
+  `).get() as { n: number } | undefined;
+  return Number(row?.n ?? 0);
+}
+
 export async function applyOperationalIndexPrune(options: {
   dryRun?: boolean;
   confirm?: string;
   rows?: OperationalVectorRow[];
   userId?: string;
+  /** Exact provider check for the delete candidates. The live delete may only touch ids the
+   *  provider still serves (ST-4696): the census reads the LOCAL ledger, and a ledger row can
+   *  outlive its provider vector. */
+  existingIds?: (ids: string[]) => Promise<string[]>;
   deleteIds?: (ids: string[]) => Promise<number>;
-}): Promise<OperationalPrunePlan & { deleted: number; dryRun: boolean }> {
+}): Promise<OperationalPrunePlan & { deleted: number; dryRun: boolean; absentIds: string[] }> {
   const dryRun = options.dryRun !== false;
   const rows = options.rows ?? inventoryPruneCandidatesFromLocal();
   const plan = planOperationalIndexPrune(rows);
@@ -478,20 +537,28 @@ export async function applyOperationalIndexPrune(options: {
       keepCount: plan.keepIds.length,
       counts: plan.counts
     });
-    return { ...plan, deleted: 0, dryRun: true };
+    return { ...plan, deleted: 0, dryRun: true, absentIds: [] };
   }
   if (options.confirm !== PRUNE_CONFIRM_TOKEN) {
     throw new Error(`Refusing live prune: confirm must be ${PRUNE_CONFIRM_TOKEN}`);
   }
-  const deleted = options.deleteIds
-    ? await options.deleteIds(plan.deleteIds)
-    : 0;
+  // Only ids the provider still serves may be deleted. The rest are ledger rows whose vector
+  // is already gone; they are reported, never "deleted" on paper.
+  let absentIds: string[] = [];
+  let targets = plan.deleteIds;
+  if (options.existingIds) {
+    const existing = new Set(await options.existingIds(plan.deleteIds));
+    absentIds = plan.deleteIds.filter((id) => !existing.has(id));
+    targets = plan.deleteIds.filter((id) => existing.has(id));
+  }
+  const deleted = options.deleteIds ? await options.deleteIds(targets) : 0;
   audit("operational_index_prune", {
     dryRun: false,
     deleteCount: plan.deleteIds.length,
+    providerAbsentCount: absentIds.length,
     deleted,
     keepCount: plan.keepIds.length,
     counts: plan.counts
   });
-  return { ...plan, deleted, dryRun: false };
+  return { ...plan, deleted, dryRun: false, absentIds };
 }
