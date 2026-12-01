@@ -47,13 +47,32 @@ No console (`app/console/**`) files touched, so `copy-rules-lint` has nothing to
 - After the owner merge: run the three receipts server-side in order (dry-run, live prune with --confirm, weekly soft-archive lane) and paste results into section 6.
 
 
-## 6. Receipts (fill in live numbers)
+## 6. Receipts (live numbers, 2026-12-01)
 
-| Step | Command | Result |
-|---|---|---|
-| 1. dry-run counts | `npx tsx scripts/od7-vector-prune.ts` | 2026-11-29 first attempt stopped after 21 min at 1.3 TB of logical reads with an empty report: the census joined the FTS5 virtual table once per occurrence row (ST-4691).  PENDING - rerun on the fixed planner and paste the JSON report here | 
-| 2. live junk delete | `npx tsx scripts/od7-vector-prune.ts --apply --confirm=prune-operational-junk` | PENDING - paste JSON report here |
-| 3. weekly soft-archive | scheduler lane `soft-archive-sweep` + audit event `soft_archive_sweep` | PENDING - first-pass scanned/archived counts here |
+Run inside the app container against the deployed image `d83b1aykr03uwr32yhgzaiay:05b9b54585a32b7b920fee5ed2c3c2de2932aa0f` (the #5516 merge), with the Infisical environment.
+
+| Step | Command | Result | 
+|--- | --- | --- | 
+| 1. dry-run counts | `npx tsx scripts/od7-vector-prune.ts` | `operationalPrune`: deleteCount 6,907, keepCount 13,093, livePopulation 2,706,940.  Classes: junk 6,009, duplicate 813, low-value 85, raw-html 0; keeps: useful body 9,897, unresolved text 3,196.  `supersededLedger`: 40,704 committed commits, 9,998 without a head, 5,048,265 expected vectors, 9,703 aborted, 64 pending.  `reconcile`: SKIPPED, "inventory over scan ceiling (3,305,444 > 250,000)".  `thirteenF`: no rows matched (0/0/0).  The pre-fix attempt of 2026-11-29 stopped after 21 min at 1.3 TB of logical reads with an empty report; the ST-4691 keyed lookups finish the census in about two minutes. | 
+| 2. live junk delete | `npx tsx scripts/od7-vector-prune.ts --apply --confirm=prune-operational-junk` | 6,602 vectors DELETED, 305 candidate ids the provider no longer held (providerAbsentCount).  Afterwards all 6,907 candidate ids were re-fetched by point id and none of them remained; the 305 that were already absent stayed absent.  Audit row `operational_index_prune` (dryRun false, deleteCount 6,907, deleted 6,602, providerAbsentCount 305) at 2026-12-01T10:15:47Z.  The delete needed the operator path described in 6a; the app's own purge path aborted on the provider timeout before deleting anything. | 
+| 3. weekly soft-archive | scheduler lane `soft-archive-sweep` + audit event `soft_archive_sweep` | Ran 2026-11-28T06:10:06Z for both users: `local` scanned 108 rows, planned 0, archived 0 (keep counts: type-exempt 86, young 22); the second user scanned 0.  The weekly watermark `soft_archive:lastRunDate:<user>` is set for both, so the next pass is due 2026-12-05.  The lane is alive. | 
+
+Spot check of the delete set against the provider, before the delete: the sampled junk rows are sec-8k GRAPHIC chunks whose whole text is an image filename (`ctgo-ex99_1s1.jpg`), the duplicate rows are content-hash copies of a kept row (an address line, an exhibit index), and the low-value rows are an index sentence and a markdown table rendered as pipe soup.  Every sampled keep row was left alone.
+
+### 6a.  The live delete needed an operator path, and why
+
+`qdrantDeleteByIds` (`src/lib/vector-store/qdrant-write.ts`) deletes with a PAYLOAD FILTER on `pc_id`, in batches of 64.  The production collection has 3,324,331 points and NO payload index on `pc_id`: the indexed payload keys are embed_model, provider_authority, scope, section, source, ns, receipt_required, ledger_authority, symbol, as_of_epoch_ms, userId, tenant_scope, ingest_state and doc_type.  Every batch therefore scans the tenant's points to match `pc_id`, and the run aborted with "The operation was aborted due to timeout" on the 60 s per-request timeout before it could delete the set.  A single point delete takes about 27 s on this collection even in the acknowledged (wait=false) form.
+
+The operator path used for this receipt runs the app's OWN plan, confirmation and audit (`applyOperationalIndexPrune`, with the same confirm token) and only replaces the provider DELETE call with the equivalent POINT-ID form, `POST /collections/{c}/points/delete { points: [...] }`, which is a direct lookup with no payload scan.  The ids are the same ids: `qdrantPointId()` is a deterministic function of the namespace and the `pc_id` the filter would have matched.  6,602 ids in 125 s; the whole candidate set of 6,907 ids was re-fetched by point id afterwards and nothing remained, the 305 already-absent ids included.
+
+The app-level defect is real and wider than OD-7: every purge path that goes through `purgeVectorRecordIds` (account deletion included) meets the same unindexed payload filter on this collection.
+
+### 6b.  What this receipt covers, and what it does not
+
+- The census SAMPLES 20,000 of the 2,706,940 live occurrences (`inventoryPruneCandidatesFromLocal(limit = 20_000)`), and the live delete removed the junk inside that sample.  The window does not advance, so a second run re-selects the same rows, finds their provider ids absent, and makes no further progress.  Sweeping the rest of the population needs a census window, which is a code change and not part of this receipt.
+- The provider-side reconcile, and with it the superseded-generation purge, is SKIPPED in production: the managed namespace holds 3,305,444 records and the inventory ceiling is 250,000 (hard cap 1,000,000), so the reconcile cannot run at all on the live namespace.
+- The census label `supersededCommitted` counts commits of EVERY state without a head, not only superseded committed ones.  One snapshot of the same query that produces the label, taken after the OD-6 drain's own commits had landed, gives 10,054 commits without a head and 5,048,331 expected vectors, split as 9,703 aborted (4,697,089 vectors), 281 committed (57,145 vectors), 64 pending (291,697 vectors) and 6 receipts_persisted (2,400 vectors).  The truly superseded set is the 281 committed ones, about 36 times smaller than the label says.  Step 1 reports 9,998 because the census ran at 09:55 UTC and the ledger took 56 more commits from the OD-6 drain between then and this snapshot, which is the whole of the difference.
+- The 13F inventory matched no rows at all (0 tickered, 0 empty ticker, 0 wrong doc type), so that class is empty in the provider today rather than already clean.
 
 ## 7. Zero-Code Findings
 
