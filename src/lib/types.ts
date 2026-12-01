@@ -1186,6 +1186,8 @@ export interface UniverseFloor {
   minDollarVolume?: number;
 }
 
+export type ModelRotationMode = "random" | "thin-history";
+
 export interface TradingPolicy {
   systemState: SystemState;
   accountNumber?: string;
@@ -1329,6 +1331,9 @@ export interface TradingPolicy {
   llmRotationModels?: string[];
   /** Same as `llmRotationModels`, for the Red Team reviewer seat (`redTeamLlmModel`). */
   redTeamRotationModels?: string[];
+  /** Existing saved policies keep their historical default when absent. */
+  llmRotationMode?: ModelRotationMode;
+  redTeamRotationMode?: ModelRotationMode;
   /**
    * The Green Team / proposer's provider-specific reasoning/thinking effort, for models that
    * support it (ignored by models without that knob). Per-team split 2026-07-10: this legacy

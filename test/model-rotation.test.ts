@@ -1047,6 +1047,33 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     }
   });
 
+  it("does not silently leave an unavailable opt-in model pool", async () => {
+    const userId = await openRouterUser("rot-strict-unavailable");
+    const { resolveModelRotationForRun, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const out = await resolveModelRotationForRun({
+      userId, accountId: "acct-strict", runId: randomUUID(),
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: ["my-custom/not-available"], llmRotationMode: "random" }
+    });
+    expect(out.llmModel).toBe("");
+    expect(out.greenRotationBackupPool).toBeUndefined();
+  });
+
+  it("keeps opt-in in-pool retry candidates and omits the legacy backup pool", async () => {
+    const userId = await openRouterUser("rot-strict-retry");
+    const { resolveModelRotationForRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { pool } = await eligibleRotationPool(userId);
+    const selection = pool.slice(0, 2);
+    expect(selection).toHaveLength(2);
+    const out = await resolveModelRotationForRun({
+      userId, accountId: "acct-strict", runId: randomUUID(),
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: selection, llmRotationMode: "random" },
+      random: () => 0
+    });
+    expect(selection).toContain(out.llmModel);
+    expect(out.greenRotationPool?.every((model) => selection.includes(model))).toBe(true);
+    expect(out.greenRotationBackupPool).toBeUndefined();
+  });
+
   it("an empty selection is byte-identical to no selection (no receipts on the audit)", async () => {
     const userId = await openRouterUser("rot-sel-empty");
     const { resolveModelRotationForRun, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
@@ -1171,5 +1198,16 @@ describe("sentinel handling at the edges", () => {
     const saved = getPolicy(DEFAULT_REQUEST_USER_ID);
     expect(saved.llmModel).toBe("__rotate__");
     expect(saved.redTeamLlmModel).toBe("__rotate__");
+  });
+});
+
+describe("owner-selected rotation methods", () => {
+  it("makes random picks uniform even when coverage counts differ", async () => {
+    const { weightedRotationPick } = await import("../src/lib/model-rotation");
+    const pool = ["thin", "established"];
+    const counts = new Map([["thin", 0], ["established", 100]]);
+    const input = { pool, counts, random: () => 0.6 };
+    expect(weightedRotationPick({ ...input, mode: "random" })?.model).toBe("established");
+    expect(weightedRotationPick({ ...input, mode: "thin-history" })?.model).toBe("thin");
   });
 });

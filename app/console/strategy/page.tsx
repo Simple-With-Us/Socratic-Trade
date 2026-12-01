@@ -13,7 +13,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, Lock, Unlock } from "lucide-react";
-import type { ConnectedAccount, LlmReasoningEffort, ScoringWeights, StrategyProfile, StrategyTuningPatch, TradingPolicy } from "@/lib/types";
+import type { ConnectedAccount, LlmReasoningEffort, ModelRotationMode, ScoringWeights, StrategyProfile, StrategyTuningPatch, TradingPolicy } from "@/lib/types";
 import { isDisallowedInteractiveStrategyReasoningConfig, reasoningCapabilityForModel } from "@/lib/llm-reasoning";
 import { reasoningAdviceForModel, recommendedReasoningEffortForModel } from "@/lib/model-reasoning-recommendations";
 import type { DashboardSnapshot } from "../../dashboard-types";
@@ -212,7 +212,7 @@ function ModelSelect({
         )}
         <option
           value={ROTATE_ALL_MODELS_ID}
-          title="Rotates through every curated model with a resolvable key, favoring models with less accrued history (2x pick weight), so attributed comparative history accrues evenly.  Use only where model-to-model variation is acceptable."
+          title="Rotate through the models selected below. Choose equal odds or favor models with less history.  Use only where model-to-model variation is acceptable."
         >
           {ROTATE_ALL_MODELS_LABEL}
         </option>
@@ -468,6 +468,10 @@ function AccountScopedStrategyPage() {
   const [localRedRotationModels, setLocalRedRotationModels] = useState<string[] | null>(null);
   const autoSaveGreenRotation = useAutoSave();
   const autoSaveRedRotation = useAutoSave();
+  const [localGreenRotationMode, setLocalGreenRotationMode] = useState<ModelRotationMode | null | undefined>();
+  const [localRedRotationMode, setLocalRedRotationMode] = useState<ModelRotationMode | null | undefined>();
+  const autoSaveGreenRotationMode = useAutoSave();
+  const autoSaveRedRotationMode = useAutoSave();
   // Per-team reasoning overlays (per-team split 2026-07-10). Proposer: plain optimistic value —
   // llmReasoningEffort always resolves (it has a "medium" default). Reviewer: "cleared" = an
   // optimistic explicit-unset (the "Same as Green Team" option) awaiting the server round-trip;
@@ -678,6 +682,27 @@ function AccountScopedStrategyPage() {
     });
   };
 
+  const greenRotationMode = localGreenRotationMode === null ? undefined : localGreenRotationMode ?? policy.llmRotationMode;
+  const redRotationMode = localRedRotationMode === null ? undefined : localRedRotationMode ?? policy.redTeamRotationMode;
+  const commitGreenRotationMode = (next: ModelRotationMode | undefined) => {
+    const prev = localGreenRotationMode;
+    if (next === greenRotationMode) return;
+    setLocalGreenRotationMode(next ?? null);
+    autoSaveGreenRotationMode.save(() => savePolicy({ llmRotationMode: next ?? null }, policy.connectedAccountId).then(() => refresh()), {
+      onError: () => setLocalGreenRotationMode(prev),
+      errorTitle: "Green Team rotation mode not saved"
+    });
+  };
+  const commitRedRotationMode = (next: ModelRotationMode | undefined) => {
+    const prev = localRedRotationMode;
+    if (next === redRotationMode) return;
+    setLocalRedRotationMode(next ?? null);
+    autoSaveRedRotationMode.save(() => savePolicy({ redTeamRotationMode: next ?? null }, policy.connectedAccountId).then(() => refresh()), {
+      onError: () => setLocalRedRotationMode(prev),
+      errorTitle: "Red Team rotation mode not saved"
+    });
+  };
+
   // Scoring weights: one factor per blur, skip the write if unchanged, blank, or unparseable.
   const commitWeight = (key: keyof ScoringWeights, saved: number) => {
     const raw = weightsDrafts[key];
@@ -767,6 +792,9 @@ function AccountScopedStrategyPage() {
                 value={greenRotationModels}
                 onChange={commitGreenRotationModels}
                 status={autoSaveGreenRotation.status}
+                mode={greenRotationMode}
+                onModeChange={commitGreenRotationMode}
+                modeStatus={autoSaveGreenRotationMode.status}
               />
             )}
             {proposerRotates && <RotationEffortNote />}
@@ -825,6 +853,9 @@ function AccountScopedStrategyPage() {
                 value={redRotationModels}
                 onChange={commitRedRotationModels}
                 status={autoSaveRedRotation.status}
+                mode={redRotationMode}
+                onModeChange={commitRedRotationMode}
+                modeStatus={autoSaveRedRotationMode.status}
               />
             )}
             {reviewerRotates && <RotationEffortNote />}

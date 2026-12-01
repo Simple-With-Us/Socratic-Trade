@@ -54,7 +54,7 @@ import {
 import { recommendedReasoningEffortForModel } from "./model-reasoning-recommendations";
 import { catalogRotationSelection } from "./model-rotation-selection";
 import { getOpenRouterUserModelAvailability, isOpenRouterModelAvailable } from "./openrouter-model-availability";
-import type { LlmReasoningEffort } from "./types";
+import type { LlmReasoningEffort, ModelRotationMode } from "./types";
 
 export { isModelRotationSentinel, LLM_MODEL_ROTATION_SENTINEL };
 // Re-exported so the owner of `types.ts` can type `TradingPolicy.rotationPin` by importing from
@@ -355,6 +355,13 @@ export function implicitGreenRotationFallbacks(
  * - Owner-configured fallbacks win unchanged: a seat with explicit fallbacks gets no implicit
  *   chain, exactly as before.
  */
+export function usesExplicitRotationPool(
+  mode: ModelRotationMode | null | undefined,
+  models: readonly string[] | null | undefined
+): boolean {
+  return (mode === "random" || mode === "thin-history") && Array.isArray(models) && models.length > 0;
+}
+
 export function planRotationImplicitFallbacks(input: {
   userId?: string;
   /** Eligible pools from `resolveModelRotationForRun` — present only for a rotating seat. */
@@ -461,10 +468,11 @@ export function weightedRotationPick(input: {
   counts: ReadonlyMap<string, number>;
   random: () => number;
   weightOverrides?: ReadonlyMap<string, number>;
+  mode?: ModelRotationMode;
 }): WeightedRotationPick | undefined {
   const { pool, counts } = input;
   if (pool.length === 0) return undefined;
-  const learned = rotationRepresentationWeights(pool, counts);
+  const learned = input.mode === "random" ? pool.map(() => 1) : rotationRepresentationWeights(pool, counts);
   const overrides = input.weightOverrides;
   const pinned = overrides
     ? learned.map((weight, i) => {
@@ -642,6 +650,30 @@ function rotationSeatRepresentation(
   return counts;
 }
 
+/** Actual recent successful decision calls, including fixed-model runs, scoped to this account and role. */
+function rotationServedCounts(
+  userId: string,
+  accountId: string | undefined,
+  seat: "green" | "red",
+  pool: readonly string[]
+): Map<string, number> {
+  const counts = new Map(pool.map((model) => [model, 0]));
+  try {
+    const since = new Date(Date.now() - ROTATION_REPRESENTATION_WINDOW_DAYS * 86_400_000).toISOString();
+    const rows = getDb().prepare(
+      `SELECT LOWER(model) AS model, COUNT(*) AS calls FROM llm_usage
+       WHERE user_id = ? AND connected_account_id IS ? AND context = ? AND created_at >= ?
+         AND (status IS NULL OR status = 'success') AND model IS NOT NULL
+       GROUP BY LOWER(model)`
+    ).all(userId, accountId ?? null, seat === "green" ? "strategy" : "red-team", since) as Array<{ model: string; calls: number }>;
+    const byId = new Map(rows.map((row) => [row.model, row.calls]));
+    for (const model of pool) counts.set(model, byId.get(model.toLowerCase()) ?? 0);
+  } catch {
+    // Missing usage history is not a reason to disable the configured pool.
+  }
+  return counts;
+}
+
 /**
  * Resolve the rotation sentinel(s) on a policy into CONCRETE models for one strategy run, and return
  * a `commit()` that PERSISTS the side effect (the `model_rotation_pick` audit — which doubles as the
@@ -675,6 +707,8 @@ export async function resolveModelRotationForRun(input: {
     /** ST-4589 owner-chosen rotation sets (catalog display slugs); empty/absent = whole pool. */
     llmRotationModels?: string[] | null;
     redTeamRotationModels?: string[] | null;
+    llmRotationMode?: ModelRotationMode | null;
+    redTeamRotationMode?: ModelRotationMode | null;
   };
   random?: () => number;
 }): Promise<{
@@ -743,15 +777,17 @@ export async function resolveModelRotationForRun(input: {
         : [];
     const greenSelected = selectionPool(greenSelection);
     const redSelected = selectionPool(redSelection);
-    const greenBase = greenSelected.length > 0 ? greenSelected : pool;
-    const redBase = redSelected.length > 0 ? redSelected : pool;
-    const selectionReceipt = (selection: SeatRotationSelection | undefined, selected: string[]) =>
+    const strictGreen = usesExplicitRotationPool(input.policy.llmRotationMode, input.policy.llmRotationModels);
+    const strictRed = usesExplicitRotationPool(input.policy.redTeamRotationMode, input.policy.redTeamRotationModels);
+    const greenBase = greenSelected.length > 0 || strictGreen ? greenSelected : pool;
+    const redBase = redSelected.length > 0 || strictRed ? redSelected : pool;
+    const selectionReceipt = (selection: SeatRotationSelection | undefined, selected: string[], strict: boolean) =>
       selection?.configured
         ? {
             selection: selection.models,
             ...(selection.ignored.length > 0 ? { selectionIgnored: selection.ignored } : {}),
             selectionPoolSize: selected.length,
-            selectionFallback: selected.length === 0
+            selectionFallback: selected.length === 0 && !strict
           }
         : {};
     if ((!rotateGreen || greenBase.length === 0) && (!rotateRed || redBase.length === 0)) {
@@ -807,7 +843,12 @@ export async function resolveModelRotationForRun(input: {
         ? forcedRotationPick(greenPin.forcedModel)
         : weightedRotationPick({
             pool: greenPool,
-            counts: rotationSeatRepresentation(input.userId, input.accountId, "green", greenPool),
+            mode: input.policy.llmRotationMode ?? undefined,
+            counts: input.policy.llmRotationMode === "random"
+              ? new Map()
+              : input.policy.llmRotationMode === "thin-history"
+                ? rotationServedCounts(input.userId, input.accountId, "green", greenPool)
+                : rotationSeatRepresentation(input.userId, input.accountId, "green", greenPool),
             random,
             ...(greenPin?.weightOverrides ? { weightOverrides: greenPin.weightOverrides } : {})
           })
@@ -826,7 +867,7 @@ export async function resolveModelRotationForRun(input: {
     const poolWithoutGreen = greenSeatModel
       ? redBase.filter((model) => !isSameModelLine(model, greenSeatModel))
       : redBase;
-    const redPoolCandidates = poolWithoutGreen.length > 0 ? poolWithoutGreen : redBase;
+    const redPoolCandidates = poolWithoutGreen.length > 0 || strictRed ? poolWithoutGreen : redBase;
     // Red's pin is validated against the RED seat's pool (already minus Green's model) and is told
     // which model Green serves, so a pin can never route around the same-model guarantee.
     const redPin = rotateRed
@@ -844,7 +885,12 @@ export async function resolveModelRotationForRun(input: {
         ? forcedRotationPick(redPin.forcedModel)
         : weightedRotationPick({
             pool: redPool,
-            counts: rotationSeatRepresentation(input.userId, input.accountId, "red", redPool),
+            mode: input.policy.redTeamRotationMode ?? undefined,
+            counts: input.policy.redTeamRotationMode === "random"
+              ? new Map()
+              : input.policy.redTeamRotationMode === "thin-history"
+                ? rotationServedCounts(input.userId, input.accountId, "red", redPool)
+                : rotationSeatRepresentation(input.userId, input.accountId, "red", redPool),
             random,
             ...(redPin?.weightOverrides ? { weightOverrides: redPin.weightOverrides } : {})
           })
@@ -896,13 +942,16 @@ export async function resolveModelRotationForRun(input: {
             model: pick.model,
             reasoningEffort,
             weight: pick.weight,
+            ...((seat === "green" ? input.policy.llmRotationMode : input.policy.redTeamRotationMode)
+              ? { rotationMode: seat === "green" ? input.policy.llmRotationMode : input.policy.redTeamRotationMode }
+              : {}),
             representation: pick.representation,
             poolSize: pool.length,
             // ST-4589 receipts — absent when the seat has no owner selection, so an unselected
             // pick audit is byte-identical to the pre-ST-4589 payload.
             ...(seat === "green"
-              ? selectionReceipt(greenSelection, greenSelected)
-              : selectionReceipt(redSelection, redSelected)),
+              ? selectionReceipt(greenSelection, greenSelected, strictGreen)
+              : selectionReceipt(redSelection, redSelected, strictRed)),
             // Controlled-experiment receipts (review "rank 6").  `pinned: true` is what lets a
             // later per-model report separate experiment runs from learned rotation — and what
             // keeps them out of the representation ledger (rotationSeatRepresentation).
@@ -942,8 +991,8 @@ export async function resolveModelRotationForRun(input: {
       ...(rotateRed && redPick && redPool.length > 0 ? { redRotationPool: redPool } : {}),
       // The backup pool feeds the implicit failover chain too, so a model a pin weighted to 0 for
       // this seat must stay out of it exactly as it stays out of the seat pool.
-      ...(rotateGreen && greenPick && greenSelected.length > 0 ? { greenRotationBackupPool: excludeZeroWeighted(pool, greenPin?.weightOverrides) } : {}),
-      ...(rotateRed && redPick && redSelected.length > 0 ? { redRotationBackupPool: excludeZeroWeighted(pool, redPin?.weightOverrides) } : {}),
+      ...(rotateGreen && !strictGreen && greenPick && greenSelected.length > 0 ? { greenRotationBackupPool: excludeZeroWeighted(pool, greenPin?.weightOverrides) } : {}),
+      ...(rotateRed && !strictRed && redPick && redSelected.length > 0 ? { redRotationBackupPool: excludeZeroWeighted(pool, redPin?.weightOverrides) } : {}),
       ...(pinReport ? { rotationPin: pinReport } : {}),
       commit: () => {
         for (const runCommit of commits) runCommit();

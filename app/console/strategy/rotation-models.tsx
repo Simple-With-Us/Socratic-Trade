@@ -11,6 +11,7 @@ import { CURATED_LLM_MODEL_GROUPS, CURATED_LLM_MODEL_IDS } from "../../ui/llm-mo
 import { SENTENCE_GAP } from "../lib/format";
 import { Btn } from "../ui/primitives";
 import { SaveStatus } from "../ui/save-status";
+import type { ModelRotationMode } from "@/lib/types";
 import type { AutoSaveStatus } from "../lib/useAutoSave";
 
 /** Next selection after toggling one model: catalog models in catalog order, then any stored
@@ -56,7 +57,10 @@ export function RotationModelChecklist({
   seatLabel,
   value,
   onChange,
-  status
+  status,
+  mode,
+  onModeChange,
+  modeStatus
 }: {
   id: string;
   seatLabel: string;
@@ -64,6 +68,9 @@ export function RotationModelChecklist({
   value: readonly string[];
   onChange: (next: string[]) => void;
   status: AutoSaveStatus;
+  mode?: ModelRotationMode;
+  onModeChange?: (next: ModelRotationMode | undefined) => void;
+  modeStatus?: AutoSaveStatus;
 }) {
   const ticked = new Set(value);
   const tickedCatalog = CURATED_LLM_MODEL_IDS.filter((model) => ticked.has(model)).length;
@@ -75,6 +82,22 @@ export function RotationModelChecklist({
       aria-labelledby={headingId}
       className="rounded-control border border-[color:var(--con-line)] bg-[color:var(--con-surface-2)] p-3"
     >
+      {onModeChange && <label className="mb-2 flex flex-wrap items-center gap-2 text-[length:var(--con-fs-sm)]">
+        <span>{seatLabel} rotation method</span>
+        <select value={mode ?? ""} onChange={(event) => {
+          const next = event.target.value;
+          onModeChange(next === "random" || next === "thin-history" ? next : undefined);
+        }}>
+          <option value="">Existing rotation (recent picks)</option>
+          <option value="random">Random (equal odds)</option>
+          <option value="thin-history">Favor less-used models</option>
+        </select>
+        {modeStatus && <SaveStatus status={modeStatus} />}
+      </label>}
+      <details>
+      <summary className="cursor-pointer text-[length:var(--con-fs-sm)] font-semibold">
+        Model pool · {value.length ? `${tickedCatalog} selected` : "all eligible"}
+      </summary>
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <span id={headingId} className="text-[length:var(--con-fs-sm)] font-semibold">
           Rotation Models
@@ -102,7 +125,7 @@ export function RotationModelChecklist({
       <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
         {value.length === 0
           ? "Nothing ticked, so every eligible model rotates (except those marked only when ticked)."
-          : `${tickedCatalog} of ${CURATED_LLM_MODEL_IDS.length} models ticked.${SENTENCE_GAP}Each run picks one whose key works, and falls back to the whole pool if none does.${SENTENCE_GAP}Select All leaves the models marked only when ticked to you.${stale.length > 0 ? `${SENTENCE_GAP}Ticks under No Longer Offered are never served; untick them or press Clear.` : ""}`}
+          : `${tickedCatalog} of ${CURATED_LLM_MODEL_IDS.length} models ticked.${SENTENCE_GAP}${mode ? "Each run uses only an available selected model. If none works, the run cannot use this pool." : "Existing rotation can fall back to all eligible models."}${SENTENCE_GAP}Select All leaves the models marked only when ticked to you.${stale.length > 0 ? `${SENTENCE_GAP}Ticks under No Longer Offered are never served; untick them or press Clear.` : ""}`}
       </p>
       <div className="flex flex-col gap-3">
         {CURATED_LLM_MODEL_GROUPS.filter((group) => group.options.length > 0).map((group) => (
@@ -169,6 +192,7 @@ export function RotationModelChecklist({
           </fieldset>
         )}
       </div>
+      </details>
     </div>
   );
 }
