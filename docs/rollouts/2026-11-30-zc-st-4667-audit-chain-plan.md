@@ -40,7 +40,7 @@ The plan the test pins, on the fixture and on the production ledger, is the same
 SEARCH audit_events USING INDEX idx_audit_events_user (user_id=?)
 ```
 
-Production, read-only on 2026-11-29: the audit table holds 2,516,251 rows, 2,125,419 of them for one user; `sqlite_master` lists `idx_audit_events_user ON audit_events (user_id)` among the audit indexes, and the code that creates it did not exist anywhere in `src/lib/db.ts`.
+Production, read-only on 2026-11-29: the audit table holds 2,516,251 rows, 2,125,419 of them for one user; `sqlite_master` lists `idx_audit_events_user ON audit_events (user_id)` among the audit indexes, and the code that creates it did not exist anywhere in `src/lib/db.ts`.  The tip lookup itself was measured on the production ledger: it plans as `SEARCH audit_events USING INDEX idx_audit_events_user (user_id=?)` with no temporary B-tree sort, and it returns in 0 ms for the 2,125,419-row user, for a 763-row user and for an absent user.  The census population it reads is `chunk_occurrences`, which holds 2,942,016 occurrence rows.
 
 CI: `verify` on the PR is the full gate (lint, tsc, vitest, build).  No iOS files changed.
 
