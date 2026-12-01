@@ -14,6 +14,7 @@ beforeAll(() => {
 
 // ── Migration framework (PRAGMA user_version) ────────────────────────────────
 describe("runMigrations — versioned schema migrations", () => {
+
   it("stamps the baseline, runs newer migrations once in order, and is idempotent", async () => {
     const { runMigrations } = await import("../src/lib/db");
     const db = new RawDatabase(":memory:");
@@ -35,6 +36,7 @@ describe("runMigrations — versioned schema migrations", () => {
     db.close();
   });
 
+
   it("applies only migrations newer than the current version", async () => {
     const { runMigrations } = await import("../src/lib/db");
     const db = new RawDatabase(":memory:");
@@ -48,6 +50,7 @@ describe("runMigrations — versioned schema migrations", () => {
     expect(ran).toBe(1); // only v4 ran
     db.close();
   });
+
 
   it("safely handles tableExists and columnExists for missing and present tables/columns", async () => {
     const { tableExists, columnExists } = await import("../src/lib/db");
@@ -64,6 +67,7 @@ describe("runMigrations — versioned schema migrations", () => {
     db.close();
   });
 
+
   it("applies all versioned migrations cleanly on a blank database without baseline tables", async () => {
     const { applyVersionedMigrations, getSchemaVersion, getDb } = await import("../src/lib/db");
     const blankDb = new RawDatabase(":memory:");
@@ -75,6 +79,7 @@ describe("runMigrations — versioned schema migrations", () => {
     blankDb.close();
   });
 
+
   it("recovers a legacy v49 database missing SEC insider transactions before v50 alters it", async () => {
     const { applyVersionedMigrations, getDb } = await import("../src/lib/db");
     const db = getDb();
@@ -85,16 +90,19 @@ describe("runMigrations — versioned schema migrations", () => {
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sec_insider_transactions'").get()).toBeTruthy();
   });
 
+
   it("purges legacy product Test Accounts through the concrete v25 migration", async () => {
     const {
       applyVersionedMigrations,
       getDb,
-      getSchemaVersion,
+      getSchemaVersion, latestMigrationVersion,
       listConnectedAccounts,
       upsertConnectedAccount
     } = await import("../src/lib/db");
     const db = getDb();
-    expect(getSchemaVersion(db)).toBe(108);
+    // One concrete head expectation: a merge that drops or renumbers a migration must fail here.
+    expect(latestMigrationVersion()).toBe(109);
+    expect(getSchemaVersion(db)).toBe(latestMigrationVersion());
 
     upsertConnectedAccount({
       id: "legacy-product-test",
@@ -109,13 +117,14 @@ describe("runMigrations — versioned schema migrations", () => {
     // DELETE catches missing account/user columns as well as proving the account itself is removed.
     db.pragma("user_version = 24");
     expect(() => applyVersionedMigrations(db)).not.toThrow();
-    expect(getSchemaVersion(db)).toBe(108);
+    expect(getSchemaVersion(db)).toBe(latestMigrationVersion());
 
     expect(listConnectedAccounts("local").some((account) => account.broker === "test")).toBe(false);
   });
 
+
   it("migrates only the legacy $500 daily default to 20% of NAV", async () => {
-    const { applyVersionedMigrations, getDb, getSchemaVersion } = await import("../src/lib/db");
+    const { applyVersionedMigrations, getDb, getSchemaVersion, latestMigrationVersion } = await import("../src/lib/db");
     const db = getDb();
     const now = new Date().toISOString();
     db.prepare(
@@ -127,7 +136,7 @@ describe("runMigrations — versioned schema migrations", () => {
 
     db.pragma("user_version = 25");
     applyVersionedMigrations(db);
-    expect(getSchemaVersion(db)).toBe(108);
+    expect(getSchemaVersion(db)).toBe(latestMigrationVersion());
 
 
     const migrated = JSON.parse((db.prepare("SELECT value FROM user_settings WHERE id = ?").get("cap-default") as { value: string }).value);
@@ -138,8 +147,9 @@ describe("runMigrations — versioned schema migrations", () => {
     expect(preserved.maxDailyPctOfNav).toBeUndefined();
   });
 
+
   it("preserves pre-token committed vector rows for explicit backfill", async () => {
-    const { applyVersionedMigrations, getDb, getSchemaVersion } = await import("../src/lib/db");
+    const { applyVersionedMigrations, getDb, getSchemaVersion, latestMigrationVersion } = await import("../src/lib/db");
     const db = getDb();
     const at = "2026-07-14T12:00:00.000Z";
     const accession = "FMP-EARNINGS-TRANSCRIPT:AAPL:2026:Q1";
@@ -174,7 +184,7 @@ describe("runMigrations — versioned schema migrations", () => {
     db.pragma("user_version = 29");
     applyVersionedMigrations(db);
 
-    expect(getSchemaVersion(db)).toBe(108);
+    expect(getSchemaVersion(db)).toBe(latestMigrationVersion());
 
     expect(db.prepare(`
       SELECT state, attempt_token, ledger_authority FROM vector_ingest_commits WHERE id = ?
@@ -191,8 +201,9 @@ describe("runMigrations — versioned schema migrations", () => {
     `).get(accession)).toEqual({ count: 1 });
   });
 
+
   it("preserves null or blank token lifecycle rows for explicit backfill", async () => {
-    const { applyVersionedMigrations, getDb, getSchemaVersion } = await import("../src/lib/db");
+    const { applyVersionedMigrations, getDb, getSchemaVersion, latestMigrationVersion } = await import("../src/lib/db");
     const db = getDb();
     const at = "2026-07-14T12:00:00.000Z";
     const commits = [
@@ -221,7 +232,7 @@ describe("runMigrations — versioned schema migrations", () => {
     db.pragma("user_version = 31");
     applyVersionedMigrations(db);
 
-    expect(getSchemaVersion(db)).toBe(108);
+    expect(getSchemaVersion(db)).toBe(latestMigrationVersion());
 
     expect(db.prepare(`
       SELECT id, state, attempt_token, lease_expires_at
@@ -257,8 +268,9 @@ describe("runMigrations — versioned schema migrations", () => {
     ]);
   });
 
+
   it("rebuilds equal activation times by committed_at then commit_id", async () => {
-    const { applyVersionedMigrations, getDb, getSchemaVersion } = await import("../src/lib/db");
+    const { applyVersionedMigrations, getDb, getSchemaVersion, latestMigrationVersion } = await import("../src/lib/db");
     const db = getDb();
     const suffix = randomUUID();
     const tenantScope = "shared:operator";
@@ -299,7 +311,7 @@ describe("runMigrations — versioned schema migrations", () => {
     db.pragma("user_version = 32");
     applyVersionedMigrations(db);
 
-    expect(getSchemaVersion(db)).toBe(108);
+    expect(getSchemaVersion(db)).toBe(latestMigrationVersion());
 
     expect(db.prepare(`
       SELECT commit_id FROM vector_document_heads
@@ -315,8 +327,9 @@ describe("runMigrations — versioned schema migrations", () => {
     ]);
   });
 
+
   it("backstops a legacy settings policy when versioned migrations run before the global copy", async () => {
-    const { applyVersionedMigrations, migrateGlobalPolicyToLocalUser } = await import("../src/lib/db");
+    const { applyVersionedMigrations, migrateGlobalPolicyToLocalUser, latestMigrationVersion } = await import("../src/lib/db");
     const db = new RawDatabase(":memory:");
     db.exec(`
       CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -341,7 +354,7 @@ describe("runMigrations — versioned schema migrations", () => {
     db.prepare("INSERT INTO strategy_profiles (policy) VALUES (?)").run(JSON.stringify({ maxDailyNotional: 500 }));
     db.pragma("user_version = 25");
 
-    expect(applyVersionedMigrations(db)).toBe(108);
+    expect(applyVersionedMigrations(db)).toBe(latestMigrationVersion());
 
 
     for (const json of [
@@ -365,8 +378,9 @@ describe("runMigrations — versioned schema migrations", () => {
     db.close();
   });
 
+
   it("does not reinterpret an intentional fixed $500 cap after migration v26", async () => {
-    const { applyVersionedMigrations } = await import("../src/lib/db");
+    const { applyVersionedMigrations, latestMigrationVersion } = await import("../src/lib/db");
     const db = new RawDatabase(":memory:");
     db.exec(`
       CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -385,7 +399,7 @@ describe("runMigrations — versioned schema migrations", () => {
     db.prepare("INSERT INTO strategy_profiles (policy) VALUES (?)").run(JSON.stringify({ maxDailyNotional: 500 }));
     db.pragma("user_version = 26");
 
-    expect(applyVersionedMigrations(db)).toBe(108);
+    expect(applyVersionedMigrations(db)).toBe(latestMigrationVersion());
 
 
     for (const json of [
@@ -404,6 +418,7 @@ describe("runMigrations — versioned schema migrations", () => {
     db.close();
   });
 
+
   it("preserves an explicitly configured large dollar cap instead of treating it as a sentinel", async () => {
     const { mergePolicy } = await import("../src/lib/db-profiles");
     const merged = mergePolicy({ ...DEFAULT_POLICY, maxDailyNotional: 750_000, maxDailyPctOfNav: undefined });
@@ -411,8 +426,9 @@ describe("runMigrations — versioned schema migrations", () => {
     expect(merged.maxDailyPctOfNav).toBeUndefined();
   });
 
+
   it("migrates active replacement uniqueness to user scope and collapses same-user duplicates", async () => {
-    const { applyVersionedMigrations } = await import("../src/lib/db");
+    const { applyVersionedMigrations, latestMigrationVersion } = await import("../src/lib/db");
     const db = new RawDatabase(":memory:");
     db.exec(`
       CREATE TABLE order_replacements (
@@ -435,7 +451,7 @@ describe("runMigrations — versioned schema migrations", () => {
     `);
     db.pragma("user_version = 27");
 
-    expect(applyVersionedMigrations(db)).toBe(108);
+    expect(applyVersionedMigrations(db)).toBe(latestMigrationVersion());
 
     expect(db.prepare(`
       SELECT status, COUNT(*) AS count
@@ -461,8 +477,9 @@ describe("runMigrations — versioned schema migrations", () => {
     db.close();
   });
 
+
   it("purges pre-user-scope broker-minimum cooldown rows at migration v40", async () => {
-    const { applyVersionedMigrations } = await import("../src/lib/db");
+    const { applyVersionedMigrations, latestMigrationVersion } = await import("../src/lib/db");
     const db = new RawDatabase(":memory:");
     const now = new Date().toISOString();
     db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)");
@@ -472,7 +489,7 @@ describe("runMigrations — versioned schema migrations", () => {
       .run("unrelated:setting", JSON.stringify(now), now);
     db.pragma("user_version = 39");
 
-    expect(applyVersionedMigrations(db)).toBe(108);
+    expect(applyVersionedMigrations(db)).toBe(latestMigrationVersion());
 
     // v40 purges legacy broker-minimum cooldown keys; later migrations (v58) may seed
     // unrelated settings such as earningscalls_burst_pending — assert the purge, not a frozen key set.
@@ -482,8 +499,9 @@ describe("runMigrations — versioned schema migrations", () => {
     db.close();
   });
 
+
   it("backfills a legacy fixed/atr opening_order_id into position_stop_plan_open_brackets at migration v43 (Codex review, PR #1667)", async () => {
-    const { applyVersionedMigrations } = await import("../src/lib/db");
+    const { applyVersionedMigrations, latestMigrationVersion } = await import("../src/lib/db");
     const db = new RawDatabase(":memory:");
     const now = new Date().toISOString();
     // Minimal position_stop_plans shape as it existed under the OLD (pre-v43) single-scalar design —
@@ -518,7 +536,7 @@ describe("runMigrations — versioned schema migrations", () => {
     ).run(now);
     db.pragma("user_version = 45");
 
-    expect(applyVersionedMigrations(db)).toBe(108);
+    expect(applyVersionedMigrations(db)).toBe(latestMigrationVersion());
 
     expect(
       db.prepare(
@@ -528,8 +546,9 @@ describe("runMigrations — versioned schema migrations", () => {
     db.close();
   });
 
+
   it("creates socratic_coach_note_archive at migration v55 (fresh DB, legacy upgrade, and idempotent re-run)", async () => {
-    const { applyVersionedMigrations, getDb, getSchemaVersion } = await import("../src/lib/db");
+    const { applyVersionedMigrations, getDb, getSchemaVersion, latestMigrationVersion } = await import("../src/lib/db");
 
     // Fresh DB (the shared beforeAll DATABASE_URL) already migrated through v55 by getDb().
     const db = getDb();
@@ -544,7 +563,7 @@ describe("runMigrations — versioned schema migrations", () => {
     // Legacy v52 on-disk DB gains the table when versioned migrations re-run.
     const legacy = new RawDatabase(":memory:");
     legacy.pragma("user_version = 52");
-    expect(applyVersionedMigrations(legacy)).toBe(108);
+    expect(applyVersionedMigrations(legacy)).toBe(latestMigrationVersion());
     expect(
       legacy.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'socratic_coach_note_archive'").get()
     ).toBeTruthy();
@@ -563,6 +582,7 @@ describe("runMigrations — versioned schema migrations", () => {
 
 // ── ENCRYPTION_KEY fail-fast ─────────────────────────────────────────────────
 describe("encryption-key boot guard", () => {
+
   it("detects ciphertext and fails fast only when the key is ephemeral and not under test", async () => {
     const { getDb, upsertConnectedAccount, hasEncryptedCredentials, assertEncryptionKeyAvailable } = await import("../src/lib/db");
     const db = getDb();
@@ -590,14 +610,17 @@ describe("encryption-key boot guard", () => {
 
 // ── Alpaca review notional (no fabricated $100) ──────────────────────────────
 describe("estimateReviewNotional — never fabricates a price", () => {
+
   it("uses dollarAmount directly", () => {
     expect(estimateReviewNotional({ dollarAmount: 2500, quantity: 9 }, undefined).estimatedNotional).toBe(2500);
   });
+
   it("uses quantity * (limit ?? stop ?? quote)", () => {
     expect(estimateReviewNotional({ quantity: 10, limitPrice: 50 }, 999).estimatedNotional).toBe(500);
     expect(estimateReviewNotional({ quantity: 10, stopPrice: 40 }, 999).estimatedNotional).toBe(400);
     expect(estimateReviewNotional({ quantity: 10 }, 30).estimatedNotional).toBe(300);
   });
+
   it("fails CLOSED (over-cap + alert) when no price is available for an OPENING order — never $100", () => {
     // Opening orders (buy/short, or unspecified side) keep the over-cap sentinel: an un-sizable open is blocked.
     const r = estimateReviewNotional({ quantity: 500 }, undefined);
@@ -609,6 +632,7 @@ describe("estimateReviewNotional — never fabricates a price", () => {
     expect(estimateReviewNotional({ side: "short", quantity: 500 }, undefined).estimatedNotional).toBe(Number.MAX_SAFE_INTEGER);
   });
 
+
   it("does NOT use the over-cap sentinel for an EXIT with no price — returns 0 (exits aren't notional-capped)", () => {
     // Regression: a risk-exit SELL/cover with no live quote previously got MAX_SAFE_INTEGER, which
     // corrupted the displayed notional (~$9 quadrillion) and the net-exposure projection, blocking the exit.
@@ -619,6 +643,7 @@ describe("estimateReviewNotional — never fabricates a price", () => {
       expect(r.alerts.length).toBeGreaterThan(0);
     }
   });
+
 
   it("falls back to referencePrice for an exit when the live quote is missing", () => {
     // The entry anchor is a real captured price (not fabricated), good enough for an exempt exit's display.
@@ -646,10 +671,12 @@ describe("evaluateTradeProposal — universe gate skips exits", () => {
   const ctx = { policy, portfolio, positions, dailyNotionalUsed: 0, dailyOrderCount: 0, estimatedNotional: 100 };
   const universeReason = (d: { reasons?: string[] }) => (d.reasons ?? []).some((r) => r.includes("not in the allowed universe"));
 
+
   it("blocks an opening BUY of an out-of-universe symbol", () => {
     const buy: TradeProposal = { ...base, symbol: "MSFT", side: "buy", quantity: 5 };
     expect(universeReason(evaluateTradeProposal(buy, ctx))).toBe(true);
   });
+
 
   it("does NOT block an exit SELL of the same out-of-universe symbol", () => {
     const sell: TradeProposal = { ...base, symbol: "MSFT", side: "sell", quantity: 5 };

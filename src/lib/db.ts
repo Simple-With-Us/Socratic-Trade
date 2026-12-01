@@ -3680,6 +3680,31 @@ const MIGRATIONS: Migration[] = [
     }
   },
   {
+    // ST-4667 (item 4): the index the audit chain tip lookup depends on.
+    //
+    // `audit()` finds the previous chain hash by reading the newest CHAINED row of the user,
+    // ordered by rowid. That is one index seek only when an index leads with `user_id` and
+    // carries rowid as its implicit trailing key: `idx_audit_events_user` (user_id). The
+    // production database has that index, left behind by the 2026 chain-hash security fix
+    // (v67), but no migration creates it, so a fresh or restored database instead used
+    // `idx_audit_events_user_chain` (user_id, created_at DESC, id DESC) and sorted the user's
+    // rows in a temporary B-tree: the backwards walk the item was filed about.
+    //
+    // `IF NOT EXISTS` makes this a no-op in production, where the index is already there, and
+    // creates it everywhere else. The plan it produces is pinned by
+    // test/audit-chain-plan.test.ts.
+    version: 109,
+    name: "audit_events_user_index",
+    up: (database) => {
+      // A database that never ran the baseline has no audit_events table, and every comparable
+      // migration guards the same way (v103, v106, v108).
+      if (!tableExists(database, "audit_events")) return;
+      database.exec(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_user ON audit_events (user_id)"
+      );
+    }
+  },
+  {
     // ST-4693: the run that issued an LLM call, stamped on late replies ("strategy-late" /
     // "red-team-late").  A late reply can land after the next strategy run on the account has
     // started, so its timestamp alone cannot say which run paid for it;  the Strategy page's
@@ -3831,6 +3856,15 @@ export function applyVersionedMigrations(database: Database.Database): number {
     }).immediate();
   }
   return version;
+}
+
+/**
+ * The highest version in the migration chain: what `applyVersionedMigrations` returns on a
+ * current database. Tests assert against it instead of a hardcoded number, so a new migration
+ * does not have to be copied into every assertion.
+ */
+export function latestMigrationVersion(): number {
+  return MIGRATIONS.reduce((max, migration) => Math.max(max, migration.version), SCHEMA_BASELINE);
 }
 
 /** Current schema version (PRAGMA user_version). */
@@ -3985,6 +4019,25 @@ export function verifyAuditChain(
 }
 
 /**
+ * The statement that finds a user's chain tip: the newest CHAINED row, ordered by rowid.
+ *
+ * Exported so the plan test plans the statement production runs, not a copy of it: a copied
+ * literal can drift (a dropped `AND chain_hash IS NOT NULL`, a changed ORDER BY, a dropped
+ * user scope) while the test stays green.
+ *
+ * The statement is one index seek only because `idx_audit_events_user` (user_id) exists: for a
+ * rowid table an index on `user_id` carries rowid as its implicit trailing key, so the rows of
+ * one user come out in rowid order and the ORDER BY needs no sorter. Every other `user_id`
+ * index in the schema is ordered by created_at or id and would make SQLite sort the user's rows
+ * in a temporary B-tree. Migration 109 creates that index for every database.
+ */
+export const AUDIT_CHAIN_TIP_QUERY = `
+  SELECT chain_hash FROM audit_events
+  WHERE user_id = ? AND chain_hash IS NOT NULL
+  ORDER BY rowid DESC LIMIT 1
+`;
+
+/**
  * Append one audit event.  Returns the new row's `id` (audit_events.id) so a caller that
  * also persists a durable copy of the same payload can point at it — ST-4641 uses this to
  * tie the `market_scan_latest` tape to the `market_scan` audit row that announced it.
@@ -3997,15 +4050,21 @@ export function audit(kind: string, payload: unknown, userId: string = "local", 
   const payloadJson = JSON.stringify(payload);
   const accountId = connectedAccountId ?? null;
 
+  // The chain tip is the newest chained row of this user. The lookup is a single index seek,
+  // not a scan: `idx_audit_events_user` carries rowid as the implicit trailing key of the
+  // index, so `(user_id, rowid)` is a range seek and the newest entry for the user is reached
+  // in one step. `chain_hash IS NOT NULL` can step back over rows written before the chain
+  // columns existed, which are the only rows without one. The plan is pinned by
+  // test/audit-chain-plan.test.ts, so a planner change that turns this into a scan of
+  // `audit_events` fails in CI instead of in production.
+  //
+  // ST-4667 item 4 considered carrying this tip in its own table. It was not worth it: the tip
+  // read costs the same seek as this one, and every way of making a stored tip trustworthy
+  // (a write-fence allow-list entry, a delete trigger, a stored rowid with a newer-row check)
+  // costs more than the dependency it removes. See the rollout note for the measurements.
   let prevHash = "GENESIS";
   try {
-    const tip = db
-      .prepare(
-        `SELECT chain_hash FROM audit_events
-         WHERE user_id = ? AND chain_hash IS NOT NULL
-         ORDER BY rowid DESC LIMIT 1`
-      )
-      .get(userId) as { chain_hash: string } | undefined;
+    const tip = db.prepare(AUDIT_CHAIN_TIP_QUERY).get(userId) as { chain_hash: string } | undefined;
     if (tip?.chain_hash) prevHash = tip.chain_hash;
   } catch {
     // Pre-migration / minimal schema in unit tests without chain columns.
