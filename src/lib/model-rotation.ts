@@ -52,7 +52,8 @@ import {
   type RotationSeatPinResolution
 } from "./model-rotation-pin";
 import { recommendedReasoningEffortForModel } from "./model-reasoning-recommendations";
-import { catalogRotationSelection } from "./model-rotation-selection";
+import { catalogRotationSelection, canonicalRotationModelId } from "./model-rotation-selection";
+import { runRoleForUsageContext } from "./model-stats";
 import { getOpenRouterUserModelAvailability, isOpenRouterModelAvailable } from "./openrouter-model-availability";
 import type { LlmReasoningEffort, ModelRotationMode } from "./types";
 
@@ -651,7 +652,7 @@ function rotationSeatRepresentation(
 }
 
 /** Actual recent successful decision calls, including fixed-model runs, scoped to this account and role. */
-function rotationServedCounts(
+export function rotationServedCounts(
   userId: string,
   accountId: string | undefined,
   seat: "green" | "red",
@@ -661,13 +662,18 @@ function rotationServedCounts(
   try {
     const since = new Date(Date.now() - ROTATION_REPRESENTATION_WINDOW_DAYS * 86_400_000).toISOString();
     const rows = getDb().prepare(
-      `SELECT LOWER(model) AS model, COUNT(*) AS calls FROM llm_usage
-       WHERE user_id = ? AND connected_account_id IS ? AND context = ? AND created_at >= ?
+      `SELECT model, context, COUNT(*) AS calls FROM llm_usage
+       WHERE user_id = ? AND connected_account_id IS ? AND created_at >= ?
          AND (status IS NULL OR status = 'success') AND model IS NOT NULL
-       GROUP BY LOWER(model)`
-    ).all(userId, accountId ?? null, seat === "green" ? "strategy" : "red-team", since) as Array<{ model: string; calls: number }>;
-    const byId = new Map(rows.map((row) => [row.model, row.calls]));
-    for (const model of pool) counts.set(model, byId.get(model.toLowerCase()) ?? 0);
+       GROUP BY model, context`
+    ).all(userId, accountId ?? null, since) as Array<{ model: string; context: string | null; calls: number }>;
+    const byId = new Map<string, number>();
+    for (const row of rows) {
+      if (runRoleForUsageContext(row.context) !== seat) continue;
+      const id = canonicalRotationModelId(row.model);
+      byId.set(id, (byId.get(id) ?? 0) + row.calls);
+    }
+    for (const model of pool) counts.set(model, byId.get(canonicalRotationModelId(model)) ?? 0);
   } catch {
     // Missing usage history is not a reason to disable the configured pool.
   }
@@ -838,17 +844,24 @@ export async function resolveModelRotationForRun(input: {
     // an IMPLICIT FAILOVER (planRotationImplicitFallbacks reads the returned pool): weight 0 in a
     // controlled window means "this model does not serve this seat", not "not first".
     const greenPool = excludeZeroWeighted(greenCandidates, greenPin?.weightOverrides);
+    // A strict Red pool can collapse to nothing after excluding Green's model line.
+    // Where a distinct pair is feasible, avoid drawing a Green model that would cause
+    // that collapse. Leave explicitly pinned experiments on their existing path.
+    const compatibleGreen = rotateGreen && rotateRed && strictRed && !pinConfigured
+      ? greenPool.filter((green) => redBase.some((red) => !isSameModelLine(green, red)))
+      : [];
+    const greenDrawPool = compatibleGreen.length > 0 ? compatibleGreen : greenPool;
     const greenPick = rotateGreen
       ? greenPin?.forcedModel !== undefined
         ? forcedRotationPick(greenPin.forcedModel)
         : weightedRotationPick({
-            pool: greenPool,
+            pool: greenDrawPool,
             mode: input.policy.llmRotationMode ?? undefined,
             counts: input.policy.llmRotationMode === "random"
               ? new Map()
               : input.policy.llmRotationMode === "thin-history"
-                ? rotationServedCounts(input.userId, input.accountId, "green", greenPool)
-                : rotationSeatRepresentation(input.userId, input.accountId, "green", greenPool),
+                ? rotationServedCounts(input.userId, input.accountId, "green", greenDrawPool)
+                : rotationSeatRepresentation(input.userId, input.accountId, "green", greenDrawPool),
             random,
             ...(greenPin?.weightOverrides ? { weightOverrides: greenPin.weightOverrides } : {})
           })
