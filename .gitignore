@@ -21,6 +21,10 @@
 !.dev.vars.example
 .next/
 node_modules/
+# A lane that symlinks node_modules to a sibling lane commits a SYMLINK, and the
+# `node_modules/` pattern above does not match one.  Ignore the name itself so a shared
+# dependency symlink can never be committed.
+node_modules
 .npm-cache/
 data/
 *.db

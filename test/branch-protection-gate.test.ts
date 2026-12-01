@@ -89,6 +89,25 @@ function withoutComments(source: string): string {
 }
 
 /**
+ * The permissions block that actually governs the `auto-merge` job of a workflow.
+ *
+ * GitHub Actions resolves a job's permissions from the job's OWN `permissions:` block when it
+ * declares one and from the workflow-level block otherwise, and a called workflow can never
+ * elevate its caller's grant: a called job that asks for a scope the caller does not grant makes
+ * the CALLED workflow fail at startup with no jobs at all. So the contract with the shared
+ * reusable is the EFFECTIVE block, and this returns exactly that.
+ */
+function effectiveAutoMergePermissions(source: string): string {
+  const text = withoutComments(source);
+  // The job's own body: every line indented at least as far as the job's keys, up to the next
+  // job or top-level key.
+  const job = text.match(/^ {2}auto-merge:\n((?:(?: {4}.*)?\n)*)/m)?.[1] ?? "";
+  const jobLevel = job.match(/^ {4}permissions:\n((?:[ ]{6}\S+: \S+\n)+)/m)?.[1];
+  if (jobLevel) return jobLevel;
+  return text.match(/^permissions:\n((?:[ \t]+\S+: \S+\n)+)/m)?.[1] ?? "";
+}
+
+/**
  * Body of the shell `if <cond>; then` block whose condition line is exactly `cond` (after
  * indentation), up to the `fi` at the SAME indentation — nested blocks stay inside. Undefined if
  * the condition is absent.
@@ -269,18 +288,24 @@ describe("required contexts are not renamed out from under the ruleset", () => {
     // The reusable's in-flight gate looks up the head commit's check runs and the head
     // branch's queued workflow runs.  A called workflow cannot elevate the caller's token:
     // it fails at startup with "The workflow is requesting 'checks: read', but is only
-    // allowed 'checks: none'" when the caller omits a scope.  No job in this workflow
-    // declares its own permissions block, so the workflow-level block below is the
-    // effective one and these lines are the whole contract.  A later edit that drops one
-    // of them breaks arming for every pull request in this repo, so assert them here
-    // rather than trusting the grant to stay put (Kody review, PR #4908).
-    const callerPermissions =
-      withoutComments(auto).match(/^permissions:\n((?:[ \t]+\S+: \S+\n)+)/m)?.[1] ?? "";
-    expect(callerPermissions).toMatch(/^[ \t]+contents: write$/m);
-    expect(callerPermissions).toMatch(/^[ \t]+pull-requests: write$/m);
-    expect(callerPermissions).toMatch(/^[ \t]+checks: read$/m);
-    expect(callerPermissions).toMatch(/^[ \t]+actions: read$/m);
-    expect(callerPermissions).toMatch(/^[ \t]+issues: read$/m);
+    // allowed 'checks: none'" when the caller omits a scope.  The same is true of
+    // `issues: write`, which the reusable's ensure-hold-labels job asks for: a caller that
+    // grants only `issues: read` makes the CALLED workflow fail at startup with no jobs at
+    // all, which is what silenced auto-merge for every pull request in this repo.
+    //
+    // The contract is therefore the EFFECTIVE permissions of the `auto-merge` job: its own
+    // block when it declares one, the workflow-level block otherwise.  GitHub resolves a
+    // job's permissions from the job block when it has one, so asserting the workflow-level
+    // block alone validates the wrong thing.  A later edit that drops one of the effective
+    // scopes breaks arming for every pull request in this repo, so assert them here rather
+    // than trusting the grant to stay put (Kody review, PR #4908; Sentry finding on
+    // PR #5504).
+    const effectivePermissions = effectiveAutoMergePermissions(auto);
+    expect(effectivePermissions).toMatch(/^[ \t]+contents: write$/m);
+    expect(effectivePermissions).toMatch(/^[ \t]+pull-requests: write$/m);
+    expect(effectivePermissions).toMatch(/^[ \t]+checks: read$/m);
+    expect(effectivePermissions).toMatch(/^[ \t]+actions: read$/m);
+    expect(effectivePermissions).toMatch(/^[ \t]+issues: write$/m);
   });
 
   it("does not ask the armer to delete the branch while the merge queue is on", () => {
