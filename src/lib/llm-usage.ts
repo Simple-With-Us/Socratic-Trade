@@ -59,6 +59,10 @@ export interface LlmUsageEntry {
    *  `provider === "openrouter"`; every other provider leaves the ledger on the estimate.  When
    *  present it REPLACES the price-table estimate and the row is stamped `cost_source = 'billed'`. */
   billedCostUsd?: number;
+  /** The strategy run that issued this call, when the caller knows it (ST-4693).  Stamped on
+   *  late replies so a reply that lands after its run, even after the next run on the account
+   *  has started, is charged to the run that made the call.  Null for every other row. */
+  runId?: string;
   /** Wall-clock latency for this call in milliseconds. Optional so legacy callers that don't yet
    *  measure latency can still record rows; the LLM stats console reads it for p50/p95/p99.
    *  Pre-call throw sites (4xx/5xx up-front) and timeouts should still record a value so the
@@ -496,10 +500,11 @@ export function recordLlmUsage(entry: LlmUsageEntry): void {
     const servedModel = typeof entry.servedModel === "string" && entry.servedModel.trim() ? entry.servedModel.trim().slice(0, 160) : null;
     const requestCountRaw = nonNegativeInt(entry.requestCount);
     const requestCount = requestCountRaw !== null && requestCountRaw > 1 ? requestCountRaw : null;
+    const runId = typeof entry.runId === "string" && entry.runId.trim() ? entry.runId.trim().slice(0, 64) : null;
     getDb()
       .prepare(
-        `INSERT INTO llm_usage (id, user_id, provider, model, context, key_source, key_ref, connected_account_id, prompt_tokens, completion_tokens, total_tokens, cost_usd, cost_source, latency_ms, status, cached_prompt_tokens, cache_creation_tokens, cache_creation_1h_tokens, reasoning_tokens, served_model, request_count, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO llm_usage (id, user_id, provider, model, context, key_source, key_ref, connected_account_id, prompt_tokens, completion_tokens, total_tokens, cost_usd, cost_source, latency_ms, status, cached_prompt_tokens, cache_creation_tokens, cache_creation_1h_tokens, reasoning_tokens, served_model, request_count, run_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         usageId,
@@ -523,6 +528,7 @@ export function recordLlmUsage(entry: LlmUsageEntry): void {
         reasoningTokens,
         servedModel,
         requestCount,
+        runId,
         occurredAt
       );
     setGenAiUsageOnActiveSpan({
@@ -688,6 +694,122 @@ export function getLlmUsageSummary(opts: {
     billedCalls: Number(r.billed_calls ?? 0),
     estimatedCalls: Number(r.estimated_calls ?? 0)
   }));
+}
+
+/** Strategy-loop llm_usage contexts that are spend of a Green or Red Team seat inside a run. */
+export const STRATEGY_RUN_USAGE_CONTEXTS = ["strategy", "strategy-late", "strategy-bear", "red-team", "red-team-late"] as const;
+
+/** One (run, model, context) spend row from {@link getLlmUsageByStrategyRun}. */
+export interface LlmUsageRunRow {
+  runId: string;
+  model: string | null;
+  context: string;
+  calls: number;
+  costUsd: number;
+}
+
+/**
+ * Green / Red Team spend grouped per strategy run (ST-4693, the model pickers' average cost per
+ * run).  A row stamped with the run that issued it (`run_id`, written on late replies) belongs to
+ * that run, so a late reply that lands after the next run on the account started is still charged
+ * to the run that made the call.  Every other row (on-time calls, and rows written before the
+ * column existed) is owned by exactly one run:  the latest run on the same user and connected
+ * account (null matches null) that started at or before the row.
+ * A row written after that run finished counts only when it is a late reply ("strategy-late",
+ * "red-team-late"), which is metered when the abandoned reply lands, normally after the run
+ * finished.  Other rows outside the owner's window (a manual Red Team retry between runs) are
+ * not part of a run's cost.  One owner per row means a run left open by a crash never claims
+ * the spend of the runs that follow it.  A failed call that cost nothing (the seat then failed
+ * over to another model) is left out, so it never counts as a run that model served.
+ *
+ * Two indexed range reads (strategy_runs by user + start, llm_usage by user + created_at) and an
+ * in-memory sweep, so the cost stays linear in the user's strategy spend rows.
+ */
+export function getLlmUsageByStrategyRun(opts: { userId: string; sinceIso?: string }): LlmUsageRunRow[] {
+  const db = getDb();
+  const runParams: unknown[] = [opts.userId];
+  let since = "";
+  if (opts.sinceIso) {
+    since = " AND started_at >= ?";
+    runParams.push(opts.sinceIso);
+  }
+  const runs = db
+    .prepare(`SELECT id, connected_account_id, started_at, finished_at FROM strategy_runs WHERE user_id = ?${since} ORDER BY started_at`)
+    .all(...runParams) as Array<{ id: string; connected_account_id: string | null; started_at: string; finished_at: string | null }>;
+  if (runs.length === 0) return [];
+
+  const contexts = STRATEGY_RUN_USAGE_CONTEXTS;
+  const usage = db
+    .prepare(
+      `SELECT model, context, connected_account_id, cost_usd, run_id, created_at
+       FROM llm_usage
+       WHERE user_id = ? AND created_at >= ? AND context IN (${contexts.map(() => "?").join(",")})
+         AND NOT (COALESCE(status,'') IN ('error','timeout','canceled') AND COALESCE(cost_usd,0) = 0)`
+    )
+    .all(opts.userId, runs[0].started_at, ...contexts) as Array<{
+    model: string | null;
+    context: string;
+    connected_account_id: string | null;
+    cost_usd: number | null;
+    run_id: string | null;
+    created_at: string;
+  }>;
+
+  // Runs per account, already in start order.  "\u0000" keys the no-account runs so they can
+  // never collide with a real account id.
+  const accountKey = (id: string | null) => id ?? "\u0000";
+  const runsByAccount = new Map<string, typeof runs>();
+  for (const run of runs) {
+    const k = accountKey(run.connected_account_id);
+    const list = runsByAccount.get(k);
+    if (list) list.push(run);
+    else runsByAccount.set(k, [run]);
+  }
+
+  const out = new Map<string, LlmUsageRunRow>();
+  const add = (runIdKey: string, row: (typeof usage)[number]) => {
+    const k = `${runIdKey}\u0000${row.model ?? ""}\u0000${row.context}`;
+    const bucket = out.get(k) ?? { runId: runIdKey, model: row.model, context: row.context, calls: 0, costUsd: 0 };
+    bucket.calls += 1;
+    bucket.costUsd += typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) ? row.cost_usd : 0;
+    out.set(k, bucket);
+  };
+  const runById = new Map(runs.map((run) => [run.id, run]));
+  for (const row of usage) {
+    // A row that names its run is that run's spend, whenever it landed.  Only a run of this user
+    // on the row's own account counts, so a stray id can never move spend between accounts.  A
+    // named run outside the window (started before `sinceIso`) keeps its row out rather than
+    // letting the time rule hand it to a later run.
+    if (row.run_id) {
+      const tagged = runById.get(row.run_id);
+      if (!tagged) continue;
+      if (accountKey(tagged.connected_account_id) === accountKey(row.connected_account_id)) {
+        add(tagged.id, row);
+        continue;
+      }
+    }
+    const list = runsByAccount.get(accountKey(row.connected_account_id));
+    if (!list) continue;
+    // Owner = the latest run on this account that started at or before the row.
+    let lo = 0;
+    let hi = list.length - 1;
+    let owner = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid].started_at <= row.created_at) {
+        owner = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (owner < 0) continue;
+    const run = list[owner];
+    const late = row.context === "strategy-late" || row.context === "red-team-late";
+    if (run.finished_at && row.created_at > run.finished_at && !late) continue;
+    add(run.id, row);
+  }
+  return [...out.values()];
 }
 
 export interface KeyDescriptor {

@@ -98,6 +98,11 @@ async function seed(): Promise<void> {
   upsertUserApiKey("local", "openrouter", "test-openai-key", "test fixture");
   const accountId = randomUUID();
   upsertConnectedAccount({ id: accountId, userId: "local", broker: "test", environment: "paper", accountNumber: "TEST", label: "Econ Calendar Test", isActive: true });
+  // Pin today's ingest watermark so the keyless macro seed (fetchMacroSeedCalendar) does not add
+  // the real FOMC / CPI / NFP schedule on top of what each test seeds.  Without it these tests
+  // fail whenever a real release falls inside the 5-day horizon (an NFP first Friday, say).
+  const { setInternalSetting } = await import("../src/lib/db-settings");
+  setInternalSetting("economicCalendar:lastIngestDay", new Date().toISOString().slice(0, 10));
   setActiveConnectedAccount(accountId);
   setPolicy({
     ...DEFAULT_POLICY,

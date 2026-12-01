@@ -547,7 +547,7 @@ export function staleSweepFailureExemptsAutoHalt(cause: StaleRunningSweepCause):
 /**
  * Manual Run once persists `strategy_run_requests.id` and then passes that same UUID to
  * `runStrategyOnce` as `runId`, so the request row and the `strategy_runs` row share an id.
- * `queueStrategyRunRequest` refuses a second click while any request for that user is still
+ * `queueStrategyRunRequest` refuses a second click while any request for that user and account is still
  * `queued` or `running`.  Closing the matching open request here is the write-path coupling:
  * a terminal run must not leave the request in `running` (the 2026-08-18 Roth orphan
  * `0e5ccd66` was sweep-failed while its request stayed `running`, so the next Manual Run once

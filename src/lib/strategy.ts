@@ -2501,7 +2501,8 @@ export async function runStrategyOnce(
                   runPolicy,
                   {
                     context: adversaryContext,
-                    sizing: redTeamSizingFromSnapshot(proposal.sizingSnapshot)
+                    sizing: redTeamSizingFromSnapshot(proposal.sizingSnapshot),
+                    runId
                   }
                 );
               } catch (error) {
@@ -3034,7 +3035,8 @@ export async function runStrategyOnce(
         });
         const result = await debateProposal(proposal, quote, userId, runPolicy, {
           context: adversaryContext,
-          sizing: redTeamSizingFromSnapshot(proposal.sizingSnapshot)
+          sizing: redTeamSizingFromSnapshot(proposal.sizingSnapshot),
+          runId
         });
         reviewResults.set(proposal, result);
       } catch (error) {

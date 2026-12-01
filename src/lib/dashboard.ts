@@ -30,7 +30,7 @@ import {
   getRedTeamCriticFailureStats
 } from "./db";
 import { getSymbolLatestPrices } from "./db-fundamentals";
-import { buildAuditFeed, buildSymbolMetaBySymbol, buildUnifiedFeed } from "./dashboard-feed";
+import { buildAuditFeed, buildSymbolMetaBySymbol, buildUnifiedFeed, OPS_AUDIT_KINDS } from "./dashboard-feed";
 import { applyPositionPriceFallback } from "./dashboard-price-fallback";
 import type { StrategyDecisionLike } from "./dashboard-feed";
 import { currentMarketSession } from "./market-hours";
@@ -238,11 +238,51 @@ function approveBlockingTimeouts(timedOutSections: readonly string[]): string[] 
   return timedOutSections.filter((section) => blocking.has(section));
 }
 
+/** Audit rows behind the Activity Audit Log and the run cards.  Live 2026-11-30: background ingest
+ *  receipts (disclosure_rag_embed, roic_transcript_refresh, vector_store, due-jobs drains — all
+ *  OPS_AUDIT_KINDS, user-wide) logged 500+ rows in the four hours after two manual Run once runs,
+ *  so a single newest-100 window held only System-bucket noise and both runs' cards (strategy_run
+ *  and its runId group) never reached the feed — the owner saw "nothing in Activity".  Take the
+ *  decision window WITHOUT ops kinds, plus a small ops window so the collapsed System bucket still
+ *  renders, and merge newest-first. */
+export const ACTIVITY_AUDIT_LIMIT = 100;
+export const ACTIVITY_OPS_AUDIT_LIMIT = 25;
+/** Positive guarantee for run cards: the decisions window excludes only OPS kinds, so another
+ *  telemetry flood (llm_call_latency, signal_snapshot, ...) could still fill it.  The newest runs
+ *  are read by kind (an index-friendly IN), bounded to the last day and a handful of rows so the
+ *  extra read never parses more than a few strategy_run payloads and never resurfaces stale runs. */
+export const ACTIVITY_RUN_AUDIT_LIMIT = 5;
+export const ACTIVITY_RUN_AUDIT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const ACTIVITY_RUN_AUDIT_KINDS = ["strategy_run"] as const;
+export function listActivityAudit(
+  userId: string,
+  connectedAccountId?: string
+): ReturnType<typeof listAudit> {
+  const opsKinds = [...OPS_AUDIT_KINDS];
+  const decisions = listAudit(ACTIVITY_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
+    excludeKinds: opsKinds
+  });
+  const ops = listAudit(ACTIVITY_OPS_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
+    onlyKinds: opsKinds
+  });
+  const runs = listAudit(ACTIVITY_RUN_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
+    onlyKinds: ACTIVITY_RUN_AUDIT_KINDS,
+    sinceCreatedAt: new Date(Date.now() - ACTIVITY_RUN_AUDIT_WINDOW_MS).toISOString()
+  });
+  const seen = new Set<string>();
+  const merged = [...decisions, ...runs, ...ops].filter((e) => (seen.has(e.id) ? false : (seen.add(e.id), true)));
+  return merged.sort((a, b) =>
+    a.createdAt === b.createdAt ? 0 : a.createdAt < b.createdAt ? 1 : -1
+  );
+}
+
 /** Advisory-audit rate limiter: the dashboard snapshot recomputes on every console load, so an
  *  ongoing condition (dead SPY feed, unverified inferred transfer) would otherwise write a row
  *  per refresh. One row per kind per window is plenty for an advisory; uses the stamp-only audit
  *  read (payload never parsed). Never throws into the snapshot path. */
 const ADVISORY_AUDIT_WINDOW_MS = 6 * 60 * 60 * 1000;
+/** Advisory audit rows older than this never become notification chips. */
+const ADVISORY_NOTIFICATION_WINDOW_MS = 24 * 60 * 60 * 1000;
 function auditAdvisoryRateLimited(kind: string, payload: unknown, userId: string, connectedAccountId?: string): void {
   try {
     const last = latestAuditStampByKind(kind, userId, connectedAccountId);
@@ -1442,11 +1482,13 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
   // review panel shows the whole backlog. Provenance is preserved via `connectedAccountId`.
   // This also matches the decision-detail page, which already fetched proposals user-wide.
   const socraticFrameworkProposals = listSocraticFrameworkProposals(userId, { limit: 25 });
-  const audit = policy.connectedAccountId
-    ? listAudit(100, userId, policy.connectedAccountId, true)
-    : listAudit(100, userId);
+  const audit = listActivityAudit(userId, policy.connectedAccountId);
 
+  // The decisions window is no longer an implicit "newest 100 of everything", so bound advisory
+  // chips explicitly: an old veto or anomaly must not render as a fresh "sent" notification.
+  const advisoryCutoffMs = Date.now() - ADVISORY_NOTIFICATION_WINDOW_MS;
   const advisoryAudits = audit
+    .filter((e) => Date.parse(e.createdAt) >= advisoryCutoffMs)
     .filter((e) =>
       [
         "deterministic_bear_veto",
