@@ -381,7 +381,7 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     // budgets. A runner that can do more than one slice per call (the corpus-reembed can, under
     // its own document cap) is handed this, so the invocation's bounds are what stop the run
     // rather than the slice size.
-    const remainingDocs = Math.max(
+    let remainingDocs = Math.max(
       0,
       Math.min(
         budget.maxRows - rowsConsumed,
@@ -391,6 +391,9 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     const staleBefore = plan.coverableStaleRows;
     let slice: EmbedRevSliceResult | null = null;
     let lockExhausted = false;
+    // Documents a FAILED attempt of this slice already dealt with. They are durable, and the
+    // retry must not be handed a budget that still counts them.
+    let slicePartialWork = 0;
     for (let attempt = 0; ; attempt += 1) {
       try {
         slice = await opts.runner(maxDocs, remainingDocs);
@@ -401,14 +404,17 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
         // is already durable and the next slice resumes from it. Retry, then stop cleanly with
         // the partial slice's progress counted. Anything that is not a lock error is raised.
         if (!isSqliteBusy(err)) throw err;
-        // The aborted attempt's finished items are durable, and rowsConsumed (derived from
-        // ledger movement below) already counts them; carry any partial counts the runner
-        // reported on the error into the run totals before retrying or stopping.
+        // The aborted attempt's finished items are durable; carry any partial counts the runner
+        // reported on the error into the run totals before retrying or stopping, and take them
+        // OFF the budget the retry is handed, so a retry cannot spend the invocation's row or
+        // token limit twice on the same documents.
         const partial = (err as { partialSlice?: Partial<EmbedRevSliceResult> }).partialSlice;
         if (partial) {
           embedded += partial.embedded ?? 0;
           reused += partial.reused ?? 0;
           failed += partial.failed ?? 0;
+          slicePartialWork += (partial.embedded ?? 0) + (partial.reused ?? 0);
+          remainingDocs = Math.max(0, remainingDocs - (partial.embedded ?? 0) - (partial.reused ?? 0));
         }
         if (attempt >= budget.sliceBusyRetries) {
           lockExhausted = true;
@@ -437,7 +443,10 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
       reason = lockExhausted ? "sqlite-busy" : "lease-busy";
       break;
     }
-    const rowsConsumedThisSlice = Math.max(ledgerMovement, slice.embedded + slice.reused);
+    const rowsConsumedThisSlice = Math.max(
+      ledgerMovement,
+      slice.embedded + slice.reused + slicePartialWork
+    );
     rowsConsumed += rowsConsumedThisSlice;
     estimatedTokensConsumed += rowsConsumedThisSlice * plan.tokensPerRow;
     embedded += slice.embedded;

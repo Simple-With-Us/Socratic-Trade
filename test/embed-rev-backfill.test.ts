@@ -305,6 +305,52 @@ describe("runEmbedRevBackfill driver", () => {
     expect(run.slices).toBe(1);
   });
 
+  it("deducts a failed attempt's reported work from the budget the retry is handed", async () => {
+    // ST-4697: the documents a failed attempt already embedded are durable. The retry must not
+    // be handed a budget that still counts them, or the invocation's row and token limits
+    // could be spent twice on the same documents.
+    const target = await freshTargetRevision();
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { runEmbedRevBackfill } = await import("../src/lib/rag/embed-rev-backfill");
+    const { getDb } = await import("../src/lib/db");
+
+    const remaining: number[] = [];
+    let attempts = 0;
+    const run = await runEmbedRevBackfill({
+      execute: true,
+      runner: async (_maxDocs: number, remainingDocs: number) => {
+        remaining.push(remainingDocs);
+        attempts += 1;
+        if (attempts === 1) {
+          throw Object.assign(new Error("database is locked"), {
+            code: "SQLITE_BUSY",
+            partialSlice: { embedded: 1, reused: 0, failed: 0 }
+          });
+        }
+        getDb()
+          .prepare("UPDATE vector_ingest_commits SET embed_revision = ? WHERE state = 'committed' AND CAST(substr(embed_revision, 2) AS INTEGER) < 4")
+          .run(target);
+        return { embedded: 1, reused: 0, failed: 0, completed: true, stoppedForBudget: false };
+      },
+      budget: {
+        maxRows: 5,
+        maxEstimatedTokens: 100_000,
+        maxEmbedErrors: 5,
+        batchDocs: 10,
+        sliceBusyRetries: 2,
+        sliceBusyRetryDelayMs: 1
+      }
+    });
+    // The retry was handed the invocation's budget minus the document the failed attempt
+    // reported.
+    expect(remaining[0]).toBe(5);
+    expect(remaining[1]).toBe(4);
+    // And that document is counted once, not twice.
+    expect(run.embedded).toBe(2);
+    expect(run.rowsConsumed).toBe(2);
+    expect(run.reason).toBe("exhausted");
+  });
+
   it("discards a watermark stamped for a different target revision", async () => {
     const target = await freshTargetRevision();
     const { getDb, setInternalSetting } = await import("../src/lib/db");
