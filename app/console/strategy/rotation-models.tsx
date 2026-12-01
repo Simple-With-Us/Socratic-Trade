@@ -125,7 +125,7 @@ export function RotationModelChecklist({
       <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
         {value.length === 0
           ? "Nothing ticked, so every eligible model rotates (except those marked only when ticked)."
-          : `${tickedCatalog} of ${CURATED_LLM_MODEL_IDS.length} models ticked.${SENTENCE_GAP}${mode ? "Each run uses only an available selected model. If none works, the run cannot use this pool." : "Existing rotation can fall back to all eligible models."}${SENTENCE_GAP}Select All leaves the models marked only when ticked to you.${stale.length > 0 ? `${SENTENCE_GAP}Ticks under No Longer Offered are never served; untick them or press Clear.` : ""}`}
+          : `${tickedCatalog} of ${CURATED_LLM_MODEL_IDS.length} models ticked.${SENTENCE_GAP}${mode ? `Each run uses only an available selected model.${SENTENCE_GAP}If none works, the run cannot use this pool.` : "Existing rotation can fall back to all eligible models."}${SENTENCE_GAP}Select All leaves the models marked only when ticked to you.${stale.length > 0 ? `${SENTENCE_GAP}Ticks under No Longer Offered are never served; untick them or press Clear.` : ""}`}
       </p>
       <div className="flex flex-col gap-3">
         {CURATED_LLM_MODEL_GROUPS.filter((group) => group.options.length > 0).map((group) => (

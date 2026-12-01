@@ -25,3 +25,5 @@ Deterministic tests cover the distinction between equal odds and less-used
 weighting, and that a selected pool neither picks nor advertises an unrelated
 backup when selected models are unavailable. Verify the final head in CI before
 merging. Production picks up the change through the usual deployment gate.
+
+2026-12-01 follow-up: hosted verification found two sentence-spacing violations in the new pool UI. Use the app’s rendered sentence gap in the option tooltip and the selected-pool explanation. Repository copy tests and focused model rotation tests passed locally. Hosted CI and the exact-head review are pending; no runtime routing or deploy settings changed.

@@ -212,7 +212,7 @@ function ModelSelect({
         )}
         <option
           value={ROTATE_ALL_MODELS_ID}
-          title="Rotate through the models selected below. Choose equal odds or favor models with less history.  Use only where model-to-model variation is acceptable."
+          title="Rotate through the models selected below.  Choose equal odds or favor models with less history.  Use only where model-to-model variation is acceptable."
         >
           {ROTATE_ALL_MODELS_LABEL}
         </option>
