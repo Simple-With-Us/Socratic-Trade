@@ -557,6 +557,22 @@ describe("runEmbedRevBackfill driver", () => {
     expect(attempts).toBe(3);
     expect(readEmbedRevWatermark(target)?.lastReason).toBe("sqlite-busy");
 
+    // The work a failed attempt reported is charged to the invocation's budget even when the
+    // ledger did not move, so the persisted watermark cannot let a later run spend it again.
+    const charged = await runEmbedRevBackfill({
+      execute: true,
+      runner: async () => {
+        throw Object.assign(new Error("database is locked"), {
+          code: "SQLITE_BUSY",
+          partialSlice: { embedded: 1, reused: 0, failed: 0 }
+        });
+      },
+      budget: { sliceBusyRetries: 0, sliceBusyRetryDelayMs: 1 }
+    });
+    expect(charged.reason).toBe("sqlite-busy");
+    expect(charged.embedded).toBe(1);
+    expect(charged.rowsConsumed).toBe(1);
+
     await expect(
       runEmbedRevBackfill({ execute: true, runner: async () => { throw new TypeError("boom"); } })
     ).rejects.toThrow("boom");

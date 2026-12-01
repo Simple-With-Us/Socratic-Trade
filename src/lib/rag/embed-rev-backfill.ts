@@ -436,10 +436,14 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     // measures agree wherever they both move.
     const ledgerMovement = Math.max(0, staleBefore - plan.coverableStaleRows);
     if (slice === null) {
-      // The lease or the write lock ended the run. The ledger movement still counts: the work
-      // that landed before the abort is durable.
-      rowsConsumed += ledgerMovement;
-      estimatedTokensConsumed += ledgerMovement * plan.tokensPerRow;
+      // The lease or the write lock ended the run. The work that landed before the abort is
+      // durable, so it counts against the invocation's budget: the persisted watermark must not
+      // undercount it, or a later run can spend the same budget again. The ledger movement
+      // counts it when the re-embed replaced the commit the plan counted; the partial work the
+      // runner reported counts it when it did not (per-chunk commits).
+      const chargedRows = Math.max(ledgerMovement, slicePartialWork);
+      rowsConsumed += chargedRows;
+      estimatedTokensConsumed += chargedRows * plan.tokensPerRow;
       reason = lockExhausted ? "sqlite-busy" : "lease-busy";
       break;
     }
