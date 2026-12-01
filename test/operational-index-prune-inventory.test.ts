@@ -3,6 +3,7 @@
 // for a whole census in a few set-based reads. The former join and the per-call
 // hasLocalFilingCopy are the oracle: the census must classify exactly what it classified before,
 // only in bounded time. NO network: a temp SQLite ledger only.
+import { PRUNE_CONFIRM_TOKEN } from "../src/lib/rag/operational-index-prune";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,17 +53,46 @@ async function insertChunk(hash: string, symbol: string, source: string, accessi
 
 async function insertOccurrence(input: {
   id: string; hash: string; symbol: string; source?: string; accession: string; section?: string;
+  /** The census only reads occurrences whose commit is committed and is the document head, so
+   *  the fixture seeds one commit and one head per occurrence (ST-4696). */
+  commit?: string;
+  live?: boolean;
 }): Promise<void> {
   const now = new Date().toISOString();
-  (await db()).prepare(`
+  const database = await db();
+  const source = input.source ?? "sec-edgar";
+  const commit = input.commit ?? `vcommit:test:${input.id}`;
+  if (input.live !== false) {
+    database.prepare(`
+      INSERT OR REPLACE INTO vector_ingest_commits (
+        id, tenant_scope, user_id, source, accession, document_key, content_version,
+        retrieval_metadata_version, parser_revision, embed_revision, expected_vectors,
+        vector_namespace, state, created_at, updated_at, committed_at
+      ) VALUES (?, 'shared:operator', 'local', ?, ?, ?, 'cv-1', 'rmv-1', 'parser-v1',
+        'v4-baai-bge-m3', 1, 'managed', 'committed', ?, ?, ?)
+    `).run(commit, source, input.accession, input.accession, now, now, now);
+    database.prepare(`
+      INSERT OR REPLACE INTO vector_document_heads (tenant_scope, source, accession, commit_id, updated_at)
+      VALUES ('shared:operator', ?, ?, ?, ?)
+    `).run(source, input.accession, commit, now);
+  }
+  database.prepare(`
     INSERT INTO chunk_occurrences (
       vector_id, content_hash, symbol, source, accession, sequence, document_name, section,
-      ordinal, accepted_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, 0, 'doc.htm', ?, 0, ?, ?)
+      ordinal, accepted_at, created_at, tenant_scope, commit_id, receipt_state
+    ) VALUES (?, ?, ?, ?, ?, 0, 'doc.htm', ?, 0, ?, ?, 'shared:operator', ?, 'committed')
   `).run(
-    input.id, input.hash, input.symbol, input.source ?? "sec-edgar", input.accession,
-    input.section ?? "body", now, now
+    input.id, input.hash, input.symbol, source, input.accession,
+    input.section ?? "body", now, now, commit
   );
+}
+
+function row(partial: { id: string; text?: string; metadata?: Record<string, unknown> }): {
+  id: string;
+  text?: string;
+  metadata: Record<string, unknown>;
+} {
+  return { id: partial.id, text: partial.text, metadata: partial.metadata ?? {} };
 }
 
 async function insertFiling(accession: string, form: string): Promise<void> {
@@ -78,6 +108,12 @@ async function legacyInventory(limit: number): Promise<Map<string, { text: strin
   const rows = (await db()).prepare(`
     SELECT o.vector_id AS id, f.text AS text, sf.form AS form
     FROM chunk_occurrences o
+    JOIN vector_ingest_commits c ON c.id = o.commit_id
+    JOIN vector_document_heads h
+      ON h.commit_id = c.id
+      AND h.tenant_scope = c.tenant_scope
+      AND h.source = c.source
+      AND h.accession = c.document_key
     LEFT JOIN document_chunks_fts f
       ON f.content_hash = o.content_hash
       AND f.symbol = o.symbol
@@ -86,7 +122,9 @@ async function legacyInventory(limit: number): Promise<Map<string, { text: strin
       ON sf.accession = o.accession
       OR o.accession GLOB ('*:' || sf.accession || ':*')
       OR o.accession GLOB (sf.accession || ':*')
-    WHERE o.source IN ('sec-edgar', 'sec-8k')
+    WHERE c.state = 'committed'
+      AND o.receipt_state IN ('pending', 'committed')
+      AND o.source IN ('sec-edgar', 'sec-8k')
     LIMIT ?
   `).all(limit) as Array<{ id: string; text: string | null; form: string | null }>;
   const byId = new Map<string, { text: string | null; form: string | null }>();
@@ -98,7 +136,8 @@ beforeEach(async () => {
   const database = await db();
   for (const table of [
     "chunk_occurrences", "document_chunks_fts_index", "document_chunks_fts", "sec_filings",
-    "document_abstracts", "sec_artifacts", "earningscalls_transcripts"
+    "document_abstracts", "sec_artifacts", "earningscalls_transcripts",
+    "vector_document_heads", "vector_ingest_commits"
   ]) {
     database.prepare(`DELETE FROM ${table}`).run();
   }
@@ -114,8 +153,12 @@ async function seedCensus(): Promise<void> {
   await insertChunk("h6", "AMD", "sec-edgar", `${FORM_10K}:3:amd-20250628.htm`, EXHIBIT_TEXT);
   await insertChunk("h5", "NVDA", "sec-edgar", FORM_10Q, BODY_TEXT);
 
-  await insertOccurrence({ id: "f4-html", hash: "h1", symbol: "INSIDER", accession: FORM_4 });
-  await insertOccurrence({ id: "f4-html-notext", hash: "h2", symbol: "INSIDER", accession: FORM_4 });
+  await insertOccurrence({
+    id: "f4-html", hash: "h1", symbol: "INSIDER", accession: FORM_4, commit: "vcommit:test:form4"
+  });
+  await insertOccurrence({
+    id: "f4-html-notext", hash: "h2", symbol: "INSIDER", accession: FORM_4, commit: "vcommit:test:form4"
+  });
   await insertOccurrence({
     id: "10k-colon", hash: "h3", symbol: "AMD", accession: `${FORM_10K}:1:amd-20250628.htm`,
     section: "7. Management's Discussion and Analysis"
@@ -143,6 +186,7 @@ describe("inventoryPruneCandidatesFromLocal (ST-4691)", () => {
     const inventory = inventoryPruneCandidatesFromLocal();
     const legacy = await legacyInventory(20_000);
 
+    // The two FORM 4 chunks share one document (one commit, one head), so both are live.
     expect(legacy.size).toBe(7);
     expect(inventory.map((row) => row.id).sort()).toEqual([...legacy.keys()].sort());
     for (const row of inventory) {
@@ -158,12 +202,44 @@ describe("inventoryPruneCandidatesFromLocal (ST-4691)", () => {
     expect(inventory.find((row) => row.id === "other-source")).toBeUndefined();
   });
 
+  it("covers the live generations only (ST-4696)", async () => {
+    await seedCensus();
+    // A superseded generation (its commit is not the document head) is not part of the
+    // census: the provider no longer serves it.
+    await insertOccurrence({
+      id: "superseded-gen", hash: "h3", symbol: "AMD", accession: "0000006666-26-000001",
+      commit: "vcommit:test:superseded", live: false
+    });
+    const { inventoryPruneCandidatesFromLocal, countLivePruneCandidates } = await import(
+      "../src/lib/rag/operational-index-prune"
+    );
+    const inventory = inventoryPruneCandidatesFromLocal();
+    expect(inventory.find((row) => row.id === "superseded-gen")).toBeUndefined();
+    expect(countLivePruneCandidates()).toBe(inventory.length);
+  });
+
+  it("keeps a row whose text cannot be resolved instead of calling it junk (ST-4696)", async () => {
+    await seedCensus();
+    const { inventoryPruneCandidatesFromLocal, planOperationalIndexPrune } = await import(
+      "../src/lib/rag/operational-index-prune"
+    );
+    const inventory = inventoryPruneCandidatesFromLocal();
+    const plan = planOperationalIndexPrune(inventory, () => false);
+    const unresolved = plan.decisions.filter((decision) => decision.reason === "keep-unresolved-text");
+    expect(unresolved.length).toBeGreaterThan(0);
+    // A missing local mirror is never a delete.
+    for (const decision of unresolved) expect(decision.action).toBe("keep");
+    expect(plan.deleteIds).not.toContain(unresolved[0]?.id);
+  });
+
   it("resolves text through the rowid side index and form by filing accession", async () => {
     await seedCensus();
     const { inventoryPruneCandidatesFromLocal } = await import("../src/lib/rag/operational-index-prune");
     const byId = new Map(inventoryPruneCandidatesFromLocal().map((row) => [row.id, row]));
 
     expect(byId.get("f4-html")).toMatchObject({ text: HTML_TEXT, metadata: { doc_type: "4", accession: FORM_4 } });
+    // The occurrence whose chunk text was never mirrored locally: no text, and the census
+    // reports it as unresolved rather than as an empty chunk (ST-4696).
     expect(byId.get("f4-html-notext")).toMatchObject({ metadata: { doc_type: "4" } });
     expect(byId.get("f4-html-notext")?.text).toBeUndefined();
     expect(byId.get("10k-colon")).toMatchObject({ text: BODY_TEXT, metadata: { doc_type: "10-k" } });
@@ -306,3 +382,75 @@ describe("buildLocalFilingCopyLookup (ST-4691)", () => {
     expect(reasonOf("copy-exhibit")).toBe("low-value");
   });
 });
+
+describe("applyOperationalIndexPrune (ST-4696)", () => {
+  it("keeps an unresolved row out of the content-hash deduplication (ST-4696)", async () => {
+    const { planOperationalIndexPrune } = await import("../src/lib/rag/operational-index-prune");
+    const unresolved = row({
+      id: "unreadable",
+      metadata: { doc_type: "10-k", accession: "0000001111-26-000001", content_hash: "shared-hash" }
+    });
+    const readable = row({
+      id: "readable",
+      text: BODY_TEXT,
+      metadata: { doc_type: "10-k", accession: "0000001111-26-000002", content_hash: "shared-hash" }
+    });
+    const plan = planOperationalIndexPrune([unresolved, readable], () => true);
+    const reasonOf = (id: string) => plan.decisions.find((decision) => decision.id === id)?.reason;
+    // The unreadable row never vouches for the readable one, and it is never deleted as a
+    // duplicate of a copy nobody could read.
+    expect(reasonOf("unreadable")).toBe("keep-unresolved-text");
+    expect(reasonOf("readable")).toBe("keep-useful-body");
+    expect(plan.deleteIds).toEqual([]);
+  });
+
+  it("deletes only the ids the provider still serves (ST-4696)", async () => {
+    const { applyOperationalIndexPrune } = await import("../src/lib/rag/operational-index-prune");
+    const html = row({
+      id: "live-html",
+      text: HTML_TEXT,
+      metadata: { doc_type: "4", accession: "0000009999-26-000001" }
+    });
+    const gone = row({
+      id: "already-gone",
+      text: HTML_TEXT,
+      metadata: { doc_type: "4", accession: "0000009999-26-000002" }
+    });
+    const existing = new Set(["live-html"]);
+    const deletedIds: string[] = [];
+    const outcome = await applyOperationalIndexPrune({
+      dryRun: false,
+      confirm: PRUNE_CONFIRM_TOKEN,
+      rows: [html, gone],
+      existingIds: async (ids) => ids.filter((id) => existing.has(id)),
+      deleteIds: async (ids) => {
+        deletedIds.push(...ids);
+        return ids.length;
+      }
+    });
+    expect(deletedIds).toEqual(["live-html"]);
+    expect(outcome.deleted).toBe(1);
+    expect(outcome.absentIds).toEqual(["already-gone"]);
+    expect(outcome.dryRun).toBe(false);
+  });
+
+  it("refuses a live delete without the confirm token, before touching the provider (ST-4696)", async () => {
+    const { applyOperationalIndexPrune } = await import("../src/lib/rag/operational-index-prune");
+    let providerCalled = false;
+    await expect(
+      applyOperationalIndexPrune({
+        dryRun: false,
+        confirm: "nope",
+        rows: [row({ id: "x", text: HTML_TEXT, metadata: { doc_type: "4" } })],
+        existingIds: async () => {
+          providerCalled = true;
+          return [];
+        },
+        deleteIds: async () => 0
+      })
+    ).rejects.toThrow(PRUNE_CONFIRM_TOKEN);
+    expect(providerCalled).toBe(false);
+  });
+});
+
+
