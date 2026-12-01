@@ -8,9 +8,9 @@ This change makes one invocation able to carry a bounded campaign, with the work
 
 ## 2. Changes Made
 
-- `src/lib/rag/embed-rev-backfill.ts`: `EmbedRevSliceResult` gains `stoppedForCap`, so the runner's own document cap is no longer the same signal as the shared daily fuse.  The driver breaks on a real `stoppedForBudget` and treats the cap as a slice ending. `rowsConsumedThisSlice` now counts the documents a slice dealt with (embedded plus confirmed in-space) with the plan's ledger movement kept as the floor, and the runner is handed the invocation's REMAINING document budget under both of its own budgets.
+- `src/lib/rag/embed-rev-backfill.ts`: `EmbedRevSliceResult` gains `stoppedForCap`, so the runner's own document cap is no longer the same signal as the shared daily fuse.  The driver breaks on a real `stoppedForBudget` and treats the cap as a slice ending. `rowsConsumedThisSlice` now counts the documents a slice dealt with (embedded plus confirmed in-space) with the plan's ledger movement kept as the floor, and the runner is handed the invocation's REMAINING document budget under both of its own budgets.  A failed attempt's reported work is deducted from the budget the retry is handed, so a retry cannot spend the invocation's row or token limit twice on the same documents.
 - `scripts/backfill-embed-rev.ts`: the corpus re-embed is given that remaining budget instead of the slice size, and the two stop signals are reported separately.
-- `test/embed-rev-backfill.test.ts`: two new cases (the runner is handed the remaining budget and a slice that hits its own cap does not end the run; the shared fuse still ends the run even when the runner also reports its cap).
+- `test/embed-rev-backfill.test.ts`: three new cases (the runner is handed the remaining budget and a slice that hits its own cap does not end the run; the shared fuse still ends the run even when the runner also reports its cap; a failed attempt's reported work is deducted from the retry's budget).
 - `docs/rollouts/2026-12-01-zc-od6-drain-progress.md`: this note.
 
 ## 3. Decisions & Trade-offs
@@ -19,10 +19,11 @@ This change makes one invocation able to carry a bounded campaign, with the work
 - A slice that completed its candidate lists and moved nothing now reports `exhausted` rather than `no-progress`, because "the corpus re-embed has nothing left" is a different fact from "the runner is stuck".
 - The plan's stale-row metric is left alone.  It counts the expected vectors of per-DOCUMENT commits while the re-embed writes per-CHUNK commits, so it cannot express this campaign's progress; the new accounting counts documents instead and keeps the ledger movement as a floor, so the two agree wherever they both move.  Changing the plan's unit is a bigger change and belongs with the scope decision (ST-4697).
 - The shared daily fuse is never bypassed: the operator script cannot spend more than the cap allows, whatever the invocation's own bounds are.
+- The retry-budget deduction honours the driver's documented `partialSlice` contract.  The corpus re-embed does not attach one today (it swallows a busy error inside its own doc-type loop rather than throwing it to the driver), so on that path a retry may repeat documents it already embedded; the store treats them as reuse, and making the corpus re-embed report its partial work is a separate change.
 
 ## 4. Verification State
 
-- `npx vitest run test/embed-rev-backfill.test.ts` — 17 tests passed (12 driver cases, including the two new ones).
+- `npx vitest run test/embed-rev-backfill.test.ts` — 18 tests passed (13 driver cases, including the three new ones).
 - `npx tsc --noEmit` — clean.
 - `npx eslint src/lib/rag/embed-rev-backfill.ts scripts/backfill-embed-rev.ts test/embed-rev-backfill.test.ts` — 0 errors, 1 pre-existing warning in the script (`planEmbedRevBackfill` used as a type).
 
