@@ -20,11 +20,10 @@ export type ConsoleProviderId = "openai" | "anthropic" | "xai" | "gemini" | "mis
 // ever). There is no server default when policy.llmModel is unset — the run fails closed until a
 // model is explicitly chosen, so the console must never display a made-up default as if it served.
 
-/** Provider a model id routes to. Unknown/custom ids fall through to OpenAI —
- *  the same behavior as the server-side endpoint resolution. Strips any OpenRouter
- *  vendor-routing prefix first, so "x-ai/grok-4.3" and "google/gemini-2.5-flash" brand as xAI
- *  and Google — not OpenAI — the same as their bare, pre-routing ids always did. */
-export function providerForModel(modelId: string | null | undefined): ConsoleProviderId {
+/** Attribution for historical display, where an unknown model should not inherit the
+ *  routing fallback's brand. Catalog and OpenRouter forms use the same canonical model ID. */
+export function knownProviderForModel(modelId: string | null | undefined): ConsoleProviderId | null {
+  const raw = (modelId ?? "").trim().toLowerCase();
   const m = bareModelId(modelId).toLowerCase();
   if (/^(claude|anthropic)/.test(m)) return "anthropic";
   if (/^grok/.test(m)) return "xai";
@@ -34,7 +33,13 @@ export function providerForModel(modelId: string | null | undefined): ConsolePro
   if (/^(llama|muse-)/.test(m)) return "meta";
   if (/(kimi|moonshot)/.test(m)) return "moonshot";
   if (/minimax/.test(m)) return "minimax";
-  return "openai";
+  if (/^(gpt-|chatgpt-|o[1-9](?:-|$))/.test(m) || /^(?:openrouter\/)?~?openai\//.test(raw)) return "openai";
+  return null;
+}
+
+/** Routing fallback retained for existing callers; history uses knownProviderForModel. */
+export function providerForModel(modelId: string | null | undefined): ConsoleProviderId {
+  return knownProviderForModel(modelId) ?? "openai";
 }
 
 /** True when the raw id carries an OpenRouter vendor-routing prefix — either the transparent

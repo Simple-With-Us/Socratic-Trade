@@ -1,3 +1,4 @@
+import type { RunModelUsageReceipt } from "./strategy-run-model-receipts";
 // Per-user LLM usage ledger.
 //
 // Pairs with the operator-funded LLM failover (see `resolveLlmCredential` in db-api-keys.ts):
@@ -725,7 +726,18 @@ export interface LlmUsageRunRow {
  * Two indexed range reads (strategy_runs by user + start, llm_usage by user + created_at) and an
  * in-memory sweep, so the cost stays linear in the user's strategy spend rows.
  */
-export function getLlmUsageByStrategyRun(opts: { userId: string; sinceIso?: string }): LlmUsageRunRow[] {
+export function getLlmUsageByStrategyRun<T extends boolean = false>(opts: {
+  userId: string;
+  sinceIso?: string;
+  connectedAccountId?: string;
+  includeReceiptDetails?: T;
+}): (T extends true ? LlmUsageRunRow & RunModelUsageReceipt : LlmUsageRunRow)[];
+export function getLlmUsageByStrategyRun(opts: {
+  userId: string;
+  sinceIso?: string;
+  connectedAccountId?: string;
+  includeReceiptDetails?: boolean;
+}): LlmUsageRunRow[] {
   const db = getDb();
   const runParams: unknown[] = [opts.userId];
   let since = "";
@@ -733,21 +745,25 @@ export function getLlmUsageByStrategyRun(opts: { userId: string; sinceIso?: stri
     since = " AND started_at >= ?";
     runParams.push(opts.sinceIso);
   }
+  const accountScope = opts.connectedAccountId !== undefined ? " AND connected_account_id = ?" : "";
+  if (opts.connectedAccountId !== undefined) runParams.push(opts.connectedAccountId);
   const runs = db
-    .prepare(`SELECT id, connected_account_id, started_at, finished_at FROM strategy_runs WHERE user_id = ?${since} ORDER BY started_at`)
+    .prepare(`SELECT id, connected_account_id, started_at, finished_at FROM strategy_runs WHERE user_id = ?${since}${accountScope} ORDER BY started_at`)
     .all(...runParams) as Array<{ id: string; connected_account_id: string | null; started_at: string; finished_at: string | null }>;
   if (runs.length === 0) return [];
 
   const contexts = STRATEGY_RUN_USAGE_CONTEXTS;
   const usage = db
     .prepare(
-      `SELECT model, context, connected_account_id, cost_usd, run_id, created_at
+      `SELECT model, context, connected_account_id, cost_usd, run_id, created_at${opts.includeReceiptDetails ? ", served_model, status" : ""}
        FROM llm_usage
-       WHERE user_id = ? AND created_at >= ? AND context IN (${contexts.map(() => "?").join(",")})
+       WHERE user_id = ? AND created_at >= ?${accountScope} AND context IN (${contexts.map(() => "?").join(",")})
          AND NOT (COALESCE(status,'') IN ('error','timeout','canceled') AND COALESCE(cost_usd,0) = 0)`
     )
-    .all(opts.userId, runs[0].started_at, ...contexts) as Array<{
+    .all(opts.userId, runs[0].started_at, ...(opts.connectedAccountId !== undefined ? [opts.connectedAccountId] : []), ...contexts) as Array<{
     model: string | null;
+    served_model?: string | null;
+    status?: string | null;
     context: string;
     connected_account_id: string | null;
     cost_usd: number | null;
@@ -766,12 +782,19 @@ export function getLlmUsageByStrategyRun(opts: { userId: string; sinceIso?: stri
     else runsByAccount.set(k, [run]);
   }
 
-  const out = new Map<string, LlmUsageRunRow>();
+  const out = new Map<string, LlmUsageRunRow & Partial<RunModelUsageReceipt>>();
   const add = (runIdKey: string, row: (typeof usage)[number]) => {
-    const k = `${runIdKey}\u0000${row.model ?? ""}\u0000${row.context}`;
+    const details = opts.includeReceiptDetails ? JSON.stringify([row.served_model ?? null, row.status ?? null]) : "";
+    const k = `${runIdKey}\u0000${row.model ?? ""}\u0000${row.context}\u0000${details}`;
     const bucket = out.get(k) ?? { runId: runIdKey, model: row.model, context: row.context, calls: 0, costUsd: 0 };
+    const priced = typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd >= 0;
+    if (opts.includeReceiptDetails) {
+      bucket.servedModel = row.served_model ?? null;
+      bucket.status = row.status ?? null;
+      bucket.pricedCalls = (bucket.pricedCalls ?? 0) + (priced ? 1 : 0);
+    }
     bucket.calls += 1;
-    bucket.costUsd += typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) ? row.cost_usd : 0;
+    if (priced) bucket.costUsd += row.cost_usd!;
     out.set(k, bucket);
   };
   const runById = new Map(runs.map((run) => [run.id, run]));

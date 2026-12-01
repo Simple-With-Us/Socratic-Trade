@@ -1,3 +1,5 @@
+import { getLlmUsageByStrategyRun } from "./llm-usage";
+import { attachRunModelReceipts } from "./strategy-run-model-receipts";
 import {
   audit,
   dailyExecutionStats,
@@ -515,6 +517,23 @@ function markSnapshotPartial<T extends object>(value: T, reason: string): T & { 
 
 /** DB-only snapshot used when a cold compute is still running past the phone budget.  No broker
  *  or provider calls.  The in-flight compute keeps going and fills the cache for the next poll. */
+function strategyRunsWithModelReceipts(userId: string, connectedAccountId?: string) {
+  const runs = listStrategyRuns(40, userId, connectedAccountId);
+  const oldest = runs.at(-1);
+  if (!oldest) return runs;
+  try {
+    return attachRunModelReceipts(runs, getLlmUsageByStrategyRun({
+      userId,
+      sinceIso: oldest.startedAt,
+      connectedAccountId,
+      includeReceiptDetails: true
+    }));
+  } catch {
+    // A ledger read must never hide the stored run history.
+    return runs;
+  }
+}
+
 function degradedDashboardSnapshot(
   userId: string,
   currentUser: string | CurrentUserDisplay | undefined,
@@ -598,7 +617,7 @@ function degradedDashboardSnapshot(
     dailyStats: { orderCount: 0, openingOrderCount: 0, notional: 0 },
     strategyRuns: (() => {
       try {
-        return listStrategyRuns(40, userId, policy.connectedAccountId);
+        return strategyRunsWithModelReceipts(userId, policy.connectedAccountId);
       } catch {
         return [];
       }
@@ -1795,7 +1814,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
         : undefined
     ),
     dailyStats,
-    strategyRuns: listStrategyRuns(40, userId, policy.connectedAccountId),
+    strategyRuns: strategyRunsWithModelReceipts(userId, policy.connectedAccountId),
     pendingProposals: pendingProposalsWithPerf,
     recentProposals: recentProposalsWithPerf,
     performance,

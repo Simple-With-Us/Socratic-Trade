@@ -3065,6 +3065,15 @@ export interface StrategyRun {
   summary?: string;
 }
 
+export interface StrategyRunModelReceipt {
+  role: "green" | "red";
+  model: string | null;
+  providerReported: boolean;
+  calls: number;
+  pricedCalls: number;
+  recordedCostUsd: number;
+}
+
 export interface StrategyRunRow {
   id: string;
   startedAt: string;
@@ -3077,6 +3086,7 @@ export interface StrategyRunRow {
   blockedCount: number;
   proposedCount: number;
   totalCount: number;
+  modelReceipts?: StrategyRunModelReceipt[];
 }
 
 export interface PendingProposal {
