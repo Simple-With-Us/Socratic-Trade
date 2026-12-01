@@ -1641,10 +1641,10 @@ export async function runStrategyOnce(
               ): Promise<Awaited<ReturnType<typeof retrieveContextDetailed>>> => {
                 const targetLimit = lim ?? limit;
                 try {
-                  const { searchCorpusWideLexicalCandidates } = await import("./rag/corpus-wide-lexical");
+                  const { searchCorpusWideLexicalCandidatesOffLoop } = await import("./rag/corpus-wide-lexical");
                   // ST-4678: overfetch like the vector path and weight BEFORE truncation, so a
                   // usefulness-promoted chunk outside the lexical top-k can still enter the slice.
-                  const hits = searchCorpusWideLexicalCandidates({
+                  const hits = await searchCorpusWideLexicalCandidatesOffLoop({
                     symbol: s,
                     query: q,
                     limit: Math.max(targetLimit + 4, targetLimit * 2),
