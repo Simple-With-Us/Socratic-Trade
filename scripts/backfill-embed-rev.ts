@@ -159,9 +159,17 @@ const outcome = await runEmbedRevBackfill({
   budget,
   planOptions: { coveredSources: coveredExtra },
   runner: execute
-    ? async (maxDocs) => {
+    ? async (maxDocs, remainingDocs) => {
         const { runCorpusReembedAwaited } = await import("../src/lib/rag/corpus-reembed");
-        const out = await runCorpusReembedAwaited({ userId, maxTexts: maxDocs });
+        // ST-4697: the corpus-reembed gets the invocation's REMAINING document budget, not the
+        // slice size. Handing it the slice size made it stop on its own document cap after one
+        // slice, and that cap was then reported as the shared budget fuse, so the drain could
+        // never do more than 100 documents per invocation. Its own per-docType watermarks keep
+        // the work resumable, so one call may now carry the whole invocation.
+        const out = await runCorpusReembedAwaited({
+          userId,
+          maxTexts: Math.max(1, remainingDocs)
+        });
         if (!out.acquired || !out.result) return null;
         const result = out.result;
         const embedded = result.docTypes.reduce((s, d) => s + d.embedded, 0);
@@ -173,7 +181,11 @@ const outcome = await runEmbedRevBackfill({
           reused,
           failed,
           completed,
-          stoppedForBudget: result.stoppedForBudget || result.stoppedForCap
+          // ST-4697: the runner's own document cap and the shared daily fuse are DIFFERENT
+          // things. Reporting the cap as the fuse ended the run after one slice; only the
+          // shared fuse may end the campaign early.
+          stoppedForBudget: result.stoppedForBudget,
+          stoppedForCap: result.stoppedForCap
         };
       }
     : async () => null

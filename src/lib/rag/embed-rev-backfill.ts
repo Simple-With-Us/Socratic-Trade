@@ -200,21 +200,31 @@ export function clearEmbedRevBackfillWatermark(): void {
 // ── Bounded driver ──────────────────────────────────────────────────────────────
 
 /** Outcome of ONE bounded corpus-reembed slice. `completed` = every scanned docType reached the
- *  end of its candidate list; `stoppedForBudget` = a shared daily fuse refused further writes. */
+ *  end of its candidate list; `stoppedForBudget` = a shared daily fuse refused further writes;
+ *  `stoppedForCap` = the runner reached the document budget it was handed and stopped on its own
+ *  cap, which is a slice ending, not a reason to end the run. */
 export interface EmbedRevSliceResult {
   embedded: number;
   reused: number;
   failed: number;
   completed: boolean;
   stoppedForBudget: boolean;
+  stoppedForCap?: boolean;
 }
 
-/** `(maxDocs) => Promise<sliceResult | null>`; returning null means the durable lease was busy
- *  (another RAG_REINDEX operation owns it) and the driver must stop, not retry-loop. A runner
- *  that aborts on a SQLite busy error MAY attach `partialSlice` — the embedded / reused / failed
- *  counts it had already made durable — to the thrown error; the driver carries those into the
- *  run totals so they stay reconciled with the rowsConsumed ledger movement. */
-export type EmbedRevSliceRunner = (maxDocs: number) => Promise<EmbedRevSliceResult | null>;
+/** `(maxDocs, remainingDocs) => Promise<sliceResult | null>`; returning null means the durable
+ *  lease was busy (another RAG_REINDEX operation owns it) and the driver must stop, not
+ *  retry-loop. `maxDocs` is how many documents the slice may hand to the embed path at once and
+ *  `remainingDocs` is how many the WHOLE invocation may still consume, so a runner that can do
+ *  more than one slice in one call (the corpus-reembed does, under its own document cap) is not
+ *  held to the slice size. A runner that aborts on a SQLite busy error MAY attach `partialSlice`
+ *  — the embedded / reused / failed counts it had already made durable — to the thrown error; the
+ *  driver carries those into the run totals so they stay reconciled with the rowsConsumed
+ *  ledger movement. */
+export type EmbedRevSliceRunner = (
+  maxDocs: number,
+  remainingDocs: number
+) => Promise<EmbedRevSliceResult | null>;
 
 export interface EmbedRevRunBudget {
   /** Max stale rows this invocation may consume (lifetime enforcement is the embed path's
@@ -367,12 +377,23 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     // COMMITS, never by vector rows (one commit can carry many vectors, which would
     // overshoot the docs budget and skew the token estimate; Kody 68AxaW).
     const maxDocs = Math.min(budget.batchDocs, plan.coverableStaleCommits);
+    // How many documents the WHOLE invocation may still consume, under both of its own
+    // budgets. A runner that can do more than one slice per call (the corpus-reembed can, under
+    // its own document cap) is handed this, so the invocation's bounds are what stop the run
+    // rather than the slice size.
+    const remainingDocs = Math.max(
+      0,
+      Math.min(
+        budget.maxRows - rowsConsumed,
+        Math.floor((budget.maxEstimatedTokens - estimatedTokensConsumed) / Math.max(1, plan.tokensPerRow))
+      )
+    );
     const staleBefore = plan.coverableStaleRows;
     let slice: EmbedRevSliceResult | null = null;
     let lockExhausted = false;
     for (let attempt = 0; ; attempt += 1) {
       try {
-        slice = await opts.runner(maxDocs);
+        slice = await opts.runner(maxDocs, remainingDocs);
         break;
       } catch (err) {
         // The operator script is a second writer on the live database. One write that loses
@@ -399,13 +420,26 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     slices += 1;
 
     plan = planEmbedRevBackfill({ ...opts.planOptions, userId });
-    const rowsConsumedThisSlice = Math.max(0, staleBefore - plan.coverableStaleRows);
-    rowsConsumed += rowsConsumedThisSlice;
-    estimatedTokensConsumed += rowsConsumedThisSlice * plan.tokensPerRow;
+    // How much work this slice actually did. The plan's ledger movement (the stale count before
+    // minus the stale count now) measures the same thing, but it only moves for a re-embed that
+    // replaces the very commit the plan counted: the corpus re-embed writes per-CHUNK commits
+    // (documentKey accession:content_hash) while the plan counts the expected vectors of
+    // per-DOCUMENT commits, so on the real corpus the ledger movement stays 0 and the
+    // invocation's own budgets would never trip. Count the documents the slice dealt with
+    // (embedded plus confirmed in-space) and keep the ledger movement as the floor, so the two
+    // measures agree wherever they both move.
+    const ledgerMovement = Math.max(0, staleBefore - plan.coverableStaleRows);
     if (slice === null) {
+      // The lease or the write lock ended the run. The ledger movement still counts: the work
+      // that landed before the abort is durable.
+      rowsConsumed += ledgerMovement;
+      estimatedTokensConsumed += ledgerMovement * plan.tokensPerRow;
       reason = lockExhausted ? "sqlite-busy" : "lease-busy";
       break;
     }
+    const rowsConsumedThisSlice = Math.max(ledgerMovement, slice.embedded + slice.reused);
+    rowsConsumed += rowsConsumedThisSlice;
+    estimatedTokensConsumed += rowsConsumedThisSlice * plan.tokensPerRow;
     embedded += slice.embedded;
     reused += slice.reused;
     failed += slice.failed;
@@ -420,8 +454,17 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     // No ledger movement AND no per-candidate accounting → the runner cannot make progress on
     // what remains (e.g. candidates its scans do not cover, or an all-skipped space). Stop loudly
     // instead of spinning; report says exactly what is left.
-    if (rowsConsumedThisSlice === 0 && slice.embedded + slice.reused === 0) { reason = "no-progress"; break; }
     if (slice.stoppedForBudget) { reason = "embed-path-budget-fuse"; break; }
+    if (rowsConsumedThisSlice === 0 && slice.embedded + slice.reused === 0) {
+      // Nothing moved. A runner that completed its candidate lists has nothing left to do;
+      // one that did not is stuck, and both must stop rather than spin.
+      reason = slice.completed ? "exhausted" : "no-progress";
+      break;
+    }
+    // A slice that stopped on the runner's OWN document cap is a slice ending, not the run
+    // ending: the shared daily fuse is the only thing that may end the campaign early, and the
+    // invocation's own row and token budgets (checked at the top of this loop) decide when the
+    // operator's slice is done.
     if (plan.coverableStaleRows === 0) { reason = "exhausted"; break; }
   }
 

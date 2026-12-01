@@ -248,6 +248,63 @@ describe("runEmbedRevBackfill driver", () => {
     expect(watermark?.embeddedTotal).toBe(3);
   });
 
+  it("hands the runner the invocation's remaining budget, and a slice that hits its OWN cap does not end the run", async () => {
+    // ST-4697: the corpus re-embed stops on its own document cap and reports it. That cap is
+    // not the shared daily fuse, so it must not end the run — the invocation's own row and
+    // token budgets decide when the operator's slice is done.
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { runEmbedRevBackfill } = await import("../src/lib/rag/embed-rev-backfill");
+
+    const remaining: number[] = [];
+    const runner = async (_maxDocs: number, remainingDocs: number) => {
+      remaining.push(remainingDocs);
+      return {
+        embedded: 1,
+        reused: 0,
+        failed: 0,
+        completed: false,
+        stoppedForBudget: false,
+        stoppedForCap: true
+      };
+    };
+
+    const run = await runEmbedRevBackfill({
+      execute: true,
+      runner,
+      budget: { maxRows: 2, maxEstimatedTokens: 1_000_000, maxEmbedErrors: 5, batchDocs: 10 }
+    });
+    expect(run.reason).toBe("budget-rows");
+    expect(run.slices).toBe(2);
+    expect(run.embedded).toBe(2);
+    // The work is counted even though the ledger movement is zero (the runner does not touch
+    // the commits the plan counts), so the invocation's own budget can stop the run.
+    expect(run.rowsConsumed).toBe(2);
+    // The runner was handed the invocation's REMAINING budget, which shrinks as work lands.
+    expect(remaining[0]).toBe(2);
+    expect(remaining[1]).toBe(1);
+  });
+
+  it("stops on the shared daily fuse even when the runner also reports its own cap", async () => {
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { runEmbedRevBackfill } = await import("../src/lib/rag/embed-rev-backfill");
+
+    const run = await runEmbedRevBackfill({
+      execute: true,
+      runner: async () => ({
+        embedded: 0,
+        reused: 0,
+        failed: 0,
+        completed: false,
+        stoppedForBudget: true,
+        stoppedForCap: true
+      }),
+      budget: { maxRows: 10, maxEstimatedTokens: 1_000_000, maxEmbedErrors: 5, batchDocs: 10 }
+    });
+    expect(run.reason).toBe("embed-path-budget-fuse");
+    expect(run.slices).toBe(1);
+  });
+
   it("discards a watermark stamped for a different target revision", async () => {
     const target = await freshTargetRevision();
     const { getDb, setInternalSetting } = await import("../src/lib/db");
