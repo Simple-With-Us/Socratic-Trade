@@ -168,7 +168,13 @@ export function planOperationalIndexPrune(
     const accession = accessionOfVector(row);
     const docType = String(row.metadata.doc_type ?? "").trim().toLowerCase();
     const hash = String(row.metadata.content_hash ?? "").trim();
-    if (first.action === "keep" && hash) {
+    // ST-4696: a row whose text could not be resolved takes no part in the content-hash
+    // deduplication, in either direction. It must not be deleted as a duplicate (its content is
+    // unknown), and it must not vouch for a later row (it cannot stand in for a copy we read).
+    // Otherwise a readable row is deleted as a duplicate of an unreadable one, and the vector
+    // that survives is the one nobody can check.
+    const dedupable = first.action === "keep" && first.reason !== "keep-unresolved-text";
+    if (dedupable && hash) {
       const prior = seenHash.get(hash);
       if (prior) {
         decisions.push({

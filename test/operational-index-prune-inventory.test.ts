@@ -384,6 +384,26 @@ describe("buildLocalFilingCopyLookup (ST-4691)", () => {
 });
 
 describe("applyOperationalIndexPrune (ST-4696)", () => {
+  it("keeps an unresolved row out of the content-hash deduplication (ST-4696)", async () => {
+    const { planOperationalIndexPrune } = await import("../src/lib/rag/operational-index-prune");
+    const unresolved = row({
+      id: "unreadable",
+      metadata: { doc_type: "10-k", accession: "0000001111-26-000001", content_hash: "shared-hash" }
+    });
+    const readable = row({
+      id: "readable",
+      text: BODY_TEXT,
+      metadata: { doc_type: "10-k", accession: "0000001111-26-000002", content_hash: "shared-hash" }
+    });
+    const plan = planOperationalIndexPrune([unresolved, readable], () => true);
+    const reasonOf = (id: string) => plan.decisions.find((decision) => decision.id === id)?.reason;
+    // The unreadable row never vouches for the readable one, and it is never deleted as a
+    // duplicate of a copy nobody could read.
+    expect(reasonOf("unreadable")).toBe("keep-unresolved-text");
+    expect(reasonOf("readable")).toBe("keep-useful-body");
+    expect(plan.deleteIds).toEqual([]);
+  });
+
   it("deletes only the ids the provider still serves (ST-4696)", async () => {
     const { applyOperationalIndexPrune } = await import("../src/lib/rag/operational-index-prune");
     const html = row({

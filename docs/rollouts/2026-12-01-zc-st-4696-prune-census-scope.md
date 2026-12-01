@@ -26,6 +26,7 @@ Docs: this note, `STATUS.md`, and a Linear comment on ST-4696.
 
 - **An unreadable row is kept, not deleted.** The prune exists to remove junk from the index, and a missing local mirror tells us nothing about the vector's content.  The cost is that genuinely junk rows whose text was never mirrored stay until their text is mirrored; the alternative is deleting real vectors for lack of data.
 - **The census reads the live population.** The superseded generations are the reconcile's business (OD-7 step 2, the provider-side purge), not the operational prune's.  Mixing them in one census produced a report whose numbers described rows the provider does not serve.
+- **An unresolved row takes no part in the content-hash deduplication, in either direction.** It must not be deleted as a duplicate (its content is unknown), and it must not vouch for a later row (it cannot stand in for a copy that was actually read).  Otherwise a readable row is deleted as a duplicate of an unreadable one, and the vector that survives is the one nobody can check.
 - **The provider check is a read, not a guess.** `fetchExistingVectorRecordIds` confirms each candidate by id before the delete, so the receipt says what was actually deleted.  The ids are deleted in the `managed` namespace, which is where the live `occ:v3:` vectors live.
 
 ## 4. Verification State
