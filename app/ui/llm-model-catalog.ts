@@ -36,7 +36,7 @@ export const CUSTOM_MODEL_ID_SEED = "custom-model-id";
  * LLM_MODEL_ROTATION_SENTINEL in src/lib/llm-request.ts.
  */
 export const ROTATE_ALL_MODELS_ID = "__rotate__";
-export const ROTATE_ALL_MODELS_LABEL = "Rotate eligible models (comparative measurement)";
+export const ROTATE_ALL_MODELS_LABEL = "Rotate a model pool";
 
 const PROVIDER_LABEL: Record<CatalogProviderId, string> = {
   openai: "OpenAI",

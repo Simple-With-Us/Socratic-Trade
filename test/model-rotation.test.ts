@@ -972,6 +972,50 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     }
   });
 
+  it("keeps a feasible distinct pair when a strict Red pool overlaps Green", async () => {
+    const userId = await openRouterUser("rot-overlap");
+    const { resolveModelRotationForRun, eligibleRotationPool, greenFirstPickPool, LLM_MODEL_ROTATION_SENTINEL } =
+      await import("../src/lib/model-rotation");
+    const { isSameModelLine } = await import("../src/lib/model-identity");
+    const { catalogRotationSelection } = await import("../src/lib/model-rotation-selection");
+    const { pool } = await eligibleRotationPool(userId);
+    const candidates = greenFirstPickPool(catalogRotationSelection(pool).models);
+    const shared = candidates[0]!;
+    const other = candidates.find((id) => !isSameModelLine(id, shared))!;
+    expect(shared).toBeTruthy();
+    expect(other).toBeTruthy();
+    const policy = {
+      llmModel: LLM_MODEL_ROTATION_SENTINEL,
+      redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL,
+      llmRotationModels: [shared, other],
+      redTeamRotationModels: [shared],
+      llmRotationMode: "random" as const,
+      redTeamRotationMode: "random" as const
+    };
+    const out = await resolveModelRotationForRun({
+      userId, accountId: "acct-overlap", runId: randomUUID(), policy, random: () => 0
+    });
+    expect(out.llmModel).toBe(other);
+    expect(out.redTeamLlmModel).toBe(shared);
+    expect(out.emptyReason).toBeUndefined();
+
+    const impossible = await resolveModelRotationForRun({
+      userId, accountId: "acct-overlap", runId: randomUUID(),
+      policy: { ...policy, llmRotationModels: [shared] }, random: () => 0
+    });
+    expect(impossible.llmModel).toBe(shared);
+    expect(impossible.redTeamLlmModel).toBe("");
+    expect(impossible.emptyReason).toBe("empty_pool");
+
+    const pinned = await resolveModelRotationForRun({
+      userId, accountId: "acct-overlap", runId: randomUUID(),
+      policy: { ...policy, rotationPin: { green: shared, label: "preserve Green experiment" } },
+      random: () => 0
+    });
+    expect(pinned.llmModel).toBe(shared);
+    expect(pinned.redTeamLlmModel).toBe("");
+  });
+
   it("keeps a model a pin weighted to 0 out of the backup failover pool too (not just the seat pool)", async () => {
     const userId = await openRouterUser("rot-sel-pin-zero");
     const { resolveModelRotationForRun, eligibleRotationPool, planRotationImplicitFallbacks, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
@@ -1045,6 +1089,33 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
       const [audit] = await pickAudits(userId, runId);
       expect(audit).toMatchObject({ seat: "green", selectionPoolSize: 0, selectionFallback: true });
     }
+  });
+
+  it("does not silently leave an unavailable opt-in model pool", async () => {
+    const userId = await openRouterUser("rot-strict-unavailable");
+    const { resolveModelRotationForRun, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const out = await resolveModelRotationForRun({
+      userId, accountId: "acct-strict", runId: randomUUID(),
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: ["my-custom/not-available"], llmRotationMode: "random" }
+    });
+    expect(out.llmModel).toBe("");
+    expect(out.greenRotationBackupPool).toBeUndefined();
+  });
+
+  it("keeps opt-in in-pool retry candidates and omits the legacy backup pool", async () => {
+    const userId = await openRouterUser("rot-strict-retry");
+    const { resolveModelRotationForRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { pool } = await eligibleRotationPool(userId);
+    const selection = pool.slice(0, 2);
+    expect(selection).toHaveLength(2);
+    const out = await resolveModelRotationForRun({
+      userId, accountId: "acct-strict", runId: randomUUID(),
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: selection, llmRotationMode: "random" },
+      random: () => 0
+    });
+    expect(selection).toContain(out.llmModel);
+    expect(out.greenRotationPool?.every((model) => selection.includes(model))).toBe(true);
+    expect(out.greenRotationBackupPool).toBeUndefined();
   });
 
   it("an empty selection is byte-identical to no selection (no receipts on the audit)", async () => {
@@ -1171,5 +1242,46 @@ describe("sentinel handling at the edges", () => {
     const saved = getPolicy(DEFAULT_REQUEST_USER_ID);
     expect(saved.llmModel).toBe("__rotate__");
     expect(saved.redTeamLlmModel).toBe("__rotate__");
+  });
+});
+
+describe("owner-selected rotation methods", () => {
+  it("counts served aliases and late replies in their canonical role, but not unrelated calls", async () => {
+    const { getDb } = await import("../src/lib/db");
+    const { openRouterSlugFor } = await import("../src/lib/llm-model-catalog");
+    const { rotationServedCounts } = await import("../src/lib/model-rotation");
+    const userId = randomUUID();
+    const accountId = "rotation-usage-test";
+    const model = "claude-sonnet-latest";
+    const wire = openRouterSlugFor(model);
+    expect(wire).not.toBe(model);
+    expect(wire).toBeTruthy();
+    const put = getDb().prepare(
+      `INSERT INTO llm_usage (id, user_id, provider, model, context, key_source, connected_account_id, status, created_at)
+       VALUES (?, ?, 'openrouter', ?, ?, 'user', ?, ?, ?)`
+    );
+    const now = new Date().toISOString();
+    const write = (id: string, context: string, status = "success", account = accountId, user = userId, at = now) =>
+      put.run(randomUUID(), user, id, context, account, status, at);
+    write(model, "strategy");
+    write(wire, "strategy-late");
+    write(wire, "strategy-bear");
+    write(wire, "red-team-late");
+    write(wire, "strategy", "error");
+    write(wire, "chat");
+    write(wire, "strategy", "success", "another-account");
+    write(wire, "strategy", "success", accountId, randomUUID());
+    write(wire, "strategy", "success", accountId, userId, "2020-01-01T00:00:00.000Z");
+    expect(rotationServedCounts(userId, accountId, "green", [model]).get(model)).toBe(2);
+    expect(rotationServedCounts(userId, accountId, "red", [model]).get(model)).toBe(2);
+  });
+
+  it("makes random picks uniform even when coverage counts differ", async () => {
+    const { weightedRotationPick } = await import("../src/lib/model-rotation");
+    const pool = ["thin", "established"];
+    const counts = new Map([["thin", 0], ["established", 100]]);
+    const input = { pool, counts, random: () => 0.6 };
+    expect(weightedRotationPick({ ...input, mode: "random" })?.model).toBe("established");
+    expect(weightedRotationPick({ ...input, mode: "thin-history" })?.model).toBe("thin");
   });
 });

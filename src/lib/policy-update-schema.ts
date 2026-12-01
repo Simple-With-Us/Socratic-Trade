@@ -46,6 +46,8 @@ export const PolicyUpdateSchema = z
     redTeamFallbackModels: optionalList,
     llmRotationModels: optionalList,
     redTeamRotationModels: optionalList,
+    llmRotationMode: z.enum(["random", "thin-history"]).nullable().optional(),
+    redTeamRotationMode: z.enum(["random", "thin-history"]).nullable().optional(),
     llmReasoningEffort: optionalString,
     redTeamReasoningEffort: optionalString,
     holdingHorizon: optionalString,
