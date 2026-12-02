@@ -17,8 +17,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { savePolicy, sendTestNotification, ConsoleApiError } from "../lib/api";
 import { useAutoSave } from "../lib/useAutoSave";
-import { useConsoleData } from "../lib/useConsoleData";
-import { useToast } from "../ui/toast";
+import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
+import { sonnerToast } from "../lib/sonner-toast";
 import { SaveStatus } from "../ui/save-status";
 import { Btn, Card, Field, TextInput, Toggle } from "../ui/primitives";
 import { SENTENCE_GAP } from "../lib/format";
@@ -93,7 +93,8 @@ interface TestResult {
  *  savePolicy write path, same commit-on-blur / revert-on-error semantics) so
  *  both webhook knobs sit together instead of splitting across two cards. */
 function WebhookUrlRow() {
-  const { snapshot, refresh } = useConsoleData();
+  const snapshot = useConsoleSnapshot();
+  const { refresh } = useConsoleActions();
   const autoSave = useAutoSave();
   const [localWebhook, setLocalWebhook] = useState<string | null>(null);
   if (!snapshot) return null;
@@ -129,7 +130,6 @@ function WebhookUrlRow() {
 }
 
 export function DeliveryChannelsCard() {
-  const toast = useToast();
   const autoSave = useAutoSave();
   const [channels, setChannels] = useState<DeliveryChannelDescriptor[] | null>(null);
   const [saved, setSaved] = useState<DeliveryPrefs>(EMPTY_DELIVERY_PREFS);
@@ -250,10 +250,10 @@ export function DeliveryChannelsCard() {
       const { results: r } = await sendTestNotification();
       setResults(r);
       const sent = r.filter((x) => x.ok).length;
-      if (sent > 0) toast.push("pos", `Test sent via ${sent} channel${sent > 1 ? "s" : ""}`, "Check that it actually arrived before trusting real-money alerts.");
-      else toast.push("warn", "No channel delivered", "Check the toggles, targets, and the server's provider keys.");
+      if (sent > 0) sonnerToast("pos", `Test sent via ${sent} channel${sent > 1 ? "s" : ""}`, "Check that it actually arrived before trusting real-money alerts.");
+      else sonnerToast("warn", "No channel delivered", "Check the toggles, targets, and the server's provider keys.");
     } catch (error) {
-      toast.push("neg", "Test failed", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Test failed", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setTestBusy(false);
     }

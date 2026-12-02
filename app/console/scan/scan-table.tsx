@@ -8,24 +8,30 @@
  *  tooltip; cell tooltips get the scan-level "Received …" stamp when the
  *  field's own tooltip doesn't already carry one. */
 
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Columns3, Star } from "lucide-react";
 import { TableVirtuoso } from "react-virtuoso";
 import type { MarketQuote, MarketScan } from "@/lib/types";
 import { receivedLabel } from "@/lib/dashboard-ui";
-import { cx, SENTENCE_GAP } from "../lib/format";
+import { cx, paperDelayNote, SENTENCE_GAP } from "../lib/format";
 import { useFocusTrap } from "../ui/focus-trap";
-import { Tooltip } from "../ui/primitives";
-import { useToast } from "../ui/toast";
+import { Btn, Tooltip } from "../ui/primitives";
+import { sonnerToast } from "../lib/sonner-toast";
 import { openSymbolDetails } from "../ui/symbol-drilldown";
 import { useSymbolDrawer } from "../ui/symbol-drawer";
+import { useIsDesktopConsole } from "../lib/use-media-query";
 import { DEFAULT_VISIBLE_SCAN_COLUMN_IDS, SCAN_COLUMNS, type ScanColumn } from "./columns";
+import { cellTitleWithReceived, ScanValueDetails } from "./value-details";
 
 /** Approx row height for virtualized height budgeting (con-table cells). */
 const SCAN_ROW_PX = 40;
 const SCAN_HEADER_PX = 40;
 /** Cap so a 100-row scan still virtualizes on mid phones / laptops. */
 const SCAN_VIEWPORT_MAX_PX = 560;
+/** How many phone cards mount at once. The phone list is a plain map (no
+ *  virtualization), so a 250-symbol scan used to mount 250 cards; the list is
+ *  capped and grows with "Show More" instead. */
+const PHONE_PAGE_SIZE = 40;
 
 type SortDir = "asc" | "desc";
 const SYMBOL_COLUMN_ID = "symbol";
@@ -91,13 +97,6 @@ async function watchlistErrorMessage(res: Response, fallback: string): Promise<s
   return body?.error || fallback;
 }
 
-/** Same "own tooltip, else stamp the scan-level Received line" rule the table
- *  body uses — shared with the mobile card list so both surfaces agree. */
-function cellTitleWithReceived(column: ScanColumn, q: MarketQuote, received: string): string | undefined {
-  const own = column.cellTitle?.(q);
-  return [own, own?.includes("Received ") ? undefined : received].filter(Boolean).join("\n") || undefined;
-}
-
 /** Watch/unwatch toggle for a scan row — posts straight to the same
  *  /api/watchlist contract the Watchlist screen uses. Optimistic: the star
  *  flips immediately and only reverts if the request actually fails. Filled
@@ -119,6 +118,12 @@ function WatchButton({
       onClick={(e) => {
         e.stopPropagation();
         onToggle();
+      }}
+      onKeyDown={(e) => {
+        // ScanCard is a role="button" div whose Enter/Space handler opens the
+        // drawer; keydowns on the star must not bubble to it. No
+        // preventDefault, so the native button still fires its click.
+        e.stopPropagation();
       }}
       disabled={pending}
       aria-pressed={watched}
@@ -316,13 +321,27 @@ function ScanColumnsMenu({
   );
 }
 
-export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan }) {
-  const toast = useToast();
+export const ScanTable = memo(function ScanTable({
+  scan,
+  heldSymbols
+}: {
+  scan: MarketScan;
+  /** Symbols the active account currently holds (W31 / OD-11 "Held" chip). */
+  heldSymbols?: ReadonlySet<string>;
+}) {
   const [sort, setSort] = useState<{ col: string; dir: SortDir }>({ col: "score", dir: "desc" });
   const [visible, setVisible] = useState<string[]>(DEFAULT_VISIBLE_SCAN_COLUMN_IDS);
   const [columnsOpen, setColumnsOpen] = useState(false);
   const [watched, setWatched] = useState<Set<string>>(new Set());
   const [pendingWatch, setPendingWatch] = useState<Set<string>>(new Set());
+  // W31 / OD-11: filter the candidate list to the positions the account holds.
+  const [scope, setScope] = useState<"all" | "held">("all");
+  /** Which layout is actually on screen. Only the matching tree is mounted —
+   *  see the comment on the desktop table below (audit #2). */
+  const isDesktop = useIsDesktopConsole();
+  /** How many phone cards are mounted. The phone list is capped so a
+   *  250-symbol scan does not mount 250 cards at once. */
+  const [phoneVisibleCount, setPhoneVisibleCount] = useState(PHONE_PAGE_SIZE);
 
   // Sync the current watchlist once on mount so rows already watched show a
   // filled star. Non-blocking: a failed sync just means an already-watched
@@ -358,7 +377,7 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
       if (wasWatched) {
         const res = await fetch(`/api/watchlist?symbol=${encodeURIComponent(symbol)}`, { method: "DELETE" });
         if (!res.ok) throw new Error(await watchlistErrorMessage(res, `Could not remove ${symbol}.`));
-        toast.push("info", `${symbol} removed from watchlist`);
+        sonnerToast("info", `${symbol} removed from watchlist`);
       } else {
         const res = await fetch("/api/watchlist", {
           method: "POST",
@@ -367,7 +386,7 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
         });
         if (!res.ok) throw new Error(await watchlistErrorMessage(res, `Could not add ${symbol}.`));
         const item = (await res.json()) as { deduped?: boolean };
-        toast.push("pos", item.deduped ? `${symbol} was already on the watchlist` : `${symbol} added to watchlist`);
+        sonnerToast("pos", item.deduped ? `${symbol} was already on the watchlist` : `${symbol} added to watchlist`);
       }
     } catch (error) {
       // Revert the optimistic flip — the request didn't actually go through.
@@ -377,7 +396,7 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
         else next.delete(symbol);
         return next;
       });
-      toast.push("neg", wasWatched ? "Not removed" : "Not added", error instanceof Error ? error.message : undefined);
+      sonnerToast("neg", wasWatched ? "Not removed" : "Not added", error instanceof Error ? error.message : undefined);
     } finally {
       setPendingWatch((prev) => {
         const next = new Set(prev);
@@ -398,6 +417,11 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
     }
   }, []);
 
+  // A new scan starts the phone list over at the first page.
+  useEffect(() => {
+    setPhoneVisibleCount(PHONE_PAGE_SIZE);
+  }, [scan]);
+
   function saveVisibleColumns(next: string[]) {
     setVisible(next);
     try {
@@ -417,10 +441,12 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
     // Shape defense (not data hiding): a candidate without a symbol can't be
     // keyed or drilled into — old/compact run captures may carry such rows.
     const candidates = scan.topCandidates.filter((q) => typeof q?.symbol === "string" && q.symbol.length > 0);
+    const eligible =
+      scope === "held" && heldSymbols ? candidates.filter((q) => heldSymbols.has(q.symbol)) : candidates;
     const col = SCAN_COLUMNS.find((c) => c.id === activeSort.col);
-    if (!col) return candidates;
-    return [...candidates].sort((a, b) => compareValues(col.sortValue(a), col.sortValue(b), activeSort.dir));
-  }, [activeSort, scan]);
+    if (!col) return eligible;
+    return [...eligible].sort((a, b) => compareValues(col.sortValue(a), col.sortValue(b), activeSort.dir));
+  }, [activeSort, scan, scope, heldSymbols]);
 
   const visibleColumns = useMemo(
     () =>
@@ -428,6 +454,18 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
         .map((id) => SCAN_COLUMNS.find((column) => column.id === id))
         .filter((column): column is (typeof SCAN_COLUMNS)[number] => Boolean(column)),
     [visible]
+  );
+
+  // The phone list mounts a capped slice of the sorted rows; "Show More" grows
+  // it. Re-sorting starts over at the first page (the owner is looking for a
+  // different row, not page three of the old order).
+  const visiblePhoneRows = useMemo(() => rows.slice(0, phoneVisibleCount), [rows, phoneVisibleCount]);
+  const setSortAndResetPhonePage = useCallback(
+    (next: { col: string; dir: SortDir }) => {
+      setPhoneVisibleCount(PHONE_PAGE_SIZE);
+      setSort(next);
+    },
+    []
   );
 
   const columnChooserRows = useMemo(
@@ -461,7 +499,7 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
               content={`${c.headerTitle}\nClick to sort by ${c.label.toLowerCase()}${active ? ` (currently ${activeSort.dir === "asc" ? "ascending" : "descending"})` : ""}.`}>
               <button
                 type="button"
-                onClick={() => setSort({ col: c.id, dir: activeSort.col === c.id && activeSort.dir === "desc" ? "asc" : "desc" })}
+                onClick={() => setSortAndResetPhonePage({ col: c.id, dir: activeSort.col === c.id && activeSort.dir === "desc" ? "asc" : "desc" })}
                 className={cx(
                   "inline-flex cursor-pointer select-none items-center justify-center gap-1 font-semibold uppercase tracking-[0.07em] transition-colors mx-auto",
                   active ? "text-[color:var(--con-fg)]" : "hover:text-[color:var(--con-fg)]"
@@ -478,29 +516,73 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
     </tr>
   );
 
+  const delayLine = paperDelayNote(scan.priceDelay);
+  const heldCount = heldSymbols
+    ? scan.topCandidates.reduce((n, q) => (typeof q?.symbol === "string" && heldSymbols.has(q.symbol) ? n + 1 : n), 0)
+    : 0;
   return (
     <div>
-      {/* Column picker only applies to the desktop table — the mobile card
-          list below always shows the same fixed load-bearing fields. */}
-      <div className="hidden items-center justify-between gap-3 border-b border-[color:var(--con-line)] px-4 py-2 lg:flex">
-        <Tooltip
-          content="Visible columns are saved per browser for the console scan table.">
-          <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
-            {visibleColumns.length} shown
-          </p>
-        </Tooltip>
-        <ScanColumnsMenu
-          open={columnsOpen}
-          onOpenChange={setColumnsOpen}
-          visible={visible}
-          columnChooserRows={columnChooserRows}
-          onReset={resetScanColumns}
-          onToggle={(id) => saveVisibleColumns(toggleVisibleScanColumn(visible, id))}
-          onMove={(id, delta) => saveVisibleColumns(moveVisibleScanColumn(visible, id, delta))}
-        />
+      {delayLine && (
+        <p className="border-b border-[color:var(--con-line)] px-4 py-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+          {delayLine}
+        </p>
+      )}
+      {/* Value details is shared by keyboard and touch layouts. Only the column
+          picker/count are desktop-only; mobile cards keep their fixed fields. */}
+      <div className="flex items-center justify-between gap-3 border-b border-[color:var(--con-line)] px-4 py-2">
+        {heldSymbols && (
+          <div className="flex items-center gap-1" role="group" aria-label="Filter scan candidates">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "held", label: `Held ${heldCount}` }
+              ] as Array<{ id: "all" | "held"; label: string }>
+            ).map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => setScope(chip.id)}
+                className={cx(
+                  "min-h-11 rounded-control px-3 text-[length:var(--con-fs-xs)] font-semibold",
+                  scope === chip.id
+                    ? "bg-[color:var(--con-accent-soft)] text-[color:var(--con-accent)]"
+                    : "text-[color:var(--con-muted)] hover:text-[color:var(--con-fg)]"
+                )}
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="hidden lg:block">
+          <Tooltip
+            content="Visible columns are saved per browser for the console scan table.">
+            <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+              {visibleColumns.length} shown
+            </p>
+          </Tooltip>
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          <ScanValueDetails rows={rows} columns={SCAN_COLUMNS} received={received} />
+          <div className="hidden lg:block">
+            <ScanColumnsMenu
+              open={columnsOpen}
+              onOpenChange={setColumnsOpen}
+              visible={visible}
+              columnChooserRows={columnChooserRows}
+              onReset={resetScanColumns}
+              onToggle={(id) => saveVisibleColumns(toggleVisibleScanColumn(visible, id))}
+              onMove={(id, delta) => saveVisibleColumns(moveVisibleScanColumn(visible, id, delta))}
+            />
+          </div>
+        </div>
       </div>
-      {/* Desktop: TableVirtuoso (C3) — only visible rows mount; sticky symbol via CSS. */}
-      <div className="hidden overflow-x-auto lg:block">
+      {/* Desktop: TableVirtuoso (C3) — only visible rows mount; sticky symbol via CSS.
+          Gated in JavaScript, NOT with `hidden lg:block` (audit #2): the CSS twin
+          kept BOTH trees in the DOM, so a 250-symbol scan mounted 250 phone cards
+          AND the whole desktop table. Only the tree that applies is mounted now. */}
+      {isDesktop ? (
+      <div className="overflow-x-auto">
         {rows.length === 0 ? (
           <table className="con-table min-w-full">
             <thead>{headerRow}</thead>
@@ -564,8 +646,12 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
           />
         )}
       </div>
-      <div className="flex flex-col gap-2 p-2 lg:hidden">
-        {rows.map((q) => {
+      ) : (
+      /* Phone: one card per candidate.  The list is CAPPED (audit #2) — a
+         250-symbol scan used to mount 250 cards at once — with an honest
+         "showing N of M" line and a Show More button. */
+      <div className="flex flex-col gap-2 p-2">
+        {visiblePhoneRows.map((q) => {
           const symbolKey = q.symbol.trim().toUpperCase();
           return (
             <ScanCard
@@ -578,7 +664,18 @@ export const ScanTable = memo(function ScanTable({ scan }: { scan: MarketScan })
             />
           );
         })}
+        {rows.length > visiblePhoneRows.length ? (
+          <div className="flex flex-col items-center gap-2 py-2">
+            <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+              Showing {visiblePhoneRows.length} of {rows.length} candidates
+            </p>
+            <Btn variant="outline" size="sm" onClick={() => setPhoneVisibleCount((n) => n + PHONE_PAGE_SIZE)}>
+              Show More
+            </Btn>
+          </div>
+        ) : null}
       </div>
+      )}
     </div>
   );
 });

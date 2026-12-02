@@ -1,21 +1,19 @@
+import { brokerReadOrInternalError, jsonError, parseRequestJson, resolveRequestUserIdOrApiError } from "@/lib/api-error";
+import { PolicyUpdateSchema } from "@/lib/policy-update-schema";
 import { DEFAULT_POLICY, DEFAULT_TAX_SETTINGS } from "@/lib/defaults";
 import {
   getActiveConnectedAccount,
   getConnectedAccount,
   getDb,
   getPolicy,
-  resolveLlmCredential,
   setPolicy,
   setStrategyPrompt
 } from "@/lib/db";
-import { codeCliOnlyModelServable, llmModelFamily, modelCredentialService } from "@/lib/llm-provider";
-import { isModelRotationSentinel } from "@/lib/llm-request";
-import { normalizeRotationModelSelection } from "@/lib/model-rotation-selection";
+import { normalizeStrategyModelPools, validateStrategyModelSettings } from "@/lib/strategy-model-settings";
 import { isIndexUniverse, normalizeIncludedIndices } from "@/lib/index-universes";
 import { getBrokerGateway } from "@/lib/broker";
 import { stripNullsDeep } from "@/lib/policy-null-stripping";
 import { normalizeExclusivePolicyCaps } from "@/lib/policy-normalization";
-import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
 import {
   invalidSymbolMessage,
   newlyAddedInvalidSymbols,
@@ -31,28 +29,38 @@ import {
   normalizeMarketScanCandidateLimit,
   normalizeMarketScanOutlierReserve
 } from "@/lib/scan-settings";
-import { ALL_LLM_REASONING_EFFORTS, isDisallowedInteractiveStrategyReasoningConfig, resolveReviewerReasoningEffort } from "@/lib/llm-request";
+import { ALL_LLM_REASONING_EFFORTS } from "@/lib/llm-request";
 import { validateWebhookUrl } from "@/lib/egress-guard";
 import { NOTIFICATION_EVENT_TYPES } from "@/lib/types";
 import type { IndexUniverse, NotificationEventType, TradingPolicy } from "@/lib/types";
 import { NextResponse } from "next/server";
+import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  const userId = resolveRequestUserIdOrResponse(request);
+  const userId = resolveRequestUserIdOrApiError(request);
   if (userId instanceof Response) return userId;
-  return NextResponse.json(getPolicy(userId));
+  try {
+    return NextResponse.json(getPolicy(userId));
+  } catch (error) {
+    return brokerReadOrInternalError(error);
+  }
 }
 
 export async function PUT(request: Request) {
-  const rawBody: unknown = await request.json();
-  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
-    return new NextResponse("Policy update body must be a JSON object.", { status: 400 });
-  }
-  const body = rawBody as Record<string, unknown>;
-  const userId = resolveRequestUserIdOrResponse(request);
+  const userId = resolveRequestUserIdOrApiError(request);
   if (userId instanceof Response) return userId;
+  const limited = enforceRateLimit(userId, "policy/write", RATE_LIMITS.settingsWrite);
+  if (limited) return limited;
+  const parsed = await parseRequestJson(request);
+  if (!parsed.ok) return parsed.response;
+  const validation = PolicyUpdateSchema.safeParse(parsed.body);
+  if (!validation.success) {
+    return jsonError(400, "invalid_payload", "Invalid policy update payload.");
+  }
+  const body = validation.data as Record<string, unknown>;
+  try {
   const requestedTarget = body.targetConnectedAccountId;
   if (requestedTarget !== undefined && (typeof requestedTarget !== "string" || requestedTarget.trim().length === 0)) {
     return new NextResponse("targetConnectedAccountId must be a non-empty string.", { status: 400 });
@@ -162,14 +170,8 @@ export async function PUT(request: Request) {
   if (body.learningReviewModel === null) {
     return new NextResponse("learningReviewModel must be a non-empty model id.", { status: 400 });
   }
-  // ST-4589 rotation sets: validate + canonicalise only what THIS request sends (a `null` clears
-  // via stripNullsDeep below, exactly like the fallback lists).
-  for (const field of ["llmRotationModels", "redTeamRotationModels"] as const) {
-    if (!Object.prototype.hasOwnProperty.call(body, field) || body[field] === null) continue;
-    const normalized = normalizeRotationModelSelection(field, body[field]);
-    if (!normalized.ok) return new NextResponse(normalized.error, { status: 400 });
-    policy[field] = normalized.value;
-  }
+  const rotationError = normalizeStrategyModelPools(body, policy);
+  if (rotationError) return new NextResponse(rotationError, { status: 400 });
   stripNullsDeep(policy as unknown as Record<string, unknown>);
   const capFields = ["maxOrderNotional", "maxOrderPctOfNav", "maxDailyNotional", "maxDailyPctOfNav"] as const;
   const capPreference = capFields.some((key) => Object.prototype.hasOwnProperty.call(body, key))
@@ -236,6 +238,9 @@ export async function PUT(request: Request) {
     return new NextResponse("The target connected account changed before this update could be saved.", { status: 409 });
   }
   return NextResponse.json(getPolicy(userId, targetConnectedAccountId));
+  } catch (error) {
+    return brokerReadOrInternalError(error);
+  }
 }
 
 async function validatePolicy(
@@ -260,12 +265,6 @@ async function validatePolicy(
   if (policy.sellToFundBuy !== undefined && !["off", "suggest", "propose", "automated"].includes(policy.sellToFundBuy)) return "sellToFundBuy must be off, suggest, propose, or automated.";
   if (policy.outcomeGradingMode !== undefined && !["raw", "alpha"].includes(policy.outcomeGradingMode)) return "outcomeGradingMode must be raw or alpha.";
   if (policy.benchmarkMode !== undefined && !["market", "sector"].includes(policy.benchmarkMode)) return "benchmarkMode must be market or sector.";
-  // NOTE: any non-empty id ≤64 chars is deliberately valid here — this includes custom provider
-  // model ids AND the "__rotate__" rotation sentinel (LLM_MODEL_ROTATION_SENTINEL in
-  // src/lib/llm-request.ts; resolved to a concrete model at run start by src/lib/model-rotation.ts).
-  // Do not add a catalog whitelist.
-  if (policy.llmModel !== undefined && (typeof policy.llmModel !== "string" || policy.llmModel.trim().length === 0 || policy.llmModel.length > 64)) return "llmModel must be a non-empty model id.";
-  if (policy.redTeamLlmModel !== undefined && (typeof policy.redTeamLlmModel !== "string" || policy.redTeamLlmModel.trim().length === 0 || policy.redTeamLlmModel.length > 64)) return "redTeamLlmModel must be a non-empty model id.";
   if (policy.learningReviewEnabled !== undefined && typeof policy.learningReviewEnabled !== "boolean") return "learningReviewEnabled must be a boolean.";
   if (policy.learningReviewMode !== undefined && !["annotate", "decide"].includes(policy.learningReviewMode)) return "learningReviewMode must be annotate or decide.";
   if (policy.brokerMinimumHandling !== undefined && !["bump", "skip"].includes(policy.brokerMinimumHandling)) return "brokerMinimumHandling must be bump or skip.";
@@ -275,57 +274,8 @@ async function validatePolicy(
   }
   if (policy.learningReviewMinNewLessons !== undefined && (!Number.isInteger(policy.learningReviewMinNewLessons) || policy.learningReviewMinNewLessons < 1 || policy.learningReviewMinNewLessons > 1000)) return "learningReviewMinNewLessons must be an integer between 1 and 1000.";
   if (policy.learningReviewMaxWaitDays !== undefined && (!Number.isInteger(policy.learningReviewMaxWaitDays) || policy.learningReviewMaxWaitDays < 1 || policy.learningReviewMaxWaitDays > 365)) return "learningReviewMaxWaitDays must be an integer between 1 and 365.";
-  // Owner directive 2026-07-07: a chosen model must belong to a provider the user holds a key for
-  // (no defaults; only keyed providers are usable). Same-model-for-both is allowed — independence is
-  // the user's choice, not enforced. The Settings UI disables non-keyed options; this is the
-  // server-side backstop. (Mandatory "both models set" is enforced in the Settings UI and at strategy
-  // runtime via fail-closed on an unconfigured model.)
-  // The "__rotate__" rotation sentinel is EXEMPT from the keyed-provider check: it is not a concrete
-  // model with a single provider to key-check — rotation resolves it, per run, to a pick drawn ONLY
-  // from credential-resolvable models (src/lib/model-rotation.ts), so the keyed guarantee is upheld
-  // at serve time, not save time.
-  if ((options.enforceKeyedGreenModelRule ?? true) && typeof policy.llmModel === "string" && policy.llmModel.trim() && !isModelRotationSentinel(policy.llmModel)) {
-    if (!codeCliOnlyModelServable(policy.llmModel, userId)) {
-      return `${policy.llmModel.trim()} runs only through the Code CLI route; choose Code CLI for Meta in Settings before selecting it as your strategist (green team) model.`;
-    }
-    // Match the user's actual OpenRouter-first/native-fallback execution path.
-    const provider = modelCredentialService(policy.llmModel, userId);
-    if (!resolveLlmCredential(provider, userId).key) {
-      return provider === "openrouter"
-        ? `Add an OpenRouter API key before selecting ${policy.llmModel.trim()} as your strategist (green team) model — all models are served through OpenRouter.`
-        : `Add an API key for ${provider} before selecting ${policy.llmModel.trim()} as your strategist (green team) model.`;
-    }
-  }
-  if ((options.enforceKeyedRedModelRule ?? true) && typeof policy.redTeamLlmModel === "string" && policy.redTeamLlmModel.trim() && !isModelRotationSentinel(policy.redTeamLlmModel)) {
-    if (!codeCliOnlyModelServable(policy.redTeamLlmModel, userId)) {
-      return `${policy.redTeamLlmModel.trim()} runs only through the Code CLI route; choose Code CLI for Meta in Settings before selecting it as your reviewer (red team) model.`;
-    }
-    const provider = modelCredentialService(policy.redTeamLlmModel, userId);
-    if (!resolveLlmCredential(provider, userId).key) {
-      return provider === "openrouter"
-        ? `Add an OpenRouter API key before selecting ${policy.redTeamLlmModel.trim()} as your reviewer (red team) model — all models are served through OpenRouter.`
-        : `Add an API key for ${provider} before selecting ${policy.redTeamLlmModel.trim()} as your reviewer (red team) model.`;
-    }
-  }
-  if (policy.llmReasoningEffort !== undefined && !ALL_LLM_REASONING_EFFORTS.includes(policy.llmReasoningEffort)) {
-    return "llmReasoningEffort must be none, minimal, low, medium, high, xhigh, or max.";
-  }
-  if (policy.redTeamReasoningEffort !== undefined && !ALL_LLM_REASONING_EFFORTS.includes(policy.redTeamReasoningEffort)) {
-    return "redTeamReasoningEffort must be none, minimal, low, medium, high, xhigh, or max.";
-  }
-  // Per-team reasoning (2026-07-10): each team's (model, effort) combo is checked with ITS OWN
-  // effort — the proposer's legacy `llmReasoningEffort`, and the reviewer's `redTeamReasoningEffort`
-  // falling back to the proposer's until explicitly set (resolveReviewerReasoningEffort). A
-  // violating combo on EITHER team rejects, and the message names which team so the owner knows
-  // which control to change.
-  if (options.enforceInteractiveReasoningRule ?? true) {
-    if (isDisallowedInteractiveStrategyReasoningConfig(policy.llmModel, policy.llmReasoningEffort)) {
-      return "Green Team: gpt-5.5 with high reasoning is disabled for interactive strategy runs. Use medium/low reasoning or choose a faster model.";
-    }
-    if (isDisallowedInteractiveStrategyReasoningConfig(policy.redTeamLlmModel, resolveReviewerReasoningEffort(policy))) {
-      return "Red Team: gpt-5.5 with high reasoning is disabled for interactive strategy runs. Use medium/low reasoning or choose a faster model.";
-    }
-  }
+  const modelError = validateStrategyModelSettings(policy, userId, options);
+  if (modelError) return modelError;
   if (policy.holdingHorizon && !["intraday", "swing", "position", "longterm"].includes(policy.holdingHorizon)) return "holdingHorizon must be intraday, swing, position, or longterm.";
   if (policy.maxOrderNotional !== undefined && policy.maxOrderNotional <= 0) return "maxOrderNotional must be positive.";
   if (policy.maxOrderPctOfNav !== undefined && (policy.maxOrderPctOfNav <= 0 || policy.maxOrderPctOfNav > 100)) return "maxOrderPctOfNav must be between 0 and 100.";
@@ -395,6 +345,7 @@ async function validatePolicy(
   if (policy.staleLimitOrderMinutes !== undefined && (!Number.isFinite(policy.staleLimitOrderMinutes) || policy.staleLimitOrderMinutes < 0)) return "staleLimitOrderMinutes must be 0 (off) or a positive number of minutes.";
   if (Object.values(policy.scoringWeights).some((value) => !Number.isFinite(Number(value)) || Number(value) < 0)) return "scoring weights must be non-negative numbers.";
   if (Object.values(policy.sectorCaps).some((value) => !Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 100)) return "sector caps must be between 0 and 100.";
+  if (policy.defaultSectorCapPct !== undefined && (!Number.isFinite(policy.defaultSectorCapPct) || policy.defaultSectorCapPct < 0 || policy.defaultSectorCapPct > 100)) return "defaultSectorCapPct must be between 0 and 100.";
   if (policy.riskRules.drawdownBreakerAction !== undefined && !["advisory", "close_only", "halt"].includes(policy.riskRules.drawdownBreakerAction)) return "riskRules.drawdownBreakerAction must be advisory, close_only, or halt.";
   if (policy.riskRules.accuracyBreakerAction !== undefined && !["advisory", "close_only"].includes(policy.riskRules.accuracyBreakerAction)) return "riskRules.accuracyBreakerAction must be advisory or close_only.";
   if (policy.riskRules.drawdownUnexplainedDropGrace !== undefined && typeof policy.riskRules.drawdownUnexplainedDropGrace !== "boolean") return "riskRules.drawdownUnexplainedDropGrace must be true or false.";
@@ -410,12 +361,6 @@ async function validatePolicy(
     if (washSaleMinLossUsd !== undefined && (!Number.isFinite(washSaleMinLossUsd) || washSaleMinLossUsd < 0)) return "taxSettings.washSaleMinLossUsd must be a non-negative dollar amount (blank = every loss; optional).";
     if (washSaleHandling !== undefined && !["block", "ask", "auto"].includes(washSaleHandling)) return "taxSettings.washSaleHandling must be block, ask, or auto.";
     if (iraWashSaleHandling !== undefined && !["block", "auto", "disregard"].includes(iraWashSaleHandling)) return "taxSettings.iraWashSaleHandling must be block, auto, or disregard.";
-  }
-  if (policy.llmFallbackModels !== undefined && (!Array.isArray(policy.llmFallbackModels) || policy.llmFallbackModels.some((m) => typeof m !== "string"))) {
-    return "llmFallbackModels must be an array of model-id strings.";
-  }
-  if (policy.redTeamFallbackModels !== undefined && (!Array.isArray(policy.redTeamFallbackModels) || policy.redTeamFallbackModels.some((m) => typeof m !== "string"))) {
-    return "redTeamFallbackModels must be an array of model-id strings.";
   }
   if (policy.tuning) {
     // tuning.redTeamConvictionThreshold was removed 2026-07-07 (single-adversary consolidation O2:

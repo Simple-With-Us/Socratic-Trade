@@ -1,6 +1,7 @@
 // Durable two-phase vector commit and transcript-version receipts.
 
 import "server-only";
+import type Database from "better-sqlite3";
 import { getDb } from "./db";
 
 export type VectorCommitState = "pending" | "receipts_persisted" | "committed" | "aborted";
@@ -76,36 +77,85 @@ export interface ManagedChunkOccurrence {
   createdAt: string;
 }
 
-export function insertManagedChunkOccurrences(occurrences: ManagedChunkOccurrence[]): void {
-  if (occurrences.length === 0) return;
-  const database = getDb();
-  const insert = database.prepare(`
+/** Bounded slice for managed occurrence receipt writes. A whole-document insert transaction
+ * held the serving event loop for 17-19s on large filings (2026-11-25 stall profiles); slices
+ * of this size keep any single transaction in the low milliseconds. INSERT OR IGNORE makes
+ * every slice idempotent, so a retry after a partial write converges. */
+export const MANAGED_OCCURRENCE_INSERT_CHUNK = 250;
+
+function prepareManagedOccurrenceInsert(database: ReturnType<typeof getDb>) {
+  return database.prepare(`
     INSERT OR IGNORE INTO chunk_occurrences (
       vector_id, content_hash, symbol, source, accession, sequence, document_name, section, ordinal,
       accepted_at, tenant_scope, content_version, commit_id, receipt_state, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  database.transaction(() => {
-    for (const occurrence of occurrences) {
-      insert.run(
-        occurrence.vectorId,
-        occurrence.contentHash,
-        occurrence.symbol,
-        occurrence.source,
-        occurrence.accession,
-        occurrence.sequence ?? null,
-        occurrence.documentName ?? null,
-        occurrence.section,
-        occurrence.ordinal,
-        occurrence.acceptedAt,
-        occurrence.tenantScope,
-        occurrence.contentVersion,
-        occurrence.commitId,
-        occurrence.receiptState,
-        occurrence.createdAt
-      );
-    }
-  })();
+}
+
+function runManagedOccurrenceSlice(
+  insert: ReturnType<typeof prepareManagedOccurrenceInsert>,
+  occurrences: ManagedChunkOccurrence[]
+): void {
+  for (const occurrence of occurrences) {
+    insert.run(
+      occurrence.vectorId,
+      occurrence.contentHash,
+      occurrence.symbol,
+      occurrence.source,
+      occurrence.accession,
+      occurrence.sequence ?? null,
+      occurrence.documentName ?? null,
+      occurrence.section,
+      occurrence.ordinal,
+      occurrence.acceptedAt,
+      occurrence.tenantScope,
+      occurrence.contentVersion,
+      occurrence.commitId,
+      occurrence.receiptState,
+      occurrence.createdAt
+    );
+  }
+}
+
+export function insertManagedChunkOccurrences(occurrences: ManagedChunkOccurrence[]): void {
+  if (occurrences.length === 0) return;
+  const database = getDb();
+  const insert = prepareManagedOccurrenceInsert(database);
+  const insertSlice = database.transaction((slice: ManagedChunkOccurrence[]) => {
+    runManagedOccurrenceSlice(insert, slice);
+  });
+  for (let offset = 0; offset < occurrences.length; offset += MANAGED_OCCURRENCE_INSERT_CHUNK) {
+    insertSlice(occurrences.slice(offset, offset + MANAGED_OCCURRENCE_INSERT_CHUNK));
+  }
+}
+
+/**
+ * Same rows and order as {@link insertManagedChunkOccurrences}, but each bounded slice commits
+ * in its own transaction and the event loop yields between slices, so persisting the receipts
+ * for a large filing cannot freeze /api/live. Partial progress is safe: rows land with
+ * receipt_state 'pending' (invisible to retrieval until the commit itself is committed), and
+ * the idempotent inserts plus the begin-commit re-claim make a retry converge.
+ */
+export async function insertManagedChunkOccurrencesAsync(
+  occurrences: ManagedChunkOccurrence[],
+  options: { chunkSize?: number; yieldBetweenChunks?: () => Promise<void> } = {}
+): Promise<void> {
+  if (occurrences.length === 0) return;
+  const rawChunkSize = Math.floor(options.chunkSize ?? MANAGED_OCCURRENCE_INSERT_CHUNK);
+  const chunkSize = Number.isFinite(rawChunkSize)
+    ? Math.max(1, Math.min(MANAGED_OCCURRENCE_INSERT_CHUNK, rawChunkSize))
+    : MANAGED_OCCURRENCE_INSERT_CHUNK;
+  const yieldBetweenChunks = options.yieldBetweenChunks ??
+    (() => new Promise<void>((resolve) => setImmediate(resolve)));
+  const database = getDb();
+  const insert = prepareManagedOccurrenceInsert(database);
+  const insertSlice = database.transaction((slice: ManagedChunkOccurrence[]) => {
+    runManagedOccurrenceSlice(insert, slice);
+  });
+  for (let offset = 0; offset < occurrences.length; offset += chunkSize) {
+    if (offset > 0) await yieldBetweenChunks();
+    insertSlice(occurrences.slice(offset, offset + chunkSize));
+  }
 }
 
 export function beginVectorCommit(input: BeginVectorCommitInput): BeginVectorCommitResult {
@@ -303,38 +353,56 @@ function rebuildVectorDocumentTimeline(
   `).run(tenantScope, source, documentKey, active.commit_id, now);
 }
 
-function finalizeVectorCommit(
+interface FinalizableVectorCommit {
+  expected_vectors: number;
+  tenant_scope: string;
+  source: string;
+  accession: string;
+  document_key: string;
+}
+
+function loadFinalizableVectorCommit(
+  database: ReturnType<typeof getDb>,
   commitId: string,
   attemptToken: string,
   now: string,
   requireLiveLease: boolean
+): FinalizableVectorCommit {
+  const commit = database.prepare(`
+    SELECT expected_vectors, tenant_scope, source, accession, document_key
+    FROM vector_ingest_commits
+    WHERE id = ? AND attempt_token = ? AND state = 'receipts_persisted'
+      ${requireLiveLease
+        ? "AND lease_expires_at > ?"
+        : "AND (lease_expires_at IS NULL OR lease_expires_at <= ?)"}
+  `).get(commitId, attemptToken, now) as FinalizableVectorCommit | undefined;
+  if (!commit) throw new Error("Vector commit has no durable receipt set.");
+  return commit;
+}
+
+function countVectorCommitReceipts(
+  database: ReturnType<typeof getDb>,
+  commitId: string,
+  receiptState: "pending" | "committed"
+): number {
+  const row = database.prepare(`
+    SELECT COUNT(*) AS count FROM chunk_occurrences
+    WHERE commit_id = ? AND receipt_state = ?
+  `).get(commitId, receiptState) as { count: number };
+  return row.count;
+}
+
+/** The atomic tail of commit finalization: flip the commit row, stamp the document version,
+ * rebuild the timeline head, and drop reconcile observations. Callers must already have moved
+ * every occurrence receipt to 'committed' (the sync path does it in the same transaction; the
+ * async path in bounded slices beforehand) and re-validated ownership immediately before. */
+function completeVectorCommitFinalization(
+  database: ReturnType<typeof getDb>,
+  commit: FinalizableVectorCommit,
+  commitId: string,
+  attemptToken: string,
+  now: string
 ): void {
-  const database = getDb();
-  database.transaction(() => {
-    const commit = database.prepare(`
-      SELECT expected_vectors, tenant_scope, source, accession, document_key
-      FROM vector_ingest_commits
-      WHERE id = ? AND attempt_token = ? AND state = 'receipts_persisted'
-        ${requireLiveLease
-          ? "AND lease_expires_at > ?"
-          : "AND (lease_expires_at IS NULL OR lease_expires_at <= ?)"}
-    `).get(commitId, attemptToken, now) as {
-      expected_vectors: number;
-      tenant_scope: string;
-      source: string;
-      accession: string;
-      document_key: string;
-    } | undefined;
-    if (!commit) throw new Error("Vector commit has no durable receipt set.");
-    const row = database.prepare(`
-      SELECT COUNT(*) AS count FROM chunk_occurrences
-      WHERE commit_id = ? AND receipt_state = 'pending'
-    `).get(commitId) as { count: number };
-    if (row.count !== commit.expected_vectors) throw new Error("Vector commit receipt cardinality mismatch.");
-    database.prepare(`
-      UPDATE chunk_occurrences SET receipt_state = 'committed'
-      WHERE commit_id = ? AND receipt_state = 'pending'
-    `).run(commitId);
     const committed = database.prepare(`
       UPDATE vector_ingest_commits
       SET state = 'committed', committed_at = COALESCE(committed_at, ?),
@@ -380,7 +448,112 @@ function finalizeVectorCommit(
       now
     );
     database.prepare("DELETE FROM vector_reconcile_observations WHERE commit_id = ?").run(commitId);
+}
+
+function finalizeVectorCommit(
+  commitId: string,
+  attemptToken: string,
+  now: string,
+  requireLiveLease: boolean
+): void {
+  const database = getDb();
+  database.transaction(() => {
+    const commit = loadFinalizableVectorCommit(database, commitId, attemptToken, now, requireLiveLease);
+    if (countVectorCommitReceipts(database, commitId, "pending") !== commit.expected_vectors) {
+      throw new Error("Vector commit receipt cardinality mismatch.");
+    }
+    database.prepare(`
+      UPDATE chunk_occurrences SET receipt_state = 'committed'
+      WHERE commit_id = ? AND receipt_state = 'pending'
+    `).run(commitId);
+    completeVectorCommitFinalization(database, commit, commitId, attemptToken, now);
   })();
+}
+
+/** Bounded slice for the finalize receipt flip; see MANAGED_OCCURRENCE_INSERT_CHUNK. */
+export const VECTOR_COMMIT_FINALIZE_CHUNK = 250;
+
+/**
+ * Same result as the sync finalize, but the mass receipt_state flip runs in bounded
+ * transactions with event-loop yields between them, so finalizing a large filing cannot
+ * freeze /api/live for 17-19s the way the single-transaction flip did (2026-11-25 stall
+ * profiles). Safety: retrieval only surfaces occurrences whose commit row is 'committed'
+ * AND active as the document head, and both happen in the final atomic tail transaction,
+ * so partially flipped receipts stay invisible. The tail re-validates ownership (attempt
+ * token + state + lease rule) and requires zero pending receipts before flipping the
+ * commit row, so an abort or a competing attempt between slices fails the finalize
+ * instead of committing a partial set. A crash between slices leaves the commit in
+ * 'receipts_persisted' with some receipts flipped; a retry of this function accepts
+ * pending + committed == expected_vectors and converges.
+ */
+async function finalizeVectorCommitAsync(
+  commitId: string,
+  attemptToken: string,
+  now: string,
+  requireLiveLease: boolean,
+  options: { chunkSize?: number; yieldBetweenChunks?: () => Promise<void> } = {}
+): Promise<void> {
+  const rawChunkSize = Math.floor(options.chunkSize ?? VECTOR_COMMIT_FINALIZE_CHUNK);
+  const chunkSize = Number.isFinite(rawChunkSize)
+    ? Math.max(1, Math.min(VECTOR_COMMIT_FINALIZE_CHUNK, rawChunkSize))
+    : VECTOR_COMMIT_FINALIZE_CHUNK;
+  const yieldBetweenChunks = options.yieldBetweenChunks ??
+    (() => new Promise<void>((resolve) => setImmediate(resolve)));
+  const database = getDb();
+  const commit = loadFinalizableVectorCommit(database, commitId, attemptToken, now, requireLiveLease);
+  const pending = countVectorCommitReceipts(database, commitId, "pending");
+  const alreadyCommitted = countVectorCommitReceipts(database, commitId, "committed");
+  if (pending + alreadyCommitted !== commit.expected_vectors) {
+    throw new Error("Vector commit receipt cardinality mismatch.");
+  }
+  const flipSlice = database.prepare(`
+    UPDATE chunk_occurrences SET receipt_state = 'committed'
+    WHERE rowid IN (
+      SELECT rowid FROM chunk_occurrences
+      WHERE commit_id = ? AND receipt_state = 'pending'
+      LIMIT ?
+    )
+  `);
+  const flipTransaction = database.transaction(() => flipSlice.run(commitId, chunkSize).changes);
+  let remaining = pending;
+  let firstSlice = true;
+  while (remaining > 0) {
+    if (!firstSlice) await yieldBetweenChunks();
+    firstSlice = false;
+    const flipped = flipTransaction();
+    if (flipped === 0) break;
+    remaining -= flipped;
+  }
+  // The flip loop can span seconds of wall time; re-validate ownership against a fresh
+  // timestamp so a lease that expired mid-loop fails here instead of passing on the
+  // stale pre-loop `now`.
+  const tailNow = new Date().toISOString();
+  database.transaction(() => {
+    const current = loadFinalizableVectorCommit(database, commitId, attemptToken, tailNow, requireLiveLease);
+    if (countVectorCommitReceipts(database, commitId, "pending") !== 0) {
+      throw new Error("Vector commit receipt cardinality mismatch.");
+    }
+    completeVectorCommitFinalization(database, current, commitId, attemptToken, tailNow);
+  })();
+}
+
+export async function markVectorCommitCommittedAsync(
+  commitId: string,
+  attemptToken: string,
+  now = new Date().toISOString(),
+  options: { chunkSize?: number; yieldBetweenChunks?: () => Promise<void> } = {}
+): Promise<void> {
+  await finalizeVectorCommitAsync(commitId, attemptToken, now, true, options);
+}
+
+/** Async twin of {@link reconcileVectorCommitCommitted}; see {@link markVectorCommitCommittedAsync}. */
+export async function reconcileVectorCommitCommittedAsync(
+  commitId: string,
+  attemptToken: string,
+  now = new Date().toISOString(),
+  options: { chunkSize?: number; yieldBetweenChunks?: () => Promise<void> } = {}
+): Promise<void> {
+  await finalizeVectorCommitAsync(commitId, attemptToken, now, false, options);
 }
 
 export function markVectorCommitCommitted(
@@ -726,7 +899,7 @@ interface CommittedManagedVectorReceiptRow {
   vector_namespace: "managed" | "fmp-transcripts";
 }
 
-export function committedManagedVectorReceipts(vectorIds: string[], asOf?: string): Map<string, {
+export type CommittedManagedVectorReceipt = {
   commitId: string;
   contentVersion: string;
   tenantScope: string;
@@ -744,18 +917,68 @@ export function committedManagedVectorReceipts(vectorIds: string[], asOf?: strin
   providerAuthority?: string;
   ledgerAuthority?: string;
   vectorNamespace: "managed" | "fmp-transcripts";
-}> {
-  const unique = [...new Set(vectorIds.filter(Boolean))];
-  if (unique.length === 0) return new Map();
-  const parsedAsOf = asOf && Number.isFinite(Date.parse(asOf))
-    ? new Date(asOf).toISOString()
-    : undefined;
-  const database = getDb();
-  const rows: CommittedManagedVectorReceiptRow[] = [];
-  for (let offset = 0; offset < unique.length; offset += MANAGED_RECEIPT_LOOKUP_BATCH_SIZE) {
-    const batch = unique.slice(offset, offset + MANAGED_RECEIPT_LOOKUP_BATCH_SIZE);
-    const placeholders = batch.map(() => "?").join(",");
-    rows.push(...database.prepare(`
+};
+
+// ST-4635: retrieval can pass up to six tiers x 10,000 candidate ids.  The synchronous lookup ran
+// every 900-id batch back to back on the serving thread and re-prepared a 900-placeholder
+// statement each time.  On the 22 GB prod DB one call held the event loop 69s (2026-11-16), long
+// enough for the host watchdog to restart the app.  Statements are now cached per connection and
+// batch length, and retrieval uses the async variant, which runs smaller batches and yields to
+// the event loop between them.
+const MANAGED_RECEIPT_ASYNC_BATCH_SIZE = 200;
+type ReceiptStatement = Database.Statement<unknown[]>;
+
+/**
+ * Namespace predicates pushed into the receipt SQL.  The caller still re-checks every receipt
+ * field against the match metadata; this keeps rows from another tenant scope or provider
+ * authority from ever leaving SQLite.
+ */
+export interface ManagedReceiptScope {
+  tenantScopes: string[];
+  /** Blank or missing means "no provider authority", the same as `receiptsFromRows` reads a blank
+   *  column: it matches only rows whose `provider_authority` is NULL or blank. */
+  providerAuthority?: string | null;
+}
+
+function normalizedProviderAuthority(scope: ManagedReceiptScope): string | null {
+  const value = typeof scope.providerAuthority === "string" ? scope.providerAuthority.trim() : "";
+  return value.length > 0 ? value : null;
+}
+
+// Pinned on globalThis so separate Next.js bundle copies of this module share one cache.
+declare global {
+  // eslint-disable-next-line no-var
+  var __stCommittedManagedReceiptStatementCache: WeakMap<object, Map<string, ReceiptStatement>> | undefined;
+}
+const receiptStatementCache = (globalThis.__stCommittedManagedReceiptStatementCache ??=
+  new WeakMap<object, Map<string, ReceiptStatement>>());
+
+function receiptLookupStatement(
+  database: ReturnType<typeof getDb>,
+  batchLength: number,
+  parsedAsOf: string | undefined,
+  scope: ManagedReceiptScope | undefined
+): ReceiptStatement {
+  let byShape = receiptStatementCache.get(database);
+  if (!byShape) {
+    byShape = new Map();
+    receiptStatementCache.set(database, byShape);
+  }
+  const scopeCount = scope ? scope.tenantScopes.length : 0;
+  const hasProvider = scope ? normalizedProviderAuthority(scope) !== null : false;
+  const key = `${parsedAsOf ? "v" : "h"}:${scope ? `s${scopeCount}${hasProvider ? "p" : "n"}` : "u"}:${batchLength}`;
+  const cached = byShape.get(key);
+  if (cached) return cached;
+  // Only full-size batches are cached, which bounds the cache at four statements per connection.
+  // A trailing partial batch is prepared once per call, as before.
+  const cacheable = (batchLength === MANAGED_RECEIPT_LOOKUP_BATCH_SIZE || batchLength === MANAGED_RECEIPT_ASYNC_BATCH_SIZE) &&
+    scopeCount <= 2;
+  const scopePredicate = scope
+    ? `AND c.tenant_scope IN (${Array.from({ length: scopeCount }, () => "?").join(",") || "NULL"})
+        AND ${hasProvider ? "c.provider_authority = ?" : "(c.provider_authority IS NULL OR TRIM(c.provider_authority) = '')"}`
+    : "";
+  const placeholders = Array.from({ length: batchLength }, () => "?").join(",");
+  const statement: ReceiptStatement = database.prepare<unknown[]>(`
       SELECT o.vector_id, o.commit_id, o.content_version, o.tenant_scope,
              o.content_hash, o.symbol, o.source, o.accession, o.section, o.ordinal,
              c.document_key, c.parser_revision, c.embed_revision,
@@ -780,8 +1003,37 @@ export function committedManagedVectorReceipts(vectorIds: string[], asOf?: strin
         AND o.receipt_state = 'committed' AND c.state = 'committed'
         AND c.lease_expires_at IS NULL
         AND o.tenant_scope = c.tenant_scope AND o.content_version = c.content_version
-    `).all(...(parsedAsOf ? [parsedAsOf, parsedAsOf, ...batch] : batch)) as CommittedManagedVectorReceiptRow[]);
+        ${scopePredicate}
+    `);
+  if (cacheable) byShape.set(key, statement);
+  return statement;
+}
+
+function managedReceiptLookupInputs(vectorIds: string[], asOf?: string): { unique: string[]; parsedAsOf?: string } {
+  const unique = [...new Set(vectorIds.filter(Boolean))];
+  const parsedAsOf = asOf && Number.isFinite(Date.parse(asOf))
+    ? new Date(asOf).toISOString()
+    : undefined;
+  return { unique, parsedAsOf };
+}
+
+function lookupManagedReceiptBatch(
+  database: ReturnType<typeof getDb>,
+  batch: string[],
+  parsedAsOf: string | undefined,
+  scope: ManagedReceiptScope | undefined
+): CommittedManagedVectorReceiptRow[] {
+  const statement = receiptLookupStatement(database, batch.length, parsedAsOf, scope);
+  const binds: unknown[] = parsedAsOf ? [parsedAsOf, parsedAsOf, ...batch] : [...batch];
+  if (scope) {
+    binds.push(...scope.tenantScopes);
+    const providerAuthority = normalizedProviderAuthority(scope);
+    if (providerAuthority !== null) binds.push(providerAuthority);
   }
+  return statement.all(...binds) as CommittedManagedVectorReceiptRow[];
+}
+
+function receiptsFromRows(rows: CommittedManagedVectorReceiptRow[]): Map<string, CommittedManagedVectorReceipt> {
   return new Map(rows.map((row) => [row.vector_id, {
     commitId: row.commit_id,
     contentVersion: row.content_version,
@@ -801,6 +1053,45 @@ export function committedManagedVectorReceipts(vectorIds: string[], asOf?: strin
     ...(row.ledger_authority?.trim() ? { ledgerAuthority: row.ledger_authority } : {}),
     vectorNamespace: row.vector_namespace
   }]));
+}
+
+export function committedManagedVectorReceipts(
+  vectorIds: string[],
+  asOf?: string,
+  scope?: ManagedReceiptScope
+): Map<string, CommittedManagedVectorReceipt> {
+  const { unique, parsedAsOf } = managedReceiptLookupInputs(vectorIds, asOf);
+  if (unique.length === 0) return new Map();
+  const database = getDb();
+  const rows: CommittedManagedVectorReceiptRow[] = [];
+  for (let offset = 0; offset < unique.length; offset += MANAGED_RECEIPT_LOOKUP_BATCH_SIZE) {
+    rows.push(...lookupManagedReceiptBatch(database, unique.slice(offset, offset + MANAGED_RECEIPT_LOOKUP_BATCH_SIZE), parsedAsOf, scope));
+  }
+  return receiptsFromRows(rows);
+}
+
+/**
+ * Same result as {@link committedManagedVectorReceipts}, but runs bounded batches and yields the
+ * event loop between them, so a large retrieval candidate pool cannot freeze /api/health.
+ */
+export async function committedManagedVectorReceiptsAsync(
+  vectorIds: string[],
+  asOf?: string,
+  options: { batchSize?: number; yieldBetweenBatches?: () => Promise<void>; scope?: ManagedReceiptScope } = {}
+): Promise<Map<string, CommittedManagedVectorReceipt>> {
+  const { unique, parsedAsOf } = managedReceiptLookupInputs(vectorIds, asOf);
+  if (unique.length === 0) return new Map();
+  const batchSize = Math.max(
+    1,
+    Math.min(MANAGED_RECEIPT_LOOKUP_BATCH_SIZE, Math.floor(options.batchSize ?? MANAGED_RECEIPT_ASYNC_BATCH_SIZE))
+  );
+  const yieldBetweenBatches = options.yieldBetweenBatches ?? (() => new Promise<void>((resolve) => setImmediate(resolve)));
+  const rows: CommittedManagedVectorReceiptRow[] = [];
+  for (let offset = 0; offset < unique.length; offset += batchSize) {
+    if (offset > 0) await yieldBetweenBatches();
+    rows.push(...lookupManagedReceiptBatch(getDb(), unique.slice(offset, offset + batchSize), parsedAsOf, options.scope));
+  }
+  return receiptsFromRows(rows);
 }
 
 /**

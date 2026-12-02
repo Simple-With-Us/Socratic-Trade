@@ -303,6 +303,7 @@ export function recordPortfolioSnapshot(input: {
     executionMode: input.executionMode,
     equity: input.portfolio.totalMarketValue,
     cash: input.portfolio.cash,
+    cashRequestStartedAt: input.portfolio.cashRequestStartedAt,
     buyingPower: input.portfolio.buyingPower,
     positionsValue: input.portfolio.equityMarketValue,
     positions: input.positions
@@ -656,7 +657,12 @@ export function getPerformanceSummary(
       // deposits/withdrawals (time-weighted return) instead of counting a transfer as P&L,
       // and so a cash→stock conversion without a fill receipt is not mistaken for a withdrawal.
       cash: snapshot.cash,
-      positionsValue: snapshot.positionsValue
+      positionsValue: snapshot.positionsValue,
+      // Keep the existing own-run alignment and a lower bound on the portfolio
+      // request. Neither the write time nor the run start is a broker cash-as-of time.
+      runId: snapshot.runId,
+      runStartedAt: snapshot.runStartedAt,
+      cashRequestStartedAt: snapshot.cashRequestStartedAt
     })),
     // No fabricated baseline: an account with no persisted portfolio snapshots yet has no real
     // equity curve to show. A synthetic "$100 + realized P&L" curve used to stand in here, but
@@ -671,7 +677,10 @@ export function getPerformanceSummary(
             equity: snapshot.equity,
             source: "paper" as const,
             cash: snapshot.cash,
-            positionsValue: snapshot.positionsValue
+            positionsValue: snapshot.positionsValue,
+            runId: snapshot.runId,
+            runStartedAt: snapshot.runStartedAt,
+      cashRequestStartedAt: snapshot.cashRequestStartedAt
           }))
         : [],
     liveRealizedPnl: livePnl.realized,
@@ -1226,11 +1235,19 @@ export function getFactorScorecard(
 export interface SkippedCandidateReturn {
   runId: string;
   symbol: string;
+  /** Persisted opening side for rejected-proposal rows (ST-4653). Absent for legacy
+   *  side-less rows and pending signal-snapshot rows, which are long by construction. */
+  side?: "buy" | "short";
   asOf?: string;
   ageDays?: number;
   refPrice: number;
   currentPrice: number;
+  /** Directional P&L of the skipped opening: side-adjusted for side-persisted rows
+   *  (a winning short has returnPct > 0 while its price fell). */
   returnPct: number;
+  /** Raw underlying price move (currentPrice vs refPrice), never side-adjusted.
+   *  Benchmark comparisons must use this, not returnPct. */
+  priceReturnPct?: number;
   score?: number;
   sector?: string;
   regime?: string;
@@ -1266,15 +1283,23 @@ export function getSkippedCandidateReturns(
       const asOfTime = new Date(row.snapshotAt).getTime();
       const ageDays = Number.isFinite(asOfTime) ? (now - asOfTime) / 86_400_000 : undefined;
       if (typeof ageDays === "number" && ageDays > maxAgeDays) return undefined;
-      seen.add(row.symbol);
+      // The fallback signal below is the same run+symbol scenario in long form: a matured
+      // row (either direction) supersedes ITS OWN run's fallback, so claim both side keys
+      // for this run+symbol or the same scenario would be surfaced twice with opposite
+      // signs. The claim is run-scoped: a different run's live fallback for the same symbol
+      // is a distinct scenario and must not be suppressed by this row.
+      seen.add(`${row.runId}:${row.symbol}:buy`);
+      seen.add(`${row.runId}:${row.symbol}:short`);
       return {
         runId: row.runId,
         symbol: row.symbol,
+        ...(row.side ? { side: row.side } : {}),
         asOf: row.snapshotAt,
         ...(typeof ageDays === "number" ? { ageDays: Number(ageDays.toFixed(1)) } : {}),
         refPrice: row.refPrice,
         currentPrice: row.exitPrice,
         returnPct: row.returnPct,
+        priceReturnPct: Number((((row.exitPrice - row.refPrice) / row.refPrice) * 100).toFixed(2)),
         score: row.score,
         sector: row.sector,
         regime: row.regime,
@@ -1310,11 +1335,12 @@ export function getSkippedCandidateReturns(
     for (const signal of payload.signals) {
       if (signal.chosen !== false || !signal.symbol || !positiveNumber(signal.refPrice)) continue;
       const symbol = normalizeSymbol(signal.symbol);
-      if (seen.has(symbol)) continue;
+      if (seen.has(`${payload.runId}:${symbol}:buy`)) continue;
       const currentPrice = positiveNumber(currentPrices[symbol]);
       if (!currentPrice) continue;
-      seen.add(symbol);
+      seen.add(`${payload.runId}:${symbol}:buy`);
       const refPrice = signal.refPrice as number;
+      const priceReturnPct = Number((((currentPrice - refPrice) / refPrice) * 100).toFixed(2));
       returns.push({
         runId: payload.runId,
         symbol,
@@ -1322,7 +1348,8 @@ export function getSkippedCandidateReturns(
         ...(typeof ageDays === "number" ? { ageDays: Number(ageDays.toFixed(1)) } : {}),
         refPrice,
         currentPrice,
-        returnPct: Number((((currentPrice - refPrice) / refPrice) * 100).toFixed(2)),
+        returnPct: priceReturnPct,
+        priceReturnPct,
         score: signal.score,
         sector: signal.sector,
         regime: signal.regime,
@@ -1633,9 +1660,16 @@ export function getRedTeamEfficacy(
   // avoided losers) that vetoValueAddRate exists to count (Codex review on PR #365).
   const maturedPairs: Array<{ record: RedTeamVetoRecord; maturedAt: string; isSurvivor: boolean }> = [];
   for (const [key, veto] of vetoesByKey.entries()) {
-    const row = getMaturedSkippedCounterfactualByRunSymbol(userId, veto.runId, veto.symbol);
+    const vetoOpeningSide = veto.side === "short" ? "short" : "buy";
+    const row = getMaturedSkippedCounterfactualByRunSymbol(userId, veto.runId, veto.symbol, vetoOpeningSide);
     if (!row || row.returnPct === undefined) continue;
-    const returnPct = veto.side === "short" ? -row.returnPct : row.returnPct;
+    // Exactly one side adjustment (ST-4653): a side-persisted row was already adjusted at
+    // maturation for ITS side; a legacy side-less row matured long-signed. Convert to this
+    // veto's direction: same normalized side reads as-is, opposite side inverts once. This
+    // also covers a fallback row persisted for the opposite side (same run+symbol+refs,
+    // mirror-image return) without ever double-inverting.
+    const rowOpeningSide = row.side ?? "buy";
+    const returnPct = rowOpeningSide === vetoOpeningSide ? row.returnPct : -row.returnPct;
     // Realized length of the counterfactual window this return was actually measured over. The
     // configured horizon is in TRADING days and the measured window in CALENDAR days — they are kept
     // apart so the horizon disclosure can show the pipeline is not measuring the book's real hold.
@@ -1762,6 +1796,79 @@ export function getRedTeamEfficacy(
     }),
     records: records.slice(0, limit)
   };
+}
+
+/**
+ * ST-4678: the approved-hold arguments for `getRedTeamEfficacy`, derived from the SAME closed lots
+ * Green's scorecards grade. Decisions are graded on the policy holding horizon; the honest comparator
+ * for the counterfactual window is the median calendar days the approved book actually holds each
+ * name. Lots without a parseable entry/exit (or exit before entry) are skipped, so the sample size
+ * counts only lots that backed a real holding-period measurement. No usable lots => no median, and
+ * `getRedTeamEfficacy` keeps its "not supplied" horizon disclosure (today's default behavior).
+ */
+export function approvedHoldStatsFromClosedLots(
+  closedLots: readonly ClosedLot[]
+): { approvedHoldMedianDays?: number; approvedHoldSampleSize: number } {
+  const holdDays: number[] = [];
+  for (const lot of closedLots) {
+    const entryMs = Date.parse(lot.entryAt ?? "");
+    const exitMs = Date.parse(lot.exitAt ?? "");
+    if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) || exitMs < entryMs) continue;
+    holdDays.push((exitMs - entryMs) / 86_400_000);
+  }
+  if (holdDays.length === 0) return { approvedHoldSampleSize: 0 };
+  return {
+    approvedHoldMedianDays: Number(medianOf(holdDays).toFixed(1)),
+    approvedHoldSampleSize: holdDays.length
+  };
+}
+
+/** The compact Red Team efficacy snapshot the strategy loop passes into the Red review context. */
+export type RedTeamEfficacySnapshot = Pick<
+  RedTeamEfficacy,
+  | "totalVetoes"
+  | "maturedVetoes"
+  | "vetoValueAddRate"
+  | "survivorRiskHitRate"
+  | "avgReturnPct"
+  | "verdict"
+  | "coverage"
+  | "horizon"
+>;
+
+/**
+ * ST-4678: build the efficacy snapshot Red sees. Carries the `horizon` disclosure (the #5466 inline
+ * snapshot dropped it) and accepts the horizon-matched approved-hold arguments, so the snapshot
+ * equals a direct `getRedTeamEfficacy` call with the same horizon. Returns undefined when no vetoes
+ * were observed or the read fails — exactly as the inline snapshot did. Advisory only: never throws.
+ */
+export function buildRedTeamEfficacySnapshot(
+  userId: string,
+  options: {
+    connectedAccountId?: string;
+    limit?: number;
+    auditLimit?: number;
+    approvedHoldMedianDays?: number;
+    approvedHoldSampleSize?: number;
+  } = {}
+): RedTeamEfficacySnapshot | undefined {
+  try {
+    const eff = getRedTeamEfficacy(userId, options);
+    return eff.totalVetoes > 0
+      ? {
+          totalVetoes: eff.totalVetoes,
+          maturedVetoes: eff.maturedVetoes,
+          vetoValueAddRate: eff.vetoValueAddRate,
+          survivorRiskHitRate: eff.survivorRiskHitRate,
+          avgReturnPct: eff.avgReturnPct,
+          verdict: eff.verdict,
+          coverage: eff.coverage,
+          horizon: eff.horizon
+        }
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Owner-facing horizon sentence. Two legibilities, never one number: the window the counterfactual
@@ -2109,7 +2216,7 @@ function thesisMetaFromFill(fill: FillEvent): { thesisTag?: string; regime?: str
   };
 }
 
-function isAccountingFill(fill: FillEvent): boolean {
+export function isAccountingFill(fill: FillEvent): boolean {
   // A working partial fill is already real broker exposure. The same receipt is updated in place as
   // more shares execute, so counting its current quantity cannot double-book subsequent polls.
   if (fill.status === "filled" || fill.status === "partially_filled") return true;

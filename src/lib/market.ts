@@ -10,6 +10,9 @@ import { enrichmentPlanForDeadline } from "./gather-budget";
 import { INDEX_UNIVERSES, isIndexMemberSymbol } from "./index-universes";
 import { expiresAtRespectingMarketClose } from "./market-hours";
 import { normalizeSymbol } from "./money";
+import { fetchHistoryCacheEodBulk, fetchHistoryCacheEodBulkAsync } from "./history-cache";
+import { isBarSeriesFresh } from "./history";
+import { barDerivedQuoteFields, type BarDerivedQuoteFields } from "./bar-quote-fields";
 import {
   DEFAULT_MARKET_SCAN_CANDIDATE_LIMIT,
   DEFAULT_MARKET_SCAN_OUTLIER_RESERVE,
@@ -34,6 +37,13 @@ import type {
   UniverseFloor
 } from "./types";
 import { stampFieldObservation } from "./evidence-facts";
+import { paperPricePolicyForUser } from "./paper-delayed-price-account";
+import {
+  choosePaperPrice,
+  paperDelayedPricePolicy,
+  paperPolicyFromStamp,
+  type PaperDelayedPricePolicy
+} from "./paper-delayed-price-policy";
 import {
   fetchNasdaqScreenerResponse,
   nasdaqScreenerUrl,
@@ -249,6 +259,13 @@ function compareMarketQuotes(a: MarketQuote, b: MarketQuote): number {
   return b.score - a.score || a.symbol.localeCompare(b.symbol);
 }
 
+/**
+ * ST-4679 OD-1: how much of the ranked tape beyond the enrichment pool gets bar-derived fields
+ * attached/rescored. Covers the candidate cut several times over while bounding the windowed cache
+ * read to a few hundred small queries instead of the whole tape.
+ */
+const BAR_DERIVED_RANKED_COVERAGE = 250;
+
 function uniqueQuotesBySymbol(quotes: MarketQuote[]): MarketQuote[] {
   const seen = new Set<string>();
   return quotes.filter((quote) => {
@@ -360,6 +377,9 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
     let quoteFallbackAttempted = false;
     let universeQuoteRecoverySource: string | undefined;
     const universeSources = new Set<string>();
+    const paperPolicy = options?.userId
+      ? paperPricePolicyForUser(options.userId, options.connectedAccountId)
+      : paperDelayedPricePolicy(undefined);
 
     try {
       // 15s header budget + one transport retry live in the helper.  The scan
@@ -506,7 +526,10 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
     // (explicit symbols + held positions) is exempt — never hide a name the user listed or a position to exit.
     quotes = applyUniverseFloor(quotes, allowed, options?.universeFloor);
 
-    const ranked = rankMarketQuotes(quotes, weights).map((quote) => ({ ...quote, cached }));
+    const portfolioSectorContext: ScoreFactorsContext = {
+      portfolioSectors: derivePortfolioSectorWeights(positions, quotes)
+    };
+    const ranked = rankMarketQuotes(quotes, weights, portfolioSectorContext).map((quote) => ({ ...quote, cached }));
     const candidateLimit = normalizeMarketScanCandidateLimit(options?.candidateLimit, envNumber("MARKET_SCAN_LIMIT", DEFAULT_MARKET_SCAN_CANDIDATE_LIMIT));
     const outlierReserve = normalizeMarketScanOutlierReserve(options?.outlierReserve, candidateLimit, envNumber("MARKET_SCAN_EVENT_RESERVE", DEFAULT_MARKET_SCAN_OUTLIER_RESERVE));
 
@@ -581,22 +604,41 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
       preselectionPool.map((q) => q.symbol),
       options?.seedEnrichment
     );
+    // ST-4679 OD-1: derive multi-horizon momentum / realized-vol / 20d-ADV fields from the stored
+    // nightly EOD cache. One chunked cache read (no network), stale series skipped inside the
+    // loader; attached ahead of scoreFactors in every path below, INCLUDING the fallback quotes
+    // outside the preselection pool (pool plus the top of the ranked tape, capped) so rescoredRanked
+    // never mixes bar-derived and non-derived scores at the candidate cut. Absent bars leave the map
+    // empty -> quotes unchanged.
+    const barFieldSymbols = new Set<string>(preselectionPool.map((q) => q.symbol));
+    for (const q of ranked.slice(0, BAR_DERIVED_RANKED_COVERAGE)) barFieldSymbols.add(q.symbol);
+    const barFieldsBySymbol = await barDerivedFieldsBySymbolAsync(Array.from(barFieldSymbols));
     const applySeedBaseline = (quote: MarketQuote): MarketQuote => {
       const prior = seedBySymbol[quote.symbol] ?? seedBySymbol[normalizeSymbol(quote.symbol)];
       if (!prior) return quote;
-      return applyEnrichment(quote, persistedSlowEnrichment(prior));
+      return applyEnrichment(quote, persistedSlowEnrichment(prior), paperPolicy);
+    };
+    // Fallback quotes outside the enrichment pool keep their gather-time score UNLESS bar-derived
+    // fields exist for them, in which case they are rescored with the same inputs as the pool so the
+    // mixed-score asymmetry cannot land at the candidate cut. Attaching is a no-op when no fields
+    // exist, preserving the previous behavior byte-for-byte for cache-less symbols.
+    const rescoreWithBarFields = (quote: MarketQuote): MarketQuote => {
+      const enriched = attachBarDerivedFields(quote, barFieldsBySymbol);
+      if (enriched === quote) return quote;
+      const factorBreakdown = scoreFactors(enriched, weights, portfolioSectorContext);
+      return { ...enriched, factorBreakdown, score: factorBreakdown.weightedTotal };
     };
 
     const applySeededPool = (): MarketQuote[] => {
       const seededBySymbol = new Map(
         preselectionPool.map((quote) => {
-          const enriched = applySeedBaseline(quote);
-          const factorBreakdown = scoreFactors(enriched, weights);
+          const enriched = attachBarDerivedFields(applySeedBaseline(quote), barFieldsBySymbol);
+          const factorBreakdown = scoreFactors(enriched, weights, portfolioSectorContext);
           return [quote.symbol, { ...enriched, factorBreakdown, score: factorBreakdown.weightedTotal }] as const;
         })
       );
       return ranked
-        .map((quote) => seededBySymbol.get(quote.symbol) ?? quote)
+        .map((quote) => seededBySymbol.get(quote.symbol) ?? rescoreWithBarFields(quote))
         .sort(compareMarketQuotes);
     };
 
@@ -617,13 +659,13 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
           const rescoredBySymbol = new Map(
             baselinePool.map((quote) => {
               const live = enrichment[quote.symbol];
-              const enriched = live ? applyEnrichment(quote, live) : quote;
-              const factorBreakdown = scoreFactors(enriched, weights);
+              const enriched = attachBarDerivedFields(live ? applyEnrichment(quote, live, paperPolicy) : quote, barFieldsBySymbol);
+              const factorBreakdown = scoreFactors(enriched, weights, portfolioSectorContext);
               return [quote.symbol, { ...enriched, factorBreakdown, score: factorBreakdown.weightedTotal }] as const;
             })
           );
           rescoredRanked = ranked
-            .map((quote) => rescoredBySymbol.get(quote.symbol) ?? applySeedBaseline(quote))
+            .map((quote) => rescoredBySymbol.get(quote.symbol) ?? rescoreWithBarFields(applySeedBaseline(quote)))
             .sort(compareMarketQuotes);
         }
       } catch (error) {
@@ -642,13 +684,13 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
       // Skip mode (interactive) or no provider: still surface last-known per-field data.
       const seededBySymbol = new Map(
         preselectionPool.map((quote) => {
-          const enriched = applySeedBaseline(quote);
-          const factorBreakdown = scoreFactors(enriched, weights);
+          const enriched = attachBarDerivedFields(applySeedBaseline(quote), barFieldsBySymbol);
+          const factorBreakdown = scoreFactors(enriched, weights, portfolioSectorContext);
           return [quote.symbol, { ...enriched, factorBreakdown, score: factorBreakdown.weightedTotal }] as const;
         })
       );
       rescoredRanked = ranked
-        .map((quote) => seededBySymbol.get(quote.symbol) ?? quote)
+        .map((quote) => seededBySymbol.get(quote.symbol) ?? rescoreWithBarFields(quote))
         .sort(compareMarketQuotes);
       const seedHits = preselectionPool.filter(
         (q) => seedBySymbol[q.symbol] || seedBySymbol[normalizeSymbol(q.symbol)]
@@ -772,7 +814,7 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
       // Recompute the score: positioning depends on senateTrades/insiderSentiment and momentum
       // now blends technicalScore — both filled by the overlay — so a freshly-disclosed
       // smart-money name or a strong technical signal ranks up deterministically.
-      const factorBreakdown = scoreFactors(overlaid, weights);
+      const factorBreakdown = scoreFactors(overlaid, weights, portfolioSectorContext);
       return { ...overlaid, factorBreakdown, score: factorBreakdown.weightedTotal };
     });
     // Re-sort so the positioning/technical lift actually reorders the displayed candidates.
@@ -797,12 +839,17 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
       return { ...quote, sectorRelStrength: Math.round((quote.intradayChangePct - sectorAvg) * 100) / 100 };
     });
 
-    // Record the candidate set as the technical watchlist so the in-house "computed"
-    // producer (TECHNICAL_SOURCE=computed) knows which names to pull OHLC for next refresh.
-    // Cheap local write; a no-op consumer in TradingView push mode.
+    // Record the candidate set plus a rotating slice of the broader ranked universe as the
+    // technical watchlist so the in-house "computed" producer (TECHNICAL_SOURCE=computed) and
+    // nightly OHLC rotation gradually discover broader-universe names rather than only refreshing
+    // yesterday's top candidates.
     if (topCandidates.length > 0) {
       try {
-        setTechnicalWatchlist(topCandidates.map((quote) => quote.symbol));
+        const watchlistSymbols = buildRotatingTechnicalWatchlist(
+          topCandidates.map((quote) => quote.symbol),
+          rescoredRanked.map((quote) => quote.symbol)
+        );
+        setTechnicalWatchlist(watchlistSymbols);
       } catch {
         /* watchlist persistence is best-effort; never block a scan on it */
       }
@@ -836,30 +883,33 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
       dataCoverage = undefined;
     }
 
-    const result: MarketScan = {
-      source,
-      generatedAt: new Date().toISOString(),
-      scannedSymbols: new Set([...allowed, ...quotes.map((quote) => quote.symbol)]).size,
-      returnedQuotes: quotes.length,
-      candidateLimit,
-      outlierReserve,
-      outlierCandidateCount: eventExtra.length,
-      heldCandidateCount,
-      breadthPct,
-      topCandidates,
-      sectorBySymbol: sectorBySymbol(mergedRanked),
-      quotesBySymbol: quotesBySymbol(mergedRanked),
-      cacheTtlMs: options?.ttlMs ?? marketCacheTtlMs(),
-      cached,
-      warnings,
-      ...(universeQuoteRecoverySource ? { universeQuoteRecoverySource } : {}),
-      dataCoverage
-    };
+    const result = stampScanPaperDelay(
+      {
+        source,
+        generatedAt: new Date().toISOString(),
+        scannedSymbols: new Set([...allowed, ...quotes.map((quote) => quote.symbol)]).size,
+        returnedQuotes: quotes.length,
+        candidateLimit,
+        outlierReserve,
+        outlierCandidateCount: eventExtra.length,
+        heldCandidateCount,
+        breadthPct,
+        topCandidates,
+        sectorBySymbol: sectorBySymbol(mergedRanked),
+        quotesBySymbol: quotesBySymbol(mergedRanked),
+        cacheTtlMs: options?.ttlMs ?? marketCacheTtlMs(),
+        cached,
+        warnings,
+        ...(universeQuoteRecoverySource ? { universeQuoteRecoverySource } : {}),
+        dataCoverage
+      },
+      paperPolicy
+    );
 
     // Persist every filled field on every candidate (and the ranked merge set) into the
     // shared symbol_field_latest store — each field keeps its own as_of + fetched_at.
     // Fire-and-forget; never block or fail a scan on store write.
-    void persistScanFieldsToStore(topCandidates, result.generatedAt);
+    void persistScanFieldsToStore(result.topCandidates, result.generatedAt);
 
     return result;
   }
@@ -1036,10 +1086,55 @@ function persistScanFieldsToStore(candidates: MarketQuote[], fetchedAt: string):
     });
 }
 
-export function rankMarketQuotes(quotes: MarketQuote[], weights: ScoringWeights = DEFAULT_SCORING_WEIGHTS): MarketQuote[] {
+// Pinned on globalThis so duplicate Next.js bundles share one rotation position.
+declare global {
+  var __socraticTechnicalWatchlistRotationCursor: number | undefined;
+}
+
+/**
+ * Interleave top candidates with a rotating slice of the broader universe so nightly OHLC /
+ * technical refresh gradually covers non-top universe symbols instead of starving everything
+ * outside yesterday's top cut.
+ */
+export function buildRotatingTechnicalWatchlist(
+  topSymbols: string[],
+  universeSymbols: string[],
+  maxWatchlist = Math.max(1, Number(process.env.WEB_SOURCE_TECHNICAL_MAX ?? 40))
+): string[] {
+  const top = [...new Set(topSymbols.map(normalizeSymbol).filter(Boolean))];
+  const topSet = new Set(top);
+  const broader = [...new Set(universeSymbols.map(normalizeSymbol).filter((s) => Boolean(s) && !topSet.has(s)))];
+  if (broader.length === 0) return top.slice(0, maxWatchlist);
+
+  // Reserve ~35% of watchlist capacity (at least 1 slot when maxWatchlist > 1) for rotating broader-universe discovery.
+  const rotationSlots = maxWatchlist > 1 ? Math.max(1, Math.min(broader.length, Math.floor(maxWatchlist * 0.35))) : 0;
+  const topLimit = Math.max(1, maxWatchlist - rotationSlots);
+  const keptTop = top.slice(0, topLimit);
+
+  const rotated: string[] = [];
+  const start = (globalThis.__socraticTechnicalWatchlistRotationCursor ?? 0) % broader.length;
+  for (let i = 0; i < rotationSlots; i++) {
+    rotated.push(broader[(start + i) % broader.length]!);
+  }
+  globalThis.__socraticTechnicalWatchlistRotationCursor = (start + rotationSlots) % broader.length;
+
+  const combined = [...keptTop, ...rotated];
+  for (const sym of top.slice(topLimit)) {
+    if (combined.length >= maxWatchlist) break;
+    combined.push(sym);
+  }
+  return combined;
+}
+
+export function rankMarketQuotes(
+  quotes: MarketQuote[],
+  weights: ScoringWeights = DEFAULT_SCORING_WEIGHTS,
+  context?: ScoreFactorsContext
+): MarketQuote[] {
+  const effectiveContext: ScoreFactorsContext = context ?? { portfolioSectors: derivePortfolioSectorWeights(quotes) };
   return quotes
     .map((quote) => {
-      const factorBreakdown = scoreFactors(quote, weights);
+      const factorBreakdown = scoreFactors(quote, weights, effectiveContext);
       return { ...quote, factorBreakdown, score: factorBreakdown.weightedTotal };
     })
     .sort(compareMarketQuotes);
@@ -1059,7 +1154,7 @@ export function persistedSlowEnrichment(quote: MarketQuoteSummary): SymbolEnrich
     "fiftyTwoWeekHigh", "fiftyTwoWeekLow", "fcfYield", "debtToEquity",
     "epsGrowth", "institutionOwnershipPct", "targetMean", "targetHigh",
     "targetLow", "targetMedian", "returnOnEquity", "returnOnAssets",
-    "revenueGrowth", "freeCashFlowYield", "grossProfitMargin"
+    "revenueGrowth", "freeCashFlowYield", "grossProfitMargin", "sharesOutstanding"
   ]);
   const sources = Object.fromEntries(
     Object.entries(quote.sources ?? {}).filter(([field]) => slowSourceFields.has(field))
@@ -1097,6 +1192,7 @@ export function persistedSlowEnrichment(quote: MarketQuoteSummary): SymbolEnrich
     revenueGrowth: quote.revenueGrowth,
     freeCashFlowYield: quote.freeCashFlowYield,
     grossProfitMargin: quote.grossProfitMargin,
+    sharesOutstanding: quote.sharesOutstanding,
     sources,
     ...(fieldObservations && Object.keys(fieldObservations).length > 0
       ? { fieldObservations: fieldObservations as SymbolEnrichment["fieldObservations"] }
@@ -1136,16 +1232,53 @@ function persistedMarketQuotes(
   });
 }
 
-export function scoreFactors(quote: MarketQuote, weights: ScoringWeights = DEFAULT_SCORING_WEIGHTS): MarketFactorBreakdown {
+export interface ScoreFactorsContext {
+  /**
+   * Optional existing portfolio sector concentration: either a map of sector -> portfolio share
+   * (0..1 or 0..100%) / dollar market value, or an array of sector strings / position objects.
+   */
+  portfolioSectors?: Record<string, number> | string[] | Array<{ sector?: string; marketValue?: number }>;
+}
+
+export function derivePortfolioSectorWeights(
+  positions: Array<{ symbol?: string; sector?: string; marketValue?: number; positionMarketValue?: number }>,
+  quotes?: MarketQuote[]
+): Record<string, number> | undefined {
+  const quoteSectorBySym = new Map<string, string>();
+  if (quotes) {
+    for (const q of quotes) {
+      if (q.sector) quoteSectorBySym.set(normalizeSymbol(q.symbol), q.sector);
+    }
+  }
+  const bySector = new Map<string, number>();
+  let total = 0;
+  for (const pos of positions) {
+    const mv = Math.abs(pos.marketValue ?? pos.positionMarketValue ?? 0);
+    if (!(mv > 0)) continue;
+    const sym = pos.symbol ? normalizeSymbol(pos.symbol) : "";
+    const sector = (pos.sector ?? (sym ? quoteSectorBySym.get(sym) : undefined))?.trim();
+    if (!sector) continue;
+    bySector.set(sector, (bySector.get(sector) ?? 0) + mv);
+    total += mv;
+  }
+  if (total <= 0 || bySector.size === 0) return undefined;
+  return Object.fromEntries(Array.from(bySector.entries()).map(([sec, val]) => [sec, val / total]));
+}
+
+export function scoreFactors(
+  quote: MarketQuote,
+  weights: ScoringWeights = DEFAULT_SCORING_WEIGHTS,
+  context?: ScoreFactorsContext
+): MarketFactorBreakdown {
   const factors: Record<MarketFactor, number> = {
     liquidity: liquidityScore(quote),
     momentum: momentumScore(quote),
     value: valueScore(quote),
     quality: qualityScore(quote),
     volatility: volatilityScore(quote),
-    sentiment: clamp(quote.sentiment ?? 50),
+    sentiment: sentimentScore(quote),
     positioning: positioningScore(quote),
-    diversification: quote.positionMarketValue > 0 ? 45 : 80
+    diversification: diversificationScore(quote, context)
   };
   const normalized = normalizeWeights(weights);
   const weightedTotal = (Object.keys(factors) as MarketFactor[]).reduce(
@@ -1155,10 +1288,59 @@ export function scoreFactors(quote: MarketQuote, weights: ScoringWeights = DEFAU
   return { ...factors, weightedTotal: Math.round(weightedTotal * 100) / 100 };
 }
 
+/**
+ * Bulk-load the nightly EOD cache for a scan symbol set and derive the optional multi-horizon quote
+ * fields (ST-4679 OD-1). One chunked cache read, no network. Symbols whose stored series is stale
+ * (nightly rotation skipped them / cache predates the latest completed session) are SKIPPED — stale
+ * bars must never override live factor scoring or the volume cap. Symbols with no stored bars (or no
+ * derivable field) are absent from the map, so attaching stays byte-identical to today's fallback.
+ * `now` is injectable for deterministic tests.
+ */
+export function barDerivedFieldsBySymbol(symbols: string[], now: number = Date.now()): Map<string, BarDerivedQuoteFields> {
+  const out = new Map<string, BarDerivedQuoteFields>();
+  const barsBySymbol = fetchHistoryCacheEodBulk(symbols);
+  for (const [symbol, bars] of barsBySymbol) {
+    if (!isBarSeriesFresh(bars, now)) continue;
+    const fields = barDerivedQuoteFields(bars);
+    if (Object.keys(fields).length > 0) out.set(symbol, fields);
+  }
+  return out;
+}
+
+/**
+ * Async twin of {@link barDerivedFieldsBySymbol} over the yielding bulk cache read
+ * (event-loop stall fix, 2026-11-25).  The scan path uses this so the EOD window query cannot
+ * hold the event loop for seconds over a large candidate pool.
+ */
+export async function barDerivedFieldsBySymbolAsync(symbols: string[], now: number = Date.now()): Promise<Map<string, BarDerivedQuoteFields>> {
+  const out = new Map<string, BarDerivedQuoteFields>();
+  const barsBySymbol = await fetchHistoryCacheEodBulkAsync(symbols);
+  for (const [symbol, bars] of barsBySymbol) {
+    if (!isBarSeriesFresh(bars, now)) continue;
+    const fields = barDerivedQuoteFields(bars);
+    if (Object.keys(fields).length > 0) out.set(symbol, fields);
+  }
+  return out;
+}
+
+/**
+ * Merge a symbol's bar-derived fields onto a quote ahead of scoreFactors. Looks up by the quote's
+ * symbol then its normalized form (the cache map is keyed by normalized symbol). Returns the quote
+ * unchanged when no fields exist for it, preserving the absent-bars fallback exactly.
+ */
+export function attachBarDerivedFields(
+  quote: MarketQuote,
+  fieldsBySymbol: Map<string, BarDerivedQuoteFields>
+): MarketQuote {
+  const fields = fieldsBySymbol.get(quote.symbol) ?? fieldsBySymbol.get(normalizeSymbol(quote.symbol));
+  return fields ? { ...quote, ...fields } : quote;
+}
+
 export function mergeQuoteData(
   scan: MarketScan,
   quoteData: Record<string, Partial<BrokerQuote>>
 ): MarketScan {
+  const paperPolicy = paperPolicyFromStamp(scan.priceDelay);
   // When a merge accepts a real broker bid/ask/price/volume, refresh THAT field's provenance too.
   // Otherwise a "yahoo-finance-synthetic" tag from the quote-only fallback (toQuoteOnlyMarketQuote)
   // would stick even after a real broker spread is merged in, making a genuine ask look synthetic to
@@ -1306,7 +1488,8 @@ export function mergeQuoteData(
       intradayChangePct = extra.changePct;
       netChange = extra.change ?? netChange;
     }
-    return {
+    return alignQuoteToPaperPolicy(
+      {
       ...quote,
       bid: usedBid ?? quote.bid,
       ask: usedAsk ?? quote.ask,
@@ -1332,6 +1515,7 @@ export function mergeQuoteData(
       delayToleranceSec: extra.delayToleranceSec ?? quote.delayToleranceSec,
       fetchedAt: extra.fetchedAt ?? quote.fetchedAt,
       delayedFallback: extra.delayedFallback ?? quote.delayedFallback,
+      priceDelayLabel: extra.priceDelayLabel ?? quote.priceDelayLabel,
       // Carry synthetic bid/ask flags through from the broker/Yahoo quote. When a side had a real value
       // (usedBid/usedAsk), the flag reflects whether THAT value was synthetic. When the side wasn't
       // provided, the original quote's flag is preserved by the spread operator above.
@@ -1348,7 +1532,10 @@ export function mergeQuoteData(
         prevClose: effectivePrevClose,
         vwap: positiveNumber(extra.vwap) ?? quote.vwap
       })
-    };
+    },
+      quote,
+      paperPolicy
+    );
   };
   const topCandidates = scan.topCandidates.map(normalize);
   const quoteMap = Object.fromEntries(
@@ -1374,7 +1561,7 @@ export function mergeQuoteData(
         intradayChangePct = extra.changePct;
         netChange = extra.change ?? netChange;
       }
-      const merged: MarketQuoteSummary = {
+      const merged: MarketQuoteSummary = alignQuoteToPaperPolicy({
         ...quote,
         bid: usedBid ?? quote.bid,
         ask: usedAsk ?? quote.ask,
@@ -1397,6 +1584,7 @@ export function mergeQuoteData(
         delayToleranceSec: extra?.delayToleranceSec ?? quote.delayToleranceSec,
         fetchedAt: extra?.fetchedAt ?? quote.fetchedAt,
         delayedFallback: extra?.delayedFallback ?? quote.delayedFallback,
+        priceDelayLabel: extra?.priceDelayLabel ?? quote.priceDelayLabel,
         syntheticBid: usedBid ? bidSynthetic : quote.syntheticBid,
         syntheticAsk: usedAsk ? askSynthetic : quote.syntheticAsk,
         sources: extra ? refreshSideProvenance(quote.sources, extra) : quote.sources,
@@ -1412,7 +1600,7 @@ export function mergeQuoteData(
               vwap: positiveNumber(extra.vwap) ?? quote.vwap
             })
           : quote.fieldObservations
-      };
+      }, quote, paperPolicy);
       return [quote.symbol, merged] as const;
     })
   );
@@ -1421,7 +1609,7 @@ export function mergeQuoteData(
     if (!symbol || quoteMap[symbol]) continue;
     const price = positiveNumber(quote.price);
     if (!price) continue;
-    quoteMap[symbol] = {
+    const added = alignQuoteToPaperPolicy({
       symbol,
       price,
       bid: positiveNumber(quote.bid),
@@ -1457,8 +1645,11 @@ export function mergeQuoteData(
       syntheticAsk: quote.syntheticAsk ?? quote.syntheticSpread ?? false,
       // Seed per-side provenance for a NEWLY-added quote too — otherwise a synthetic bid/ask on an
       // added row carries no sources and reads as a real quoted spread downstream (hasRealAsk etc.).
-      sources: refreshSideProvenance(undefined, quote)
-    };
+      sources: refreshSideProvenance(undefined, quote),
+      priceDelayLabel: quote.priceDelayLabel
+    }, { symbol, price: 0, score: 0 }, paperPolicy);
+    if (!(added.price > 0)) continue;
+    quoteMap[symbol] = added;
   }
   return {
     ...scan,
@@ -1992,12 +2183,78 @@ export function toQuoteOnlyMarketQuote(symbol: string, quote: YahooFinanceQuote,
   };
 }
 
+function alignQuoteToPaperPolicy<T extends {
+  price: number;
+  asOf?: string;
+  provider?: string;
+  expectedDelaySec?: number;
+  venuePriceAuthoritative?: boolean;
+  bid?: number;
+  ask?: number;
+  priceDelayLabel?: "15-min delayed";
+}>(merged: T, prior: T, policy: PaperDelayedPricePolicy | undefined): T {
+  if (!policy?.active) return merged;
+  const chosen = choosePaperPrice(
+    [
+      {
+        price: merged.price,
+        asOf: merged.asOf,
+        provider: merged.provider,
+        expectedDelaySec: merged.expectedDelaySec,
+        venuePriceAuthoritative: merged.venuePriceAuthoritative,
+        bid: merged.bid,
+        ask: merged.ask
+      },
+      {
+        price: prior.price,
+        asOf: prior.asOf,
+        provider: prior.provider,
+        expectedDelaySec: prior.expectedDelaySec,
+        venuePriceAuthoritative: prior.venuePriceAuthoritative,
+        bid: prior.bid,
+        ask: prior.ask
+      }
+    ],
+    policy
+  );
+  if (chosen.withheld || chosen.price === undefined) {
+    return { ...merged, price: 0, bid: undefined, ask: undefined, priceDelayLabel: undefined };
+  }
+  return {
+    ...merged,
+    price: chosen.price,
+    asOf: chosen.asOf,
+    bid: chosen.bid,
+    ask: chosen.ask,
+    priceDelayLabel: chosen.priceDelayLabel
+  };
+}
+
+function stampScanPaperDelay(scan: MarketScan, policy: PaperDelayedPricePolicy): MarketScan {
+  if (!policy.active || !policy.asOf) return scan;
+  return {
+    ...scan,
+    topCandidates: scan.topCandidates.map((quote) => alignQuoteToPaperPolicy(quote, quote, policy)),
+    quotesBySymbol: Object.fromEntries(
+      Object.entries(scan.quotesBySymbol).map(([symbol, quote]) => [
+        symbol,
+        alignQuoteToPaperPolicy(quote, quote, policy)
+      ])
+    ),
+    priceDelay: { label: policy.label, asOf: policy.asOf }
+  };
+}
+
 // Merge a provider enrichment record onto a screener quote (first-non-undefined wins,
 // enrichment overriding the screener). Exported + exhaustive on purpose: every enriched
 // field on SymbolEnrichment must be folded here or it silently never reaches the quote —
 // the dashboard, scoring, and the agent prompt all read these off MarketQuote. This is the
 // "merge in market.ts" half of the cross-file enrichment trap documented in CLAUDE.md.
-export function applyEnrichment(quote: MarketQuote, extra: SymbolEnrichment): MarketQuote {
+export function applyEnrichment(
+  quote: MarketQuote,
+  extra: SymbolEnrichment,
+  policy?: PaperDelayedPricePolicy
+): MarketQuote {
   const enrichmentBid = extra.bid && extra.bid > 0;
   const enrichmentAsk = extra.ask && extra.ask > 0;
   // SEC-derived market cap is a gap fill.  The cascade builds its base only from
@@ -2024,11 +2281,66 @@ export function applyEnrichment(quote: MarketQuote, extra: SymbolEnrichment): Ma
     if (quote.fieldObservations?.marketCap) fieldObservations.marketCap = quote.fieldObservations.marketCap;
     else delete fieldObservations.marketCap;
   }
+  const paperChoice = policy?.active
+    ? choosePaperPrice(
+        [
+          {
+            price: extra.price,
+            asOf: extra.asOf,
+            provider: extra.sources?.price,
+            expectedDelaySec: extra.expectedDelaySec,
+            venuePriceAuthoritative: extra.venuePriceAuthoritative,
+            bid: extra.bid,
+            ask: extra.ask
+          },
+          {
+            price: quote.price,
+            asOf: quote.asOf,
+            provider: quote.provider,
+            expectedDelaySec: quote.expectedDelaySec,
+            venuePriceAuthoritative: quote.venuePriceAuthoritative,
+            bid: quote.bid,
+            ask: quote.ask
+          }
+        ],
+        policy
+      )
+    : undefined;
+  const paperWithheld = Boolean(paperChoice && (paperChoice.withheld || paperChoice.price === undefined));
+  const price = paperChoice
+    ? paperWithheld
+      ? 0
+      : paperChoice.price ?? 0
+    : extra.price && extra.price > 0
+      ? extra.price
+      : quote.price;
+  const bid = paperChoice ? (paperWithheld ? undefined : paperChoice.bid) : enrichmentBid ? extra.bid : quote.bid;
+  const ask = paperChoice ? (paperWithheld ? undefined : paperChoice.ask) : enrichmentAsk ? extra.ask : quote.ask;
+  const asOf = paperChoice ? paperChoice.asOf : extra.asOf ?? quote.asOf;
+  const priceDelayLabel = paperChoice ? paperChoice.priceDelayLabel : quote.priceDelayLabel;
+  const syntheticBidResolved = paperChoice
+    ? paperWithheld
+      ? false
+      : enrichmentBid && paperChoice.bid === extra.bid
+        ? false
+        : quote.syntheticBid
+    : enrichmentBid
+      ? false
+      : quote.syntheticBid;
+  const syntheticAskResolved = paperChoice
+    ? paperWithheld
+      ? false
+      : enrichmentAsk && paperChoice.ask === extra.ask
+        ? false
+        : quote.syntheticAsk
+    : enrichmentAsk
+      ? false
+      : quote.syntheticAsk;
   return {
     ...quote,
-    price: extra.price && extra.price > 0 ? extra.price : quote.price,
-    bid: enrichmentBid ? extra.bid : quote.bid,
-    ask: enrichmentAsk ? extra.ask : quote.ask,
+    price,
+    bid,
+    ask,
     bidSize: extra.bidSize && extra.bidSize > 0 ? extra.bidSize : quote.bidSize,
     askSize: extra.askSize && extra.askSize > 0 ? extra.askSize : quote.askSize,
     prevClose: extra.prevClose && extra.prevClose > 0 ? extra.prevClose : quote.prevClose,
@@ -2038,11 +2350,12 @@ export function applyEnrichment(quote: MarketQuote, extra: SymbolEnrichment): Ma
     netChange: typeof extra.netChange === "number" ? extra.netChange : quote.netChange,
     // Enrichment providers supply REAL bid/ask (exchange/broker); clear the synthetic flag when they
     // override a side. When enrichment doesn't provide bid/ask, the original flag is preserved by spread.
-    syntheticBid: enrichmentBid ? false : quote.syntheticBid,
-    syntheticAsk: enrichmentAsk ? false : quote.syntheticAsk,
+    syntheticBid: syntheticBidResolved,
+    syntheticAsk: syntheticAskResolved,
     intradayChangePct: typeof extra.intradayChangePct === "number" ? extra.intradayChangePct : quote.intradayChangePct,
     vwap: extra.vwap && extra.vwap > 0 ? extra.vwap : quote.vwap,
-    asOf: extra.asOf ?? quote.asOf,
+    asOf,
+    priceDelayLabel,
     // DELAYED-TAPE METADATA: a `delayed_sip` enrichment (Alpaca PAPER) must be
     // aged with the delayed-tape rules, not the realtime-stale bar — otherwise
     // a healthy ~900s-old print is treated as a stale realtime quote and every
@@ -2092,7 +2405,7 @@ export function applyEnrichment(quote: MarketQuote, extra: SymbolEnrichment): Ma
     returnOnEquity: extra.returnOnEquity ?? quote.returnOnEquity,
     returnOnAssets: extra.returnOnAssets ?? quote.returnOnAssets,
     revenueGrowth: extra.revenueGrowth ?? quote.revenueGrowth,
-    freeCashFlowYield: extra.freeCashFlowYield ?? quote.freeCashFlowYield,
+    freeCashFlowYield: extra.freeCashFlowYield ?? extra.fcfYield ?? quote.freeCashFlowYield ?? quote.fcfYield,
     grossProfitMargin: extra.grossProfitMargin ?? quote.grossProfitMargin,
     congressTradesQuiver: extra.congressTradesQuiver ?? quote.congressTradesQuiver,
     insiderTradesQuiver: extra.insiderTradesQuiver ?? quote.insiderTradesQuiver,
@@ -2203,8 +2516,45 @@ export function computeSignalAttribution(
   return { technical: floors[0], news: floors[1], fundamentals: floors[2], market: floors[3] };
 }
 
+type ExtendedFactorQuote = MarketQuote & {
+  avgVolume20d?: number;
+  averageVolume20d?: number;
+  avgVol20d?: number;
+  return5d?: number;
+  return20d?: number;
+  return60d?: number;
+  return126d?: number;
+  roc5d?: number;
+  roc20d?: number;
+  roc60d?: number;
+  roc126d?: number;
+  realizedVol20d?: number;
+  realizedVol60d?: number;
+  realizedVolPct?: number;
+  atrPct?: number;
+  atr14?: number;
+  earnYld?: number;
+  earningsYield?: number;
+  sentimentDated?: boolean;
+  portfolioSectors?: ScoreFactorsContext["portfolioSectors"];
+};
+
 function liquidityScore(quote: MarketQuote): number {
-  if (quote.volume > 0) return clamp(((Math.log10(Math.max(quote.volume, 1)) - 4) / 4) * 100);
+  const ext = quote as ExtendedFactorQuote;
+  const volOrAvg20d =
+    typeof ext.avgVolume20d === "number" && ext.avgVolume20d > 0
+      ? ext.avgVolume20d
+      : typeof ext.averageVolume20d === "number" && ext.averageVolume20d > 0
+        ? ext.averageVolume20d
+        : typeof ext.avgVol20d === "number" && ext.avgVol20d > 0
+          ? ext.avgVol20d
+          : quote.volume;
+  if (volOrAvg20d > 0) {
+    const effectivePrice = typeof quote.price === "number" && quote.price > 0 ? quote.price : 1;
+    const dollarVolume = effectivePrice * volOrAvg20d;
+    // Map log10(price * volumeOrAvgVol20d) across [$100k (10^5) .. $1B (10^9)] onto [0, 100]
+    return clamp(((Math.log10(Math.max(dollarVolume, 1)) - 5) / 4) * 100);
+  }
   if (quote.marketCap && quote.marketCap > 0) return clamp(((Math.log10(quote.marketCap) - 8) / 4) * 100);
   return 35;
 }
@@ -2229,45 +2579,189 @@ function intradayMomentum(pct: number): number {
   return (Math.tanh(pct / 10) + 1) * 50;
 }
 
-function momentumScore(quote: MarketQuote): number {
-  const intraday = intradayMomentum(quote.intradayChangePct);
+function multiHorizonTrendScore(quote: MarketQuote): number | undefined {
+  const ext = quote as ExtendedFactorQuote;
+  const r20 = ext.return20d ?? ext.roc20d;
+  const r60 = ext.return60d ?? ext.roc60d;
+  const r126 = ext.return126d ?? ext.roc126d;
+  const r5 = ext.return5d ?? ext.roc5d;
 
-  // Blend in the 52-week price position when available: near the high reflects
-  // sustained strength/breakout; near the low reflects weakness (or mean-reversion).
-  // DE-COLLINEARIZATION: when technicalScore IS present, it already encodes the
-  // RSI/MACD/SMA-stack signals that are themselves functions of "price near its highs"
-  // — the same information expressed by the 52-week position. Keeping the 52w weight
-  // at 0.4 in that case would triple-count trend (intraday + 52w + technical). Instead
-  // we reduce it to 0.15 when technicalScore is available, preserving a small
-  // breakout/breakdown signal while removing the bulk of the redundancy.
+  const horizons: Array<{ val: number; weight: number; scale: number }> = [];
+  if (typeof r20 === "number" && Number.isFinite(r20)) horizons.push({ val: r20, weight: 0.35, scale: 15 });
+  if (typeof r60 === "number" && Number.isFinite(r60)) horizons.push({ val: r60, weight: 0.35, scale: 25 });
+  if (typeof r126 === "number" && Number.isFinite(r126)) horizons.push({ val: r126, weight: 0.30, scale: 40 });
+
+  if (horizons.length === 0) return undefined;
+  const totalWeight = horizons.reduce((sum, h) => sum + h.weight, 0);
+  let compositeSignal = horizons.reduce((sum, h) => sum + (Math.tanh(h.val / h.scale) * 50) * (h.weight / totalWeight), 0);
+
+  // Subtract 5d short-term reversal penalty/boost (mean-reversion over 1 week)
+  if (typeof r5 === "number" && Number.isFinite(r5)) {
+    compositeSignal -= Math.tanh(r5 / 8) * 15;
+  } else if (Number.isFinite(quote.intradayChangePct)) {
+    // Dampen pure 1-day chase when multi-horizon history is present
+    compositeSignal -= Math.tanh(quote.intradayChangePct / 10) * 5;
+  }
+  return clamp(50 + compositeSignal);
+}
+
+function momentumScore(quote: MarketQuote): number {
+  const multiHorizon = multiHorizonTrendScore(quote);
   const pos = pricePosition52w(quote);
   const hasTech = typeof quote.technicalScore === "number";
-  const w52 = hasTech ? 0.15 : 0.4;
-  const base = typeof pos === "number"
-    ? intraday * (1 - w52) + pos * w52
-    : intraday;
 
-  // Blend in the bar-based technical read when present (RSI/MACD/MA crossovers from a
-  // real price-history series — the one momentum input the snapshot screener lacks).
-  // Reduced from 0.5 to 0.4 (technical is informative but already subsumes much of the
-  // 52-week-position signal above; keeping it at 0.5 was an implicit double-weight on
-  // trend relative to the fresh intraday signal).
-  if (hasTech) {
-    return clamp(base * 0.6 + quote.technicalScore! * 0.4);
+  if (multiHorizon !== undefined) {
+    let base = multiHorizon;
+    if (typeof pos === "number") {
+      base = base * 0.8 + pos * 0.2;
+    }
+    if (hasTech) {
+      return clamp(base * 0.65 + quote.technicalScore! * 0.35);
+    }
+    return clamp(base);
   }
-  return clamp(base);
+
+  // Graceful fallback when 20d/60d/126d history is unavailable:
+  // Avoid pure 1-day intraday chase by prioritizing 52-week trend and technicalScore when present,
+  // and damping 1-day intraday spikes.
+  const intraday = intradayMomentum(quote.intradayChangePct);
+  if (typeof pos === "number" && hasTech) {
+    return clamp(quote.technicalScore! * 0.5 + pos * 0.35 + intraday * 0.15);
+  }
+  if (hasTech) {
+    return clamp(quote.technicalScore! * 0.65 + intraday * 0.35);
+  }
+  if (typeof pos === "number") {
+    return clamp(pos * 0.65 + intraday * 0.35);
+  }
+  return clamp(intraday);
 }
 
 function volatilityScore(quote: MarketQuote): number {
-  // Higher = steadier (less realized + systematic volatility). Beta, when available,
-  // adjusts the intraday-only base so high-beta names score as riskier.
-  let base = 100 - Math.abs(quote.intradayChangePct) * 12;
+  // Higher = steadier (less realized + systematic volatility).
+  // Prefer 20d/60d annualized realized volatility (%) or daily ATR% over 1-day intraday move.
+  const ext = quote as ExtendedFactorQuote;
+  const rv20 = typeof ext.realizedVol20d === "number" && ext.realizedVol20d > 0 ? ext.realizedVol20d : undefined;
+  const rv60 = typeof ext.realizedVol60d === "number" && ext.realizedVol60d > 0 ? ext.realizedVol60d : undefined;
+  const rvGeneric = typeof ext.realizedVolPct === "number" && ext.realizedVolPct > 0 ? ext.realizedVolPct : undefined;
+  const atrPct =
+    typeof ext.atrPct === "number" && ext.atrPct > 0
+      ? ext.atrPct
+      : typeof ext.atr14 === "number" && ext.atr14 > 0 && quote.price > 0
+        ? (ext.atr14 / quote.price) * 100
+        : undefined;
+
+  let base: number;
+  if (rv20 !== undefined || rv60 !== undefined || rvGeneric !== undefined || atrPct !== undefined) {
+    // Convert ATR% (daily range %) to annualized vol equivalent (~√252 ≈ 15.87) if realizedVol is absent
+    const effectiveAnnualVol =
+      rv20 !== undefined && rv60 !== undefined
+        ? rv20 * 0.6 + rv60 * 0.4
+        : rv20 ?? rv60 ?? rvGeneric ?? (atrPct! * 15.87);
+    // Annualized vol 15% -> ~85, 30% -> ~65, 50% -> ~38, 80%+ -> ~0
+    base = 105 - effectiveAnnualVol * 1.33;
+    if (atrPct !== undefined && (rv20 !== undefined || rv60 !== undefined || rvGeneric !== undefined)) {
+      const atrScore = 105 - atrPct * 18;
+      base = base * 0.75 + atrScore * 0.25;
+    }
+  } else if (
+    typeof quote.fiftyTwoWeekHigh === "number" &&
+    typeof quote.fiftyTwoWeekLow === "number" &&
+    quote.fiftyTwoWeekHigh > quote.fiftyTwoWeekLow &&
+    quote.fiftyTwoWeekLow > 0
+  ) {
+    // 52w range proxy for 60d/annualized volatility when bars are not attached to the quote
+    const rangeRatio = (quote.fiftyTwoWeekHigh - quote.fiftyTwoWeekLow) / ((quote.fiftyTwoWeekHigh + quote.fiftyTwoWeekLow) / 2);
+    const rangeBase = 95 - rangeRatio * 55;
+    const intradayPenalty = Math.abs(quote.intradayChangePct) * 3;
+    base = rangeBase - intradayPenalty;
+  } else {
+    base = 85 - Math.abs(quote.intradayChangePct) * 6;
+  }
+
   if (typeof quote.beta === "number" && quote.beta > 0) {
     if (quote.beta > 1.5) base -= 15;
     else if (quote.beta > 1.1) base -= 6;
     else if (quote.beta < 0.8) base += 6;
   }
   return clamp(base);
+}
+
+function sentimentScore(quote: MarketQuote): number {
+  const rawSentiment = typeof quote.sentiment === "number" && Number.isFinite(quote.sentiment) ? quote.sentiment : undefined;
+  const analyst = typeof quote.analystScore === "number" && Number.isFinite(quote.analystScore) ? quote.analystScore : undefined;
+  if (rawSentiment === undefined && analyst === undefined) return 50;
+
+  const ext = quote as ExtendedFactorQuote;
+  const sentimentObs = quote.fieldObservations?.sentiment ?? quote.fieldObservations?.headlines;
+  const hasDatedTimestamp =
+    ext.sentimentDated === true ||
+    Boolean(sentimentObs?.asOf && sentimentObs.asOf !== sentimentObs.fetchedAt);
+  // Undated headline keyword sentiment is downweighted from 0.6 -> 0.2.
+  const hasHeadlineArray = Array.isArray(quote.headlines) && quote.headlines.length > 0;
+  const isUndatedHeadline = (hasHeadlineArray || ext.sentimentDated === false) && !hasDatedTimestamp;
+  const headlineWeight = isUndatedHeadline ? 0.2 : 0.6;
+
+  if (rawSentiment !== undefined && analyst !== undefined) {
+    return clamp(50 + (rawSentiment - 50) * headlineWeight + (analyst - 50) * (1 - headlineWeight));
+  }
+  if (rawSentiment !== undefined) {
+    if (isUndatedHeadline) {
+      return clamp(50 + (rawSentiment - 50) * 0.2);
+    }
+    return clamp(rawSentiment);
+  }
+  return clamp(50 + (analyst! - 50) * 0.6);
+}
+
+function diversificationScore(quote: MarketQuote, context?: ScoreFactorsContext): number {
+  if (quote.positionMarketValue > 0) return 45;
+  const ext = quote as ExtendedFactorQuote;
+  const rawSectors = context?.portfolioSectors ?? ext.portfolioSectors;
+  if (!rawSectors || !quote.sector) return 80;
+
+  const targetSector = quote.sector.trim().toLowerCase();
+  if (!targetSector) return 80;
+
+  let sectorShare = 0;
+  let hasPortfolioData = false;
+
+  if (Array.isArray(rawSectors)) {
+    if (rawSectors.length === 0) return 80;
+    let totalWeight = 0;
+    let matchWeight = 0;
+    for (const item of rawSectors) {
+      if (typeof item === "string") {
+        const s = item.trim().toLowerCase();
+        if (!s) continue;
+        totalWeight += 1;
+        if (s === targetSector) matchWeight += 1;
+      } else if (item && typeof item === "object") {
+        const s = item.sector?.trim().toLowerCase();
+        const w = typeof item.marketValue === "number" && item.marketValue > 0 ? item.marketValue : 1;
+        if (!s) continue;
+        totalWeight += w;
+        if (s === targetSector) matchWeight += w;
+      }
+    }
+    if (totalWeight > 0) {
+      hasPortfolioData = true;
+      sectorShare = matchWeight / totalWeight;
+    }
+  } else if (typeof rawSectors === "object") {
+    const entries = Object.entries(rawSectors).filter(([, v]) => typeof v === "number" && Number.isFinite(v) && v > 0);
+    if (entries.length === 0) return 80;
+    hasPortfolioData = true;
+    const total = entries.reduce((sum, [, v]) => sum + v, 0);
+    const matched = entries.find(([k]) => k.trim().toLowerCase() === targetSector)?.[1] ?? 0;
+    // Handle both fractional shares (summing to <= 1.05) and percentage/dollar maps
+    sectorShare = total > 1.05 ? matched / total : matched;
+  }
+
+  if (!hasPortfolioData) return 80;
+  if (sectorShare <= 0) return 85; // Bonus for adding a brand-new unrepresented sector
+  // Penalize linearly with existing sector concentration: 25% share -> ~64, 50% share -> ~48, 100% -> 25
+  return clamp(Math.round(80 - sectorShare * 65));
 }
 
 /**
@@ -2277,10 +2771,49 @@ function volatilityScore(quote: MarketQuote): number {
  * not just the LLM prompt. Populated from the web-source overlay (see scanMarket), so
  * the score is recomputed AFTER the overlay there.
  */
+function congressPositioningDelta(quote: MarketQuote): number | null {
+  const rawField = (quote as unknown as {
+    congressCompositeScore?: number | {
+      score?: number;
+      signedScore?: number;
+      direction?: "BUY" | "SELL" | "NEUTRAL";
+      confidence?: number;
+    };
+  }).congressCompositeScore;
+
+  const isObj = typeof rawField === "object" && rawField !== null;
+  const direction = isObj ? rawField.direction : quote.congressCompositeDirection;
+  const confidence = isObj ? rawField.confidence : quote.congressCompositeConfidence;
+  const rawSigned = isObj
+    ? (rawField.signedScore ??
+      (typeof rawField.score === "number" && Number.isFinite(rawField.score)
+        ? (direction === "SELL" ? -Math.abs(rawField.score) : direction === "BUY" ? Math.abs(rawField.score) : undefined)
+        : undefined))
+    : (quote.congressCompositeSignedScore ??
+      (typeof rawField === "number" && Number.isFinite(rawField)
+        ? (direction === "SELL" ? -Math.abs(rawField) : direction === "BUY" ? Math.abs(rawField) : undefined)
+        : undefined));
+
+  if (typeof rawSigned !== "number" || !Number.isFinite(rawSigned) || rawSigned === 0) {
+    return null;
+  }
+  if (typeof confidence !== "number" || !Number.isFinite(confidence) || !(confidence > 0)) {
+    return null;
+  }
+  const effectiveDirection = direction ?? (rawSigned > 0 ? "BUY" : "SELL");
+  if (effectiveDirection === "NEUTRAL") return null;
+
+  const reconciledSigned = effectiveDirection === "BUY" ? Math.abs(rawSigned) : -Math.abs(rawSigned);
+  return Math.round(Math.max(-18, Math.min(18, reconciledSigned * 0.18)));
+}
+
 function positioningScore(quote: MarketQuote): number {
   let base = 50;
-  if (typeof quote.senateTrades === "number" && quote.senateTrades !== 0) {
-    // Net distinct congressional buy members minus sell members.
+  const congressDelta = congressPositioningDelta(quote);
+  if (congressDelta !== null) {
+    base += congressDelta;
+  } else if (typeof quote.senateTrades === "number" && quote.senateTrades !== 0) {
+    // Fallback when congressCompositeScore is absent: net distinct congressional buy members minus sell members.
     base += quote.senateTrades > 0
       ? Math.min(18, 8 + (quote.senateTrades - 1) * 5)
       : -Math.min(18, 8 + (-quote.senateTrades - 1) * 5);
@@ -2299,30 +2832,96 @@ function positioningScore(quote: MarketQuote): number {
 }
 
 function valueScore(quote: MarketQuote): number {
-  // Prefer a real P/E signal when available; otherwise fall back to a market-cap heuristic.
-  let base: number;
+  // Return neutral 50 when valuation is missing rather than a mega-cap marketCap proxy (`marketCap >= 5B ? 65`).
+  const ext = quote as ExtendedFactorQuote;
+  let base = 50;
+  let hasPrimaryValuation = false;
+
+  const earnYld =
+    typeof ext.earnYld === "number" && Number.isFinite(ext.earnYld)
+      ? ext.earnYld
+      : typeof ext.earningsYield === "number" && Number.isFinite(ext.earningsYield)
+        ? ext.earningsYield
+        : typeof quote.eps === "number" && Number.isFinite(quote.eps) && quote.price > 0
+          ? (quote.eps / quote.price) * 100
+          : undefined;
+
   if (quote.peRatio && quote.peRatio > 0) {
     base = quote.peRatio <= 15 ? 78 : quote.peRatio <= 25 ? 64 : quote.peRatio <= 40 ? 50 : 36;
-  } else if (!quote.marketCap || quote.marketCap <= 0) {
-    base = 50;
-  } else {
-    base = quote.marketCap >= 5_000_000_000 ? 65 : quote.marketCap >= 1_000_000_000 ? 55 : 45;
+    hasPrimaryValuation = true;
+  } else if (earnYld !== undefined) {
+    base = earnYld >= 7 ? 78 : earnYld >= 4 ? 64 : earnYld >= 2.5 ? 50 : earnYld >= 0 ? 36 : 25;
+    hasPrimaryValuation = true;
   }
+
+  // Price-to-book ratio
+  if (typeof quote.pbRatio === "number" && quote.pbRatio > 0) {
+    if (!hasPrimaryValuation) {
+      base = quote.pbRatio <= 1.5 ? 72 : quote.pbRatio <= 3 ? 60 : quote.pbRatio <= 6 ? 50 : 38;
+      hasPrimaryValuation = true;
+    } else {
+      if (quote.pbRatio <= 1.5) base += 8;
+      else if (quote.pbRatio <= 3) base += 4;
+      else if (quote.pbRatio > 8) base -= 6;
+    }
+  }
+
+  // Earnings yield bonus/penalty when P/E was already used or negative earnings yield
+  if (earnYld !== undefined && quote.peRatio && quote.peRatio > 0) {
+    if (earnYld >= 8) base += 6;
+    else if (earnYld < 0) base -= 10;
+  }
+
   // Free-cash-flow yield is a real value signal independent of earnings multiples.
-  if (typeof quote.fcfYield === "number") {
-    if (quote.fcfYield >= 6) base += 12;
-    else if (quote.fcfYield >= 3) base += 6;
-    else if (quote.fcfYield < 0) base -= 8;
+  const fcf = quote.fcfYield ?? quote.freeCashFlowYield;
+  if (typeof fcf === "number" && Number.isFinite(fcf)) {
+    if (fcf >= 6) base += 12;
+    else if (fcf >= 3) base += 6;
+    else if (fcf < 0) base -= 8;
   }
+
+  // Analyst consensus targetMean upside
+  if (typeof quote.targetMean === "number" && quote.targetMean > 0 && quote.price > 0) {
+    const upsidePct = ((quote.targetMean - quote.price) / quote.price) * 100;
+    if (upsidePct >= 25) base += 10;
+    else if (upsidePct >= 10) base += 5;
+    else if (upsidePct <= -10) base -= 8;
+  }
+
   return clamp(base);
 }
 
 function qualityScore(quote: MarketQuote): number {
-  let base: number;
-  if (!quote.marketCap || quote.marketCap <= 0) base = 50;
-  else if (quote.marketCap >= 10_000_000_000 && quote.volume >= 1_000_000) base = 70;
-  else if (quote.marketCap >= 1_000_000_000) base = 60;
-  else base = 45;
+  // Neutral 50 baseline rather than mega-cap marketCap/volume size proxy.
+  let base = 50;
+
+  // Return on equity, gross margin and revenue growth arrive in PERCENTAGE POINTS (12.34 = 12.34%):
+  // every provider normalizes them (simfin-provider.ts, normalizePercent in data-providers.ts).
+  // Do not re-guess fractions here; a genuine 0.5% would be misread as 50%.
+  if (typeof quote.returnOnEquity === "number" && Number.isFinite(quote.returnOnEquity)) {
+    const roePct = quote.returnOnEquity;
+    if (roePct >= 20) base += 14;
+    else if (roePct >= 12) base += 8;
+    else if (roePct >= 5) base += 3;
+    else if (roePct < 0) base -= 12;
+  }
+
+  // Gross profit margin (percentage points)
+  if (typeof quote.grossProfitMargin === "number" && Number.isFinite(quote.grossProfitMargin)) {
+    const gpmPct = quote.grossProfitMargin;
+    if (gpmPct >= 50) base += 10;
+    else if (gpmPct >= 30) base += 5;
+    else if (gpmPct < 15) base -= 8;
+  }
+
+  // Revenue growth (percentage points YoY, e.g. 15 = +15%)
+  if (typeof quote.revenueGrowth === "number" && Number.isFinite(quote.revenueGrowth)) {
+    const revGrowthFrac = quote.revenueGrowth / 100;
+    if (revGrowthFrac >= 0.15) base += 8;
+    else if (revGrowthFrac >= 0.05) base += 4;
+    else if (revGrowthFrac < -0.05) base -= 8;
+  }
+
   // Leverage: lower debt/equity = higher quality. Providers report D/E as a ratio
   // (1.5) or a percentage (150); normalize to a ratio before bucketing. The `>10 → ÷100`
   // heuristic is SOURCE-AWARE: sec-xbrl always emits a true ratio (a genuine 12x must stay 12,
@@ -2334,6 +2933,7 @@ function qualityScore(quote: MarketQuote): number {
     else if (de <= 1.5) base += 3;
     else if (de > 3) base -= 10;
   }
+
   // Earnings growth (fractional YoY, e.g. 0.15 = +15%) is a durability signal.
   if (typeof quote.epsGrowth === "number") {
     if (quote.epsGrowth >= 0.15) base += 8;
@@ -2351,7 +2951,7 @@ function sectorBySymbol(quotes: MarketQuote[]): Record<string, string> {
   );
 }
 
-function quotesBySymbol(quotes: MarketQuote[]): Record<string, MarketQuoteSummary> {
+export function quotesBySymbol(quotes: MarketQuote[]): Record<string, MarketQuoteSummary> {
   return Object.fromEntries(
     quotes.map((quote) => [
       quote.symbol,
@@ -2359,13 +2959,27 @@ function quotesBySymbol(quotes: MarketQuote[]): Record<string, MarketQuoteSummar
         symbol: quote.symbol,
         companyName: quote.companyName,
         price: quote.price,
+        vwap: quote.vwap,
         bid: quote.bid,
         ask: quote.ask,
+        bidSize: quote.bidSize,
+        askSize: quote.askSize,
+        prevClose: quote.prevClose,
+        open: quote.open,
+        high: quote.high,
+        low: quote.low,
+        netChange: quote.netChange,
+        delayedFallback: quote.delayedFallback,
         sector: quote.sector,
         industry: quote.industry,
         score: quote.score,
         provider: quote.provider,
         asOf: quote.asOf,
+        priceDelayLabel: quote.priceDelayLabel,
+        expectedDelaySec: quote.expectedDelaySec,
+        delayToleranceSec: quote.delayToleranceSec,
+        venuePriceAuthoritative: quote.venuePriceAuthoritative,
+        fetchedAt: quote.fetchedAt,
         sentiment: quote.sentiment,
         peRatio: quote.peRatio,
         analystRating: quote.analystRating,
@@ -2398,7 +3012,7 @@ function quotesBySymbol(quotes: MarketQuote[]): Record<string, MarketQuoteSummar
         returnOnEquity: quote.returnOnEquity,
         returnOnAssets: quote.returnOnAssets,
         revenueGrowth: quote.revenueGrowth,
-        freeCashFlowYield: quote.freeCashFlowYield,
+        freeCashFlowYield: quote.freeCashFlowYield ?? quote.fcfYield,
         grossProfitMargin: quote.grossProfitMargin,
         congressTradesQuiver: quote.congressTradesQuiver,
         insiderTradesQuiver: quote.insiderTradesQuiver,

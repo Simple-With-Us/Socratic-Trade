@@ -88,7 +88,7 @@ Run all four, in this order, before saying a change is complete:
 ```bash
 npm run lint       # eslint (flat config); REQUIRED `verify` CI step — fails on errors only
 npx tsc --noEmit   # type errors — fast, do this first
-npm test           # vitest, ~723 tests across 81 files as of 2026-06-21
+npm test           # vitest, ~967 test files as of 2026-11-23
 npm run build      # full Next.js build; also re-checks types
 ```
 
@@ -481,7 +481,9 @@ Details: `~/apps/FLEET-PROTOCOL.md` § Chat: The Zulip Contract, § Posting, and
 
 ### Fleet Post Headers
 
-Every post starts with the current fleet header, using the session's actual Operator-assigned letter, generation, and host (`M`, `S`, or `C`) when it has one.  A session without a letter uses the plain form; never invent an assignment or derive it from a transport session id.  Exactly one complete fleet header must open the delivered message.  Add it yourself only when the formatter emits none; if a formatter still prepends a legacy session tag, use a route that emits a complete header or no prefix before posting.  Never stack headers or treat the legacy tag as a complete header.
+Ordinary external posts to Zulip, Linear, GitHub, and other fleet-coordination destinations start with exactly one complete current fleet header, using the session's actual Operator-assigned letter, generation, and host (`M`, `S`, or `C`) when it has one.  A session without a letter uses the plain form; never invent an assignment or derive it from a transport session id.  Per Jay's direct clarification on November 13, 2026, Codex chat-pane messages may omit the header, and manual Kody requests put `@kody start-review` on comment line 1 and the compact PR-comment header on line 2; optional `👀` goes immediately before that header's opening bracket to suppress peer wakes while preserving supported inbox delivery.  For ordinary external posts, add the header yourself only when the formatter emits none; if a formatter still prepends a legacy session tag, use a route that emits a complete header or no prefix before posting.  Never stack headers or treat the legacy tag as a complete header.
+
+GitHub PR titles, descriptions and comments use a compact header without the folder symbol or repository names: `[CODEX:   GG.1.S]` for the actual assigned session, or `[JET]` for an unlettered session.  Every PR title begins with this compact lettered header (`[<SEAT>:   <PAIR>.<GEN>.<HOST>]`, or `[<SEAT>]` for an unlettered session), then one ASCII space, then the human title (for example `[CODEX:   GG.1.S] ST-123: fix the thing`); the title header is never omitted and never stacked under a formatter prefix (owner ruling, November 26, 2026).  PR descriptions and comments keep carrying the header as their first line, and the session that opens the PR supplies the letter, never one inferred from GitHub metadata.  These PR exceptions override general complete-header wording.  Keep the artifact's original seat and session identity consistent across its title and description, and when editing them together use the same actual writing session; each comment names its own actual writing session.  A held PR description begins with its concrete readiness criteria as bullets, followed by a blank line and the compact header.  Preserve addressed recipients and supported mention syntax; never infer a letter from GitHub metadata or reuse another session's letter.  Addressed compact form: `[<SEAT>:   <PAIR>.<GEN>.<HOST> → @<login>]`; use the destination's supported mention.  Kody requests retain `@kody start-review` on line 1, this compact header on line 2, and the full reviewed head SHA and context afterward.  Ordinary GitHub issue, Zulip and Linear headers retain their repository context and the exact full-header spacing rule.
 
 Use U+200A HAIR SPACE: three after the seat colon, two before `📁`, one after it and after repository commas, and two after recipient commas.  Use ordinary ASCII spaces around `→` and inside human display names, with no space after `[` or before `]`.  Generate these characters programmatically; do not substitute U+202F or sentence-gap U+00A0.
 
@@ -634,6 +636,27 @@ address:
     tests were a recurring offender — fixed 2026-06-21 with a 20s per-test timeout.
   - Because `verify` runs `npm run build`, a PR that breaks the build cannot merge —
     always run the full tsc/test/build trio locally before pushing.
+- **Never idle-watch a PR: drive it.** Polling a PR to see whether it merged yet burns
+  tokens and wall-clock and changes nothing. **A PR that is not merging is not waiting on
+  TIME; it is waiting on an ACTION**: unresolved review threads, a merge conflict, a failing
+  or never-dispatched `verify`, auto-merge never armed, or a branch behind `main`. Diagnose
+  which one, fix it, drive it.
+  - Arm auto-merge through the relay (`gr_wf_automerge_enable`) once the PR exists and is
+    eligible under `.github/workflows/auto-merge-prs.yml` (not a draft, no
+    `do-not-automerge` or `needs-human-merge` label, not a CODEOWNERS-gated path), then
+    go do the next useful thing the PR unblocks. An ineligible PR is driven to a human
+    merge, not armed.
+  - If you genuinely need the result before you can continue, take ONE **bounded** wait on
+    the PR's checks. When it ends and the PR still has not merged, diagnose it through the
+    relay (PR mergeable state, review threads, check runs, workflow runs for the branch).
+    Do **not** start another wait.
+  - Review-bot threads block the merge forever (see `docs/CI-BOT-PR-POLICY.md`). Triage
+    the whole batch against current HEAD in one pass: fix the real findings,
+    reply with a specific technical reason on the ones already addressed or genuinely wrong,
+    then resolve. Threads do not resolve themselves.
+  - Same for background jobs: CI, a Coolify deploy, a long ingest run. If the only thing you
+    would do this turn is check whether something finished, do other useful work or end your
+    turn. Never spend a turn narrating "standing by".
 
 ## Product philosophy — real trading, owner's risk (READ FIRST; do not re-paternalize)
 
@@ -882,8 +905,8 @@ Examples: `[UM, Grok] TestFlight first ship` · `[ST, CT, Monet] R2 peer digests
 Acronyms: `UM` `ST` `CT` `CTS` `FLEET`. Multi-app: list each (`[ST, CT, Grok] …`).
 Agent display Title Case (`Grok`/`Monet`/`Claude`/…), not ALL-CAPS chat tags.
 
-**Second body row:** local stamp `Sun, Aug 9, 3:52pm` (create **or** last update —
-refresh on every change). Helper auto-injects/refreshes it.
+**Second body row:** local stamp `Sun, Aug 9, 3:52 PM` (create **or** last update —
+refresh on every change). Helper auto-injects/refreshes it.  Owner-facing Notes stamps use America/Chicago 12-hour `h:mm AM/PM`, with no zone or adjacent UTC.
 
 **Always** write/update living Completion notes for substantial work; update in place.
 Folder **Coding**, pin when able. Helper: `/Users/jay/apps/apple-notes-coding.sh`
@@ -937,3 +960,9 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 ## Fleet recall
 
 Search `fleet-agents` before re-deriving a lesson (`recall "<topic>"` or MCP `recall_search`).  Contribute every reusable lesson at closeout (`recall contribute "…" --category lesson --app socratic-trade`).  Cloud seats: https://agents.jays.services/mcp .  Do not dump chat logs into the corpus.  Canonical: ai-fleet-coordinator/docs/RAG-FLEET-INFRA.md.
+
+## No secrets in files
+
+All secrets live only in Infisical. Never put a secret in a `.env`, `.vars`, `.dev.vars`, `.prod.vars` or any similar file, tracked or untracked, in any repo, ever. Read secrets from Infisical at run time through this repo's documented reader. Only `*.example`, `*.sample` and `*.template` files with empty or placeholder values may be committed. `.gitignore` blocks these file names and the `No env files` CI check fails any PR that tracks one. If a secret file is ever committed, delete it from the tree right away and keep a backup on our own systems (never in the repo or in chat). A history purge is a separate owner decision.
+
+The one exception is `.cursor/infisical.env`, which may hold only the `INFISICAL_PROJECT_ID`, `INFISICAL_ENV` and `INFISICAL_DOMAIN` coordinates and never a credential; CI checks its content.

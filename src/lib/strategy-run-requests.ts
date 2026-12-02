@@ -70,21 +70,45 @@ export function getStrategyRunRequest(runId: string, userId: string): StrategyRu
   return row ? rowToRequest(row) : null;
 }
 
-export function queueStrategyRunRequest(input: { userId: string; manual?: boolean }): QueueResult {
+export function queueStrategyRunRequest(input: {
+  userId: string;
+  manual?: boolean;
+  /** The account the owner clicked Run once on (the active account at click time).  When set, the
+   *  request is pinned to it and only an open request for the SAME account dedupes it. */
+  connectedAccountId?: string;
+}): QueueResult {
   // Live 0e5ccd66: strategy_runs was already sweep-failed; the request stayed running.
   // Heal this user first so the next Manual Run once click is not deduped onto the orphan.
   // A genuinely running request (matching strategy_runs still running) is left alone.
   closeOrphanedStrategyRunRequests(Date.now(), input.userId);
   const db = getDb();
+  const targetAccountId = input.connectedAccountId ?? null;
+  // Live 2026-11-30 (Jay, 2:03am CT): a Tradier Sandbox Run once (99cb1365) was genuinely running,
+  // and every Alpaca Paper click for the next ~18 minutes got "A manual run is already queued or in
+  // progress" back with the SANDBOX run's id, because this dedupe was per USER.  Runs on different
+  // accounts already serialize independently through the per-account strategy run lock, so dedupe
+  // per account: an open request pinned to the same account, or an unpinned (legacy) request whose
+  // run is on this account or has not resolved an account yet (fail toward dedupe when unknown).
   const existing = db
     .prepare(
       `SELECT id, user_id, manual, status, result, created_at, started_at, finished_at
        FROM strategy_run_requests
        WHERE user_id = ? AND status IN ('queued', 'running') AND retry_of_run_id IS NULL
+         AND (
+           ? IS NULL
+           OR connected_account_id = ?
+           OR (
+             connected_account_id IS NULL
+             AND COALESCE(
+               (SELECT s.connected_account_id FROM strategy_runs s WHERE s.id = strategy_run_requests.id),
+               ?
+             ) = ?
+           )
+         )
        ORDER BY created_at ASC
        LIMIT 1`
     )
-    .get(input.userId) as
+    .get(input.userId, targetAccountId, targetAccountId, targetAccountId, targetAccountId) as
     | {
         id: string;
         user_id: string;
@@ -96,8 +120,9 @@ export function queueStrategyRunRequest(input: { userId: string; manual?: boolea
         finished_at: string | null;
       }
     | undefined;
-  // Dedupes on any remaining open OWNER request for this user.  Do not ignore `running` here —
-  // a live overlapping run must still serialize.  Sweep-failed orphans are closed above.
+  // Dedupes on any remaining open OWNER request for this user and account.  Do not ignore `running`
+  // here — a live overlapping run on the same account must still serialize.  Sweep-failed orphans
+  // are closed above.
   // Restart retries (retry_of_run_id set) are never dedupe targets (board 687a5fb4 review round):
   // the owner's click would otherwise get the retry's id back — an autonomous run on the killed
   // run's account — and their own run would never happen.  A running retry serializes with the
@@ -118,9 +143,9 @@ export function queueStrategyRunRequest(input: { userId: string; manual?: boolea
   };
   db.prepare(
     `INSERT INTO strategy_run_requests
-      (id, user_id, manual, status, result, created_at, started_at, finished_at)
-     VALUES (?, ?, ?, 'queued', NULL, ?, NULL, NULL)`
-  ).run(request.id, request.userId, request.manual ? 1 : 0, request.createdAt);
+      (id, user_id, manual, status, result, created_at, started_at, finished_at, connected_account_id)
+     VALUES (?, ?, ?, 'queued', NULL, ?, NULL, NULL, ?)`
+  ).run(request.id, request.userId, request.manual ? 1 : 0, request.createdAt, targetAccountId);
   // The owner's request supersedes a restart retry that has not started yet.  (The drain-time
   // re-check would drop it anyway — "open_request" — but only after spending the kick's slot on it.)
   const queuedRetries = db
@@ -294,7 +319,8 @@ export async function processPendingStrategyRunRequests(
       const result = await runStrategyOnce(row.user_id, {
         manual: row.manual === 1,
         runId: row.id,
-        // Account-targeted rows (restart retries) run on THAT account, not the user's active one.
+        // Account-targeted rows (restart retries, and Run once pinned to the account it was clicked
+        // on) run on THAT account, not whichever account is active when the worker starts.
         ...(row.connected_account_id ? { connectedAccountId: row.connected_account_id } : {})
       });
       if (execution.owns()) {

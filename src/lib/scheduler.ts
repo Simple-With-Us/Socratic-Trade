@@ -27,11 +27,10 @@ import { runProviderTierCheckIfDue } from "./provider-tier";
 import { isRunBackedOff } from "./run-failure-watchdog";
 import { refreshLitestreamRemoteInventoryIfDue } from "./litestream-remote-inventory";
 import { runR2UsageCheckIfDue, runR2UsageDailyDigestIfDue } from "./r2-usage";
-import { maybeAdvisePineconeTrialRollback } from "./pinecone-trial-window";
-import { pineconeWuExhaustedUntil } from "./pinecone-wu-breaker";
 import { runWatchlistDigestIfDue } from "./watchlist-digest";
 import { runAuditPruneYieldingIfDue } from "./audit-prune";
 import { runStorageHygieneIfDue } from "./sqlite-storage-hygiene";
+import { runApiHealthLogRetentionIfDue } from "./db-health-retention";
 import { backfillCompressedTextPayloadsIfDue } from "./text-payload-backfill";
 import {
   applyBrokerOrderPlacementPause,
@@ -72,6 +71,8 @@ import {
 } from "./web-sources";
 import { rankDemandFirstSymbols } from "./rag/demand-first-symbols";
 import { acquireOrRenewLeadership, releaseLease, LEASE_OWNER } from "./scheduler-lease";
+import { DEFAULT_TICK_WATCHDOG_MS, TICK_WATCHDOG_POLL_MS, schedulerTickWatchdogLimitMs } from "./scheduler-timing";
+export { DEFAULT_TICK_WATCHDOG_MS, TICK_WATCHDOG_POLL_MS, schedulerTickWatchdogLimitMs };
 import { reconcilePendingFills } from "./strategy-execution";
 import { safeErrorMessage } from "./telemetry-sanitize";
 import { journalLane } from "./task-journal";
@@ -113,7 +114,15 @@ export function isManagedVectorReconcileDue(
 
 export type ManagedVectorReconcileRun = {
   status: "success" | "busy" | "failed";
-  result?: { skipped?: boolean };
+  dryRun?: boolean;
+  result?: {
+    skipped?: boolean;
+    promoted?: number;
+    deleted?: number;
+    deleteIds?: string[];
+    repairCommitIds?: string[];
+    quarantineIds?: string[];
+  };
 };
 
 export function drainingAccountLiveOrders(orders: readonly EquityOrder[]): EquityOrder[] {
@@ -165,12 +174,17 @@ export async function reconcileManagedVectorRecordsIfDue(
         setInternalSetting(MANAGED_VECTOR_RECONCILE_LAST_ATTEMPT_KEY, new Date(now).toISOString())
       );
       const { reconcileManagedVectorRecords } = await import("./vector-db");
-      // Scheduled maintenance is observation-only. Provider list inventory is eventually
-      // consistent, so destructive repair requires an explicit operator invocation after review.
-      // Self-healing 2026-09-30: thread the tick watchdog's abort signal through, so a
+      // OD-7 (owner-approved 2026-11-25): the scheduled pass is LIVE. Every mutation still
+      // runs under the durable RAG_REINDEX operation lease and per-commit CAS claim fences;
+      // superseded-generation purge stays operator-flagged (`purgeSuperseded`), so this
+      // routine pass retires only what the existing crash-repair invariants already prove
+      // stale. Self-healing 2026-09-30: thread the tick watchdog's abort signal through, so a
       // watchdog unwedge actually kills an in-flight whole-index scroll instead of
       // orphaning it to OOM the process (the 2026-09-25 restart-loop fatal).
-      const result = await reconcileManagedVectorRecords({ dryRun: true, signal });
+      const result = await reconcileManagedVectorRecords({
+        dryRun: false,
+        ...(signal ? { signal } : {})
+      });
       if (result.skipped) {
         console.warn("[scheduler] managed-vector reconciliation busy; retry deferred");
         return { status: "busy", result };
@@ -179,7 +193,17 @@ export async function reconcileManagedVectorRecordsIfDue(
       await sqliteYieldRetry(() =>
         setInternalSetting(MANAGED_VECTOR_RECONCILE_LAST_SUCCESS_KEY, new Date(now).toISOString())
       );
-      return { status: "success", result };
+      return {
+        status: "success",
+        dryRun: result.dryRun === true,
+        result: {
+          promoted: Number(result.promoted ?? 0),
+          deleted: Number(result.deleted ?? 0),
+          deleteIds: Array.isArray(result.deleteIds) ? result.deleteIds : [],
+          repairCommitIds: Array.isArray(result.repairCommitIds) ? result.repairCommitIds : [],
+          quarantineIds: Array.isArray(result.quarantineIds) ? result.quarantineIds : []
+        }
+      };
     } catch (error) {
       console.error(`[scheduler] managed-vector reconciliation failed: ${safeErrorMessage(error)}`);
       return { status: "failed" };
@@ -586,11 +610,9 @@ const tickGuardHost = globalThis as unknown as {
   __tickAbortController?: AbortController;
 };
 
-/** Default wall-clock budget for one tick body before the watchdog unwedge.  2 minutes is under
- *  `/api/health` schedulerStale (5 min) and the Sentry checkinMargin (5 min) so autopilot can
- *  resume before those pages.  Override with SCHEDULER_TICK_WATCHDOG_MS. */
-export const DEFAULT_TICK_WATCHDOG_MS = 120_000;
-export const TICK_WATCHDOG_POLL_MS = 15_000;
+// DEFAULT_TICK_WATCHDOG_MS / TICK_WATCHDOG_POLL_MS / schedulerTickWatchdogLimitMs now live in
+// scheduler-timing.ts (re-exported above) so the leader-lease default TTL can derive from the
+// same watchdog budget without an import cycle.
 /** Serial per-account health probe ceiling.  Above the 16s+8s first+retry budget of the
  *  getAccounts+getPortfolio reads checkBrokerHealth makes (the order-capability probe then reads
  *  the 15s account cache).  Wrapped in withLaneDeadline so an expiry says whether it was the
@@ -603,11 +625,6 @@ export const SCHEDULER_HEALTH_PROBE_TIMEOUT_MS = 30_000;
 export const MATERIAL_EVENT_DRAIN_TIMEOUT_MS = 15_000;
 
 export type SchedulerTickWatchdogResult = "idle" | "waiting" | "unwedged";
-
-export function schedulerTickWatchdogLimitMs(): number {
-  const v = Number(process.env.SCHEDULER_TICK_WATCHDOG_MS);
-  return Number.isFinite(v) && v > 0 ? v : DEFAULT_TICK_WATCHDOG_MS;
-}
 
 function nextTickGeneration(): number {
   const next = (tickGuardHost.__tickGeneration ?? 0) + 1;
@@ -630,7 +647,7 @@ export function _resetSchedulerTickGuardForTest(): void {
 
 /**
  * Independent of `setInterval(tick)`.  A tick that never returns used to skip every later
- * interval (lease expired at TTL 90s, lastTick froze, Sentry `ok` had already fired at start).
+ * interval (the leader lease expired mid-tick, lastTick froze, Sentry `ok` had already fired at start).
  * While the body is still inside the budget, renew the leader lease so a slow-but-alive tick
  * does not look expired.  Do NOT write `scheduler:lastTick` here — that stamp means a tick
  * body finished, so a wedged tick goes stale honestly.
@@ -1043,6 +1060,19 @@ async function tickInner(signal?: AbortSignal): Promise<void> {
     };
   }).catch((err) => console.error("[scheduler] storage hygiene error:", err));
 
+  // ST-4644: bounded FIFO retention for api_health_log — the ONE observability table with an
+  // owner-approved retention window (the 2026-11-23 "implement all improvements identified"
+  // instruction).  Leader only.  The sweep deletes in bounded batches and yields the event
+  // loop between them; it never runs one big DELETE on the serving loop (the ST-4635 wedge).
+  // `llm_usage`, `rag_usage`, `provider_usage_outbox`, `provider_dispatch_attempts` and
+  // `headline_first_seen` are deliberately NOT swept — their retention is a separate owner
+  // decision.
+  void journalLane("api-health-log-retention", {}, async () => {
+    const deleted = await runApiHealthLogRetentionIfDue();
+    if (deleted === null) return { status: "skipped" as const, summary: "not due" };
+    return { status: "ok" as const, summary: `deleted=${deleted}` };
+  }).catch((err) => console.error("[scheduler] api_health_log retention error:", err));
+
   // In-place gzip of transcript bodies and companyfacts JSON cache. Leader only.
   // The lane probes text_codec / segment_codec (indexed), then reads one body
   // at a time and yields. It does not scan blob columns and does not delete rows.
@@ -1087,7 +1117,12 @@ async function tickInner(signal?: AbortSignal): Promise<void> {
     // fire-and-forget, so without the signal the abort could never reach it.
     const run = await reconcileManagedVectorRecordsIfDue(Date.now(), signal);
     if (run === null) return { status: "skipped" as const, summary: "not due" };
-    return { status: "ok" as const, summary: `status=${run.status}` };
+    if (run.status !== "success") return { status: "ok" as const, summary: `status=${run.status}` };
+    const { promoted = 0, deleted = 0 } = run.result ?? {};
+    return {
+      status: "ok" as const,
+      summary: `status=${run.status} promoted=${promoted} deleted=${deleted}`
+    };
   }).catch((err) => console.error("[scheduler] managed-vector reconcile journal error:", err));
 
   // Refresh backend web sources (congressional trades, etc.) independently of the
@@ -1135,13 +1170,11 @@ async function tickInner(signal?: AbortSignal): Promise<void> {
   void journalLane("r2-usage-check", {}, () => runR2UsageCheckIfDue())
     .catch((err) => console.error("[scheduler] r2 usage check error:", err));
 
-  void journalLane("pinecone-trial-rollback", {}, () => maybeAdvisePineconeTrialRollback())
-    .catch((err) => console.error("[scheduler] pinecone trial rollback error:", err));
-  // Cheap: while the Standard trial is open, drop a leftover Starter 2M monthly-WU marker
-  // so ingest is not parked behind a free-tier latch the write-success path can never clear.
-  void journalLane("pinecone-wu-breaker-trial-clear", {}, async () => {
-    pineconeWuExhaustedUntil();
-  }).catch((err) => console.error("[scheduler] pinecone wu-breaker trial-clear error:", err));
+  // OD-7 (owner-approved 2026-11-25): the two Pinecone maintenance ticks are removed —
+  // retrieval and writes run on Qdrant, so a per-tick Pinecone trial-rollback advisor and
+  // WU-breaker trial-clear are dead weight against a provider the index no longer serves
+  // (Pinecone removal plan slices, docs/plans/pinecone-removal.md). The modules stay: the
+  // ops snapshot and health surfaces still report what the retired backend left behind.
 
   // Daily R2 free-tier digest (owner opt-in 2026-07-31): fresh check + notify()
   // summary of MTD usage and month-end pace, whether or not anything crossed.
@@ -1292,6 +1325,23 @@ async function tickInner(signal?: AbortSignal): Promise<void> {
         journalLane("retrieval-usefulness-join", { userId }, () => runRetrievalUsefulnessJoinIfDue(userId))
       )
       .catch((err) => console.error(`[scheduler] retrieval-usefulness join error for ${userId}:`, err));
+  }
+
+  // OD-7 weekly soft-archive (owner-approved 2026-11-25): marks losing aged episodic
+  // lifecycle rows archived_at (see src/lib/soft-archive.ts for the exact predicate), which
+  // experience-memory retrieval then excludes. SQLite-only — no provider, embed, or LLM
+  // calls; the weekly per-user watermark is the same self-guarded style as the
+  // retrieval-usefulness join above. Never throws.
+  for (const userId of listUsers()) {
+    void import("./soft-archive")
+      .then(({ runSoftArchiveIfDue }) =>
+        journalLane("soft-archive-sweep", { userId }, async () => {
+          const result = runSoftArchiveIfDue(userId);
+          if (!result) return { status: "skipped" as const, summary: "not due" };
+          return { status: "ok" as const, summary: `scanned=${result.scanned} archived=${result.archived}` };
+        })
+      )
+      .catch((err) => console.error(`[scheduler] soft-archive sweep error for ${userId}:`, err));
   }
 
   // Once-per-day signal-health refresh (r2 lesson: health): pure-arithmetic rolling diagnostics of
@@ -1663,7 +1713,7 @@ async function tickInner(signal?: AbortSignal): Promise<void> {
         const wasActiveForHealthGate = policy.systemState === "active";
         // Hard deadline: Alpaca REST has hung past 14s (inflight-deadline.ts); without this the
         // serial per-account await pins `__tickInFlight`, skips later interval ticks, and the
-        // 90s lease expires (Firefighter SOCRATIC-TRADE-4, 2026-08-31).
+        // leader lease expires (Firefighter SOCRATIC-TRADE-4, 2026-08-31).
         //
         // withLaneDeadline (not plain withDeadline, board 687a5fb4): the expiry carries how much of
         // the window the event loop was pinned.  A stall-dominated expiry is the APP's fault —
@@ -1945,7 +1995,14 @@ async function tick(): Promise<void> {
       logWarn("scheduler.tick", { event: "aborted_by_watchdog" });
       return;
     }
-    throw err;
+    // Log-and-swallow: every production caller fires tick() as void/setInterval,
+    // so rethrowing here only ever produced an unhandled rejection. The error is
+    // already recorded above via recordSchedulerTick("error", ...).
+    logError("scheduler.tick", {
+      event: "tick_failed",
+      error: err instanceof Error ? err.message : String(err)
+    });
+    console.error("[scheduler] tick error:", err);
   } finally {
     if (tickGuardHost.__tickGeneration === myGen) {
       clearTickGuard();

@@ -1,10 +1,14 @@
 import "server-only";
 import { z } from "zod";
+import { jsonError, parseRequestJson, resolveRequestUserIdOrApiError } from "@/lib/api-error";
+import { KeyUpsertSchema } from "@/lib/key-upsert-schema";
 import { codeCliReady } from "@/lib/code-cli";
 import { isPrimaryEmail } from "@/lib/auth/identity";
 import { isVerifiedIdentitySource, AUTHENTICATED_IDENTITY_SOURCE_HEADER } from "@/lib/auth/strip-identity";
-import { AUTHENTICATED_EMAIL_HEADER, resolveRequestUserIdOrResponse } from "@/lib/request-user";
+import { AUTHENTICATED_EMAIL_HEADER } from "@/lib/request-user";
 import { NextRequest, NextResponse } from "next/server";
+import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
+import { KEYS_CODE_CLI_PEEK_MAX_BYTES, readBodyWithLimit } from "@/lib/bounded-body";
 import {
   apiKeyEnvVarForService,
   listUserApiKeys,
@@ -298,7 +302,7 @@ function canSelectCodeCli(request: NextRequest, userId: string): boolean {
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
-  const userId = resolveRequestUserIdOrResponse(request);
+  const userId = resolveRequestUserIdOrApiError(request);
   if (userId instanceof Response) return userId;
   const rawService = searchParams.get("service");
   let service: string | undefined;
@@ -405,22 +409,44 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  // Auth first: resolve (and rate-limit) the authenticated user before parsing, so
+  // unauthenticated callers get 401 rather than a JSON/schema validation oracle. One
+  // narrow exception: an unverified identity source selecting route="code-cli" is the
+  // Code CLI guard's authorization failure (403), so on a resolution failure peek at a
+  // cloned body for that single field - the peek's own parse result is never surfaced.
+  const resolvedUserId = resolveRequestUserIdOrApiError(request);
+  if (resolvedUserId instanceof Response) {
+    if (!isVerifiedIdentitySource(request.headers.get(AUTHENTICATED_IDENTITY_SOURCE_HEADER))) {
+      try {
+        // Byte-capped streaming read, then a zod-validated read of the one field - an
+        // unauthenticated caller cannot force unbounded buffering here, and nothing
+        // unvalidated is indexed. No clone is needed: this branch always returns
+        // (403 here or the resolver's 401 below), so the body is never read again.
+        const peekText = await readBodyWithLimit(request, KEYS_CODE_CLI_PEEK_MAX_BYTES);
+        const peekParsed = z.object({ route: z.string().optional() }).safeParse(JSON.parse(peekText));
+        if (peekParsed.success && peekParsed.data.route === "code-cli") {
+          return NextResponse.json({ error: "Code CLI requires the verified owner" }, { status: 403 });
+        }
+      } catch {
+        // Oversized/malformed/unreadable peek body: keep the 401.
+      }
+    }
+    return resolvedUserId;
+  }
+  const userId = resolvedUserId;
+  const limited = enforceRateLimit(userId, "keys/write", RATE_LIMITS.settingsWrite);
+  if (limited) return limited;
+  const parsed = await parseRequestJson(request);
+  if (!parsed.ok) return parsed.response;
+  const parsedBody = KeyUpsertSchema.safeParse(parsed.body);
+  if (!parsedBody.success) {
+    return jsonError(400, "invalid_payload", "Invalid key upsert payload.");
+  }
   try {
-    const body = (await request.json()) as {
-      userId?: string;
-      service?: string;
-      apiKey?: string;
-      label?: string;
-      planTier?: string | null;
-      route?: string;
-    };
-    const { service, apiKey, label, planTier, route } = body;
+    const { service, apiKey, label, planTier, route } = parsedBody.data;
     if (route === "code-cli" && !isVerifiedIdentitySource(request.headers.get(AUTHENTICATED_IDENTITY_SOURCE_HEADER))) {
       return NextResponse.json({ error: "Code CLI requires the verified owner" }, { status: 403 });
     }
-    const userId = resolveRequestUserIdOrResponse(request);
-    if (userId instanceof Response) return userId;
-
     const canonical = service ? normalizeApiKeyService(service) : "";
 
     // A retired market-data service (or a catalog row marked retired) cannot be stored for
@@ -507,7 +533,7 @@ export async function POST(request: NextRequest) {
       userId,
       canonical,
       apiKey!.trim(),
-      label,
+      label ?? undefined,
       planTier === undefined ? undefined : planTier === "" ? null : planTier
     );
     return NextResponse.json({
@@ -528,8 +554,10 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   const { searchParams } = new URL(request.url);
-  const userId = resolveRequestUserIdOrResponse(request);
+  const userId = resolveRequestUserIdOrApiError(request);
   if (userId instanceof Response) return userId;
+  const limited = enforceRateLimit(userId, "keys/write", RATE_LIMITS.settingsWrite);
+  if (limited) return limited;
   const parsedService = ServiceQueryParamSchema.safeParse(searchParams.get("service"));
   if (!parsedService.success) {
     const missing = searchParams.get("service") === null || searchParams.get("service") === "";

@@ -384,6 +384,25 @@ export interface TuningSettings {
   strategyOverlaysEnabled?: boolean;
   /** Max overlays injected per run. Default 2. */
   maxActiveOverlays?: number;
+  /**
+   * OD-9 D4a seam (ST-4684, owner-approved 2026-11-24).  When unset (default true), chat-stated
+   * hard memory constraints (user_memory rows with hard=1) surface to the strategy PROPOSER and
+   * the Red reviewer as labeled DATA advisories in propose authority only.  Advisory always:
+   * they never mutate caps, gates, sizing, or orders, and approving a proposal that conflicts
+   * with one is the explicit owner override.  In "decide" (autonomous) authority they are
+   * deliberately excluded — the seam is propose-mode only.  Set false to disable (the
+   * owner-adjustable override).
+   */
+  chatHardConstraintsInPropose?: boolean;
+  /**
+   * OD-9 D4b seam (ST-4684).  When unset (default true), an ACCEPTED socratic framework
+   * proposal materializes as an enabled advisory strategy_overlays row (same trust tier as
+   * ownerCoaching) that rides the existing overlay containment seam, in propose authority only.
+   * Advisory always: the overlay is prompt DATA for the proposer and never changes policy caps,
+   * sizing, or placement.  Set false to stop emission (the owner-adjustable override); already
+   * emitted overlay rows stay under the existing strategyOverlaysEnabled switch.
+   */
+  acceptedFrameworkProposalsToOverlays?: boolean;
   /** Skip a Coach tool-loop step after the first when remaining time is below this (ms). Default 15000. 0 = never skip. */
   chatStageMinBudgetMs?: number;
   /**
@@ -482,12 +501,12 @@ export interface TuningSettings {
    */
   minOosICImprovement?: number;
   /**
-   * OPT-IN (DEFAULT 0 = paired-t OFF, panel P0-2): minimum PAIRED t-statistic on the per-date
-   * candidate-vs-baseline IC-difference series that the autonomous apply path requires. 0 disables the
-   * significance test entirely (byte-identical to pre-P0-2 autonomy); a positive value (e.g. 1.5–2.0)
-   * requires the candidate's OOS edge to be statistically distinguishable from the baseline on the shared
-   * fold, not merely a point-estimate margin. Defaults to a no-op so nothing changes unless an operator
-   * opts in.
+   * Minimum PAIRED t-statistic on the per-date candidate-vs-baseline IC-difference series that the
+   * autonomous apply path requires. DEFAULT 1.65 as of the OD-3 tighten-only subset (owner-approved
+   * 2026-11-24, ST-4680; one-sided ~95% significance): the candidate's OOS edge must be statistically
+   * distinguishable from the baseline on the shared fold, not merely a point-estimate margin. An
+   * explicit policy value still wins (0 disables the significance test entirely, restoring pre-P0-2
+   * autonomy).
    */
   minOosPairedTStat?: number;
   /**
@@ -542,11 +561,12 @@ export interface TuningSettings {
 
   // ── Broader backlog (Chat B, 2026-07-01) — all DEFAULT OFF / no-op ─────────────
   /**
-   * OPT-IN (DEFAULT false, panel P1-2): when true, `runWalkForwardOOS`'s chronological train/test split
-   * additionally PURGES train rows whose forward-return window `[date, date+horizonDays]` overlaps the first
-   * test date (they share realized bars with the test fold → leakage that inflates OOS IC). The embargo of
-   * `horizonDays` snapshot-date buckets after the boundary is applied EITHER way (it predates this flag); this
-   * flag only adds the purge. Off by default → the split is byte-identical to today (embargo only, no purge).
+   * DEFAULT TRUE as of the OD-3 tighten-only subset (owner-approved 2026-11-24, ST-4680): when true,
+   * `runWalkForwardOOS`'s chronological train/test split additionally PURGES train rows whose
+   * forward-return window `[date, date+horizonDays]` overlaps the first test date (they share realized
+   * bars with the test fold → leakage that inflates OOS IC). The embargo of `horizonDays` snapshot-date
+   * buckets after the boundary is applied EITHER way (it predates this flag); this flag only adds the
+   * purge. Explicit `false` is the per-account opt-OUT back to the legacy embargo-only split.
    */
   oosPurgeEmbargo?: boolean;
   /**
@@ -599,10 +619,11 @@ export interface TuningSettings {
    */
   autoApplyDrawdownGuard?: boolean;
   /**
-   * OPT-IN (DEFAULT 0 = OFF, panel P2-6): minimum number of DISTINCT OOS test-fold dates the autonomous apply
-   * path requires before it may persist (a starvation guard so a thin fixed 500-row window that spans only a
-   * few dates can't pass the gate). 0 keeps the existing behavior (the env `AUTO_TUNE_MIN_TEST_DATES`, default
-   * 4, still supplies a floor). A positive value raises the distinct-test-date floor above that env default.
+   * OPT-IN (DEFAULT 0 = no policy raise, panel P2-6): minimum number of DISTINCT OOS test-fold dates the
+   * autonomous apply path requires before it may persist (a starvation guard so a thin audit window that
+   * spans only a few dates can't pass the gate). 0 keeps the env floor, which the OD-3 tighten-only subset
+   * (ST-4680) raised from 4 to 20 (`AUTO_TUNE_MIN_TEST_DATES` still overrides). A positive value raises the
+   * distinct-test-date floor above that env default.
    */
   minOosTestDates?: number;
   /**
@@ -643,16 +664,17 @@ export interface TuningSettings {
    */
   riskReceipts?: boolean;
   /**
-   * OPT-IN (DEFAULT false): when true AND the candidate's `daysToEarnings` is at/below
+   * DEFAULT TRUE as of the OD-3 tighten-only subset (owner-approved 2026-11-24, ST-4680; see
+   * `defaults.ts`'s `DEFAULT_POLICY.tuning`): when true AND the candidate's `daysToEarnings` is at/below
    * `earningsBlackoutDays`, the OPENING proposal is TAGGED with an overridable
    * `earnings_blackout: …` preVetoReasons entry (folds into the sized PolicyDecision exactly like the
    * deterministic-bear/red-team pre-vetoes — see PR #814's `preVetoReasons` pattern) instead of being
    * silently allowed through. `isHardGateReason` classifies it as a preference, so an agent-authored
-   * `autonomyOverride` thesis can still pass it (subject to socraticOverrideMode). Off by default: the
-   * advisory rationale note (see `earningsBlackoutDays` doc) still appears whenever daysToEarnings is
-   * known and small, but no proposal is tagged/blocked unless this is on. Never affects proposals whose
-   * `daysToEarnings` is unknown (Yahoo returned no future earnings date) — skipped silently, never
-   * fabricated to 0.
+   * `autonomyOverride` thesis can still pass it (subject to socraticOverrideMode). Explicit `false` is
+   * the per-account opt-OUT back to note-only behavior: the advisory rationale note (see
+   * `earningsBlackoutDays` doc) still appears whenever daysToEarnings is known and small, but no
+   * proposal is tagged. Never affects proposals whose `daysToEarnings` is unknown (Yahoo returned no
+   * future earnings date) — skipped silently, never fabricated to 0.
    */
   earningsBlackout?: boolean;
   /**
@@ -925,6 +947,9 @@ export interface BrokerageAccount {
 }
 
 export interface Portfolio {
+  /** Lower bound of the actual cash-producing request. Cache hits/joins retain the original bound.
+   * Absent for an unproven provider or historical record; never a broker as-of guarantee. */
+  cashRequestStartedAt?: string;
   accountNumber: string;
   totalMarketValue: number;
   buyingPower: number;
@@ -1052,6 +1077,8 @@ export interface BrokerQuote {
   volume?: number;
   asOf?: string;
   provider?: string;
+  /** Set when this price was aligned to the Alpaca PAPER 15-minute clock. */
+  priceDelayLabel?: "15-min delayed";
   /**
    * When true, this quote's price is the execution-venue tape (e.g. Tradier sandbox paper, which
    * only trades against its ~15-minute delayed feed). Do NOT replace with a fresher external
@@ -1158,6 +1185,8 @@ export interface UniverseFloor {
   /** Minimum recent daily dollar-volume (latest price × volume) — a liquidity floor. Applied only when volume is known. */
   minDollarVolume?: number;
 }
+
+export type ModelRotationMode = "random" | "thin-history";
 
 export interface TradingPolicy {
   systemState: SystemState;
@@ -1302,6 +1331,9 @@ export interface TradingPolicy {
   llmRotationModels?: string[];
   /** Same as `llmRotationModels`, for the Red Team reviewer seat (`redTeamLlmModel`). */
   redTeamRotationModels?: string[];
+  /** Existing saved policies keep their historical default when absent. */
+  llmRotationMode?: ModelRotationMode;
+  redTeamRotationMode?: ModelRotationMode;
   /**
    * The Green Team / proposer's provider-specific reasoning/thinking effort, for models that
    * support it (ignored by models without that knob). Per-team split 2026-07-10: this legacy
@@ -1386,6 +1418,13 @@ export interface TradingPolicy {
   runDuringExtendedHours: boolean;
   scoringWeights: ScoringWeights;
   sectorCaps: Record<string, number>;
+  /**
+   * OD-3 tighten-only default (ST-4680, default 30): fallback sector cap (%) applied by the policy
+   * gate (sectorCapFor) and the deterministic sizer (sectorCapPctForSizing) when no explicit
+   * `sectorCaps` entry matches the name's sector (exact key first, then case-insensitive). An
+   * explicit per-sector entry always wins; 0 disables the fallback (no cap unless listed).
+   */
+  defaultSectorCapPct?: number;
   riskRules: RiskRules;
   notificationSettings: NotificationSettings;
   taxSettings?: TaxSettings;
@@ -1950,6 +1989,12 @@ export interface TradeProposal {
    */
   dataAdjustments?: string[];
   /**
+   * Compact compressed `RedTeamReviewContext` snapshot captured at proposal generation time so
+   * manual `retryProposalRedTeam` and approval-time final-size Red reviews retain Green's decision
+   * context rather than reviewing blind.
+   */
+  adversaryContext?: Record<string, unknown>;
+  /**
    * Explicit agent-authored request to override owner preference gates for this decision.
    * This is not a client-side bypass token and does not override broker/account/integrity gates.
    * It exists so Socratic Trade can say, in structured form, "I know this conflicts with the
@@ -2236,6 +2281,8 @@ export interface MarketQuote {
   provider?: string;
   cached?: boolean;
   asOf?: string;
+  /** Set when this price was aligned to the Alpaca PAPER 15-minute clock. */
+  priceDelayLabel?: "15-min delayed";
   /** See BrokerQuote.venuePriceAuthoritative — carried through mergeQuoteData for policy gates. */
   venuePriceAuthoritative?: boolean;
   /** See BrokerQuote.expectedDelaySec — documented delay of this quote's tape (Alpaca PAPER ~900s). */
@@ -2370,6 +2417,11 @@ export interface MarketScan {
    * and provider failures obvious on Scan/admin instead of silent dashes.
    */
   dataCoverage?: MarketScanDataCoverage;
+  /**
+   * Present when this scan was built for an Alpaca PAPER account.  Every price
+   * the scan kept shares this as-of (the paper market's 15-minute clock).
+   */
+  priceDelay?: { label: "15-min delayed"; asOf: string };
   /**
    * When this scan is a saved snapshot shown while live recovery is still
    * running (or after it failed). Central-time age copy is derived from this.
@@ -2539,6 +2591,8 @@ export interface MarketQuoteSummary {
   score: number;
   provider?: string;
   asOf?: string;
+  /** Set when this price was aligned to the Alpaca PAPER 15-minute clock. */
+  priceDelayLabel?: "15-min delayed";
   /** See BrokerQuote.venuePriceAuthoritative — carried through mergeQuoteData for policy gates. */
   venuePriceAuthoritative?: boolean;
   /** See BrokerQuote.expectedDelaySec — documented delay of this quote's tape (Alpaca PAPER ~900s). */
@@ -2879,6 +2933,22 @@ export interface GetEquityOrdersOptions {
   fullHistory?: boolean;
 }
 
+/**
+ * Result of `BrokerGateway.probeOrderCapability`.  `transientFailure` is set only when the probe got
+ * no answer: "timeout" (no reply inside the wait budget) or "network" (dead socket, DNS, reset).
+ * Those say nothing about whether the account can trade, so broker-health treats them as
+ * connectivity (streak-gated, ST-4636), never as a first-strike order-path halt.  Any other failure
+ * (auth, account restriction, 5xx, unrecognised) leaves it unset and still halts at once.
+ */
+export type OrderCapabilityProbeResult = {
+  ok: boolean;
+  reason?: string;
+  transientFailure?: "timeout" | "network";
+  /** Served from the gateway's in-process probe cache, not a fresh broker answer.  A cached
+   *  transient failure is not a new observation, so it never advances the connectivity streak. */
+  cached?: true;
+};
+
 export interface BrokerGateway {
   /**
    * True when getEquityOrders returns a list that reliably includes recently-TERMINAL orders
@@ -2932,7 +3002,7 @@ export interface BrokerGateway {
    * LLM run. Must be cheap, side-effect free (preview / account flags only — never a real order),
    * and may throttle internally. Optional — gateways without a probe skip this check.
    */
-  probeOrderCapability?(accountNumber: string): Promise<{ ok: boolean; reason?: string }>;
+  probeOrderCapability?(accountNumber: string): Promise<OrderCapabilityProbeResult>;
   /**
    * Broker truth for ONE order id, independent of the order listing's window.  Tradier's order
    * listing only covers the current market session, so a receipt that did not reconcile the same
@@ -2995,6 +3065,15 @@ export interface StrategyRun {
   summary?: string;
 }
 
+export interface StrategyRunModelReceipt {
+  role: "green" | "red";
+  model: string | null;
+  providerReported: boolean;
+  calls: number;
+  pricedCalls: number;
+  recordedCostUsd: number;
+}
+
 export interface StrategyRunRow {
   id: string;
   startedAt: string;
@@ -3007,6 +3086,7 @@ export interface StrategyRunRow {
   blockedCount: number;
   proposedCount: number;
   totalCount: number;
+  modelReceipts?: StrategyRunModelReceipt[];
 }
 
 export interface PendingProposal {
@@ -3139,8 +3219,12 @@ export interface StrategyTuningProposal {
 }
 
 export interface PortfolioSnapshot {
+  /** Actual original cash request lower bound, persisted only for new qualified reads. */
+  cashRequestStartedAt?: string;
   id: string;
   runId?: string;
+  /** Strategy run metadata only. This does not bound a cached portfolio cash read. */
+  runStartedAt?: string;
   accountNumber: string;
   source: FillSource;
   executionMode?: ExecutionMode;
@@ -3175,6 +3259,9 @@ export interface FillEvent {
 }
 
 export interface EquityCurvePoint {
+  /** Actual cash-producing request lower bound, carried from a qualified producer.
+   * A strategy run start alone is not proof when an adapter can serve older cached data. */
+  cashRequestStartedAt?: string;
   timestamp: string;
   equity: number;
   source: FillSource;
@@ -3191,6 +3278,13 @@ export interface EquityCurvePoint {
    *  with no cash/positions split — flow detection must rely on the broker transfer
    *  ledger or fills, never on an invented cash balance. */
   brokerHistory?: boolean;
+  /** Run that recorded this snapshot (portfolio_snapshots.run_id). A snapshot's portfolio
+   *  is fetched at run start (strategy.ts), so its cash provably predates every fill the
+   *  same run executed; flow inference defers same-run fills to the next gap. Absent on
+   *  broker-history points and live tipped points. */
+  runId?: string;
+  /** Strategy run metadata only. This does not bound a cached portfolio cash read. */
+  runStartedAt?: string;
 }
 
 export interface RunAttribution {
@@ -3249,6 +3343,10 @@ export interface BenchmarkSubPeriod {
 }
 
 export interface BenchmarkComparison {
+  /** Explicit disclosure when unknown cash capture excludes earlier account history. */
+  timingWindowNote?: string;
+  /** Display provenance only; does not alter return calculations. Absent means unverified. */
+  cashFlowSource?: "broker" | "inferred";
   equityIndex: BenchmarkSeriesPoint[];
   benchmarkIndex: BenchmarkSeriesPoint[];
   /** Account equity in dollars at each aligned date (last snapshot of that day). */
@@ -3288,7 +3386,7 @@ export interface BenchmarkComparison {
  *  render a first-class "benchmark unavailable" state, never a fake 0.00%. The account-side
  *  reasons ("insufficient-history" | "insufficient-overlap") are the normal young-account state. */
 export interface BenchmarkUnavailability {
-  reason: "insufficient-history" | "fetch-failed" | "no-bars" | "stale-series" | "insufficient-overlap";
+  reason: "insufficient-history" | "fetch-failed" | "no-bars" | "stale-series" | "insufficient-overlap" | "snapshot-timing-unknown";
   /** Cheap human-readable why (e.g. last SPY close date + source tier), when known. */
   detail?: string;
 }
@@ -3298,6 +3396,27 @@ export interface DayPnlHints {
   priorCloseEquity?: number;
   /** Net external flow on the current Central trading day from broker activities. */
   todayBrokerFlow?: number;
+  /** Server-computed inferred net external flow for the current Central trading day, from the
+   *  FULL per-mode fill ledger. Needed because PerformanceSummary.fills is display-truncated to
+   *  the newest 100 fills: a console-side inference over that tail can drop fills that explain a
+   *  cash delta and mint a phantom transfer. `mode` names the fill source the flow was computed
+   *  for; consumers in another mode must ignore it. */
+  todayInferredFlow?: {
+    mode: "live" | "paper";
+    /** null means timing is ambiguous, not a verified zero flow. */
+    flow: number | null;
+    /** Central trading-day key the flow was computed for. A consumer whose day differs must
+     *  ignore the hint: applying yesterday's flow to today's P&L is exactly the failure this
+     *  field exists to prevent on stale snapshots. */
+    dayKey: string;
+    /** Timestamp of the baseline curve point the flow was computed against; must equal the
+     *  consumer's own selected baseline. */
+    baselineAt: string;
+    /** Portfolio inputs used for the flow; the consumer applies the hint only when they match
+     *  the portfolio it is rendering (small tolerance), never pairing a new equity with an old flow. */
+    currentEquity: number;
+    currentCash: number;
+  };
   cashFlowSource?: "broker" | "inferred";
 }
 

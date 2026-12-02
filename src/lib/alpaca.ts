@@ -19,7 +19,8 @@ import type {
   BrokerGateway,
   EquityOrderInput,
   GetEquityOrdersOptions,
-  OptionPosition
+  OptionPosition,
+  OrderCapabilityProbeResult
 } from "./types";
 import {
   assertOptionOrderInput,
@@ -97,13 +98,14 @@ import { toBrokerSide, isRejectedOrCanceledState } from "./broker-side";
 import { audit, getActiveConnectedAccount, getConnectedAccount, resolveApiKey } from "./db";
 import { logApiHealth } from "./db-health";
 import { providerObservationIso, selectObservedQuotePrice } from "./quote-observation";
-import { isTransientNetworkError } from "./network-errors";
+import { isAbortOrTimeoutError, isTransientNetworkError } from "./network-errors";
 import { SESSION_CLOSE_PROVIDER } from "./quote-delayed-fallback";
 import {
   ALPACA_MCP_FETCH_MS,
   alpacaAccountReadBudgetMs,
   awaitWithFirstCallRetry,
   ALPACA_BROKER_IO_DEADLINE_MS,
+  isDeadlineTimeoutError,
   BROKER_ORDER_PAGE_CAP,
   EQUITY_QUOTES_MS,
   equityOrdersDefaultSinceIso,
@@ -149,7 +151,18 @@ export function getAlpacaGateway(userId: string = "local", connectedAccountId?: 
 }
 
 /** In-process throttle for order-capability probes. */
-const alpacaProbeCache = new Map<string, { at: number; ok: boolean; reason?: string }>();
+type AlpacaProbeCacheEntry = {
+  at: number;
+  ok: boolean;
+  reason?: string;
+  transientFailure?: OrderCapabilityProbeResult["transientFailure"];
+};
+// Pinned on globalThis so separate Next.js bundle copies share one throttle and cannot each probe.
+declare global {
+  // eslint-disable-next-line no-var
+  var __stAlpacaProbeCache: Map<string, AlpacaProbeCacheEntry> | undefined;
+}
+const alpacaProbeCache = (globalThis.__stAlpacaProbeCache ??= new Map<string, AlpacaProbeCacheEntry>());
 const ALPACA_PROBE_TTL_MS = 2 * 60_000;
 
 /**
@@ -159,13 +172,27 @@ const ALPACA_PROBE_TTL_MS = 2 * 60_000;
  * second call is the same account.  Collapse in-flight duplicates and reuse a short TTL
  * so one load / one strategy run pays for one GET /v2/account.
  */
-const alpacaAccountCache = new Map<string, { at: number; account: unknown }>();
-const alpacaAccountInflight = new Map<string, Promise<unknown>>();
+type AlpacaAccountReadState = {
+  requestStarts: WeakMap<object, string>;
+  cache: Map<string, { at: number; account: unknown }>;
+  inflight: Map<string, Promise<unknown>>;
+};
+declare global {
+  // eslint-disable-next-line no-var
+  var __stAlpacaAccountReads: AlpacaAccountReadState | undefined;
+}
+// One lifecycle for account objects, joins and their producer proof across route bundles.
+const alpacaAccountReads = (globalThis.__stAlpacaAccountReads ??= {
+  requestStarts: new WeakMap<object, string>(),
+  cache: new Map<string, { at: number; account: unknown }>(),
+  inflight: new Map<string, Promise<unknown>>()
+});
 const ALPACA_ACCOUNT_TTL_MS = 15_000;
 
 export function resetAlpacaAccountCacheForTests(): void {
-  alpacaAccountCache.clear();
-  alpacaAccountInflight.clear();
+  alpacaAccountReads.cache.clear();
+  alpacaAccountReads.requestStarts = new WeakMap<object, string>();
+  alpacaAccountReads.inflight.clear();
   alpacaProbeCache.clear();
 }
 
@@ -507,21 +534,28 @@ class AlpacaBrokerGateway implements BrokerGateway {
 
   private getAccountCached(): Promise<any> {
     const key = this.accountCacheKey;
-    const hit = alpacaAccountCache.get(key);
+    const hit = alpacaAccountReads.cache.get(key);
     if (hit && Date.now() - hit.at < ALPACA_ACCOUNT_TTL_MS) {
       return Promise.resolve(hit.account);
     }
-    const pending = alpacaAccountInflight.get(key);
+    const pending = alpacaAccountReads.inflight.get(key);
     if (pending) return pending;
+    const cashRequestStartedAt = new Date().toISOString();
+    const requestStarts = alpacaAccountReads.requestStarts;
     const request = this.readAccount()
       .then((account) => {
-        alpacaAccountCache.set(key, { at: Date.now(), account });
+        // A test reset swaps this identity; an older request cannot populate the new generation.
+        if (requestStarts !== alpacaAccountReads.requestStarts) return account;
+        if (account && typeof account === "object" && !alpacaAccountReads.requestStarts.has(account)) {
+          alpacaAccountReads.requestStarts.set(account, cashRequestStartedAt);
+        }
+        alpacaAccountReads.cache.set(key, { at: Date.now(), account });
         return account;
       })
       .finally(() => {
-        alpacaAccountInflight.delete(key);
+        if (alpacaAccountReads.inflight.get(key) === request) alpacaAccountReads.inflight.delete(key);
       });
-    alpacaAccountInflight.set(key, request);
+    alpacaAccountReads.inflight.set(key, request);
     return request;
   }
 
@@ -656,11 +690,16 @@ class AlpacaBrokerGateway implements BrokerGateway {
    * Side-effect-free order-path probe via Alpaca account flags (no order submitted).
    * `trading_blocked` / non-ACTIVE status means strategy runs would only mint unplaceable proposals.
    */
-  async probeOrderCapability(accountNumber: string): Promise<{ ok: boolean; reason?: string }> {
+  async probeOrderCapability(accountNumber: string): Promise<OrderCapabilityProbeResult> {
     const key = `alpaca|${accountNumber}|${this.keySource}|${this.credentialFingerprint}`;
     const cached = alpacaProbeCache.get(key);
     if (cached && Date.now() - cached.at < ALPACA_PROBE_TTL_MS) {
-      return { ok: cached.ok, reason: cached.reason };
+      return {
+        ok: cached.ok,
+        reason: cached.reason,
+        ...(cached.transientFailure ? { transientFailure: cached.transientFailure } : {}),
+        cached: true
+      };
     }
     try {
       const account = await this.getAccountCached();
@@ -688,8 +727,16 @@ class AlpacaBrokerGateway implements BrokerGateway {
       return { ok: true };
     } catch (error) {
       const reason = `Alpaca order capability probe failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 240);
-      alpacaProbeCache.set(key, { at: Date.now(), ok: false, reason });
-      return { ok: false, reason };
+      // No answer is not "the account cannot trade" (ST-4636): tag it so broker-health streak-gates
+      // it instead of halting on the first one.  Auth/HTTP errors stay untagged and still halt.
+      const transientFailure =
+        isDeadlineTimeoutError(error) || isAbortOrTimeoutError(error)
+          ? ("timeout" as const)
+          : isTransientNetworkError(error)
+            ? ("network" as const)
+            : undefined;
+      alpacaProbeCache.set(key, { at: Date.now(), ok: false, reason, ...(transientFailure ? { transientFailure } : {}) });
+      return { ok: false, reason, ...(transientFailure ? { transientFailure } : {}) };
     }
   }
 
@@ -739,8 +786,10 @@ class AlpacaBrokerGateway implements BrokerGateway {
   }
 
   async getPortfolio(accountNumber: string): Promise<Portfolio> {
+    let cashRequestStartedAt: string | undefined;
     return this.callMcp<any>("get_account_info", {}, async () => {
       const account = await this.getAccountCached();
+      cashRequestStartedAt = account && typeof account === "object" ? alpacaAccountReads.requestStarts.get(account) : undefined;
       // Alpaca API credentials are scoped to exactly one account, so getAccount() always returns THE
       // account these keys belong to. Only flag a GENUINE cross-account mismatch (both numbers present
       // and actually different, ignoring case/whitespace) — a blank configured number or a mere
@@ -759,7 +808,8 @@ class AlpacaBrokerGateway implements BrokerGateway {
         buyingPower: number(account.buying_power),
         equityMarketValue: number(account.equity) - number(account.cash),
         optionMarketValue: 0,
-        cash: number(account.cash)
+        cash: number(account.cash),
+        cashRequestStartedAt
       };
     }).then((res: any) => {
       let result: Portfolio;
@@ -775,7 +825,8 @@ class AlpacaBrokerGateway implements BrokerGateway {
       } else {
         result = res;
       }
-      return result;
+      // Only our REST fallback can vouch for this metadata, never the remote MCP body.
+      return { ...result, cashRequestStartedAt };
     });
   }
 

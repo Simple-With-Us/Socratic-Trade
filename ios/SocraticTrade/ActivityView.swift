@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct ActivityView: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Binding var selectedSection: ActivitySection
     @State private var presentedItem: PresentedMarketItem?
@@ -420,7 +420,7 @@ private struct StrategyRunsSection: View {
 }
 
 private struct SchedulerActivityCard: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     let snapshot: MobileSnapshot
 
     private var runState: RunStateWord { store.deriveRunState(for: snapshot) }
@@ -456,25 +456,11 @@ private struct StrategyRunRow: View {
     let accountLabel: String?
 
     private var statusColor: Color {
-        switch run.status {
-        case "failed": return AppPalette.negative
-        case "running": return AppPalette.accent
-        case "skipped", "skipped_budget", "skipped_market_closed", "skipped_broker_unhealthy":
-            return AppPalette.warning
-        default: return AppPalette.positive
-        }
+        StrategyRunSummary.tone(for: run.status).pillColor
     }
 
     private var statusLabel: String {
-        switch run.status {
-        case "failed": return "Failed"
-        case "running": return "Running"
-        case "skipped": return "Skipped"
-        case "skipped_budget": return "Skipped · Budget"
-        case "skipped_market_closed": return "Skipped · Market Closed"
-        case "skipped_broker_unhealthy": return "Skipped · Broker"
-        default: return "Completed"
-        }
+        StrategyRunSummary.statusLabel(run.status)
     }
 
     var body: some View {
@@ -523,10 +509,7 @@ private struct StrategyRunRow: View {
     }
 
     private var countLine: String {
-        var parts = ["\(run.proposedCount) proposed", "\(run.placedCount) placed"]
-        if run.paperCount > 0 { parts.append("\(run.paperCount) paper") }
-        parts.append("\(run.blockedCount) blocked")
-        return parts.joined(separator: " · ")
+        StrategyRunSummary.countLine(run)
     }
 }
 
@@ -603,7 +586,7 @@ private struct FillActivityRow: View {
     }
 
     private var sideColor: Color {
-        fill.side == "buy" || fill.side == "cover" ? AppPalette.positive : AppPalette.negative
+        fill.isLongSide ? AppPalette.positive : AppPalette.negative
     }
 }
 
@@ -620,8 +603,15 @@ private struct AuditLogSection: View {
                     systemImage: "list.bullet.rectangle"
                 )
             } else {
-                ForEach(items) { item in
-                    AuditLogRow(item: item)
+                // Grouped by day, as the subtitle promises.  The helper is pure and
+                // unit-tested; the header reuses the app's section header style.
+                ForEach(AuditDayGrouping.groups(items)) { group in
+                    VStack(alignment: .leading, spacing: 10) {
+                        SectionHeading(AppFormat.dayHeading(group.day))
+                        ForEach(group.items) { item in
+                            AuditLogRow(item: item)
+                        }
+                    }
                 }
             }
         }
@@ -682,156 +672,3 @@ private struct AuditLogRow: View {
         .accessibilityLabel(item.title)
     }
 }
-
-enum NotificationHistoryFilter: String, CaseIterable, Identifiable {
-    case unread = "Unread"
-    case all = "All"
-
-    var id: String { rawValue }
-}
-
-/// Header-inbox counterpart of the website `NotificationInbox`.  Same persisted rows as
-/// the Activity Notifications card, presented from the bell on every tab.
-struct NotificationsInboxView: View {
-    @EnvironmentObject private var store: MobileStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var notificationFilter: NotificationHistoryFilter = .unread
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if let snapshot = store.snapshot {
-                    ScrollView {
-                        NotificationHistorySection(
-                            snapshot: snapshot,
-                            filter: $notificationFilter,
-                            markRead: { ids in
-                                await store.acknowledgeNotifications(ids: ids)
-                            }
-                        )
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                    }
-                    .background(AppPalette.background)
-                } else {
-                    ContentUnavailableView(
-                        "Notifications",
-                        systemImage: "bell",
-                        description: Text("Alerts you can open later will appear here after they are sent.")
-                    )
-                }
-            }
-            .navigationTitle("Notifications")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-    }
-}
-
-struct NotificationHistorySection: View {
-    let snapshot: MobileSnapshot
-    @Binding var filter: NotificationHistoryFilter
-    let markRead: ([String]) async -> Void
-
-    @State private var ackingIds: Set<String> = []
-
-    private var activeAccountId: String? {
-        snapshot.readiness.activeConnectedAccount?.id ?? snapshot.policy.connectedAccountId
-    }
-
-    private var scoped: [NotificationHistoryItem] {
-        snapshot.inScopeNotifications(activeAccountId: activeAccountId)
-    }
-
-    private var visible: [NotificationHistoryItem] {
-        let rows = filter == .unread ? scoped.filter { !$0.read } : scoped
-        return Array(rows.prefix(40))
-    }
-
-    private var unreadCount: Int {
-        scoped.filter { !$0.read }.count
-    }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            SectionHeading(
-                "Notifications",
-                subtitle: "Alerts you can open later.  Refresh still shows them."
-            )
-            filterRow
-            if visible.isEmpty {
-                EmptyStateCard(
-                    title: filter == .unread ? "No Unread Notifications" : "No Notifications Yet",
-                    message: filter == .unread
-                        ? "Nothing unread for this account.  Switch to All to see earlier alerts."
-                        : "Fills, blocks, and run alerts will appear here after they are sent.",
-                    systemImage: "bell"
-                )
-            } else {
-                ForEach(visible) { item in
-                    NotificationHistoryRow(
-                        item: item,
-                        acking: ackingIds.contains(item.id),
-                        markRead: { await markOne(item) }
-                    )
-                }
-            }
-        }
-    }
-
-    private var filterRow: some View {
-        HStack(spacing: 8) {
-            ForEach(NotificationHistoryFilter.allCases) { option in
-                Button {
-                    filter = option
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(option.rawValue)
-                        if option == .unread {
-                            Text("\(unreadCount)")
-                                .font(.appCaption2.weight(.bold))
-                        }
-                    }
-                    .font(.appCaption.weight(filter == option ? .bold : .semibold))
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 36)
-                    .background(
-                        filter == option ? AppPalette.accent.opacity(0.14) : Color.clear,
-                        in: Capsule()
-                    )
-                    .foregroundStyle(filter == option ? AppPalette.accent : .secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(filter == option ? .isSelected : [])
-            }
-            Spacer()
-            if unreadCount > 0 {
-                Button("Mark All Read") {
-                    Task { await markAllVisibleUnread() }
-                }
-                .font(.appCaption.weight(.semibold))
-                .disabled(!ackingIds.isEmpty)
-            }
-        }
-    }
-
-    private func markOne(_ item: NotificationHistoryItem) async {
-        guard !item.read else { return }
-        ackingIds.insert(item.id)
-        defer { ackingIds.remove(item.id) }
-        await markRead([item.id])
-    }
-
-    private func markAllVisibleUnread() async {
-        let ids = visible.filter { !$0.read }.map(\.id)
-        guard !ids.isEmpty else { return }
-        ackingIds.formUnion(ids)
-        defer { ackingIds.subtract(ids) }
-        await markRead(ids)
-    }
-}
-

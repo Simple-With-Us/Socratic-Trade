@@ -1114,7 +1114,8 @@ const MIGRATIONS: Migration[] = [
           updated_at TEXT NOT NULL
         );
 
-        INSERT INTO order_replacements_v22 SELECT * FROM order_replacements;
+        INSERT INTO order_replacements_v22 (id, user_id, account_number, original_order_id, symbol, side, original_type, original_quantity, original_filled_quantity, replacement_ref_id, status, remaining_quantity, cancel_result, replacement_order_id, error, created_at, updated_at)
+        SELECT id, user_id, account_number, original_order_id, symbol, side, original_type, original_quantity, original_filled_quantity, replacement_ref_id, status, remaining_quantity, cancel_result, replacement_order_id, error, created_at, updated_at FROM order_replacements;
         DROP TABLE order_replacements;
         ALTER TABLE order_replacements_v22 RENAME TO order_replacements;
 
@@ -3608,6 +3609,116 @@ const MIGRATIONS: Migration[] = [
           ON auth_sessions (user_id, revoked_at);
       `);
     }
+  },
+  {
+    // 2026-11-16 GB-TRADER (ST-4635): usage-monitor replay pages rag_usage with
+    // `WHERE (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT 1`.
+    // rag_usage only has (user_id, created_at) and (operation, created_at), so prod ran
+    // `SCAN rag_usage | USE TEMP B-TREE FOR ORDER BY` over 1.37M rows and held the event loop
+    // 11.7-15.9s per page (2026-11-16 [slow-sqlite]).  With (created_at, id) the same statement
+    // becomes `SEARCH ... USING COVERING INDEX idx_rag_usage_created_id (created_at>?)`, and the
+    // windowed reads seek `created_at>? AND created_at<?`.  No query text changes.
+    //
+    // Purely additive: a new index, no data change, no ANALYZE, no PRAGMA.  Same size class as
+    // v100 (audit_events, 1.4M rows).  The build holds the write lock in the boot migration
+    // transaction; two short TEXT columns, so expect seconds rather than minutes (see the PR
+    // for the measured local estimate).
+    version: 103,
+    name: "rag_usage_created_id_index",
+    up: (database) => {
+      if (!tableExists(database, "rag_usage")) return;
+      database.exec("CREATE INDEX IF NOT EXISTS idx_rag_usage_created_id ON rag_usage (created_at, id)");
+    }
+  },
+  {
+    version: 104,
+    name: "portfolio_cash_request_origin",
+    up: (database) => {
+      if (tableExists(database, "portfolio_snapshots") && !columnExists(database, "portfolio_snapshots", "cash_request_started_at")) {
+        // Forward only. Existing snapshot values and rows remain unchanged, with NULL provenance.
+        database.exec("ALTER TABLE portfolio_snapshots ADD COLUMN cash_request_started_at TEXT");
+      }
+    }
+  },
+  {
+    // ST-4681 (OD-4): the sec_ingest_task_attempts sweep deletes the oldest FINISHED attempts via
+    // `WHERE finished_at IS NOT NULL AND finished_at < ? ORDER BY finished_at LIMIT 2000`.  Only
+    // (task_id, attempt_no) existed, so each batch would table-scan — the same trap v65 solved for
+    // provider_dispatch_attempts/provider_usage_outbox.  Purely additive, idempotent.
+    version: 106,
+    name: "sec_ingest_task_attempts_finished_at_index",
+    up: (database) => {
+      if (!tableExists(database, "sec_ingest_task_attempts")) return;
+      database.exec("CREATE INDEX IF NOT EXISTS idx_sita_finished_at ON sec_ingest_task_attempts (finished_at)");
+    }
+  },
+  {
+    // ST-4678: durable retry outbox for fail-open memory writes (experience-memory closed-lot
+    // experiences, db-socratic decision re-index, coach-learning coach-URL lesson vectors). The
+    // catch sites enqueue kind + payload here; a bounded drain in the periodic outcome pass replays
+    // each through its existing writer. CRUD + drain live in db-memory-outbox.ts. User-scoped:
+    // listed in DELETE_TABLES_BY_USER_ID so a deleted account leaves no pending retries behind.
+    // Versioned 107 (not 105): the ST-4681 telemetry index owns 106 and merges independently
+    // through the queue, so 105 would be skipped whenever 106 applied first.
+    version: 107,
+    name: "memory_write_outbox",
+    up: (database) => {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS memory_write_outbox (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          next_attempt_at TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_write_outbox_due
+          ON memory_write_outbox (next_attempt_at, created_at);
+      `);
+    }
+  },
+  {
+    // ST-4667 (item 4): the index the audit chain tip lookup depends on.
+    //
+    // `audit()` finds the previous chain hash by reading the newest CHAINED row of the user,
+    // ordered by rowid. That is one index seek only when an index leads with `user_id` and
+    // carries rowid as its implicit trailing key: `idx_audit_events_user` (user_id). The
+    // production database has that index, left behind by the 2026 chain-hash security fix
+    // (v67), but no migration creates it, so a fresh or restored database instead used
+    // `idx_audit_events_user_chain` (user_id, created_at DESC, id DESC) and sorted the user's
+    // rows in a temporary B-tree: the backwards walk the item was filed about.
+    //
+    // `IF NOT EXISTS` makes this a no-op in production, where the index is already there, and
+    // creates it everywhere else. The plan it produces is pinned by
+    // test/audit-chain-plan.test.ts.
+    version: 109,
+    name: "audit_events_user_index",
+    up: (database) => {
+      // A database that never ran the baseline has no audit_events table, and every comparable
+      // migration guards the same way (v103, v106, v108).
+      if (!tableExists(database, "audit_events")) return;
+      database.exec(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_user ON audit_events (user_id)"
+      );
+    }
+  },
+  {
+    // ST-4693: the run that issued an LLM call, stamped on late replies ("strategy-late" /
+    // "red-team-late").  A late reply can land after the next strategy run on the account has
+    // started, so its timestamp alone cannot say which run paid for it;  the Strategy page's
+    // average cost per run reads this column to charge the reply to the run that made the call.
+    // Nullable:  on-time rows and every row written before this column keep NULL and are matched
+    // by time as before.
+    version: 108,
+    name: "llm_usage_run_id",
+    up: (database) => {
+      if (!tableExists(database, "llm_usage")) return;
+      if (!columnExists(database, "llm_usage", "run_id")) {
+        database.exec("ALTER TABLE llm_usage ADD COLUMN run_id TEXT");
+      }
+    }
   }
 ];
 
@@ -3733,7 +3844,27 @@ export function runMigrations(database: Database.Database, migrations: Migration
 
 /** Apply the application's concrete migration list. Exported for migration regression tests. */
 export function applyVersionedMigrations(database: Database.Database): number {
-  return runMigrations(database, MIGRATIONS, SCHEMA_BASELINE);
+  const version = runMigrations(database, MIGRATIONS, SCHEMA_BASELINE);
+  // A reused migration number or older restore may carry the version without this column.
+  // Repair the same nullable, forward-only metadata under the existing writer-lock semantics.
+  // Recheck inside the lock so concurrent starters cannot race duplicate ALTER TABLEs.
+  if (tableExists(database, "portfolio_snapshots") && !columnExists(database, "portfolio_snapshots", "cash_request_started_at")) {
+    database.transaction(() => {
+      if (!columnExists(database, "portfolio_snapshots", "cash_request_started_at")) {
+        database.exec("ALTER TABLE portfolio_snapshots ADD COLUMN cash_request_started_at TEXT");
+      }
+    }).immediate();
+  }
+  return version;
+}
+
+/**
+ * The highest version in the migration chain: what `applyVersionedMigrations` returns on a
+ * current database. Tests assert against it instead of a hardcoded number, so a new migration
+ * does not have to be copied into every assertion.
+ */
+export function latestMigrationVersion(): number {
+  return MIGRATIONS.reduce((max, migration) => Math.max(max, migration.version), SCHEMA_BASELINE);
 }
 
 /** Current schema version (PRAGMA user_version). */
@@ -3887,22 +4018,53 @@ export function verifyAuditChain(
   return { ok: true, checked };
 }
 
-export function audit(kind: string, payload: unknown, userId: string = "local", connectedAccountId?: string): void {
+/**
+ * The statement that finds a user's chain tip: the newest CHAINED row, ordered by rowid.
+ *
+ * Exported so the plan test plans the statement production runs, not a copy of it: a copied
+ * literal can drift (a dropped `AND chain_hash IS NOT NULL`, a changed ORDER BY, a dropped
+ * user scope) while the test stays green.
+ *
+ * The statement is one index seek only because `idx_audit_events_user` (user_id) exists: for a
+ * rowid table an index on `user_id` carries rowid as its implicit trailing key, so the rows of
+ * one user come out in rowid order and the ORDER BY needs no sorter. Every other `user_id`
+ * index in the schema is ordered by created_at or id and would make SQLite sort the user's rows
+ * in a temporary B-tree. Migration 109 creates that index for every database.
+ */
+export const AUDIT_CHAIN_TIP_QUERY = `
+  SELECT chain_hash FROM audit_events
+  WHERE user_id = ? AND chain_hash IS NOT NULL
+  ORDER BY rowid DESC LIMIT 1
+`;
+
+/**
+ * Append one audit event.  Returns the new row's `id` (audit_events.id) so a caller that
+ * also persists a durable copy of the same payload can point at it — ST-4641 uses this to
+ * tie the `market_scan_latest` tape to the `market_scan` audit row that announced it.
+ * Existing callers ignore the return value; it was `void` before and stays source-compatible.
+ */
+export function audit(kind: string, payload: unknown, userId: string = "local", connectedAccountId?: string): string {
   const db = getDb();
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   const payloadJson = JSON.stringify(payload);
   const accountId = connectedAccountId ?? null;
 
+  // The chain tip is the newest chained row of this user. The lookup is a single index seek,
+  // not a scan: `idx_audit_events_user` carries rowid as the implicit trailing key of the
+  // index, so `(user_id, rowid)` is a range seek and the newest entry for the user is reached
+  // in one step. `chain_hash IS NOT NULL` can step back over rows written before the chain
+  // columns existed, which are the only rows without one. The plan is pinned by
+  // test/audit-chain-plan.test.ts, so a planner change that turns this into a scan of
+  // `audit_events` fails in CI instead of in production.
+  //
+  // ST-4667 item 4 considered carrying this tip in its own table. It was not worth it: the tip
+  // read costs the same seek as this one, and every way of making a stored tip trustworthy
+  // (a write-fence allow-list entry, a delete trigger, a stored rowid with a newer-row check)
+  // costs more than the dependency it removes. See the rollout note for the measurements.
   let prevHash = "GENESIS";
   try {
-    const tip = db
-      .prepare(
-        `SELECT chain_hash FROM audit_events
-         WHERE user_id = ? AND chain_hash IS NOT NULL
-         ORDER BY rowid DESC LIMIT 1`
-      )
-      .get(userId) as { chain_hash: string } | undefined;
+    const tip = db.prepare(AUDIT_CHAIN_TIP_QUERY).get(userId) as { chain_hash: string } | undefined;
     if (tip?.chain_hash) prevHash = tip.chain_hash;
   } catch {
     // Pre-migration / minimal schema in unit tests without chain columns.
@@ -3947,6 +4109,7 @@ export function audit(kind: string, payload: unknown, userId: string = "local", 
   if (auditRowChangesHaltCause(kind, payloadJson)) {
     globalThis.__socraticHaltAuditInvalidate?.(userId, accountId);
   }
+  return id;
 }
 
 function migrate(database: Database.Database): void {
@@ -4349,6 +4512,9 @@ function migrate(database: Database.Database): void {
       user_id TEXT NOT NULL,
       run_id TEXT NOT NULL,
       symbol TEXT NOT NULL,
+      -- Opening side of the rejected proposal ('buy' | 'short') so maturation can side-adjust
+      -- exactly once (ST-4653). NULL = legacy / signal-snapshot row, matured with long sign.
+      side TEXT,
       snapshot_at TEXT NOT NULL,
       ref_price REAL NOT NULL,
       horizon_days INTEGER NOT NULL,
@@ -4978,6 +5144,10 @@ function migrate(database: Database.Database): void {
   if (!skippedCfColumns.some((c) => c.name === "resolution_reason")) {
     database.exec("ALTER TABLE skipped_candidate_counterfactuals ADD COLUMN resolution_reason TEXT");
   }
+  // ST-4653: opening side ('buy' | 'short') for side-adjusted counterfactual maturation.
+  if (!skippedCfColumns.some((c) => c.name === "side")) {
+    database.exec("ALTER TABLE skipped_candidate_counterfactuals ADD COLUMN side TEXT");
+  }
 
   // R3: per-account tax treatment (taxable vs Roth/Traditional IRA) on existing DBs.
   const connectedAccountColumns = database.prepare("PRAGMA table_info(connected_accounts)").all() as Array<{ name: string }>;
@@ -5195,6 +5365,42 @@ function migrate(database: Database.Database): void {
   migrateGlobalPolicyToLocalUser(database, now);
   ensureDefaultProfile(database, now);
   applySp500DefaultUniverseMigration(database, now);
+
+  // ── ST-4641 (audit F1): the durable home for the LAST market scan per (user, scope) ──
+  // The `market_scan` audit row now carries only a bounded summary, so the full
+  // whole-universe tape lives here: ONE row per (user, scope), upserted on every scan.
+  // The table is therefore bounded by (users x scopes), not by scan count.
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS market_scan_latest (
+      user_id TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      connected_account_id TEXT,
+      audit_id TEXT,
+      generated_at TEXT NOT NULL,
+      persisted_at TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      PRIMARY KEY (user_id, scope_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_market_scan_latest_user_generated
+      ON market_scan_latest (user_id, generated_at DESC);
+  `);
+
+  // ── ST-4643 (audit F3): sargable daily-cap read ──
+  // dailyExecutionStats (src/lib/db-execution.ts) filters the day's proposals with two
+  // sargable branches: `placed_at >= :dayStart` and `placed_at IS NULL AND created_at >=
+  // :dayStart`.  This index serves the first branch as a range seek on placed_at; the
+  // second branch seeks placed_at IS NULL through the same index.  See the comment in
+  // db-execution.ts for why the two branches are a UNION ALL and not a plain OR.
+  database.exec(
+    "CREATE INDEX IF NOT EXISTS idx_trade_proposals_user_account_status_placed ON trade_proposals (user_id, account_number, status, placed_at)"
+  );
+
+  // ── ST-4644 (audit F2): bounded FIFO retention for api_health_log ──
+  // The retention sweep deletes the oldest rows by `ts`, which no existing index serves
+  // (idx_api_health_log_service_ts is (service, ts DESC); idx_api_health_log_service_key is
+  // (service, key_source, ts DESC)).  Without this index the sweep's bounded
+  // "oldest N" subquery would scan and sort the whole table on every pass.
+  database.exec("CREATE INDEX IF NOT EXISTS idx_api_health_log_ts ON api_health_log (ts ASC)");
 }
 
 /**
@@ -5405,3 +5611,5 @@ export * from "./db-trade-locks";
 export * from "./db-memory-lifecycle";
 export * from "./db-overlays";
 export * from "./db-idea-sources";
+export * from "./db-market-scan";
+export * from "./db-memory-outbox";

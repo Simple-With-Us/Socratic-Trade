@@ -8,10 +8,47 @@ import { BROWSER_UA } from "./web-sources/http";
 import { fetchTreasuryYieldCurve } from "./market-signals/treasury";
 import { fetchBlsMacroSeries } from "./market-signals/bls";
 
-// Minimal Yahoo Finance chart shape — only the fields we read.
-interface VixYahooResponse {
-  chart?: { result?: Array<{ indicators?: { quote?: Array<{ close?: (number | null)[] }> } }> };
-}
+// Minimal Yahoo Finance chart shape validated via Zod — only the fields we read.
+const VixYahooSchema = z
+  .object({
+    chart: z
+      .object({
+        result: z
+          .array(
+            z
+              .object({
+                meta: z
+                  .object({
+                    regularMarketPrice: z.number().optional().nullable()
+                  })
+                  .strip()
+                  .optional(),
+                indicators: z
+                  .object({
+                    quote: z
+                      .array(
+                        z
+                          .object({
+                            close: z.array(z.number().nullable()).optional()
+                          })
+                          .strip()
+                          .nullable()
+                      )
+                      .optional()
+                  })
+                  .strip()
+                  .optional()
+              })
+              .strip()
+          )
+          .optional()
+      })
+      .strip()
+      .optional()
+  })
+  .strip();
+
+type VixYahooResponse = z.infer<typeof VixYahooSchema>;
 
 export interface MacroData {
   fedFundsRate: string;
@@ -312,8 +349,8 @@ export async function fetchMacroData(userId?: string): Promise<MacroData> {
 
 /**
  * Fallback for "no usable FRED data" (no key, or a configured key whose every series fetch failed).
- * Tries to at least fetch a live ^VIX from the keyless cascade (Cboe history CSV -> FRED VIXCLS
- * when keyed -> Cboe delayed JSON -> Yahoo) AND the keyless
+ * Tries to at least fetch a live ^VIX from the keyless cascade (Yahoo -> Cboe delayed JSON ->
+ * Cboe history CSV -> FRED VIXCLS when keyed) AND the keyless
  * Treasury.gov par-yield curve (3-month/2-year/10-year), so the regime classifier and the rates board
  * get real readings instead of staying blank/"Unknown". Every FRED-only field (Fed funds, inflation,
  * GDP, etc.) still blanks to "" (the partial-fetch convention — em dash on the console, dropped from
@@ -403,11 +440,13 @@ export function clearMacroCacheForTests(): void {
 // in this chain — the macro/VIX path never called it (the suspended FMP key only affected the
 // enrichment cascade), and a suspended paid key must not be hammered on every scheduler tick anyway.
 //
-// Lane order (first success wins):
-//   1. Cboe VIX_History.csv — daily close history on cdn-api.cboe.com (DC-friendly; primary).
-//   2. FRED VIXCLS — when a FRED API key is configured (env/db); same series as the macro suite.
-//   3. Cboe _VIX delayed JSON — publisher delayed quote CDN.
-//   4. Yahoo ^VIX chart — last resort (intermittently rate-limited/blocked from datacenter IPs).
+// Lane order (first success wins — intraday quotes prioritized ahead of EOD daily closes):
+//   1. Yahoo ^VIX chart — checks `meta.regularMarketPrice` (live intraday) before `quote[0].close`.
+//   2. Cboe _VIX delayed JSON — publisher 15m-delayed intraday quote CDN (`current_price`).  Second
+//      since ST-4672: the CDN answers HTTP 403 to the production host, and as the first lane it
+//      logged a hard failure on every tick and paged P0 every 6 hours (SOCRATIC-TRADE-47).
+//   3. Cboe VIX_History.csv — daily close history on cdn-api.cboe.com (EOD close fallback).
+//   4. FRED VIXCLS — when a FRED API key is configured (env/db; EOD close fallback).
 //
 // This is deliberately a TWO-lane cascade. The third-tier candidates were live-probed and rejected
 // (2026-07-29 verifier review): Stooq's quote endpoint (stooq.com/q/l/) 404s endpoint-level and its
@@ -434,6 +473,21 @@ const VIX_LANE_TIMEOUT_MS = 6000;
 const VIX_LANE_429_MAX_ATTEMPTS = 4; // 1 initial try + 3 retries
 const VIX_LANE_429_BASE_BACKOFF_MS = 400;
 
+/**
+ * Keyless Cboe CDN lanes that answer 401/403 to this host's egress (ST-4672, SOCRATIC-TRADE-47).
+ * A refusal there is the publisher blocking anonymous datacenter traffic, not a broken
+ * integration, and Yahoo still serves VIX ahead of it.  Logged soft so a blocked backup lane
+ * stays visible on Admin Connections without paging.
+ */
+const VIX_LANES_SOFT_ON_AUTH_REFUSAL = new Set(["vix-cboe", "vix-cboe-history"]);
+
+/** Whether a non-OK VIX lane status is logged soft: 429 pacing on any lane, or 401/403 on the
+ *  keyless Cboe CDN lanes. */
+export function isSoftVixLaneStatus(lane: string, status: number): boolean {
+  if (status === 429) return true;
+  return (status === 401 || status === 403) && VIX_LANES_SOFT_ON_AUTH_REFUSAL.has(lane);
+}
+
 /** One keyless VIX fetch through the circuit-breaker + health-log machinery. Null on any failure. */
 async function fetchVixLane(
   lane: string,
@@ -446,9 +500,8 @@ async function fetchVixLane(
   const start = Date.now();
   const log = (ok: boolean, errorText?: string, soft = false) =>
     // keySource omitted -> stored as NULL, matching the breaker's (lane, null) keyless lane.
-    // Soft for 429 so vix-yahoo cannot hard-STOP.  Cboe is the preferred primary;
-    // Yahoo stays in the cascade for when Cboe dies.  A 429 is not a reason to
-    // abandon the backup, and it is not a healthy "expected" outcome.
+    // Soft for 429 so a lane cannot hard-STOP on pacing.  A 429 is not a reason to
+    // abandon a backup, and it is not a healthy "expected" outcome.
     logApiHealth({ service: lane, ok, latencyMs: Date.now() - start, errorText, soft });
   try {
     for (let attempt = 0; attempt < VIX_LANE_429_MAX_ATTEMPTS; attempt++) {
@@ -473,7 +526,7 @@ async function fetchVixLane(
         continue;
       }
       if (!res.ok) {
-        log(false, `HTTP ${res.status}`, res.status === 429);
+        log(false, `HTTP ${res.status}`, isSoftVixLaneStatus(lane, res.status));
         return null;
       }
       const value = await parse(res);
@@ -539,19 +592,31 @@ async function fetchVixFromFredVixcls(): Promise<number | null> {
   });
 }
 
-/** Fetch the latest ^VIX close from Yahoo Finance (no API key required). Returns null on any failure. */
+/** Fetch the latest ^VIX price from Yahoo Finance (no API key required). Returns null on any failure. */
 async function fetchVixFromYahoo(): Promise<number | null> {
   return fetchVixLane(
     "vix-yahoo",
     "https://query1.finance.yahoo.com/v8/finance/chart/%5EVIX?range=5d&interval=1d",
     "application/json",
     async (res) => {
-      const json = (await res.json()) as VixYahooResponse;
-      const closes = json?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? [];
+      const parsed = VixYahooSchema.safeParse(await res.json());
+      if (!parsed.success) return null;
+      const metaPx = parsed.data.chart?.result?.[0]?.meta?.regularMarketPrice;
+      if (typeof metaPx === "number" && Number.isFinite(metaPx) && metaPx > 0) {
+        return Math.round(metaPx * 100) / 100;
+      }
+      const quotes = parsed.data.chart?.result?.[0]?.indicators?.quote;
+      const validQuote = quotes?.find(
+        (q): q is NonNullable<typeof q> =>
+          q !== null &&
+          q !== undefined &&
+          (q.close ?? []).some((c) => typeof c === "number" && Number.isFinite(c) && c > 0)
+      );
+      const closes = validQuote?.close ?? [];
       // Walk back from the end to find the most recent non-null close.
       for (let i = closes.length - 1; i >= 0; i--) {
         const c = closes[i];
-        if (typeof c === "number" && Number.isFinite(c) && c > 0) return c;
+        if (typeof c === "number" && Number.isFinite(c) && c > 0) return Math.round(c * 100) / 100;
       }
       return null;
     }
@@ -572,15 +637,19 @@ async function fetchVixFromCboe(): Promise<number | null> {
   );
 }
 
-/** First successful keyless VIX reading across the cascade; null when every source is down. */
-async function fetchKeylessVix(): Promise<number | null> {
-  const fromHistory = await fetchVixFromCboeHistoryCsv();
-  if (fromHistory !== null) return fromHistory;
-  const fromFred = await fetchVixFromFredVixcls();
-  if (fromFred !== null) return fromFred;
+/**
+ * First successful keyless VIX reading across the intraday-first cascade; null when every source is
+ * down.  Yahoo leads (ST-4672): both it and the Cboe delayed JSON are intraday, and the Cboe CDN
+ * refuses the production host with HTTP 403.
+ */
+export async function fetchKeylessVix(): Promise<number | null> {
+  const fromYahoo = await fetchVixFromYahoo();
+  if (fromYahoo !== null) return fromYahoo;
   const fromCboe = await fetchVixFromCboe();
   if (fromCboe !== null) return fromCboe;
-  return fetchVixFromYahoo();
+  const fromHistory = await fetchVixFromCboeHistoryCsv();
+  if (fromHistory !== null) return fromHistory;
+  return fetchVixFromFredVixcls();
 }
 
 // ── Live ^VIX overlay (short TTL, independent of the 24h macro cache) ────────────────────────
@@ -588,7 +657,7 @@ async function fetchKeylessVix(): Promise<number | null> {
 // GDP), but VIX can move double digits intraday, so pinning it to the same day-old snapshot means
 // the volatility panic brake and the regime-flip detector could be up to a day blind on a crash
 // day (composite review D/high/S). This is a SEPARATE cache entry with a short TTL, keyed off the
-// same keyless ^VIX cascade (`fetchKeylessVix`: Cboe CSV -> FRED VIXCLS -> Cboe JSON -> Yahoo)
+// same keyless ^VIX cascade (`fetchKeylessVix`: Yahoo -> Cboe JSON -> Cboe CSV -> FRED VIXCLS)
 // already uses — so no new upstream dependency, just a much shorter TTL and its own cache slot. Callers that
 // need the freshest possible volatility read (the vol brake, regime-flip detection) should use
 // `fetchLiveVix`/`fetchMacroDataWithLiveVix` instead of trusting the 24h `fetchMacroData` snapshot.

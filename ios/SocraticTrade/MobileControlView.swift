@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import UIKit
 
@@ -50,7 +51,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .proposals: return "Proposals"
         case .markets: return "Assets"
         case .activity: return "Activity"
-        case .insights: return "Insights"
+        case .insights: return "Intelligence"
         case .coach: return "Coach"
         case .scan: return "Scan"
         case .guardrails: return "Guardrails"
@@ -66,7 +67,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .proposals: return "checklist"
         case .markets: return "chart.line.uptrend.xyaxis"
         case .activity: return "clock.arrow.circlepath"
-        case .insights: return "lightbulb.fill"
+        case .insights: return "brain.head.profile"
         case .coach: return "bubble.left.and.bubble.right.fill"
         case .scan: return "tablecells"
         case .guardrails: return "shield.checkered"
@@ -83,7 +84,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .proposals: return "Trade proposals awaiting your judgment."
         case .markets: return "Holdings, orders, and watchlist."
         case .activity: return "Alerts Center, Notifications, Strategy Runs, Order Fills, and the Audit Log."
-        case .insights: return "Status brief and attention items."
+        case .insights: return "Learning inbox, status brief, and attention items."
         case .coach: return "Ask the desk — a real Coach conversation."
         case .scan: return "Ranked names with watchlist actions."
         // Not "tighten it": this screen raises caps too, which GuardrailsView itself
@@ -144,7 +145,8 @@ enum TabBarCapacity {
 ///    list hands it that slot (`dynamicTab`), displacing whatever sat there — Activity by
 ///    default.  Pinning that screen makes it permanent and gives the slot back.
 @MainActor
-final class TabPreferences: ObservableObject {
+@Observable
+final class TabPreferences {
     static let minTabs = 2
     /// Ceiling on what can be PINNED.  What actually renders is bounded by `capacity`.
     static let maxTabs = TabBarCapacity.maximum
@@ -156,20 +158,20 @@ final class TabPreferences: ObservableObject {
     private static let storageKey = "mobileTabs.v1"
     private static let dynamicStorageKey = "mobileTabs.dynamic.v1"
 
-    @Published private(set) var pinned: [AppTab]
+    private(set) var pinned: [AppTab]
     /// False until the owner pins or unpins something.  Until then the bar AUTO-FILLS to
     /// whatever the window fits — the whole point of a wider bar is that an iPad shows more
     /// without anyone having to go and ask for it.  The first toggle freezes their choice.
-    @Published private(set) var hasCustomSelection: Bool
+    private(set) var hasCustomSelection: Bool
     /// The screen currently borrowing the slot before More, or nil when nothing has been
     /// opened from the More list.  Persisted so the bar does not snap back on relaunch.
-    @Published private(set) var dynamicTab: AppTab?
+    private(set) var dynamicTab: AppTab?
     /// How many customizable tabs the current window fits.  Set by the shell from the live
     /// width — see `TabBarCapacity.fits`.
-    @Published private(set) var capacity: Int
+    private(set) var capacity: Int
     /// Mirrors `currentUser.isAdmin`.  Admin is a first-class tab on every device size, but
     /// it is not offered (and cannot occupy a slot) when the session is not an operator.
-    @Published private(set) var showsAdminTab: Bool
+    private(set) var showsAdminTab: Bool
 
     private let userDefaults: UserDefaults
 
@@ -338,8 +340,8 @@ final class TabPreferences: ObservableObject {
 }
 
 struct MobileControlView: View {
-    @EnvironmentObject private var store: MobileStore
-    @StateObject private var tabPreferences = TabPreferences()
+    @Environment(MobileStore.self) private var store
+    @State private var tabPreferences = TabPreferences()
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedTab: AppTab = MobileControlView.initialTab()
     /// Proposal id a deep link asked for, handed to whichever ProposalsView is on screen.
@@ -409,6 +411,110 @@ struct MobileControlView: View {
     }
 
     var body: some View {
+        shell
+            .tint(AppPalette.accent)
+            // One canonical destination for the unread badge: the Alert Center.  The toolbar
+            // bell on every tab routes here, so the bell and the Activity tab badge point at
+            // the same surface.
+            .environment(\.openAlertCenter, openAlertCenter)
+            // The window decides how many slots exist.  A Mac window dragged narrower, or an iPad
+            // rotated to portrait, re-runs this and the bar re-resolves live.
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { width in
+                tabPreferences.setCapacity(TabBarCapacity.fits(width: width, isRegularWidth: isRegularWidth))
+            }
+            .onChange(of: bar) { _, tabs in
+                // A window that just got narrower can drop the screen currently on screen.  Hand
+                // it the borrowed slot rather than leaving the bar with a selection it cannot show.
+                if selectedTab != .more, !tabs.contains(selectedTab) {
+                    tabPreferences.promote(selectedTab)
+                }
+            }
+            .onChange(of: pendingDeepLink) { _, destination in
+                apply(destination)
+            }
+            .onAppear {
+                // A link or notification tap that launched the app can arrive before this view
+                // exists, and one that arrives while signed out waits here until it does.
+                tabPreferences.setShowsAdminTab(store.snapshot?.currentUser?.isAdmin == true)
+                if selectedTab != .more { tabPreferences.promote(selectedTab) }
+                apply(pendingDeepLink)
+            }
+            .onChange(of: store.snapshot?.currentUser?.isAdmin) { _, isAdmin in
+                tabPreferences.setShowsAdminTab(isAdmin == true)
+                if isAdmin != true, selectedTab == .admin {
+                    selection.wrappedValue = .home
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .ascSelectTab)) { note in
+                if let raw = note.object as? String, let tab = AppTab(rawValue: raw) {
+                    selection.wrappedValue = tab
+                }
+            }
+    }
+
+    /// Phone widths keep the system tab bar.  Regular width (iPad, wide Mac window) gets the
+    /// split layout — P14e (ST-4688): a list of every screen on the left, the selected screen
+    /// on the right, so two panes share one window instead of a single full-width stack.
+    @ViewBuilder
+    private var shell: some View {
+        if isRegularWidth {
+            splitShell
+        } else {
+            phoneShell
+        }
+    }
+
+    /// iPad / wide Mac: NavigationSplitView.  The sidebar lists every screen this login may
+    /// open (Admin included when the session is an operator); the detail pane is the same
+    /// `destination(for:)` stack the phone uses, so toolbars, deep links, and the shared
+    /// chrome behave identically.  Tab pinning is a phone-bar concept, so it does not gate
+    /// what appears here.
+    private var splitShell: some View {
+        NavigationSplitView {
+            List(selection: splitSelection) {
+                Section("Screens") {
+                    ForEach(AppTab.customizable(isAdmin: tabPreferences.showsAdminTab)) { tab in
+                        Label(tab.title, systemImage: tab.systemImage)
+                            .badge(badgeCount(for: tab))
+                            .tag(tab)
+                    }
+                }
+            }
+            .navigationTitle("Socratic Trade")
+            .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
+        } detail: {
+            if selectedTab == .more {
+                ContentUnavailableView(
+                    "Choose a Screen",
+                    systemImage: "square.grid.2x2",
+                    description: Text("Pick a screen from the sidebar to open it here.")
+                )
+            } else {
+                NavigationStack {
+                    destination(for: selectedTab)
+                        .appChrome()
+                }
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+    }
+
+    /// Sidebar selection is the same `selection` binding the tab bar uses (it clears the
+    /// deep-link ring and hands an off-bar screen the borrowed slot), presented as an
+    /// optional-value list selection.
+    private var splitSelection: Binding<AppTab?> {
+        Binding(
+            get: { selectedTab },
+            set: { tab in
+                guard let tab else { return }
+                selection.wrappedValue = tab
+            }
+        )
+    }
+
+    private var phoneShell: some View {
         // iOS 26 `Tab` builder (not legacy `.tabItem`) — this is what keeps the bar on
         // the system Liquid Glass appearance and its iPad/Mac sidebar adaptations.
         //
@@ -495,47 +601,9 @@ struct MobileControlView: View {
             }
             .badge(moreBadgeCount)
         }
-        .tint(AppPalette.accent)
-        // Regular width (iPad, wide Mac window) can convert the bar into a sidebar; compact
-        // width keeps the phone tab bar.  The conversion follows horizontalSizeClass, so a
-        // Mac window dragged across the compact/regular boundary reflows instead of staying
-        // stuck on one idiom.
+        // Compact width keeps the phone tab bar; the regular-width split layout lives in
+        // `splitShell`, so this adaptation is only ever asked to render the compact idiom.
         .tabViewStyle(.sidebarAdaptable)
-        // The window decides how many slots exist.  A Mac window dragged narrower, or an iPad
-        // rotated to portrait, re-runs this and the bar re-resolves live.
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            tabPreferences.setCapacity(TabBarCapacity.fits(width: width, isRegularWidth: isRegularWidth))
-        }
-        .onChange(of: bar) { _, tabs in
-            // A window that just got narrower can drop the screen currently on screen.  Hand
-            // it the borrowed slot rather than leaving the bar with a selection it cannot show.
-            if selectedTab != .more, !tabs.contains(selectedTab) {
-                tabPreferences.promote(selectedTab)
-            }
-        }
-        .onChange(of: pendingDeepLink) { _, destination in
-            apply(destination)
-        }
-        .onAppear {
-            // A link or notification tap that launched the app can arrive before this view
-            // exists, and one that arrives while signed out waits here until it does.
-            tabPreferences.setShowsAdminTab(store.snapshot?.currentUser?.isAdmin == true)
-            if selectedTab != .more { tabPreferences.promote(selectedTab) }
-            apply(pendingDeepLink)
-        }
-        .onChange(of: store.snapshot?.currentUser?.isAdmin) { _, isAdmin in
-            tabPreferences.setShowsAdminTab(isAdmin == true)
-            if isAdmin != true, selectedTab == .admin {
-                selection.wrappedValue = .home
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .ascSelectTab)) { note in
-            if let raw = note.object as? String, let tab = AppTab(rawValue: raw) {
-                selection.wrappedValue = tab
-            }
-        }
     }
 
     /// `-ASCScreenshotTab home|proposals|markets|activity|insights` or UserDefaults `ascScreenshotTab`.
@@ -591,6 +659,14 @@ struct MobileControlView: View {
         focusedSymbol = nil
     }
 
+    /// The one destination for an unread badge: the Alert Center (Activity → Alerts
+    /// Center).  The section is set BEFORE the tab move so the Activity screen renders
+    /// with the Alert Center already selected.
+    private func openAlertCenter() {
+        activitySection = .alerts
+        selection.wrappedValue = .activity
+    }
+
     @ViewBuilder
     private func destination(for tab: AppTab) -> some View {
         switch tab {
@@ -618,7 +694,7 @@ extension Notification.Name {
 /// toggle edits the bar live, and opening a row that is not on the bar hands it the slot before
 /// More — the same two jobs as the web TabsSheet, plus the borrowed slot.
 private struct MoreView: View {
-    @ObservedObject var tabPreferences: TabPreferences
+    var tabPreferences: TabPreferences
     let pendingProposalCount: Int
     let unreadNotificationCount: Int
     let open: (AppTab) -> Void
@@ -712,6 +788,8 @@ private struct MoreView: View {
             } label: {
                 Image(systemName: tabPreferences.isPinned(tab) ? "pin.fill" : "pin")
                     .foregroundStyle(tabPreferences.canToggle(tab) ? AppPalette.accent : Color.secondary.opacity(0.4))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .disabled(!tabPreferences.canToggle(tab))
@@ -739,6 +817,6 @@ private struct MoreView: View {
 #if DEBUG
 #Preview("Customizable tab shell") {
     MobileControlView()
-        .environmentObject(MobileStore.preview)
+        .environment(MobileStore.preview)
 }
 #endif

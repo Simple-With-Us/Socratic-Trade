@@ -7,6 +7,7 @@ import { getDb, audit } from "./db";
 import { getInternalSetting, getUserSetting, setInternalSetting, setUserSetting } from "./db-settings";
 import { getActiveConnectedAccount, getConnectedAccount, listConnectedAccounts } from "./db-api-keys";
 import { DEFAULT_POLICY, DEFAULT_SCORING_WEIGHTS, DEFAULT_STRATEGY_PROMPT } from "./defaults";
+import { selectionMigrationTarget } from "./llm-model-catalog";
 import type {
   ScoringWeights,
   StrategyProfile,
@@ -277,6 +278,7 @@ export function mergePolicy(policy: Partial<TradingPolicy>): TradingPolicy {
   // FMP module toggles are user-selectable again (owner 2026-08-06). Defaults stay false.
   // Direct FMP network remains hard-blocked in fmp-common / retired-direct-vendors until that
   // ban is lifted — toggles persist intent + future re-enable without another UI rewrite.
+  if (merged.redTeamLlmModel === null) delete merged.redTeamLlmModel;
   return merged;
 }
 
@@ -442,6 +444,155 @@ function migrateLegacyStrategyModelFieldsToAccounts(userId: string): void {
   }
 }
 
+/** The persisted team-model selections (the Guardrails "Stops and Models" fields). */
+const TEAM_MODEL_POLICY_FIELDS: Array<"llmModel" | "redTeamLlmModel"> = ["llmModel", "redTeamLlmModel"];
+
+/** Migrate the team-model fields of one stored policy object in place; true when a field changed. */
+function migrateTeamModelSelections(policy: Partial<TradingPolicy>): boolean {
+  let changed = false;
+  for (const key of TEAM_MODEL_POLICY_FIELDS) {
+    const value = policy[key];
+    if (typeof value !== "string") continue;
+    const target = selectionMigrationTarget(value);
+    if (target && target !== value) {
+      policy[key] = target;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** Cheap raw-text probe: can this stored policy JSON hold a selection the catalog migrates?
+ *  Matches the exact stored spellings ("minimax-m3", "minimax/minimax-m3", "MiniMax-M3") via
+ *  the closing quote, so an already-migrated "minimax-m3.1-flash" value never trips it. The
+ *  ":batch" dispatch variant is probed too — catalogEntryFor strips it, so it would migrate.
+ *  The retired Gemini Argon row (owner 2026-11-24) is probed the same way: "gemini-4-argon"
+ *  also covers the "google/gemini-4-argon" wire spelling, and the closing quote keeps an
+ *  already-migrated "gemini-4-neon" value from tripping it. */
+function storedPolicyMayNeedSelectionMigration(rawPolicy: string): boolean {
+  const lowered = rawPolicy.toLowerCase();
+  return (
+    lowered.includes('minimax-m3"') ||
+    lowered.includes('minimax-m3:batch"') ||
+    lowered.includes('gemini-4-argon"') ||
+    lowered.includes('gemini-4-argon:batch"')
+  );
+}
+
+/** Migrate the user-level learning-review model selection of one stored policy object in
+ *  place; true when it changed.  learningReviewModel is user-level only (it is stripped
+ *  from account rows), so this runs on the user_settings blob sweep below — without it a
+ *  stored "gemini-4-argon" learning-review pick would stay on the retired row forever. */
+function migrateLearningReviewModelSelection(policy: Partial<TradingPolicy>): boolean {
+  const value = policy.learningReviewModel;
+  if (typeof value !== "string") return false;
+  const target = selectionMigrationTarget(value);
+  if (!target || target === value) return false;
+  policy.learningReviewModel = target;
+  return true;
+}
+
+/**
+ * Owner 2026-11-21 (MiniMax M3.1 only): a saved minimax-m3 team selection must become
+ * minimax-m3.1-flash.  Owner 2026-11-24 (Gemini elemental sweep): a saved gemini-4-argon
+ * selection must become gemini-4-neon — the same rewrite, driven by the catalog's
+ * migrateSelectionsTo rows, including the user-level learningReviewModel on the blob.
+ * The 2026-11-05 retirement kept stored selections resolving to the retired row, so the production Red Team guardrail was still running M3 off a saved
+ * selection (Guardrails screenshot, 2026-11-21). This sweep rewrites the STORED value in
+ * every store that can hold team-model fields — per-account live rows, library profiles,
+ * and the user_settings blob — at the top of the getPolicy load path, so the setting
+ * itself reads minimax-m3.1-flash everywhere it is loaded or run, not just at display
+ * time. Idempotent: once rewritten, the raw-text probe no longer trips.
+ */
+function migrateRetiredTeamModelSelections(userId: string): void {
+  // Every store is skip-and-continue: one corrupt blob must never abort the policy load
+  // (the same guard computeLegacyLearningReviewSeed puts around its account-row parse).
+  for (const account of listConnectedAccounts(userId)) {
+    const state = getAccountStrategyStateRow(userId, account.id);
+    if (!state || !storedPolicyMayNeedSelectionMigration(state.policy)) continue;
+    try {
+      const stored = JSON.parse(state.policy) as Partial<TradingPolicy>;
+      const teamChanged = migrateTeamModelSelections(stored);
+      // A legacy account row can still carry the user-level learningReviewModel in its raw
+      // JSON (it was account-scoped in #1116); run its migration too so the probe clears —
+      // the write below strips user fields, so the stale value leaves the row either way.
+      const learningReviewChanged = migrateLearningReviewModelSelection(stored);
+      if (!teamChanged && !learningReviewChanged) continue;
+      if (learningReviewChanged) {
+        // This sweep runs before the one-time legacy learning-review seed, and the write
+        // below strips user fields — rescue the row's learning-review fields into the
+        // user blob first, so the account row is not their only copy.  Only fields the
+        // user blob does not hold are filled: a user-level value is authoritative and
+        // is never clobbered by a legacy account value.
+        try {
+          const userPolicy = getUserSetting<Partial<TradingPolicy>>(userId, "policy", {});
+          if (userPolicy && typeof userPolicy === "object") {
+            const rescued: Partial<TradingPolicy> = { ...userPolicy };
+            let filled = false;
+            // Single-source rescue, matching the legacy seed's first-with-keys-wins rule:
+            // only when the user blob holds no learning-review field at all, copy every
+            // field this one account row holds — never union disjoint keys across accounts
+            // into a combination that existed on none of them.
+            const blobHasReviewField = LEARNING_REVIEW_POLICY_FIELDS.some(
+              (field) => (rescued as Record<string, unknown>)[field] !== undefined
+            );
+            if (!blobHasReviewField) {
+              for (const field of LEARNING_REVIEW_POLICY_FIELDS) {
+                const storedValue = (stored as Record<string, unknown>)[field];
+                if (storedValue !== undefined) {
+                  (rescued as Record<string, unknown>)[field] = storedValue;
+                  filled = true;
+                }
+              }
+            }
+            if (filled) setUserSetting(userId, "policy", rescued);
+          }
+        } catch {
+          // Skip-and-continue: the account-row write below still clears the probe.
+        }
+      }
+      const scoringWeights = normalizeScoringWeights(
+        (state.scoring_weights ? JSON.parse(state.scoring_weights) : stored.scoringWeights ?? {}) as Partial<ScoringWeights>
+      );
+      updateAccountStrategyPolicy(userId, account.id, mergePolicy({ ...stripUserFields(stored), scoringWeights }), scoringWeights);
+    } catch {
+      continue;
+    }
+  }
+
+  const profiles = getDb()
+    .prepare("SELECT id, policy FROM strategy_profiles WHERE user_id = ?")
+    .all(userId) as Array<{ id: string; policy: string }>;
+  for (const profile of profiles) {
+    if (!storedPolicyMayNeedSelectionMigration(profile.policy)) continue;
+    try {
+      const stored = JSON.parse(profile.policy) as Partial<TradingPolicy>;
+      const teamChanged = migrateTeamModelSelections(stored);
+      const learningReviewChanged = migrateLearningReviewModelSelection(stored);
+      if (!teamChanged && !learningReviewChanged) continue;
+      getDb()
+        .prepare("UPDATE strategy_profiles SET policy = ?, updated_at = ? WHERE id = ? AND user_id = ?")
+        .run(JSON.stringify(stored), new Date().toISOString(), profile.id, userId);
+    } catch {
+      continue;
+    }
+  }
+
+  try {
+    const blob = getUserSetting<Partial<TradingPolicy>>(userId, "policy", {});
+    if (blob && typeof blob === "object") {
+      const migrated = { ...blob };
+      const teamChanged = migrateTeamModelSelections(migrated);
+      const learningReviewChanged = migrateLearningReviewModelSelection(migrated);
+      if (teamChanged || learningReviewChanged) {
+        setUserSetting(userId, "policy", migrated);
+      }
+    }
+  } catch {
+    // Skip-and-continue, as above.
+  }
+}
+
 /** Write only the user-level fields of a policy to user_settings.policy. */
 function writeUserPolicyFields(userId: string, policy: TradingPolicy, emitAudit = true): void {
   migrateLegacyStrategyModelFieldsToAccounts(userId);
@@ -490,6 +641,10 @@ function syncActiveProfile(patch: { policy?: TradingPolicy; prompt?: string; sco
 // ── Public API ─────────────────────────────────────────────────────────────────
 
 export function getPolicy(userId: string = "local", connectedAccountId?: string): TradingPolicy {
+  // Owner-directed saved-selection migrations (e.g. minimax-m3 → minimax-m3.1-flash) rewrite
+  // the stored team-model values before anything reads them, so every load path — Guardrails
+  // API, console, scheduler, trade loop — sees the migrated setting itself.
+  migrateRetiredTeamModelSelections(userId);
   const account = resolveAccount(userId, connectedAccountId);
   let policy: TradingPolicy;
 
@@ -598,6 +753,25 @@ export function setPolicy(policy: TradingPolicy, userId: string = "local", conne
     audit("policy_change", { userId, key: "policy", value: merged }, userId);
   }
   // C1: policy changes materialize in the next dashboard snapshot — drop the short TTL cache.
+  invalidateDashboardSnapshotCache(userId);
+}
+
+/** Persist an already validated model edit to the selected account, not the profile library. */
+export function writeAccountModelSettings(
+  userId: string, accountId: string, current: TradingPolicy, next: TradingPolicy
+): void {
+  assertConnectedAccountOwnedByUser(userId, accountId);
+  const accountPolicy = pickAccountFields(next);
+  // An explicit raw null blocks the legacy per-user seed without affecting the effective policy.
+  if (next.redTeamLlmModel === undefined) {
+    (accountPolicy as Record<string, unknown>).redTeamLlmModel = null;
+  }
+  writeAccountStrategyState(userId, accountId, {
+    policy: accountPolicy as TradingPolicy,
+    prompt: getStrategyPrompt(userId, accountId),
+    scoringWeights: current.scoringWeights
+  });
+  audit("policy_change", { key: "strategyModels" }, userId, accountId);
   invalidateDashboardSnapshotCache(userId);
 }
 

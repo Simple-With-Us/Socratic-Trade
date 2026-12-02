@@ -25,9 +25,9 @@ import {
   type FieldDef
 } from "../lib/policy-diff";
 import { fmtNum, EM_DASH } from "../lib/format";
-import { useConsoleData } from "../lib/useConsoleData";
+import { useConsoleActions } from "../lib/useConsoleData";
 import { useUnsavedChanges } from "../lib/useDirtyGuard";
-import { useToast } from "../ui/toast";
+import { sonnerToast } from "../lib/sonner-toast";
 import { Btn, Chip, LiveTag, NumInput, Segmented, Select, TextInput, Toggle } from "../ui/primitives";
 import { Sheet } from "../ui/sheet";
 import { TypedConfirm } from "./chrome";
@@ -326,8 +326,7 @@ export function PolicySaveBar({
   /** Called with draft.clear() so pages that keep a sibling draft (Universe) reset it too. */
   onDiscard?: () => void;
 }) {
-  const { refresh } = useConsoleData();
-  const toast = useToast();
+  const { refresh } = useConsoleActions();
   const [reviewOpen, setReviewOpen] = useState(false);
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
@@ -360,9 +359,9 @@ export function PolicySaveBar({
       else draft.clear();
       setReviewOpen(false);
       setTyped("");
-      toast.push("pos", "Guardrails updated", "Takes effect from the next policy-gate evaluation.");
+      sonnerToast("pos", "Guardrails updated", "Takes effect from the next policy-gate evaluation.");
     } catch (error) {
-      toast.push("neg", "Save refused", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Save refused", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setBusy(false);
     }

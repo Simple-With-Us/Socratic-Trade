@@ -16,8 +16,15 @@
 .env
 .env*.local
 **/.env.local
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
 .next/
 node_modules/
+# A lane that symlinks node_modules to a sibling lane commits a SYMLINK, and the
+# `node_modules/` pattern above does not match one.  Ignore the name itself so a shared
+# dependency symlink can never be committed.
+node_modules
 .npm-cache/
 data/
 *.db
@@ -109,3 +116,22 @@ DerivedData/
 # which is exactly what was found here on 2026-08-13. One APNs key is team-wide, so leaking it
 # is not scoped to one app.
 *.p8
+
+# --- No secrets in files: all secrets live only in Infisical ---
+.env
+.env.*
+*.env
+.dev.vars
+.dev.vars.*
+.prod.vars
+.prod.vars.*
+*.vars
+*.vars.*
+*.env.*
+.envrc
+*.envrc
+*.envrc.*
+!*.example
+!*.sample
+!*.template
+!.cursor/infisical.env

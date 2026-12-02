@@ -1,3 +1,4 @@
+import type { RunModelUsageReceipt } from "./strategy-run-model-receipts";
 // Per-user LLM usage ledger.
 //
 // Pairs with the operator-funded LLM failover (see `resolveLlmCredential` in db-api-keys.ts):
@@ -32,7 +33,7 @@ export interface LlmUsageEntry {
   connectedAccountId?: string;
   promptTokens?: number;
   completionTokens?: number;
-  /** Prompt tokens served from the provider's prompt cache (bill at ~0.1× input). */
+  /** Prompt tokens served from the provider's prompt cache (model-specific discount). */
   cachedPromptTokens?: number;
   /** Anthropic-only: tokens WRITTEN to the cache this call (bill at ~1.25× input). */
   cacheCreationTokens?: number;
@@ -59,6 +60,10 @@ export interface LlmUsageEntry {
    *  `provider === "openrouter"`; every other provider leaves the ledger on the estimate.  When
    *  present it REPLACES the price-table estimate and the row is stamped `cost_source = 'billed'`. */
   billedCostUsd?: number;
+  /** The strategy run that issued this call, when the caller knows it (ST-4693).  Stamped on
+   *  late replies so a reply that lands after its run, even after the next run on the account
+   *  has started, is charged to the run that made the call.  Null for every other row. */
+  runId?: string;
   /** Wall-clock latency for this call in milliseconds. Optional so legacy callers that don't yet
    *  measure latency can still record rows; the LLM stats console reads it for p50/p95/p99.
    *  Pre-call throw sites (4xx/5xx up-front) and timeouts should still record a value so the
@@ -135,7 +140,7 @@ const MODEL_PRICE_PER_M: Record<string, [number, number]> = {
   "o1": [15, 60],
   "gpt-5.5": [5, 30],
   "gpt-5.4": [2.5, 15],
-  "gpt-5.6": [5, 30],
+  "gpt-5.6": [4.4, 22], // catalog alias of retired gpt-5.6-sol, same base rate
   "gemini-3.1-flash-lite": [0.25, 1.5],
   "gemini-3.1-pro-preview": [2, 12],
   "gemini-3.5-flash": [1.5, 9],
@@ -155,6 +160,7 @@ const MODEL_PRICE_PER_M: Record<string, [number, number]> = {
   "grok-4.5": [1.25, 2.5],
   "claude-fable-5": [10, 50],
   "claude-opus-4-8": [5, 25],
+  "claude-opus-4.8": [5, 25],
 
   // --- Curated catalog rows (LLM_MODEL_CATALOG, 26 rows as of 2026-11-04) ---
   // 2026-11-04 rows below are OpenRouter list prices for the exact wire slug each row uses
@@ -167,9 +173,12 @@ const MODEL_PRICE_PER_M: Record<string, [number, number]> = {
   "grok-4.6": [2, 6],
   "grok-latest": [2, 6],
   "claude-fable-latest": [10, 50],
-  "claude-opus-latest": [4.5, 22.5],
-  "claude-opus-5-5": [4.5, 22.5],
-  "claude-opus-5.5": [4.5, 22.5],
+  // Verified 2026-11-13: Claude Opus 5.5 base rates, USD per million tokens.
+  // https://platform.claude.com/docs/en/models/opus-5-5/overview
+  // OpenRouter /api/v1/models agrees for anthropic/claude-opus-5.5 and ~anthropic/claude-opus-latest.
+  "claude-opus-latest": [4, 20],
+  "claude-opus-5-5": [4, 20],
+  "claude-opus-5.5": [4, 20],
   "claude-opus-5": [5, 25],
   "claude-sonnet-5": [2, 10], // was [3, 15] — real price is $2/$10 (verified 2026-09-18)
   "claude-sonnet-4-6": [2, 10], // was [3, 15] — kept in sync with claude-sonnet-5 above
@@ -185,9 +194,15 @@ const MODEL_PRICE_PER_M: Record<string, [number, number]> = {
   "gemini-flash-lite-latest": [0.3, 2.5], // was [0.25, 1.5] — now serves 3.5, not 3.1 (verified 2026-09-18)
   "gemini-3.8-flash": [0.75, 3.75],
   "gemini-flash-latest": [0.75, 3.75],
-  // ~google/gemini-pro-latest now targets Gemini 4 Argon at $2/$10 (was 3.1 Pro at $2/$12).
+  // Historical snapshot: while this slug was served it targeted Gemini 4 Argon at $2/$10
+  // (was 3.1 Pro at $2/$12). Stored selections under it now resolve to gemini-4-neon.
   "gemini-pro-latest": [2, 10],
   "gemini-4-argon": [2, 10],
+  // Gemini class remap (2026-11-21): the going-forward Gemini rows — Hydrogen carries the
+  // Flash class, Neon the Pro class. The flash/pro rows above stay as historical price
+  // snapshots for records written under those ids; class attribution resolves in the catalog.
+  "gemini-4-hydrogen": [1.5, 7.5],
+  "gemini-4-neon": [3, 15],
   "mistral-large-2512": [0.5, 1.5], // Large 3, deprecated 2026-10-31 (historical usage)
   "mistral-large-4-0": [0.7, 2.1],
   "mistral-large-latest": [0.7, 2.1], // now Mistral Large 4 (mistralai/mistral-large-4-0)
@@ -211,7 +226,7 @@ const MODEL_PRICE_PER_M: Record<string, [number, number]> = {
   // undefined for them instead of borrowing Wonder's price through the prefix match below.
   "muse-spark-1.3": [1.25, 4.25],
   "muse-spark-1.3-contributor": [0.1, 0.2], // verified 2026-10-12 on OpenRouter and dev.meta.ai pricing
-  "muse-glimmer-30b": [0.35, 1.5], // was [0.3, 1.1] — real (live OpenRouter) price is $0.35/$1.50 (verified 2026-09-18)
+  "muse-glimmer-30b": [0.3, 1.2], // exact meta/muse-glimmer-30b base rate, OpenRouter /models 2026-11-13
   // kimi-latest now pins moonshotai/kimi-k3.1-pro ($2/$10, 2026-11-04).
   "kimi-latest": [2, 10],
   "kimi-k3.1-pro": [2, 10],
@@ -221,7 +236,7 @@ const MODEL_PRICE_PER_M: Record<string, [number, number]> = {
   // --- Retired from the picker 2026-11-04 (RETIRED_LLM_MODEL_CATALOG) ---
   // A stored selection of these is still served, so they keep a live price.
   "gpt-6-astra-pro": [10, 50],
-  "gpt-5.6-sol": [4, 20], // was [2, 10]; OpenRouter lists openai/gpt-5.6-sol at $4/$20 (2026-11-04)
+  "gpt-5.6-sol": [4.4, 22], // exact openai/gpt-5.6-sol base rate, OpenRouter /models 2026-11-13
   "gpt-5.6-luna": [0.2, 1.2], // was [1, 6] — real price is $0.20/$1.20 (verified 2026-09-18)
 
   // --- Retired from the curated catalog 2026-09-18 (model-catalog cleanup) ---
@@ -277,17 +292,32 @@ function priceForModel(model: string | undefined): [number, number] {
   return hit ? MODEL_PRICE_PER_M[hit] : defaultModelPricePerM();
 }
 
-// Cache-read tokens bill at ~0.1× the input rate across providers that report them
-// (OpenAI gpt-5.5: $0.50 vs $5.00; Anthropic cache read: 0.1×; DeepSeek cache hit: ~0.1×).
+// Default cache-read estimate is 0.1× input; verified Opus 5.5 identities below use 0.05×.
+// Other models keep their existing estimate (not a claim of exact cross-provider cache pricing).
 // Anthropic cache WRITES bill at 1.25× input (5-minute ephemeral TTL).
 const CACHE_READ_INPUT_MULTIPLIER = 0.1;
 const CACHE_WRITE_INPUT_MULTIPLIER = 1.25;
 
+/** Match only verified Opus 5.5 identities, not canonicalModelId's broad Opus
+ * family collapse. Older and unknown snapshots must not inherit a new discount.
+ * https://platform.claude.com/docs/en/models/opus-5-5/overview (2026-11-13):
+ * cache read $0.20 per million / base input $4 per million = 0.05. */
+function cacheReadInputMultiplier(model: string | undefined): number {
+  const id = model?.trim().toLowerCase().replace(/^openrouter\//, "").replace(/^~/, "").replace(/^anthropic\//, "").replace(/^~/, "");
+  // The catalog's unversioned claude-opus alias targets the current 5.5 row.
+  // Explicit 5.5 dated snapshots keep the same model rate. Do not use a broad
+  // canonical family or numeric price equality: older Opus and Muse Wonder
+  // can otherwise inherit this discount without being the verified model.
+  return id === "claude-opus-latest" || id === "claude-opus" || /^claude-opus-(?:5-5|5\.5)(?:-\d{8})?$/.test(id ?? "")
+    ? 0.05
+    : CACHE_READ_INPUT_MULTIPLIER;
+}
+
 /** Best-effort cost in USD. Unpriced models fall back to a conservative default
  *  (env LLM_UNPRICED_MODEL_COST_PER_M as a single USD-per-1M-tokens number, split 50/50
- *  between input/output; default 15 → $7.50/$7.50 per 1M). Cache-read tokens are priced
- *  at ~0.1× input and Anthropic cache-creation tokens at 1.25× input, so cached calls no
- *  longer overstate cost (previously ALL prompt tokens billed at the full input rate).
+ *  between input/output; default 15 → $7.50/$7.50 per 1M). Cache-read tokens use the
+ *  model-specific multiplier above; cache-creation tokens retain the existing 1.25×
+ *  estimate (5-minute writes, not a complete 1-hour-write price calculation).
  *  Returns undefined only when token counts are both zero/unknown. */
 export function estimateLlmCostUsd(
   model: string | undefined,
@@ -306,7 +336,7 @@ export function estimateLlmCostUsd(
   const cached = Math.min(Math.max(cachedPromptTokens ?? 0, 0), inTok);
   const creation = Math.min(Math.max(cacheCreationTokens ?? 0, 0), inTok - cached);
   const fullRate = inTok - cached - creation;
-  const inputCost = (fullRate + cached * CACHE_READ_INPUT_MULTIPLIER + creation * CACHE_WRITE_INPUT_MULTIPLIER) * price[0];
+  const inputCost = (fullRate + cached * cacheReadInputMultiplier(model) + creation * CACHE_WRITE_INPUT_MULTIPLIER) * price[0];
   return (inputCost + outTok * price[1]) / 1_000_000;
 }
 
@@ -372,7 +402,7 @@ export function providerRequestIdFromPayload(provider: string, payload: unknown)
  * Maps a served (provider, model) pair onto the catalog family identity used for usage,
  * Results, and price-benchmark history. OpenRouter vendor prefixes become the native family
  * (`google` → `gemini`); the model is always `canonicalModelId` so `google/gemini-3.7-flash`
- * and `gemini-flash-latest` land in the same bucket (same for every Opus, every Sonnet, …).
+ * and `gemini-flash-latest` land in the same `gemini-4-hydrogen` bucket (same for every Opus, every Sonnet, …).
  */
 export function remapOpenRouterTelemetry(provider: string, model: string): { provider: string; model: string };
 export function remapOpenRouterTelemetry(provider: string, model: string | undefined): { provider: string; model: string | undefined };
@@ -471,10 +501,11 @@ export function recordLlmUsage(entry: LlmUsageEntry): void {
     const servedModel = typeof entry.servedModel === "string" && entry.servedModel.trim() ? entry.servedModel.trim().slice(0, 160) : null;
     const requestCountRaw = nonNegativeInt(entry.requestCount);
     const requestCount = requestCountRaw !== null && requestCountRaw > 1 ? requestCountRaw : null;
+    const runId = typeof entry.runId === "string" && entry.runId.trim() ? entry.runId.trim().slice(0, 64) : null;
     getDb()
       .prepare(
-        `INSERT INTO llm_usage (id, user_id, provider, model, context, key_source, key_ref, connected_account_id, prompt_tokens, completion_tokens, total_tokens, cost_usd, cost_source, latency_ms, status, cached_prompt_tokens, cache_creation_tokens, cache_creation_1h_tokens, reasoning_tokens, served_model, request_count, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO llm_usage (id, user_id, provider, model, context, key_source, key_ref, connected_account_id, prompt_tokens, completion_tokens, total_tokens, cost_usd, cost_source, latency_ms, status, cached_prompt_tokens, cache_creation_tokens, cache_creation_1h_tokens, reasoning_tokens, served_model, request_count, run_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         usageId,
@@ -498,6 +529,7 @@ export function recordLlmUsage(entry: LlmUsageEntry): void {
         reasoningTokens,
         servedModel,
         requestCount,
+        runId,
         occurredAt
       );
     setGenAiUsageOnActiveSpan({
@@ -663,6 +695,144 @@ export function getLlmUsageSummary(opts: {
     billedCalls: Number(r.billed_calls ?? 0),
     estimatedCalls: Number(r.estimated_calls ?? 0)
   }));
+}
+
+/** Strategy-loop llm_usage contexts that are spend of a Green or Red Team seat inside a run. */
+export const STRATEGY_RUN_USAGE_CONTEXTS = ["strategy", "strategy-late", "strategy-bear", "red-team", "red-team-late"] as const;
+
+/** One (run, model, context) spend row from {@link getLlmUsageByStrategyRun}. */
+export interface LlmUsageRunRow {
+  runId: string;
+  model: string | null;
+  context: string;
+  calls: number;
+  costUsd: number;
+}
+
+/**
+ * Green / Red Team spend grouped per strategy run (ST-4693, the model pickers' average cost per
+ * run).  A row stamped with the run that issued it (`run_id`, written on late replies) belongs to
+ * that run, so a late reply that lands after the next run on the account started is still charged
+ * to the run that made the call.  Every other row (on-time calls, and rows written before the
+ * column existed) is owned by exactly one run:  the latest run on the same user and connected
+ * account (null matches null) that started at or before the row.
+ * A row written after that run finished counts only when it is a late reply ("strategy-late",
+ * "red-team-late"), which is metered when the abandoned reply lands, normally after the run
+ * finished.  Other rows outside the owner's window (a manual Red Team retry between runs) are
+ * not part of a run's cost.  One owner per row means a run left open by a crash never claims
+ * the spend of the runs that follow it.  A failed call that cost nothing (the seat then failed
+ * over to another model) is left out, so it never counts as a run that model served.
+ *
+ * Two indexed range reads (strategy_runs by user + start, llm_usage by user + created_at) and an
+ * in-memory sweep, so the cost stays linear in the user's strategy spend rows.
+ */
+export function getLlmUsageByStrategyRun<T extends boolean = false>(opts: {
+  userId: string;
+  sinceIso?: string;
+  connectedAccountId?: string;
+  includeReceiptDetails?: T;
+}): (T extends true ? LlmUsageRunRow & RunModelUsageReceipt : LlmUsageRunRow)[];
+export function getLlmUsageByStrategyRun(opts: {
+  userId: string;
+  sinceIso?: string;
+  connectedAccountId?: string;
+  includeReceiptDetails?: boolean;
+}): LlmUsageRunRow[] {
+  const db = getDb();
+  const runParams: unknown[] = [opts.userId];
+  let since = "";
+  if (opts.sinceIso) {
+    since = " AND started_at >= ?";
+    runParams.push(opts.sinceIso);
+  }
+  const accountScope = opts.connectedAccountId !== undefined ? " AND connected_account_id = ?" : "";
+  if (opts.connectedAccountId !== undefined) runParams.push(opts.connectedAccountId);
+  const runs = db
+    .prepare(`SELECT id, connected_account_id, started_at, finished_at FROM strategy_runs WHERE user_id = ?${since}${accountScope} ORDER BY started_at`)
+    .all(...runParams) as Array<{ id: string; connected_account_id: string | null; started_at: string; finished_at: string | null }>;
+  if (runs.length === 0) return [];
+
+  const contexts = STRATEGY_RUN_USAGE_CONTEXTS;
+  const usage = db
+    .prepare(
+      `SELECT model, context, connected_account_id, cost_usd, run_id, created_at${opts.includeReceiptDetails ? ", served_model, status" : ""}
+       FROM llm_usage
+       WHERE user_id = ? AND created_at >= ?${accountScope} AND context IN (${contexts.map(() => "?").join(",")})
+         AND NOT (COALESCE(status,'') IN ('error','timeout','canceled') AND COALESCE(cost_usd,0) = 0)`
+    )
+    .all(opts.userId, runs[0].started_at, ...(opts.connectedAccountId !== undefined ? [opts.connectedAccountId] : []), ...contexts) as Array<{
+    model: string | null;
+    served_model?: string | null;
+    status?: string | null;
+    context: string;
+    connected_account_id: string | null;
+    cost_usd: number | null;
+    run_id: string | null;
+    created_at: string;
+  }>;
+
+  // Runs per account, already in start order.  "\u0000" keys the no-account runs so they can
+  // never collide with a real account id.
+  const accountKey = (id: string | null) => id ?? "\u0000";
+  const runsByAccount = new Map<string, typeof runs>();
+  for (const run of runs) {
+    const k = accountKey(run.connected_account_id);
+    const list = runsByAccount.get(k);
+    if (list) list.push(run);
+    else runsByAccount.set(k, [run]);
+  }
+
+  const out = new Map<string, LlmUsageRunRow & Partial<RunModelUsageReceipt>>();
+  const add = (runIdKey: string, row: (typeof usage)[number]) => {
+    const details = opts.includeReceiptDetails ? JSON.stringify([row.served_model ?? null, row.status ?? null]) : "";
+    const k = `${runIdKey}\u0000${row.model ?? ""}\u0000${row.context}\u0000${details}`;
+    const bucket = out.get(k) ?? { runId: runIdKey, model: row.model, context: row.context, calls: 0, costUsd: 0 };
+    const priced = typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd >= 0;
+    if (opts.includeReceiptDetails) {
+      bucket.servedModel = row.served_model ?? null;
+      bucket.status = row.status ?? null;
+      bucket.pricedCalls = (bucket.pricedCalls ?? 0) + (priced ? 1 : 0);
+    }
+    bucket.calls += 1;
+    if (priced) bucket.costUsd += row.cost_usd!;
+    out.set(k, bucket);
+  };
+  const runById = new Map(runs.map((run) => [run.id, run]));
+  for (const row of usage) {
+    // A row that names its run is that run's spend, whenever it landed.  Only a run of this user
+    // on the row's own account counts, so a stray id can never move spend between accounts.  A
+    // named run outside the window (started before `sinceIso`) keeps its row out rather than
+    // letting the time rule hand it to a later run.
+    if (row.run_id) {
+      const tagged = runById.get(row.run_id);
+      if (!tagged) continue;
+      if (accountKey(tagged.connected_account_id) === accountKey(row.connected_account_id)) {
+        add(tagged.id, row);
+        continue;
+      }
+    }
+    const list = runsByAccount.get(accountKey(row.connected_account_id));
+    if (!list) continue;
+    // Owner = the latest run on this account that started at or before the row.
+    let lo = 0;
+    let hi = list.length - 1;
+    let owner = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid].started_at <= row.created_at) {
+        owner = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (owner < 0) continue;
+    const run = list[owner];
+    const late = row.context === "strategy-late" || row.context === "red-team-late";
+    if (run.finished_at && row.created_at > run.finished_at && !late) continue;
+    add(run.id, row);
+  }
+  return [...out.values()];
 }
 
 export interface KeyDescriptor {

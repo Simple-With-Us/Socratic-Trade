@@ -14,9 +14,9 @@
  *  Sub-sections live in sibling modules (delivery/danger/help/sharing/
  *  learning-review / llm-budget) with their fetch helpers in ./lib. */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check } from "lucide-react";
+import { Check, ChevronRight } from "lucide-react";
 import type { NotificationEventType } from "@/lib/types";
 import { NOTIFICATION_EVENT_TYPES } from "@/lib/types";
 import { NOTIFICATION_EVENT_TYPE_LABELS } from "@/lib/dashboard-ui";
@@ -25,14 +25,14 @@ import { resolveSourceFeatureNumberCommit } from "../lib/number-commit";
 import { loginProviderLabel } from "../lib/labels";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { useAutoSave } from "../lib/useAutoSave";
-import { useConsoleData } from "../lib/useConsoleData";
+import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { CONSOLE_FONT_OPTIONS, useConsoleFont } from "../lib/useConsoleFont";
 import { CONSOLE_TEXT_BOX_FONT_OPTIONS, useConsoleTextBoxFont } from "../lib/useConsoleTextBoxFont";
 import { useTickerLogoDisplay } from "../lib/useTickerLogoDisplay";
 import type { TickerLogoDisplay } from "@/lib/ticker-logos";
-import { SENTENCE_GAP } from "../lib/format";
-import { useToast } from "../ui/toast";
-import { Card, Chip, Field, RawNumInput, Toggle } from "../ui/primitives";
+import { sonnerToast } from "../lib/sonner-toast";
+import { Btn, Card, Chip, Field, RawNumInput, Toggle } from "../ui/primitives";
+import { Sheet } from "../ui/sheet";
 import { SaveStatus } from "../ui/save-status";
 import { AccountDeletionCard } from "./danger";
 import { DeliveryChannelsCard } from "./delivery";
@@ -57,10 +57,10 @@ const SETTINGS_TOC: ReadonlyArray<{ id: string; label: string }> = [
   { id: "delivery", label: "Delivery" },
   { id: "sharing", label: "Sharing" },
   { id: "legal", label: "Legal" },
-  { id: "learning-review", label: "Learning review" },
-  { id: "llm-budget", label: "AI budget" },
-  { id: "scan-shape", label: "Scan shape" },
-  { id: "data-sources", label: "Data sources" },
+  { id: "learning-review", label: "Learning Review" },
+  { id: "llm-budget", label: "AI Budget" },
+  { id: "scan-shape", label: "Scan Shape" },
+  { id: "data-sources", label: "Data Sources" },
   { id: "confirmation", label: "Confirmation" },
   { id: "boot", label: "Boot" },
   { id: "you", label: "Account" },
@@ -81,12 +81,12 @@ const SECTION_SCROLL_MT = "scroll-mt-36";
  *  production UI. */
 const EVENT_HINT: Record<NotificationEventType, string> = {
   fill: "an order filled",
-  block: "the policy gate blocked an order",
+  block: "a trading rule blocked an order",
   run_failed: "a strategy run failed",
   pending_approval: "a trade is waiting for you",
-  kill_switch: "a circuit breaker fired",
+  kill_switch: "trading stopped on a safety limit",
   price_alert: "a price alert triggered",
-  proposal_withdrawn: "the strategist took an idea back",
+  proposal_withdrawn: "a trade idea was withdrawn",
   limit_order_stale: "a limit order has been working too long",
   provider_degraded: "a data provider is failing",
   liveness_warning: "the trading liveness check degraded",
@@ -118,6 +118,9 @@ const EVENT_HINT: Record<NotificationEventType, string> = {
  *  Sticks under the console topbar (measured) so chips stay reachable while
  *  scrolling; mobile overflow-x scrolls the chip row. No policy writes. */
 function SettingsToc() {
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
   // Seed from hash on first client paint so deep links highlight without an effect.
   const [activeId, setActiveId] = useState<string | null>(() => {
     if (typeof window === "undefined") return null;
@@ -125,6 +128,30 @@ function SettingsToc() {
     return SETTINGS_TOC.some((s) => s.id === hash) ? hash : null;
   });
   const [topOffset, setTopOffset] = useState(0);
+
+  // The chip row hides its scrollbar. The More sections control sits beside
+  // the row, and it stays mounted while the row overflows so the width does
+  // not jump when the user reaches the end. Its -my-1.5 keeps the 44px target
+  // inside the strip the section observer sizes as 48px.
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const extra = el.scrollWidth - el.clientWidth;
+      setOverflows(extra > 2);
+      setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 2);
+    };
+    measure();
+    el.addEventListener("scroll", measure, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", measure);
+    return () => {
+      el.removeEventListener("scroll", measure);
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, []);
 
   // Stick just below the console topbar (RealityBanner + ChromeBar + mobile
   // freshness). Measure live so desktop/mobile chrome heights both work.
@@ -185,32 +212,48 @@ function SettingsToc() {
       className="sticky z-30 -mx-4 border-b border-[color:var(--con-line)] bg-[color:var(--con-bg)]/95 px-4 py-2 backdrop-blur supports-[backdrop-filter]:bg-[color:var(--con-bg)]/85 lg:-mx-6 lg:px-6"
       style={{ top: topOffset }}
     >
-      <div className="flex gap-1.5 overflow-x-auto pb-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {SETTINGS_TOC.map((item) => {
-          const isActive = activeId === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => jump(item.id)}
-              aria-current={isActive ? "true" : undefined}
-              className={`shrink-0 rounded-full border px-2.5 py-1 text-[length:var(--con-fs-xs)] font-semibold transition-colors ${
-                isActive
-                  ? "border-[color:var(--con-accent)] bg-[color:var(--con-accent-soft)] text-[color:var(--con-accent)]"
-                  : "border-[color:var(--con-line-strong)] bg-[color:var(--con-surface-2)] text-[color:var(--con-muted)] hover:border-[color:var(--con-accent-border)] hover:text-[color:var(--con-fg)]"
-              }`}
-            >
-              {item.label}
-            </button>
-          );
-        })}
+      <div className="flex items-center gap-1.5">
+        <div
+          ref={scrollerRef}
+          className="flex min-w-0 flex-1 gap-1.5 overflow-x-auto pb-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {SETTINGS_TOC.map((item) => {
+            const isActive = activeId === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => jump(item.id)}
+                aria-current={isActive ? "true" : undefined}
+                className={`shrink-0 rounded-full border px-2.5 py-1 text-[length:var(--con-fs-xs)] font-semibold transition-colors ${
+                  isActive
+                    ? "border-[color:var(--con-accent)] bg-[color:var(--con-accent-soft)] text-[color:var(--con-accent)]"
+                    : "border-[color:var(--con-line-strong)] bg-[color:var(--con-surface-2)] text-[color:var(--con-muted)] hover:border-[color:var(--con-accent-border)] hover:text-[color:var(--con-fg)]"
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+        {overflows ? (
+          <button
+            type="button"
+            className="-my-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[color:var(--con-line-strong)] bg-[color:var(--con-surface)] text-[color:var(--con-fg)] shadow-sm disabled:opacity-40"
+            aria-label="More sections"
+            disabled={!canScrollRight}
+            onClick={() => scrollerRef.current?.scrollBy({ left: 160, behavior: "smooth" })}
+          >
+            <ChevronRight size={18} aria-hidden />
+          </button>
+        ) : null}
       </div>
     </nav>
   );
 }
 
 export default function SettingsPage() {
-  const { snapshot } = useConsoleData();
+  const snapshot = useConsoleSnapshot();
   const ready = snapshot !== null;
 
   const router = useRouter();
@@ -361,8 +404,8 @@ export default function SettingsPage() {
 // ── All accounts: typed confirmation for high-impact live actions ────────────
 
 function AdvancedActionConfirmationCard() {
-  const { snapshot, refresh } = useConsoleData();
-  const toast = useToast();
+  const snapshot = useConsoleSnapshot();
+  const { refresh } = useConsoleActions();
   const [saving, setSaving] = useState(false);
   // Default ON (undefined => required). Real money is normal, but the phrase stays available as an
   // owner preference — this switch turns it off so approvals / replacements / loosening are one click.
@@ -372,7 +415,7 @@ function AdvancedActionConfirmationCard() {
     try {
       await savePolicy({ requireTypedConfirmation: next });
       await refresh();
-      toast.push(
+      sonnerToast(
         "pos",
         next ? "Typed confirmation on" : "Typed confirmation off",
         next
@@ -380,7 +423,7 @@ function AdvancedActionConfirmationCard() {
           : "Those are now ordinary one-click actions.  Winding down (which sells) and account deletion still confirm."
       );
     } catch (error) {
-      toast.push("neg", "Couldn't save", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Couldn't save", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setSaving(false);
     }
@@ -526,7 +569,8 @@ function AppearanceCard() {
 // ── All accounts: event notifications (user-level policy field) ─────────────
 
 function EventNotificationsCard() {
-  const { snapshot, refresh } = useConsoleData();
+  const snapshot = useConsoleSnapshot();
+  const { refresh } = useConsoleActions();
   const autoSave = useAutoSave();
   // Sticky optimistic local state: seeded lazily from the snapshot, updated on
   // change for instant feedback, reverted by useAutoSave's onError if the write
@@ -552,6 +596,10 @@ function EventNotificationsCard() {
         Which events send notifications. One list for your whole login — it applies across every account, not just the
         one you&apos;re viewing. Where they go (webhook URL, push/email/SMS) is configured in Delivery channels, below.
       </p>
+      {/* W33 / OD-11: one FLAT grid of checkboxes — a single line per event
+          (checkbox · label · hint), where the pre-W33 rows stacked the hint
+          under the label and broke the grid's rhythm into ragged two-line
+          cells. The full hint stays available in the row title. */}
       <div className="grid gap-1.5 sm:grid-cols-2">
         {/* watchlist_digest is deliberately excluded — see the EVENT_HINT comment above. */}
         {NOTIFICATION_EVENT_TYPES.filter((type) => type !== "watchlist_digest").map((type) => {
@@ -561,20 +609,20 @@ function EventNotificationsCard() {
             <label
               key={type}
               title={`${type} — when on, you get a notification whenever ${hint}. (${type} is the event's id in webhook payloads and the audit log.)`}
-              className="flex cursor-pointer items-start gap-2 rounded-control px-1.5 py-1 text-[length:var(--con-fs-sm)] transition-colors hover:bg-[color:var(--con-surface-2)] focus-within:bg-[color:var(--con-surface-2)]"
+              className="flex cursor-pointer items-center gap-2 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)] transition-colors hover:bg-[color:var(--con-surface-2)] focus-within:bg-[color:var(--con-surface-2)]"
             >
               {/* Native checkbox inside its <label>: the visible text IS the accessible
                   name — no aria-label needed (unlike the Toggle primitive elsewhere). */}
               <input
                 type="checkbox"
-                className="mt-1"
+                className="shrink-0"
                 checked={on}
                 disabled={autoSave.saving}
                 onChange={() => toggleEvent(type, on)}
               />
-              <span className="min-w-0">
-                <span className="font-semibold">{NOTIFICATION_EVENT_TYPE_LABELS[type]}</span>{" "}
-                <span className="text-[length:var(--con-fs-xs)] leading-snug text-[color:var(--con-faint)]">{hint}</span>
+              <span className="min-w-0 flex-1 truncate font-semibold">{NOTIFICATION_EVENT_TYPE_LABELS[type]}</span>
+              <span className="max-w-[45%] shrink truncate text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+                {hint}
               </span>
             </label>
           );
@@ -587,7 +635,8 @@ function EventNotificationsCard() {
 // ── All accounts: scan shape ─────────────────────────────────────────────────
 
 function ScanShapeCard() {
-  const { snapshot, refresh } = useConsoleData();
+  const snapshot = useConsoleSnapshot();
+  const { refresh } = useConsoleActions();
   const autoSave = useAutoSave();
   const [draft, setDraft] = useState<{ marketScanCandidateLimit?: number; marketScanOutlierReserve?: number }>({});
   if (!snapshot) return null;
@@ -640,8 +689,8 @@ function ScanShapeCard() {
 // ── All accounts: boot behavior ──────────────────────────────────────────────
 
 function BootBehaviorCard() {
-  const { snapshot, refresh } = useConsoleData();
-  const toast = useToast();
+  const snapshot = useConsoleSnapshot();
+  const { refresh } = useConsoleActions();
   const [busy, setBusy] = useState(false);
   if (!snapshot) return null;
 
@@ -668,9 +717,9 @@ function BootBehaviorCard() {
             try {
               await setAutoResume(next);
               await refresh();
-              toast.push(next ? "warn" : "pos", next ? "Auto-resume ON" : "Auto-resume off", next ? "Accounts left Running will resume by themselves after a restart." : "Restarts stop everything until you start it again.");
+              sonnerToast(next ? "warn" : "pos", next ? "Auto-resume ON" : "Auto-resume off", next ? "Accounts left Running will resume by themselves after a restart." : "Restarts stop everything until you start it again.");
             } catch (error) {
-              toast.push("neg", "Not saved", error instanceof ConsoleApiError ? error.message : String(error));
+              sonnerToast("neg", "Not saved", error instanceof ConsoleApiError ? error.message : String(error));
             } finally {
               setBusy(false);
             }
@@ -686,44 +735,53 @@ function BootBehaviorCard() {
 // ── You ──────────────────────────────────────────────────────────────────────
 
 function SignOutEverywhereButton() {
-  const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
   const run = async () => {
-    if (
-      !window.confirm(
-        `Sign out everywhere?${SENTENCE_GAP}This ends every active session, including the iOS app.`,
-      )
-    ) {
-      return;
-    }
     setBusy(true);
     try {
       const res = await fetch("/api/auth/sessions/revoke-all", { method: "POST" });
       if (!res.ok) throw new Error(`Request failed (${res.status}).`);
       window.location.href = "/login";
     } catch (err) {
-      toast.push("neg", "Could not sign out everywhere", err instanceof Error ? err.message : undefined);
+      setConfirmOpen(false);
+      sonnerToast("neg", "Could not sign out everywhere", err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <button
-      type="button"
-      className="con-btn con-btn-outline"
-      disabled={busy}
-      onClick={() => void run()}
-      title="Revoke every server session for this account, then return to sign in."
-    >
-      Sign out everywhere
-    </button>
+    <>
+      <button
+        type="button"
+        className="con-btn con-btn-outline"
+        disabled={busy}
+        onClick={() => setConfirmOpen(true)}
+        title="Revoke every server session for this account, then return to sign in."
+      >
+        Sign out everywhere
+      </button>
+      <Sheet open={confirmOpen} onClose={() => setConfirmOpen(false)} title="Sign out everywhere?">
+        <div className="flex flex-col gap-3 text-[length:var(--con-fs-sm)]">
+          <p>This ends every active session, including the iOS app.</p>
+          <div className="flex justify-end gap-2">
+            <Btn variant="ghost" disabled={busy} onClick={() => setConfirmOpen(false)}>
+              Cancel
+            </Btn>
+            <Btn variant="danger" disabled={busy} onClick={() => void run()}>
+              {busy ? "Signing out\u2026" : "Sign out everywhere"}
+            </Btn>
+          </div>
+        </div>
+      </Sheet>
+    </>
   );
 }
 
 function YouCard() {
-  const { snapshot } = useConsoleData();
+  const snapshot = useConsoleSnapshot();
   if (!snapshot?.currentUser) return null;
   const user = snapshot.currentUser;
   return (
@@ -762,7 +820,6 @@ const GROUP_ORDER = ["sec", "web_sources", "transcripts", "rag", "enrichment"] a
  *  used to PATCH the row's default straight to the server on the very next
  *  keystroke after clearing the field), and an unchanged value is a no-op. */
 function DataSourcesCard() {
-  const toast = useToast();
   const [rows, setRows] = useState<SourceFeatureRow[] | null>(null);
   const [groups, setGroups] = useState<Record<string, { title: string; blurb: string }>>({});
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -818,7 +875,7 @@ function DataSourcesCard() {
       setSaveStatus("saved");
     } catch (err) {
       setSaveStatus("error");
-      toast.push("neg", "Could not save", err instanceof ConsoleApiError ? err.message : String(err));
+      sonnerToast("neg", "Could not save", err instanceof ConsoleApiError ? err.message : String(err));
       await load();
     } finally {
       setBusy(null);

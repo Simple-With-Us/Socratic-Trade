@@ -3,28 +3,26 @@
 /** Autonomy Desk — "what does Socratic Trade believe, what did it do,
  *  what evidence moved it, and how should the framework improve?" */
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
   ArrowRight,
   Brain,
-  Check,
   Database,
   GitBranch,
   MessageSquare,
-  RotateCcw,
   TrendingUp,
-  X,
   Zap
 } from "lucide-react";
 import type { DashboardSnapshot, StrategyDecision } from "../dashboard-types";
 import { formatSourceList, friendlySource } from "@/lib/dashboard-ui";
-import type { BenchmarkComparison, MarketQuote, PendingProposal, SocraticDecisionCase, SocraticFrameworkProposal, TradeProposal } from "@/lib/types";
+import type { BenchmarkUnavailability, BenchmarkComparison, MarketQuote, PendingProposal, SocraticDecisionCase, SocraticFrameworkProposal, TradeProposal } from "@/lib/types";
 import { BenchmarkChart } from "./components/benchmark-chart";
 import { EquityChart } from "./components/equity-chart";
 import { PositionsCard } from "./components/positions";
 import { ReadinessChecklistHero } from "./components/readiness-checklist";
+import { FrameworkProposalList } from "./lessons/framework-proposals";
 import { deriveDayPnl, deriveMarkToMarket, deriveReality, deriveRiskUtilization, deriveSpend, deriveStateInfo, selectEquityWindow } from "./lib/derive";
 import { cx, EM_DASH, fmtDay, fmtExact, fmtMoney, fmtMoneyWhole, fmtPct, fmtSignedMoney, SENTENCE_GAP, timeUntil } from "./lib/format";
 import { describeLastRun } from "./lib/last-run";
@@ -39,20 +37,30 @@ import {
 } from "./lib/labels";
 import { redTeamFailureMeta, redTeamVerdictLabel } from "./lib/red-team";
 import { decisionActionLabel, deterministicOutcomePresentation, isSuccessfulApprovalResult, splitThesisRationale } from "./lib/thesis";
-import { useConsoleData } from "./lib/useConsoleData";
-import { safeTopCandidates } from "./lib/evidence-rows";
+import { useConsoleActions, useConsoleSnapshot } from "./lib/useConsoleData";
+import {
+  createProposalRowHandlers,
+  type DecisionRowData,
+  deriveEvidenceRows,
+  type EvidenceRow,
+  type ProposalRowActionState,
+  safeTopCandidates,
+  toneFromSocratic
+} from "./lib/evidence-rows";
 import { destinationLabel } from "./components/nav";
-import { Ago, Card, Chip, Dash, Meter, SignedText, Stat } from "./ui/primitives";
+import { Ago, Btn, Card, Chip, Dash, Meter, SignedText, Stat } from "./ui/primitives";
 import { SymbolButton } from "./ui/symbol-drilldown";
 import { isExecutedStatus, isNotPlacedStatus, isProposalRowApprovable, proposalChipTone, sideVerb } from "./lib/action-verbs";
-import { approveProposal, LiveConfirmationRequiredError } from "./lib/api";
-import { toastForApproveResult } from "./lib/approval-honesty";
+import { TypedConfirm } from "./components/chrome";
 import { applyCoachChipPrefill, COACH_NOTE_CHIPS } from "./lib/coach-chips";
 import { Sheet } from "./ui/sheet";
-import { useToast } from "./ui/toast";
+import { sonnerToast } from "./lib/sonner-toast";
+
+import { BENCHMARK_TIMING_CAVEAT, CASH_FLOW_TIMING_UNAVAILABLE, dayPnlDisplayAvailable, externalFlowDisplayAvailable } from "./lib/cash-flow-display";
 
 export default function ConsoleHomePage() {
-  const { snapshot, refresh } = useConsoleData();
+  const snapshot = useConsoleSnapshot();
+  const { refresh } = useConsoleActions();
 
   // C4: memoize pure derives so a parent re-render with a stable snapshot object
   // does not re-walk equity curves / risk meters / framework rows.
@@ -118,6 +126,7 @@ export default function ConsoleHomePage() {
   }, [snapshot]);
 
   if (!snapshot || !derived) return null;
+  const dayPnlAvailable = dayPnlDisplayAvailable(derived.dayPnl, snapshot.performance?.dayPnlHints);
 
   const {
     reality,
@@ -305,10 +314,12 @@ export default function ConsoleHomePage() {
               <div>
                 <div className="con-card-title">Day P&amp;L</div>
                 <div className="con-num mt-1 text-[length:var(--con-fs-xl)] font-semibold leading-tight">
-                  {dayPnl ? (
+                  {dayPnl && dayPnlAvailable ? (
                     <SignedText value={dayPnl.pnl}>
                       {fmtSignedMoney(dayPnl.pnl)} ({fmtPct(dayPnl.pct, 2, true)})
                     </SignedText>
+                  ) : dayPnl ? (
+                    <span title={CASH_FLOW_TIMING_UNAVAILABLE}>Unavailable</span>
                   ) : (
                     <Dash />
                   )}
@@ -319,14 +330,18 @@ export default function ConsoleHomePage() {
                     dayPnl?.isStaleBaseline ? "font-semibold text-[color:var(--con-warn)]" : "text-[color:var(--con-faint)]"
                   )}
                   title={
-                    dayPnl
+                    dayPnl && !dayPnlAvailable
+                      ? CASH_FLOW_TIMING_UNAVAILABLE
+                      : dayPnl
                       ? dayPnl.isStaleBaseline
                         ? `Baseline: ${fmtMoney(dayPnl.baselineEquity)} at ${fmtExact(dayPnl.baselineAt)}.  No snapshot was persisted between then and today, so this compares across a real gap, not just "yesterday" — treat it as directional only.`
                         : `Baseline: ${fmtMoney(dayPnl.baselineEquity)} at ${fmtExact(dayPnl.baselineAt)}`
                       : undefined
                   }
                 >
-                  {dayPnl
+                  {dayPnl && !dayPnlAvailable
+                    ? "cash-flow timing not verified"
+                    : dayPnl
                     ? dayPnl.isStaleBaseline
                       ? `No recent baseline — comparing to ${fmtDay(dayPnl.baselineAt)}`
                       : "vs last snapshot before today"
@@ -343,7 +358,7 @@ export default function ConsoleHomePage() {
           </Card>
 
           <MarkToMarketCard markToMarket={markToMarket} equityWindow={equityWindow} />
-          <VsMarketCard benchmark={snapshot.performance?.benchmark} />
+          <VsMarketCard benchmark={snapshot.performance?.benchmark} unavailable={snapshot.performance?.benchmarkUnavailable} />
           <PositionsCard snapshot={snapshot} />
 
           {previousTrades.length > 0 && (
@@ -466,8 +481,14 @@ export default function ConsoleHomePage() {
   );
 }
 
-function VsMarketCard({ benchmark }: { benchmark?: BenchmarkComparison }) {
-  if (!benchmark) return null;
+function VsMarketCard({ benchmark, unavailable }: { benchmark?: BenchmarkComparison; unavailable?: BenchmarkUnavailability }) {
+  if (!benchmark) return unavailable?.reason === "snapshot-timing-unknown" ? (
+    <Card title="Versus the Market (Comparison Model)">
+      <p className="text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">
+        Comparison unavailable.  Snapshot cash capture time is unknown and an execution overlaps its run window.  An inferred transfer would be a guess.
+      </p>
+    </Card>
+  ) : null;
   const symbol = benchmark.benchmarkSymbol;
   return (
     <Card
@@ -482,13 +503,16 @@ function VsMarketCard({ benchmark }: { benchmark?: BenchmarkComparison }) {
         </Link>
       }
     >
+      {benchmark.timingWindowNote && (
+        <p className="mb-3 text-[length:var(--con-fs-sm)] text-[color:var(--con-warn)]">{benchmark.timingWindowNote}</p>
+      )}
       <div className="grid gap-4 sm:grid-cols-3">
         <Stat
           label="Your account"
           value={fmtPct(benchmark.accountReturnPct, 2, true)}
           sub={`${benchmark.startDate} → ${benchmark.endDate}`}
         />
-        <Stat label={symbol} value={fmtPct(benchmark.benchmarkReturnPct, 2, true)} sub="same cash, chained" />
+        <Stat label={symbol} value={fmtPct(benchmark.benchmarkReturnPct, 2, true)} sub={externalFlowDisplayAvailable(benchmark) ? "broker flows, chained" : "existing comparison model"} />
         <div>
           <div className="con-card-title">You vs that</div>
           <div className="con-num mt-1 text-[length:var(--con-fs-xl)] font-semibold leading-tight">
@@ -510,8 +534,9 @@ function VsMarketCard({ benchmark }: { benchmark?: BenchmarkComparison }) {
         </div>
       )}
       <p className="mt-3 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
-        Same deposits and withdrawals as this account, counted from the start of the day they land.{SENTENCE_GAP}
-        The dashed line is what those dollars would be if they had tracked {symbol}.
+        {externalFlowDisplayAvailable(benchmark)
+          ? `The comparison model applies broker-ledger flows at the start of each corresponding snapshot period, a calculation convention rather than verified intraday timing.${SENTENCE_GAP}The dashed line tracks ${symbol} under that convention.`
+          : BENCHMARK_TIMING_CAVEAT}
       </p>
     </Card>
   );
@@ -649,32 +674,6 @@ function MarketAnalysisCard({ snapshot }: { snapshot: DashboardSnapshot }) {
     </Card>
   );
 }
-
-type DecisionRowData = {
-  id: string;
-  symbol: string;
-  verb: string;
-  size: string;
-  status: string;
-  rationale: string;
-  href?: string;
-  title?: string;
-  confidence?: number;
-  at?: string;
-  approvable?: boolean;
-  proposal?: any;
-  decision?: any;
-};
-
-type EvidenceRow = {
-  title: string;
-  meta: string;
-  metaTitle?: string;
-  body: string;
-  symbol?: string;
-  quote?: MarketQuote;
-  tone?: "pos" | "warn" | "neg" | "accent";
-};
 
 function deriveThesisHeadline(latest: StrategyDecision | undefined, proposal: TradeProposal | undefined, decision?: SocraticDecisionCase): string {
   if (decision?.thesis) {
@@ -869,100 +868,7 @@ function decisionFromPending(pending: PendingProposal): DecisionRowData {
   };
 }
 
-function deriveEvidenceRows(snapshot: DashboardSnapshot, latest: StrategyDecision | undefined, decision?: SocraticDecisionCase, proposal?: any): EvidenceRow[] {
-  const rows: EvidenceRow[] = [];
-  if (decision) {
-    // Persisted decision cases can predate evidence/rag arrays or arrive partial from older rows.
-    for (const item of (decision.evidence ?? []).slice(0, 5)) {
-      const source = evidenceSourceLabel(item.source);
-      rows.push({
-        title: item.title,
-        meta: [evidenceKindLabel(item.kind), source].filter(Boolean).join(" · "),
-        metaTitle: source ? `Source: ${source}` : undefined,
-        body: item.summary,
-        tone: toneFromSocratic(item.tone)
-      });
-    }
-    for (const rag of (decision.ragAttributions ?? []).slice(0, 2)) {
-      if (rows.some((r) => r.body === rag.contribution)) continue;
-      const source = evidenceSourceLabel(rag.source);
-      rows.push({
-        title: rag.docType ? `Retrieved ${plainLabel(rag.docType)}` : "Retrieved evidence",
-        meta: [source, rag.score != null ? `score ${rag.score.toFixed(2)}` : rag.symbol].filter(Boolean).join(" · "),
-        metaTitle: source ? `Source: ${source}` : undefined,
-        body: rag.contribution,
-        tone: "accent"
-      });
-    }
-    if (rows.length > 0) return rows.slice(0, 6);
-  }
-  const scan = snapshot.latestScan;
-  if (scan) {
-    const sources = formatSourceList(scan.source);
-    rows.push({
-      title: "Market scan",
-      meta: `${scan.returnedQuotes}/${scan.scannedSymbols} quotes${sources ? ` · ${sources}` : ""}`,
-      metaTitle: sources ? `Quote sources: ${sources}` : "Quote sources were not recorded for this scan.",
-      body:
-        typeof scan.breadthPct === "number"
-          ? `Market breadth was ${fmtPct(scan.breadthPct, 1)} when the thesis was formed.`
-          : "The latest thesis links to a captured scan, with source attribution preserved.",
-      tone: "accent"
-    });
-    // latestScan can be a truthy partial audit shape without topCandidates (strategy_run /
-    // market_scan history). Never call .slice on a missing array — that white-screened /console.
-    for (const candidate of safeTopCandidates(scan).slice(0, 3)) rows.push(evidenceFromCandidate(candidate));
-  }
 
-  const p = proposal ?? latest?.proposals?.[0]?.proposal ?? snapshot.pendingProposals[0]?.proposal;
-  if (p?.proposedByModel) {
-    rows.push({
-      title: "Model attribution",
-      meta: p.proposedByModel,
-      body: "The proposal stores the model that actually generated it, so later outcome review can score models instead of guessing.",
-      tone: "pos"
-    });
-  }
-  if (p?.redTeamVerdict) {
-    const verdict = p.redTeamVerdict;
-    if (verdict.available) {
-      rows.push({
-        title: "Adversarial review",
-        meta: verdict.model ?? "red team",
-        body: verdict.reason,
-        tone: verdict.rejected ? "neg" : "warn"
-      });
-    } else {
-      const failure = redTeamFailureMeta(verdict.failureKind);
-      rows.push({
-        title: "Adversarial review FAILED",
-        meta: [verdict.model, failure.label].filter(Boolean).join(" · ") || failure.label,
-        metaTitle: failure.title,
-        body: verdict.reason,
-        tone: "warn"
-      });
-    }
-  }
-  return rows.slice(0, 6);
-}
-
-function evidenceFromCandidate(candidate: MarketQuote): EvidenceRow {
-  const bullet = candidate.evidenceBulletins?.[0] ?? candidate.headlines?.[0];
-  const sources = sourceListFromQuote(candidate) || evidenceSourceLabel(candidate.provider);
-  const score = typeof candidate.score === "number" && Number.isFinite(candidate.score) ? candidate.score : 0;
-  const changePct = typeof candidate.intradayChangePct === "number" && Number.isFinite(candidate.intradayChangePct) ? candidate.intradayChangePct : 0;
-  return {
-    title: candidate.symbol,
-    symbol: candidate.symbol,
-    quote: candidate,
-    meta: `score ${Math.round(score)}${sources ? ` · ${sources}` : ""}`,
-    metaTitle: sources ? `Data sources: ${sources}` : undefined,
-    body:
-      bullet ??
-      `${candidate.companyName ?? candidate.symbol} was in the latest candidate set with ${fmtPct(changePct, 2, true)} intraday change.`,
-    tone: changePct < 0 ? "warn" : "pos"
-  };
-}
 
 function deriveDissentRows(proposal: TradeProposal | undefined, latest: StrategyDecision | undefined, decision?: SocraticDecisionCase): EvidenceRow[] {
   const rows: EvidenceRow[] = [];
@@ -1033,13 +939,6 @@ function frameworkToEvidenceRow(proposal: SocraticFrameworkProposal): EvidenceRo
   };
 }
 
-function toneFromSocratic(tone: string | undefined): EvidenceRow["tone"] {
-  if (tone === "positive") return "pos";
-  if (tone === "negative") return "neg";
-  if (tone === "warning") return "warn";
-  return "accent";
-}
-
 function ProposalRow({
   row,
   latest,
@@ -1047,7 +946,9 @@ function ProposalRow({
   decision,
   snapshot,
   refresh,
-  surface = "inset"
+  surface = "inset",
+  defaultOpen = false,
+  initialLiveConfirm = null
 }: {
   row: DecisionRowData;
   latest: StrategyDecision | undefined;
@@ -1064,47 +965,61 @@ function ProposalRow({
    * read as unstyled strips.
    */
   surface?: "inset" | "raised";
+  defaultOpen?: boolean;
+  initialLiveConfirm?: string | null;
 }) {
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [liveConfirm, setLiveConfirm] = useState<string | null>(null);
-  const [confirmKey, setConfirmKey] = useState(0);
-  const toast = useToast();
+  const [open, setOpen] = useState(defaultOpen);
+  const [actionState, setActionState] = useState<ProposalRowActionState>({
+    busy: null,
+    liveConfirm: initialLiveConfirm ?? null,
+    confirmText: ""
+  });
+  const confirmRef = useRef({
+    liveConfirm: initialLiveConfirm ?? null,
+    confirmText: ""
+  });
+  useEffect(() => {
+    confirmRef.current = {
+      liveConfirm: actionState.liveConfirm,
+      confirmText: actionState.confirmText
+    };
+  }, [actionState.liveConfirm, actionState.confirmText]);
 
-  const handleApprove = async () => {
-    setBusy(true);
-    try {
-      const confirmBody = liveConfirm ? {
-        proposalId: row.id,
-        executionMode: "broker/live" as const,
-        typedText: liveConfirm
-      } : undefined;
-      const res = await approveProposal(row.id, confirmBody);
-      const outcome = toastForApproveResult({ status: res.status, reasons: res.reasons });
-      toast.push(outcome.tone, outcome.title, outcome.detail);
-      if (isSuccessfulApprovalResult(res.status)) {
-        setOpen(false);
-        refresh();
-      } else {
-        refresh();
-      }
-    } catch (e: any) {
-      if (e instanceof LiveConfirmationRequiredError) {
-        setLiveConfirm(e.expectedText);
-      } else {
-        toast.push("neg", "Approval failed", e.message || String(e));
-        // Remount the phrase field so a leftover matching value cannot dead-end
-        // the sheet.  Keep Approve disabled while the ritual is showing — enabling
-        // it would send the expected phrase without the owner typing it.
-        setConfirmKey((key) => key + 1);
-      }
-    } finally {
-      setBusy(false);
-    }
+  const { busy, liveConfirm, confirmText } = actionState;
+  const setConfirmText = (text: string) => setActionState((s) => ({ ...s, confirmText: text }));
+  const inFlightRef = useRef(false);
+
+  const handleApprove = () =>
+    createProposalRowHandlers({
+      row,
+      state: actionState,
+      confirmRef,
+      inFlightRef,
+      setState: setActionState,
+      refresh,
+      toast: { push: sonnerToast },
+      onClose: () => setOpen(false)
+    }).handleApprove();
+
+  const handleReject = () =>
+    createProposalRowHandlers({
+      row,
+      state: actionState,
+      confirmRef,
+      inFlightRef,
+      setState: setActionState,
+      refresh,
+      toast: { push: sonnerToast },
+      onClose: () => setOpen(false)
+    }).handleReject();
+
+  const handleClose = () => {
+    setOpen(false);
+    setActionState((s) => ({ ...s, liveConfirm: null, confirmText: "" }));
   };
 
   const showApprove = isProposalRowApprovable(row.approvable, row.status);
-  const evidenceRows = deriveEvidenceRows(snapshot, latest, decision);
+  const evidenceRows = deriveEvidenceRows(snapshot, latest, decision, proposal);
 
   let combinedStatus = "";
   if (isExecutedStatus(row.status)) {
@@ -1145,7 +1060,7 @@ function ProposalRow({
         </button>
       </div>
       
-      <Sheet open={open} onClose={() => setOpen(false)} title={<span className="flex items-center gap-1.5"><Brain size={13} /> Proposal Details</span>} wide>
+      <Sheet open={open} onClose={handleClose} title={<span className="flex items-center gap-1.5"><Brain size={13} /> Proposal Details</span>} wide>
         <div className="flex flex-col gap-4 mt-2">
           <ThesisNarrative
             latest={latest}
@@ -1174,29 +1089,53 @@ function ProposalRow({
           )}
           {showApprove && (
             <div className="border-t border-[color:var(--con-line)] pt-4 mt-2 flex flex-col gap-2">
-              {liveConfirm && (
-                <div className="text-[length:var(--con-fs-sm)] p-3 bg-[color:var(--con-warn-soft)] border border-[color:var(--con-warn-border)] rounded-md">
-                  <p className="mb-2 font-semibold text-[color:var(--con-warn)]">Live trading requires confirmation.  Type <strong>{liveConfirm}</strong> to proceed.</p>
-                  <input
-                    key={confirmKey}
-                    type="text"
-                    className="con-input w-full mb-2"
-                    placeholder={liveConfirm}
-                    onChange={(e) => {
-                      if (e.target.value === liveConfirm) {
-                        handleApprove();
-                      }
-                    }}
+              {liveConfirm ? (
+                <>
+                  <TypedConfirm
+                    phrase={liveConfirm}
+                    value={confirmText}
+                    onChange={setConfirmText}
+                    onConfirm={handleApprove}
+                    busy={busy === "approve"}
+                    confirmLabel="Confirm live order"
+                    variant="primary"
+                    note={"Live trading requires confirmation.\u00A0 Type the exact phrase to proceed."}
                   />
+                  <div className="flex justify-end gap-2 mt-2">
+                    <Btn
+                      variant="ghost"
+                      disabled={busy !== null}
+                      onClick={handleReject}
+                    >
+                      {busy === "reject" ? "Rejecting…" : "Reject"}
+                    </Btn>
+                    <Btn
+                      variant="ghost"
+                      disabled={busy !== null}
+                      onClick={handleClose}
+                    >
+                      Cancel
+                    </Btn>
+                  </div>
+                </>
+              ) : (
+                <div className="flex items-center justify-end gap-2">
+                  <Btn
+                    variant="ghost"
+                    disabled={busy !== null}
+                    onClick={handleReject}
+                  >
+                    {busy === "reject" ? "Rejecting…" : "Reject"}
+                  </Btn>
+                  <Btn
+                    variant="primary"
+                    disabled={busy !== null}
+                    onClick={handleApprove}
+                  >
+                    {busy === "approve" ? "Approving…" : "Approve Proposal"}
+                  </Btn>
                 </div>
               )}
-              <button 
-                className="con-btn con-btn-primary w-full justify-center" 
-                onClick={handleApprove}
-                disabled={busy || !!liveConfirm}
-              >
-                {busy ? "Approving..." : "Approve Proposal"}
-              </button>
             </div>
           )}
         </div>
@@ -1230,16 +1169,6 @@ function withBlockReasons(rationale: string, status: string, reasons: string[]):
   return `${rationale} Blocked because: ${reasons.slice(0, 3).join(" ")}${reasons.length > 3 ? " ..." : ""}`;
 }
 
-function evidenceSourceLabel(source?: string | null): string {
-  if (!source) return "";
-  return formatSourceList(source) || friendlySource(source);
-}
-
-function sourceListFromQuote(candidate: MarketQuote): string {
-  const sources = Object.values(candidate.sources ?? {}).filter(Boolean);
-  if (candidate.provider) sources.unshift(candidate.provider);
-  return formatSourceList(sources.join("+"));
-}
 
 function CoachNoteForm({ decision, refresh }: { decision?: SocraticDecisionCase; refresh: () => Promise<void> }) {
   const [note, setNote] = useState("");
@@ -1309,190 +1238,4 @@ function CoachNoteForm({ decision, refresh }: { decision?: SocraticDecisionCase;
   );
 }
 
-function FrameworkProposalList({ proposals, refresh }: { proposals: SocraticFrameworkProposal[]; refresh: () => Promise<void> }) {
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const [responses, setResponses] = useState<Record<string, string>>({});
-  const [reviewing, setReviewing] = useState(false);
-
-  const pendingCount = proposals.filter((p) => p.status === "pending").length;
-
-  const runAiReview = async () => {
-    setReviewing(true);
-    setMessage(null);
-    try {
-      const res = await fetch("/api/socratic/framework/review", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-      if (!res.ok) throw new Error(await res.text());
-      const data = (await res.json()) as { reviewed?: number; skippedReason?: string };
-      await refresh();
-      setMessage(
-        data.reviewed
-          ? `AI reviewed ${data.reviewed} pending proposal${data.reviewed === 1 ? "" : "s"}.`
-          : data.skippedReason === "no_pending"
-            ? "No pending proposals to review."
-            : data.skippedReason === "no_llm_key"
-              ? "AI review needs an LLM key configured."
-              : data.skippedReason === "over_budget"
-                ? "AI review skipped: LLM budget spent."
-                : "AI review produced no recommendations."
-      );
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Could not run AI review.");
-    } finally {
-      setReviewing(false);
-    }
-  };
-
-  const update = async (
-    proposal: SocraticFrameworkProposal,
-    status: "pending" | "accepted" | "rejected" | "applied",
-    ownerVerb?: "accept" | "reject" | "rewrite"
-  ) => {
-    setBusyId(proposal.id);
-    setMessage(null);
-    try {
-      const ownerResponse = responses[proposal.id]?.trim();
-      const res = await fetch(`/api/socratic/framework/${encodeURIComponent(proposal.id)}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          status,
-          ...(ownerVerb ? { ownerVerb } : {}),
-          ...(ownerResponse ? { ownerResponse } : {})
-        })
-      });
-      if (!res.ok) throw new Error(await res.text());
-      await refresh();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Could not update proposal.");
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center justify-between gap-3">
-        <span className="text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">
-          Learning proposals across all accounts{pendingCount > 0 ? ` · ${pendingCount} shown pending` : ""}
-        </span>
-        {/* Not gated on the shown pendingCount: this list is truncated to the 25 most recent
-            (mixed status), but the review route works on the FULL pending backlog server-side —
-            so keep the button live whenever we're not already reviewing. */}
-        <button
-          type="button"
-          className="con-btn con-btn-outline con-btn-sm"
-          disabled={reviewing}
-          onClick={() => void runAiReview()}
-          title="Review every pending proposal (across all accounts) in a single LLM call and attach an advisory recommendation to each."
-        >
-          <Brain size={14} /> {reviewing ? "Reviewing…" : "AI review pending"}
-        </button>
-      </div>
-      <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">
-        <strong>Accept</strong> = agree this change should be made (intent only — nothing auto-implements).{" "}
-        <strong>Applied</strong> = you already put that change into policy/prompt/code.{" "}
-        <strong>Rewrite</strong> = accept your edited text.{" "}
-        <strong>Reject</strong> = discard.  Decisions can be changed anytime.
-      </p>
-      {proposals.slice(0, 5).map((proposal) => {
-        const responseText = (responses[proposal.id] ?? proposal.ownerResponse ?? "").trim();
-        const busy = busyId === proposal.id;
-        return (
-        <article key={proposal.id} className="con-evidence-card con-evidence-accent">
-          <div className="flex items-start justify-between gap-3">
-            <strong>{proposal.title}</strong>
-            <span>{frameworkStatusLabel(proposal.status)}</span>
-          </div>
-          <p>{proposal.proposedChange}</p>
-          {proposal.aiReview && (
-            <div className="mt-2 rounded-control border border-[color:var(--con-line)] bg-[color:var(--con-surface-2)] px-3 py-2 text-[length:var(--con-fs-xs)]">
-              <div className="flex items-center gap-2 font-semibold">
-                <Brain size={13} /> AI recommends: {proposal.aiReview.verdict}
-              </div>
-              <p className="mt-1 text-[color:var(--con-muted)]">{proposal.aiReview.rationale}</p>
-              {proposal.aiReview.verdict === "rewrite" && proposal.aiReview.rewrittenChange && (
-                <div className="mt-2">
-                  <p className="text-[color:var(--con-fg)]">{proposal.aiReview.rewrittenChange}</p>
-                  <button
-                    type="button"
-                    className="con-btn con-btn-outline con-btn-sm mt-2"
-                    disabled={busy}
-                    onClick={() => setResponses((current) => ({ ...current, [proposal.id]: proposal.aiReview!.rewrittenChange ?? "" }))}
-                  >
-                    <MessageSquare size={13} /> Use suggested rewrite
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-          <textarea
-            className="con-textarea mt-3"
-            rows={3}
-            value={responses[proposal.id] ?? proposal.ownerResponse ?? ""}
-            onChange={(event) => setResponses((current) => ({ ...current, [proposal.id]: event.target.value }))}
-            placeholder="Owner response or rewrite"
-          />
-          {proposal.ownerResponse && (
-            <p className="mt-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">
-              {proposal.ownerVerb ? `${proposal.ownerVerb}: ` : "Owner: "}
-              {proposal.ownerResponse}
-            </p>
-          )}
-          <div className="mt-3 flex flex-wrap gap-2">
-            <button
-              type="button"
-              className="con-btn con-btn-pos con-btn-sm"
-              disabled={busy}
-              title="Agree this proposed change should be made.  Does not auto-edit policy or prompts."
-              onClick={() => void update(proposal, "accepted", "accept")}
-            >
-              <Check size={14} /> Accept
-            </button>
-            <button
-              type="button"
-              className="con-btn con-btn-outline con-btn-sm"
-              disabled={busy || !responseText}
-              title="Accept using the text in Owner response as the rewritten proposed change."
-              onClick={() => void update(proposal, "accepted", "rewrite")}
-            >
-              <MessageSquare size={14} /> Rewrite
-            </button>
-            <button
-              type="button"
-              className="con-btn con-btn-outline con-btn-sm"
-              disabled={busy || (proposal.status !== "accepted" && proposal.status !== "applied")}
-              title="Mark that you already implemented the accepted change (policy, prompt, or code)."
-              onClick={() => void update(proposal, "applied")}
-            >
-              <GitBranch size={14} /> Applied
-            </button>
-            <button
-              type="button"
-              className="con-btn con-btn-danger-outline con-btn-sm"
-              disabled={busy}
-              title="Discard this proposal.  You can change your mind later."
-              onClick={() => void update(proposal, "rejected", "reject")}
-            >
-              <X size={14} /> Reject
-            </button>
-            {proposal.status !== "pending" && (
-              <button
-                type="button"
-                className="con-btn con-btn-outline con-btn-sm"
-                disabled={busy}
-                title="Return this proposal to Pending so it can be re-reviewed."
-                onClick={() => void update(proposal, "pending")}
-              >
-                <RotateCcw size={14} /> Reopen
-              </button>
-            )}
-          </div>
-        </article>
-        );
-      })}
-      {message && <span className="text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">{message}</span>}
-    </div>
-  );
-}
 // PR trigger

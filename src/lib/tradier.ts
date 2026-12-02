@@ -1,4 +1,10 @@
 import crypto from "crypto";
+import { TRADIER_KNOWN_HISTORY_EVENT_TYPES, hasInvalidTradierCapitalAmount, tradierHistoryToActivities, type TradierTransferLedger } from "./tradier-transfer-ledger";
+const TRADIER_HISTORY_PAGE_CAP = 40;
+/** GET /accounts/{id}/history: `history` is an object, the string "null", or null; `event` is one object or an array. */
+const TradierHistoryResponseSchema = z.object({
+  history: z.union([z.object({ event: z.unknown().optional() }).passthrough(), z.string(), z.null()]).optional()
+});
 import { z } from "zod";
 import type {
   AccountCapabilities,
@@ -16,7 +22,8 @@ import type {
   BrokerOrderLookup,
   EquityOrderInput,
   GetEquityOrdersOptions,
-  OptionPosition
+  OptionPosition,
+  OrderCapabilityProbeResult
 } from "./types";
 import { normalizeSymbol, roundCents } from "./money";
 import { isLiveOrderState, isRejectedOrCanceledState } from "./broker-side";
@@ -27,7 +34,14 @@ import { estimateReviewNotional } from "./alpaca";
 import { providerObservationIso, selectObservedQuotePrice } from "./quote-observation";
 import { mergeAccountCapabilities } from "./venue-contract";
 import { normalizeVenueOrder } from "./venue-normalization";
-import { BROKER_ORDER_PAGE_CAP, TRADIER_BROKER_IO_DEADLINE_MS, brokerAbortSignal, equityOrdersDefaultSinceIso, withDeadline } from "./inflight-deadline";
+import {
+  BROKER_ORDER_PAGE_CAP,
+  TRADIER_BROKER_IO_DEADLINE_MS,
+  brokerAbortSignal,
+  equityOrdersDefaultSinceIso,
+  isDeadlineTimeoutError,
+  withDeadline
+} from "./inflight-deadline";
 import {
   TRADIER_SANDBOX_OPEN_DEFERRAL_MESSAGE,
   TRADIER_TAG_LOOKUP_UNVERIFIED_MESSAGE,
@@ -56,6 +70,21 @@ import {
  * position always matches its own resting orders. v1 uses synthetic stops (no OTOCO brackets)
  * because strategy.ts gates broker brackets to Alpaca.
  */
+/**
+ * The account's external-transfer ledger from Tradier's own history (read-only). `ok` is true only
+ * when every page was read and the history was not empty, so an authoritative "no transfers" is
+ * never minted from a failed, truncated or empty read. Any failure returns ok=false and the
+ * benchmark keeps its existing no-guessing behavior.
+ */
+export async function fetchTradierTransferLedger(userId: string, connectedAccountId?: string): Promise<TradierTransferLedger> {
+  try {
+    const gateway = new TradierBrokerGateway(userId, connectedAccountId);
+    return await gateway.getTransferLedger();
+  } catch (error) {
+    return { ok: false, activities: [], error: error instanceof Error ? error.message.slice(0, 200) : "ledger read failed" };
+  }
+}
+
 export function getTradierGateway(userId: string = "local", connectedAccountId?: string): BrokerGateway {
   return new TradierBrokerGateway(userId, connectedAccountId);
 }
@@ -81,14 +110,30 @@ type TradierProbeCategory =
   | "connectivity" // dead socket / DNS / reset — network-layer, not Tradier's application logic
   | "unclassified"; // none of the above matched — kept distinct so an unrecognized new Tradier
   // error string is still visible as its own category instead of hiding inside "connectivity"
-const tradierProbeCache = new Map<
-  string,
-  { at: number; ok: boolean; reason?: string; category: TradierProbeCategory; streak: number }
->();
+type TradierProbeCacheEntry = { at: number; ok: boolean; reason?: string; category: TradierProbeCategory; streak: number };
+// Pinned on globalThis so separate Next.js bundle copies share one throttle and cannot each probe.
+declare global {
+  // eslint-disable-next-line no-var
+  var __stTradierProbeCache: Map<string, TradierProbeCacheEntry> | undefined;
+}
+const tradierProbeCache = (globalThis.__stTradierProbeCache ??= new Map<string, TradierProbeCacheEntry>());
 const TRADIER_PROBE_BASE_TTL_MS = 2 * 60_000;
 /** Ceiling so a stuck/restricted account is still re-verified roughly hourly, never truly forever —
  *  the account could get re-enabled and this must eventually notice without a redeploy. */
 const TRADIER_PROBE_MAX_TTL_MS = 60 * 60_000;
+
+/**
+ * Probe result for a category.  A timeout or dead socket means the preview got NO answer, which says
+ * nothing about whether the account can trade: tag it `transientFailure` so broker-health
+ * streak-gates it like any other connectivity blip instead of halting Autopilot on the first one
+ * (ST-4636; production 2026-11-16 halted the sandbox account three times on single timeouts).
+ * The tag rides cached results too, so a cached timeout stays a timeout on later ticks.
+ */
+function tradierProbeResult(ok: boolean, category: TradierProbeCategory, reason?: string): OrderCapabilityProbeResult {
+  if (!ok && category === "timeout") return { ok, reason, transientFailure: "timeout" };
+  if (!ok && category === "connectivity") return { ok, reason, transientFailure: "network" };
+  return { ok, reason };
+}
 
 /** Exponential backoff on the SAME consecutive (ok, category) pair: 2m, 4m, 8m, ... capped at 1h. */
 function tradierProbeTtlMs(streak: number): number {
@@ -538,6 +583,7 @@ class TradierBrokerGateway implements BrokerGateway {
 
   async getPortfolio(accountNumber: string): Promise<Portfolio> {
     return this.trackHealth(async () => {
+      const cashRequestStartedAt = new Date().toISOString();
       const body = await this.request<{ balances?: Record<string, unknown> }>("GET", `/accounts/${accountNumber}/balances`);
       const b = body.balances ?? {};
       // Account-Mismatch guard mirroring Alpaca: only flag a GENUINE cross-account mismatch (both
@@ -617,7 +663,8 @@ class TradierBrokerGateway implements BrokerGateway {
         buyingPower,
         equityMarketValue,
         optionMarketValue,
-        cash: totalCash
+        cash: totalCash,
+        cashRequestStartedAt
       };
     }, { retryTransient: true });
   }
@@ -756,6 +803,53 @@ class TradierBrokerGateway implements BrokerGateway {
   // NOTE: Tradier documents this listing as the CURRENT market session's orders (plus whatever is
   // still working).  A filled or canceled order from an earlier session is not in it — use
   // getEquityOrder for broker truth on a known id.
+  async getTransferLedger(): Promise<TradierTransferLedger> {
+    const accountNumber = this.accountNumber;
+    if (!accountNumber) return { ok: false, activities: [], error: "no Tradier account number" };
+    const maxPages = TRADIER_HISTORY_PAGE_CAP;
+    const events: Record<string, unknown>[] = [];
+    let previousPage = "";
+    for (let page = 1; page <= maxPages; page++) {
+      const body = await this.trackHealth(
+        () => this.request<{ history?: { event?: unknown } | string }>("GET", `/accounts/${encodeURIComponent(accountNumber)}/history`, { query: { page } }),
+        { retryTransient: true }
+      );
+      const parsed = TradierHistoryResponseSchema.safeParse(body);
+      if (!parsed.success) return { ok: false, activities: [], error: "history response shape not recognized" };
+      const history = parsed.data.history;
+      const field = typeof history === "object" && history ? history.event : undefined;
+      const rows = arr<Record<string, unknown>>(field);
+      if (rows.length === 0) break;
+      if (rows.some(hasInvalidTradierCapitalAmount)) {
+        return { ok: false, activities: [], error: "history holds a capital movement with an invalid amount" };
+      }
+      // A journal can be a cash transfer or an internal corporate-action / assignment entry and the
+      // event does not say which, so the ledger cannot be called complete. Fail closed.
+      if (rows.some((row) => String(row.type ?? "").trim().toLowerCase() === "journal")) {
+        return { ok: false, activities: [], error: "history holds a journal event that cannot be classified" };
+      }
+      // A type outside the documented history vocabulary could be a new capital movement, so the
+      // ledger cannot be called complete.  Fail closed and name the type so the first live read
+      // shows what Tradier actually sends.
+      const unknownType = rows
+        .map((row) => String(row.type ?? "").trim().toLowerCase())
+        .find((type) => !TRADIER_KNOWN_HISTORY_EVENT_TYPES.has(type));
+      if (unknownType !== undefined) {
+        return { ok: false, activities: [], error: `history holds an unrecognized event type: ${unknownType.replace(/[^a-z0-9_ -]/g, "?").slice(0, 40) || "(empty)"}` };
+      }
+      // Identical events are legitimate (two equal transfers on one day), so rows are never
+      // de-duplicated. A page identical to the previous one means paging did not advance: the
+      // ledger cannot be called complete.
+      const pageKey = JSON.stringify(rows);
+      if (pageKey === previousPage) return { ok: false, activities: [], error: "history paging did not advance" };
+      previousPage = pageKey;
+      events.push(...rows);
+      if (page === maxPages) return { ok: false, activities: [], error: "history exceeded page cap" };
+    }
+    if (events.length === 0) return { ok: false, activities: [], error: "history returned no events" };
+    return { ok: true, activities: tradierHistoryToActivities(events) };
+  }
+
   private async fetchRawOrderRows(accountNumber: string): Promise<Record<string, unknown>[]> {
     const maxPages = BROKER_ORDER_PAGE_CAP;
     const rows: Record<string, unknown>[] = [];
@@ -1208,7 +1302,7 @@ class TradierBrokerGateway implements BrokerGateway {
    * `retryTransient: true` is safe here specifically because `preview: "true"` makes this call
    * side-effect-free; a retried real order placement elsewhere in this file never opts in.
    */
-  async probeOrderCapability(accountNumber: string): Promise<{ ok: boolean; reason?: string }> {
+  async probeOrderCapability(accountNumber: string): Promise<OrderCapabilityProbeResult> {
     const key = `${this.baseUrl}|${accountNumber}`;
     const cached = tradierProbeCache.get(key);
     if (cached) {
@@ -1219,13 +1313,13 @@ class TradierBrokerGateway implements BrokerGateway {
       // base window. Successful results always use the base TTL; only a failing streak backs off.
       const ttlMs = cached.ok ? TRADIER_PROBE_BASE_TTL_MS : tradierProbeTtlMs(cached.streak);
       if (Date.now() - cached.at < ttlMs) {
-        return { ok: cached.ok, reason: cached.reason };
+        return { ...tradierProbeResult(cached.ok, cached.category, cached.reason), cached: true };
       }
     }
-    const remember = (ok: boolean, category: TradierProbeCategory, reason?: string): { ok: boolean; reason?: string } => {
+    const remember = (ok: boolean, category: TradierProbeCategory, reason?: string): OrderCapabilityProbeResult => {
       const streak = cached && cached.ok === ok && cached.category === category ? cached.streak + 1 : 0;
       tradierProbeCache.set(key, { at: Date.now(), ok, reason, category, streak });
-      return { ok, reason };
+      return tradierProbeResult(ok, category, reason);
     };
     try {
       await this.trackHealth(
@@ -1280,7 +1374,7 @@ class TradierBrokerGateway implements BrokerGateway {
         const reason = `Tradier order path unavailable: ${msg.slice(0, 220)}`;
         return remember(false, "server_error", reason);
       }
-      if (isAbortOrTimeoutError(error)) {
+      if (isAbortOrTimeoutError(error) || isDeadlineTimeoutError(error)) {
         const reason = `Tradier order capability probe timed out: ${msg.slice(0, 220)}`;
         return remember(false, "timeout", reason);
       }

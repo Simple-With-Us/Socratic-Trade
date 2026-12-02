@@ -16,7 +16,7 @@
 // RULE: keep this module free of runtime imports from the db/server graph (type-only imports
 // from alpaca-account-insights are erased at compile time).
 
-import type { AlpacaAccountActivity } from "./alpaca-account-insights";
+import type { AlpacaAccountActivity, AlpacaActivitiesFetchResult } from "./alpaca-account-insights";
 import { inferExternalCashFlows, round2 } from "./cash-flows";
 import { centralTradingDayKey } from "./trading-day";
 import type { EquityCurvePoint, FillEvent } from "./types";
@@ -169,14 +169,30 @@ export function flowsFromAlpacaActivities(activities: AlpacaAccountActivity[]): 
   return flows;
 }
 
-/** Prefer broker ledger when non-empty; otherwise infer from equity curve + fills (labeled). */
+/** Only a successful empty first page from the unfiltered non-trade category proves
+ * zero recorded movements for this paper account. Never equate a timeout, partial
+ * history, type-list fallback, or another account/mode with a verified empty ledger.
+ */
+export function isVerifiedEmptyAlpacaPaperLedger(
+  ledger: (AlpacaActivitiesFetchResult & { fallbackFrom?: string }) | null,
+  paperAccountAndMode: boolean
+): boolean {
+  return paperAccountAndMode && ledger !== null && ledger.ok && !ledger.truncated &&
+    !ledger.fallbackFrom && ledger.query === "category=non_trade_activity" &&
+    ledger.pages === 1 && ledger.activities.length === 0;
+}
+
+/** Prefer reported flows or a verified complete ledger; otherwise infer from the curve. */
 export function resolveExternalCashFlows(args: {
   equityCurve: EquityCurvePoint[];
   fills?: FillEvent[];
   brokerActivities?: AlpacaAccountActivity[];
+  /** The broker's whole transfer ledger was read (Tradier history). An empty ledger then means "no transfers", not "unknown". */
+  brokerLedgerComplete?: boolean;
 }): ResolvedExternalCashFlows {
   const broker = args.brokerActivities?.length ? flowsFromAlpacaActivities(args.brokerActivities) : new Map<string, number>();
   if (broker.size > 0) return { flows: broker, source: "broker" };
+  if (args.brokerLedgerComplete) return { flows: new Map<string, number>(), source: "broker" };
   return {
     flows: inferExternalCashFlows(args.equityCurve, args.fills ?? []),
     source: "inferred"

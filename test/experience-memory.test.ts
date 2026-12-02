@@ -622,3 +622,224 @@ describe("formatAnalogCard", () => {
     expect(rationaleLine!.length).toBeLessThanOrEqual("rationale: ".length + 400 + 1);
   });
 });
+
+/**
+ * ST-4653 Half A — broker-native bracket exit legs become experience memory, keyed by the FIFO
+ * entry lot, with no synthesized closing proposal.
+ */
+describe("bracket-exit experience memory (ST-4653)", () => {
+  const ENTRY_AT = "2026-06-10T14:30:00.000Z";
+  const EXIT_AT = "2026-06-15T14:30:00.000Z";
+
+  async function seedBracketEntry(account: string, containerId: string, symbol = "NVDA") {
+    const { insertFillEvent } = await import("../src/lib/db");
+    return insertFillEvent({
+      accountNumber: account,
+      proposalId: `prop-${containerId}`,
+      runId: "run-bracket-entry",
+      source: "live",
+      executionMode: "broker/live",
+      symbol,
+      side: "buy",
+      quantity: 10,
+      price: 100,
+      notional: 1000,
+      status: "filled",
+      brokerOrderId: containerId,
+      filledAt: ENTRY_AT,
+      raw: {
+        proposal: proposal({ symbol, side: "buy", quantity: 10, limitPrice: 100, bracketStopLoss: 90, bracketTakeProfit: 120 }),
+        sector: "Technology",
+        factorBreakdown: { ...FACTORS },
+        scanBreadthPct: 55
+      }
+    });
+  }
+
+  function exitOrder(id: string, symbol: string, side: "sell" | "buy", price: number) {
+    return {
+      id, symbol, side, type: "market" as const, state: "filled",
+      quantity: 10, filledQuantity: 10, averagePrice: price,
+      createdAt: EXIT_AT, updatedAt: EXIT_AT
+    };
+  }
+
+  it("books a bracket sell leg and embeds the closed lot keyed by the entry lot; replay does not duplicate", async () => {
+    const { bookBrokerOriginatedExecution } = await import("../src/lib/fill-reconciliation");
+    const account = `BRK-${randomUUID().slice(0, 8)}`;
+    await seedBracketEntry(account, "container-1");
+
+    const booked = bookBrokerOriginatedExecution({
+      userId: "local", accountNumber: account, executionMode: "broker/live",
+      order: exitOrder("leg-1", "NVDA", "sell", 120),
+      role: "exit", via: "bracket_lookup", parentOrderId: "container-1"
+    });
+    expect(booked).toBeTruthy();
+
+    await vi.waitFor(() => expect(mocks.storeContexts).toHaveBeenCalledTimes(1));
+    const [documents] = mocks.storeContexts.mock.calls[0]! as unknown as [
+      Array<{ text: string; metadata: Record<string, unknown> }>
+    ];
+    expect(documents).toHaveLength(1);
+    expect(documents[0]!.metadata).toMatchObject({
+      symbol: "NVDA",
+      proposal_id: "prop-container-1",
+      exit_kind: "bracket",
+      exit_fill_id: booked!.id,
+      risk_exit: true,
+      side: "long"
+    });
+    expect(documents[0]!.metadata.return_pct).toBeCloseTo(20, 5);
+    expect(documents[0]!.metadata.exit_proposal_id).toBeUndefined();
+    expect(String(documents[0]!.metadata.accession)).toBe(`exp:prop-container-1:${booked!.id}`);
+    expect(documents[0]!.text).toContain("Bracket Exit");
+
+    // Reconciliation replay: the broker-order-id dedupe returns no fill, so no second write.
+    const replay = bookBrokerOriginatedExecution({
+      userId: "local", accountNumber: account, executionMode: "broker/live",
+      order: exitOrder("leg-1", "NVDA", "sell", 120),
+      role: "exit", via: "bracket_lookup", parentOrderId: "container-1"
+    });
+    expect(replay).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(mocks.storeContexts).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes nothing for a bracket exit whose container has no booked opening fill (no provable lot)", async () => {
+    const { bookBrokerOriginatedExecution } = await import("../src/lib/fill-reconciliation");
+    const account = `BRK-${randomUUID().slice(0, 8)}`;
+    const booked = bookBrokerOriginatedExecution({
+      userId: "local", accountNumber: account, executionMode: "broker/live",
+      order: exitOrder("leg-orphan", "MSFT", "sell", 400),
+      role: "exit", via: "bracket_lookup", parentOrderId: "container-unknown"
+    });
+    expect(booked).toBeTruthy(); // fill still booked for P&L
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(mocks.storeContexts).not.toHaveBeenCalled();
+  });
+
+  it("writes nothing for an opening broker-originated buy, and never lets an experience failure break booking", async () => {
+    const { bookBrokerOriginatedExecution } = await import("../src/lib/fill-reconciliation");
+    const account = `BRK-${randomUUID().slice(0, 8)}`;
+    await seedBracketEntry(account, "container-2", "AAPL");
+
+    const opening = bookBrokerOriginatedExecution({
+      userId: "local", accountNumber: account, executionMode: "broker/live",
+      order: exitOrder("leg-open", "AAPL", "buy", 200),
+      role: "entry", via: "listing", parentOrderId: "container-2"
+    });
+    expect(opening).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(mocks.storeContexts).not.toHaveBeenCalled();
+
+    mocks.storeContexts.mockRejectedValueOnce(new Error("vector store down"));
+    const booked = bookBrokerOriginatedExecution({
+      userId: "local", accountNumber: account, executionMode: "broker/live",
+      order: exitOrder("leg-2", "AAPL", "sell", 110),
+      role: "exit", via: "bracket_lookup", parentOrderId: "container-2"
+    });
+    expect(booked).toBeTruthy();
+    expect(booked!.status).toBe("filled");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
+});
+
+/**
+ * ST-4652 -- bounded recency nudge wiring, OD-7 default-ON (owner-approved 2026-11-25).
+ * The pure weighting surface lives in test/memory-decay.test.ts; these cases pin the
+ * WIRING: the default must now apply the bounded nudge, RAG_MEMORY_DECAY_WEIGHTING=off
+ * must preserve the pre-ST-4652 ordering byte-for-byte, the pass must compose after the
+ * usefulness and affinity passes without adding a retrieval call, and undated chunks
+ * (which is what a vector with no vector_doc_lifecycle row and no stamped date looks
+ * like here) must not move.
+ */
+describe("memory-decay recency wiring (ST-4652)", () => {
+  const baseChunk = {
+    text: "Experience memory: closed lot with realized outcome",
+    score: 0.8,
+    source: "experience-memory",
+    doc_type: "socratic-decision"
+  };
+  const OLD_AS_OF = "2025-01-01T00:00:00.000Z";
+
+  it("default (flag unset): a fresh neighbor overtakes an older adjacent analog", async () => {
+    mocks.retrieveContextDetailed.mockResolvedValue([
+      { ...baseChunk, id: "old-first", score: 0.9, as_of: OLD_AS_OF, metadata: { symbol: "MSFT", return_pct: 3, run_id: "old-1" } },
+      { ...baseChunk, id: "fresh-second", score: 0.85, as_of: new Date().toISOString(), metadata: { symbol: "AMD", return_pct: 2, run_id: "old-2" } }
+    ]);
+    const { retrieveDecisionExperiences } = await import("../src/lib/experience-memory");
+    const result = await retrieveDecisionExperiences({
+      userId: "local",
+      runId: "run-current",
+      regime: "Risk-On",
+      candidates: [{ symbol: "NVDA" }]
+    });
+    expect(result.analogChunks.map((chunk) => chunk.id)).toEqual(["fresh-second", "old-first"]);
+    expect(mocks.retrieveContextDetailed).toHaveBeenCalledTimes(1);
+  });
+
+  it("RAG_MEMORY_DECAY_WEIGHTING=off restores the pre-ST-4652 incoming order exactly", async () => {
+    vi.stubEnv("RAG_MEMORY_DECAY_WEIGHTING", "off");
+    mocks.retrieveContextDetailed.mockResolvedValue([
+      { ...baseChunk, id: "old-first", score: 0.9, as_of: OLD_AS_OF, metadata: { symbol: "MSFT", return_pct: 3, run_id: "old-1" } },
+      { ...baseChunk, id: "fresh-second", score: 0.85, as_of: new Date().toISOString(), metadata: { symbol: "AMD", return_pct: 2, run_id: "old-2" } }
+    ]);
+    const { retrieveDecisionExperiences } = await import("../src/lib/experience-memory");
+    const result = await retrieveDecisionExperiences({
+      userId: "local",
+      runId: "run-current",
+      regime: "Risk-On",
+      candidates: [{ symbol: "NVDA" }]
+    });
+    expect(result.analogChunks.map((chunk) => chunk.id)).toEqual(["old-first", "fresh-second"]);
+  });
+
+  it("RAG_MEMORY_DECAY_WEIGHTING=on: the adjacent fresh analog overtakes, still one retrieval call", async () => {
+    vi.stubEnv("RAG_MEMORY_DECAY_WEIGHTING", "on");
+    mocks.retrieveContextDetailed.mockResolvedValue([
+      { ...baseChunk, id: "old-first", score: 0.9, as_of: OLD_AS_OF, metadata: { symbol: "MSFT", return_pct: 3, run_id: "old-1" } },
+      { ...baseChunk, id: "fresh-second", score: 0.85, as_of: new Date().toISOString(), metadata: { symbol: "AMD", return_pct: 2, run_id: "old-2" } }
+    ]);
+    const { retrieveDecisionExperiences } = await import("../src/lib/experience-memory");
+    const result = await retrieveDecisionExperiences({
+      userId: "local",
+      runId: "run-current",
+      regime: "Risk-On",
+      candidates: [{ symbol: "NVDA" }]
+    });
+    expect(result.analogChunks.map((chunk) => chunk.id)).toEqual(["fresh-second", "old-first"]);
+    expect(mocks.retrieveContextDetailed).toHaveBeenCalledTimes(1);
+  });
+
+  it("RAG_MEMORY_DECAY_WEIGHTING=on: undated chunks (no lifecycle/stamped date) never move", async () => {
+    vi.stubEnv("RAG_MEMORY_DECAY_WEIGHTING", "on");
+    expect(process.env.RAG_MEMORY_DECAY_WEIGHTING).toBe("on");
+    // Control first: with the same flag/fixture the gate DOES reorder a dated pair, so the
+    // unchanged undated order below cannot pass vacuously through an inactive gate.
+    mocks.retrieveContextDetailed
+      .mockResolvedValueOnce([
+        { ...baseChunk, id: "old-first", score: 0.9, as_of: OLD_AS_OF, metadata: { symbol: "MSFT", return_pct: 3, run_id: "old-1" } },
+        { ...baseChunk, id: "fresh-second", score: 0.85, as_of: new Date().toISOString(), metadata: { symbol: "AMD", return_pct: 2, run_id: "old-2" } }
+      ])
+      .mockResolvedValueOnce([
+        { ...baseChunk, id: "undated-a", score: 0.9, metadata: { symbol: "MSFT", return_pct: 3, run_id: "old-1" } },
+        { ...baseChunk, id: "undated-b", score: 0.85, metadata: { symbol: "AMD", return_pct: 2, run_id: "old-2" } }
+      ]);
+    const { retrieveDecisionExperiences } = await import("../src/lib/experience-memory");
+    const control = await retrieveDecisionExperiences({
+      userId: "local",
+      runId: "run-current",
+      regime: "Risk-On",
+      candidates: [{ symbol: "NVDA" }]
+    });
+    expect(control.analogChunks.map((chunk) => chunk.id)).toEqual(["fresh-second", "old-first"]);
+    const result = await retrieveDecisionExperiences({
+      userId: "local",
+      runId: "run-current",
+      regime: "Risk-On",
+      candidates: [{ symbol: "NVDA" }]
+    });
+    expect(result.analogChunks.map((chunk) => chunk.id)).toEqual(["undated-a", "undated-b"]);
+    expect(mocks.retrieveContextDetailed).toHaveBeenCalledTimes(2);
+  });
+});

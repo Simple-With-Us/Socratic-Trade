@@ -23,10 +23,9 @@ import { isRunAllowedNow, nextMarketOpenHint, previousTradingDayStart } from "@/
 // NOT from "@/lib/benchmark" — that file imports history.ts → the db barrel, and this module is
 // imported by every "use client" console component, so the whole server graph followed it into
 // the browser bundle. @/lib/cash-flows is the dependency-free extraction of the same function.
-import { inferExternalCashFlows, isInferredFlowUnverified } from "@/lib/cash-flows";
+import { inferTodayExternalFlow, selectDayPnlBaseline } from "@/lib/cash-flows";
+import { centralTradingDayKey, startOfCentralTradingDay } from "@/lib/trading-day";
 import { REALITY_PAPER_WORD } from "@/lib/guardrail-copy";
-import { centralTradingDayKey } from "@/lib/trading-day";
-import type { FillEvent } from "@/lib/types";
 import { dayKey, SENTENCE_GAP, startOfCentralDay } from "./format";
 
 // ── Money-reality ────────────────────────────────────────────────────────────
@@ -455,15 +454,18 @@ export interface DayPnlBrokerHints {
   priorCloseEquity?: number;
   /** Net external flow today from broker activities (deposit +, withdrawal −). */
   todayBrokerFlow?: number;
+  /** Server-computed inferred flow for today from the FULL per-mode fill ledger; preferred over
+   *  the local inference below, which runs on the display-truncated fills tail (newest 100) and
+   *  can mint a phantom transfer once the ledger outgrows it. */
+  todayInferredFlow?: {
+    mode: "live" | "paper";
+    flow: number | null;
+    dayKey: string;
+    baselineAt: string;
+    currentEquity: number;
+    currentCash: number;
+  };
   cashFlowSource?: "broker" | "inferred";
-}
-
-function fillsForDay(fills: FillEvent[] | undefined, dayStartMs: number, nowMs: number): FillEvent[] {
-  if (!fills?.length) return [];
-  return fills.filter((f) => {
-    const t = new Date(f.filledAt).getTime();
-    return Number.isFinite(t) && t > dayStartMs && t <= nowMs;
-  });
 }
 
 /** Change in equity vs the last persisted snapshot before today (Central time)
@@ -472,7 +474,7 @@ function fillsForDay(fills: FillEvent[] | undefined, dayStartMs: number, nowMs: 
 export function deriveDayPnl(
   performance: PerformanceSummary | undefined,
   mode: ExecutionMode | undefined,
-  portfolio: Pick<Portfolio, "totalMarketValue" | "cash"> | undefined,
+  portfolio: Pick<Portfolio, "totalMarketValue" | "cash" | "cashRequestStartedAt"> | undefined,
   now: Date = new Date(),
   brokerHints?: DayPnlBrokerHints
 ): DayPnl | null {
@@ -480,16 +482,14 @@ export function deriveDayPnl(
   if (!performance || typeof currentEquity !== "number" || !Number.isFinite(currentEquity)) return null;
   const curve = mode === "broker/live" ? performance.liveEquityCurve : performance.paperEquityCurve;
   if (!curve || curve.length === 0) return null;
-  const todayStart = startOfCentralDay(now).getTime();
-  let baseline: EquityCurvePoint | undefined;
-  for (const point of curve) {
-    const t = new Date(point.timestamp).getTime();
-    if (Number.isFinite(t) && t < todayStart) baseline = point;
-  }
+  // Shared selector: same boundary as startOfCentralDay by construction (pinned equal across
+  // DST/midnight/weekend instants by the console-day-pnl boundary test), so this is NOT a
+  // day-boundary policy change — it is the one implementation server and console both use.
+  let baseline = selectDayPnlBaseline(curve, now);
   if (!baseline || !Number.isFinite(baseline.equity) || baseline.equity === 0) {
     if (!(typeof brokerHints?.priorCloseEquity === "number" && brokerHints.priorCloseEquity > 0)) return null;
     baseline = {
-      timestamp: new Date(todayStart - 86_400_000).toISOString(),
+      timestamp: new Date(startOfCentralTradingDay(now).getTime() - 86_400_000).toISOString(),
       equity: brokerHints.priorCloseEquity,
       source: mode === "broker/live" ? "live" : "paper"
     };
@@ -500,7 +500,6 @@ export function deriveDayPnl(
       : baseline.equity;
   if (!Number.isFinite(baselineEquity) || baselineEquity === 0) return null;
 
-  const todayKey = centralTradingDayKey(now);
   let flow = 0;
   let cashFlowSource: "broker" | "inferred" | undefined = brokerHints?.cashFlowSource;
 
@@ -508,19 +507,47 @@ export function deriveDayPnl(
     flow = brokerHints.todayBrokerFlow;
     cashFlowSource = "broker";
   } else if (portfolio && typeof portfolio.cash === "number" && typeof baseline.cash === "number") {
-    const fakeCurrent: EquityCurvePoint = {
-      timestamp: now.toISOString(),
-      equity: currentEquity,
-      source: "live" as any,
-      cash: portfolio.cash,
-      positionsValue: currentEquity - portfolio.cash
-    };
-    const baselineMs = new Date(baseline.timestamp).getTime();
-    const dayFills = fillsForDay(performance.fills, baselineMs, now.getTime());
-    const flowMap = inferExternalCashFlows([baseline, fakeCurrent], dayFills);
-    flow = flowMap.get(todayKey) ?? 0;
-    cashFlowSource = "inferred";
-    if (flow !== 0 && isInferredFlowUnverified(flow, baselineEquity, currentEquity)) flow = 0;
+    const inferredHint = brokerHints?.todayInferredFlow;
+    const modeSource = mode === "broker/live" ? "live" : "paper";
+    // Honor the server hint only when it provably describes THIS render: same mode, same Central
+    // day (a stale snapshot must not apply yesterday's flow to today's P&L), same baseline
+    // point, and the same portfolio inputs it was computed from. priorCloseEquity is never set
+    // by any server code today (source-verified), but if it ever accompanies a hint the server's
+    // flow was computed against baseline.equity, not the override — ignore the hint then too.
+    if (
+      inferredHint &&
+      inferredHint.mode === modeSource &&
+      (inferredHint.flow === null || Number.isFinite(inferredHint.flow)) &&
+      inferredHint.dayKey === centralTradingDayKey(now) &&
+      inferredHint.baselineAt === baseline.timestamp &&
+      Math.abs(inferredHint.currentEquity - currentEquity) <= 0.01 &&
+      Math.abs(inferredHint.currentCash - portfolio.cash) <= 0.01 &&
+      typeof brokerHints?.priorCloseEquity !== "number"
+    ) {
+      if (inferredHint.flow === null) return null;
+      flow = inferredHint.flow;
+      cashFlowSource = "inferred";
+    } else {
+      // Fallback for snapshots without the server hint: inference over the display tail.
+      // No timestamp windowing: run-identity assignment in inferExternalCashFlows does the
+      // sorting. Fills at/before the baseline from OTHER runs land in the baseline's own gap
+      // (never reported for a two-point [baseline, now] curve); the baseline run's OWN fills
+      // defer past the baseline into today's gap, because the baseline's cash is its run's
+      // start-fetch per the run-identity design. Windowing by t > baselineMs dropped those
+      // own-run fills and misread settle-in days' real equity move as an external transfer.
+      const inferred = inferTodayExternalFlow({
+        baseline,
+        baselineEquity,
+        fills: performance.fills ?? [],
+        currentEquity,
+        currentCash: portfolio.cash,
+        currentCashRequestStartedAt: portfolio.cashRequestStartedAt,
+        now
+      });
+      if (inferred === undefined) return null;
+      flow = inferred;
+      cashFlowSource = "inferred";
+    }
   }
 
   const pnl = currentEquity - baselineEquity - flow;
@@ -593,9 +620,9 @@ export function deriveAttention(snapshot: DashboardSnapshot): AttentionItem[] {
     items.push({
       id: "llm",
       tone: "warn",
-      title: "Setup: add an LLM key",
+      title: "Add a model key",
       detail:
-        "Strategy runs need OpenRouter (or another configured LLM key) so Green/Red teams can propose and debate.  Market data, positions, and guardrails still work without it.",
+        "Strategy runs need a model key before they can write and review trade ideas.\u00A0 Market data, positions, and guardrails still work without one.",
       href: "/console/connections#api-keys"
     });
   }
@@ -606,7 +633,7 @@ export function deriveAttention(snapshot: DashboardSnapshot): AttentionItem[] {
       tone: "accent",
       title: "Setup: connect a broker account",
       detail:
-        "Connect Alpaca or Robinhood (live preferred when ready; paper is fine for training reps).  The app cannot place orders without a connected account.",
+        "Connect Alpaca or Robinhood.\u00A0 A paper account is fine while you learn the workflow.\u00A0 The app cannot place orders without a connected account.",
       href: "/console/connections"
     });
   }
@@ -615,8 +642,8 @@ export function deriveAttention(snapshot: DashboardSnapshot): AttentionItem[] {
     items.push({
       id: "setup-models",
       tone: "warn",
-      title: "Setup: choose Green team model",
-      detail: "Strategy → Models — pick the model that writes trade ideas.  Red team is optional; blank means you are the sole adversary.",
+      title: "Choose a model",
+      detail: "Strategy, then Models.\u00A0 Pick the model that writes trade ideas.\u00A0 A second review model is optional.",
       href: "/console/strategy"
     });
   }
@@ -677,7 +704,7 @@ export function deriveAttention(snapshot: DashboardSnapshot): AttentionItem[] {
 //   1. Connect broker
 //   2. Active account selected
 //   3. Universe/index configured
-//   4. LLM key + Green team model
+//   4. Model key + chosen model
 //   5. Run once → open Proposals
 // Every field is a real snapshot value — never invent readiness.
 
@@ -747,7 +774,7 @@ export function deriveReadinessChecklist(snapshot: DashboardSnapshot): Readiness
       title: "Connect a broker",
       detail: hasBroker
         ? `${snapshot.connectedAccounts.length} account${snapshot.connectedAccounts.length === 1 ? "" : "s"} connected.`
-        : "Connect Alpaca or Robinhood (live when ready; paper is fine for training).  The app cannot place orders without a connected account.",
+        : "Connect Alpaca or Robinhood.\u00A0 A paper account is fine while you learn the workflow.\u00A0 The app cannot place orders without a connected account.",
       complete: hasBroker,
       href: hasBroker ? undefined : "/console/connections#brokers",
       ctaLabel: hasBroker ? undefined : "Open Connections"
@@ -768,28 +795,28 @@ export function deriveReadinessChecklist(snapshot: DashboardSnapshot): Readiness
     },
     {
       id: "universe",
-      title: "Configure universe / index",
+      title: "Choose what to scan",
       detail: hasUniverse
         ? [
             indices.length > 0 ? `${indices.length} index${indices.length === 1 ? "" : "es"}` : null,
             extras.length > 0 ? `${extras.length} extra symbol${extras.length === 1 ? "" : "s"}` : null
           ]
             .filter(Boolean)
-            .join(" · ") + " in the scan universe."
+            .join(" · ") + " in the scan list."
         : "Choose at least one base index (e.g. S&P 500) or add watchlist symbols so the strategy has names to scan.",
       complete: hasUniverse,
       href: hasUniverse ? undefined : "/console/guardrails",
-      ctaLabel: hasUniverse ? undefined : "Open Guardrails · Universe"
+      ctaLabel: hasUniverse ? undefined : "Open Guardrails"
     },
     {
       id: "llm",
-      title: "LLM key + Green team model",
+      title: hasLlmKey && !hasGreenModel ? "Choose a model" : "Add a model key",
       detail:
         hasLlmKey && hasGreenModel
-          ? `Key ready · Green model ${snapshot.policy.llmModel!.trim()}.`
+          ? `Key ready.\u00A0 Model ${snapshot.policy.llmModel!.trim()}.`
           : !hasLlmKey
-            ? "Add an OpenRouter (or other) LLM key so Green/Red teams can propose and debate."
-            : "Choose the Green team model that writes trade ideas (Strategy → Models).",
+            ? "Add a model key on Connections so the app can write and review trade ideas."
+            : "Choose the model that writes trade ideas (Strategy, then Models).",
       complete: hasLlmKey && hasGreenModel,
       href:
         hasLlmKey && hasGreenModel
@@ -798,14 +825,14 @@ export function deriveReadinessChecklist(snapshot: DashboardSnapshot): Readiness
             ? "/console/connections#api-keys"
             : "/console/strategy#models",
       ctaLabel:
-        hasLlmKey && hasGreenModel ? undefined : !hasLlmKey ? "Add API key" : "Choose Green model"
+        hasLlmKey && hasGreenModel ? undefined : !hasLlmKey ? "Add a model key" : "Choose Model"
     },
     {
       id: "run-once",
-      title: "Run once → review Proposals",
+      title: "Run Once, then review Proposals",
       detail: hasRunOnce
         ? "At least one strategy run or proposal is on the record."
-        : "Use Run Once in the top bar to generate the first decision trace, then open Proposals to approve or reject.",
+        : "Use Run Once in the top bar to create the first set of trade ideas, then open Proposals to approve or reject.",
       complete: hasRunOnce,
       // No deep-link to empty Proposals: the action is chrome Run once, not this row.
       href: undefined,

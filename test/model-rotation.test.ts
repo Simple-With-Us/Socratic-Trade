@@ -185,7 +185,7 @@ describe("MODEL_ROTATION_POOL (curated catalog minus exclusions)", () => {
     expect(safe).not.toContain("gpt-6-astra-pro");
     expect(safe).toContain("gpt-6-astra");
     expect(safe).toContain("gpt-6.1-sol");
-    expect(safe).toContain("gemini-flash-latest");
+    expect(safe).toContain("gemini-4-hydrogen");
     expect(safe.length).toBe(MODEL_ROTATION_POOL.length);
   });
 
@@ -212,7 +212,7 @@ describe("MODEL_ROTATION_POOL (curated catalog minus exclusions)", () => {
     expect(result.emptiedByAllowlist).toBe(false);
     expect(result.pool.length).toBeGreaterThan(0);
     expect(result.pool).toContain("claude-haiku-latest");
-    expect(result.pool).toContain("gemini-flash-latest");
+    expect(result.pool).toContain("gemini-4-hydrogen");
     expect(result.pool).toContain("mistral-small-latest");
     expect(result.pool).toContain("grok-latest");
     expect(result.pool).toContain("gpt-6-astra");
@@ -258,7 +258,7 @@ describe("eligibleRotationPool (credential-missing skip)", () => {
     expect(pool).not.toContain("claude-opus-latest");
     
     // Gemini and DeepSeek models should be skipped since gemini/deepseek keys are missing
-    expect(skipped).toContain("gemini-flash-latest");
+    expect(skipped).toContain("gemini-4-hydrogen");
     expect(skipped).toContain("deepseek-pro-latest");
   });
 
@@ -310,7 +310,7 @@ describe("eligibleRotationPool (credential-missing skip)", () => {
     expect(result.availabilityError).toBeUndefined();
     expect(result.pool.length).toBeGreaterThan(0);
     expect(result.pool).toContain("claude-haiku-latest");
-    expect(result.pool).toContain("gemini-flash-latest");
+    expect(result.pool).toContain("gemini-4-hydrogen");
     expect(result.pool).toContain("grok-latest");
     expect(result.pool).not.toContain("kimi-latest");
     expect(result.pool).not.toContain("claude-fable-latest");
@@ -644,7 +644,7 @@ describe("implicitGreenRotationFallbacks", () => {
     // 2026-09-18: gpt-5.6-terra (the only historical unservable-first-pick) was removed from the
     // curated catalog and the unservable list is empty. greenFirstPickPool therefore returns the
     // pool unchanged. The implicit-fallback invariant still binds the rotation to
-    // gemini-flash-latest + mistral-medium-latest as the two seats below claude-haiku.
+    // gemini-4-hydrogen + mistral-medium-latest as the two seats below claude-haiku.
     const {
       greenFirstPickPool,
       implicitGreenRotationFallbacks,
@@ -654,10 +654,10 @@ describe("implicitGreenRotationFallbacks", () => {
     expect(UNSERVABLE_OPENROUTER_FIRST_PICKS).toEqual([]);
     const firstPick = greenFirstPickPool(MODEL_ROTATION_POOL);
     expect(new Set(firstPick)).toEqual(new Set(MODEL_ROTATION_POOL));
-    expect(firstPick).toContain("gemini-flash-latest");
+    expect(firstPick).toContain("gemini-4-hydrogen");
     expect(firstPick).toContain("mistral-medium-latest");
     const fallbacks = implicitGreenRotationFallbacks(MODEL_ROTATION_POOL, "claude-haiku-latest");
-    expect(fallbacks[0]).toBe("gemini-flash-latest");
+    expect(fallbacks[0]).toBe("gemini-4-hydrogen");
     expect(fallbacks[1]).toBe("mistral-medium-latest");
     expect(fallbacks.length).toBeGreaterThan(2);
     expect(fallbacks).not.toContain("claude-haiku-latest");
@@ -802,25 +802,25 @@ describe("rotation review round: cross-seat exclusion, per-user 403 cooldown, re
     const { planRotationImplicitFallbacks, MODEL_ROTATION_POOL, clearOpenRouterModelCooldowns } = await import("../src/lib/model-rotation");
     clearOpenRouterModelCooldowns();
     const pool = [...MODEL_ROTATION_POOL];
-    expect(pool).toContain("gemini-flash-latest");
+    expect(pool).toContain("gemini-4-hydrogen");
     expect(pool).toContain("mistral-medium-latest");
-    // Exact reviewer scenario: Green picks gemini-flash-latest (the FIRST preferred failover
+    // Exact reviewer scenario: Green picks gemini-4-hydrogen (the FIRST preferred failover
     // seat) and Red picks something else.  Before the fix Red's first fallback was
-    // gemini-flash-latest, i.e. the proposer reviewing its own opening.
+    // gemini-4-hydrogen, i.e. the proposer reviewing its own opening.
     const planned = planRotationImplicitFallbacks({
       userId: "local",
       greenRotationPool: pool,
       redRotationPool: pool, // even handed the FULL pool, the planner must exclude Green's model
-      greenPick: "gemini-flash-latest",
+      greenPick: "gemini-4-hydrogen",
       redPick: "claude-haiku-latest",
-      greenPrimary: "gemini-flash-latest",
+      greenPrimary: "gemini-4-hydrogen",
       redPrimary: "claude-haiku-latest"
     });
-    expect(planned.red).not.toContain("gemini-flash-latest");
+    expect(planned.red).not.toContain("gemini-4-hydrogen");
     expect(planned.red).not.toContain("claude-haiku-latest");
     expect(planned.red.length).toBeGreaterThan(2);
     expect(planned.green).not.toContain("claude-haiku-latest");
-    expect(planned.green).not.toContain("gemini-flash-latest");
+    expect(planned.green).not.toContain("gemini-4-hydrogen");
     expect(planned.green.length).toBeGreaterThan(2);
 
     // Reverse direction: Red picked a preferred Green failover seat, so Green must not fail over to it.
@@ -829,11 +829,11 @@ describe("rotation review round: cross-seat exclusion, per-user 403 cooldown, re
       greenRotationPool: pool,
       redRotationPool: pool,
       greenPick: "claude-haiku-latest",
-      redPick: "gemini-flash-latest",
+      redPick: "gemini-4-hydrogen",
       greenPrimary: "claude-haiku-latest",
-      redPrimary: "gemini-flash-latest"
+      redPrimary: "gemini-4-hydrogen"
     });
-    expect(reverse.green).not.toContain("gemini-flash-latest");
+    expect(reverse.green).not.toContain("gemini-4-hydrogen");
     expect(reverse.red).not.toContain("claude-haiku-latest");
 
     // A FIXED (non-rotating) seat's model is excluded too, compared by model line: a namespaced
@@ -842,11 +842,11 @@ describe("rotation review round: cross-seat exclusion, per-user 403 cooldown, re
       userId: "local",
       redRotationPool: pool,
       redPick: "claude-haiku-latest",
-      greenPrimary: "openrouter/google/gemini-flash-latest",
+      greenPrimary: "openrouter/google/gemini-4-hydrogen",
       redPrimary: "claude-haiku-latest"
     });
     expect(fixedGreen.green).toEqual([]);
-    expect(fixedGreen.red).not.toContain("gemini-flash-latest");
+    expect(fixedGreen.red).not.toContain("gemini-4-hydrogen");
     expect(fixedGreen.red.length).toBeGreaterThan(2);
 
     // Owner-configured fallbacks win unchanged: no implicit chain is planned for that seat.
@@ -854,9 +854,9 @@ describe("rotation review round: cross-seat exclusion, per-user 403 cooldown, re
       userId: "local",
       greenRotationPool: pool,
       redRotationPool: pool,
-      greenPick: "gemini-flash-latest",
+      greenPick: "gemini-4-hydrogen",
       redPick: "claude-haiku-latest",
-      greenPrimary: "gemini-flash-latest",
+      greenPrimary: "gemini-4-hydrogen",
       redPrimary: "claude-haiku-latest",
       explicitGreenFallbacks: ["gpt-5.6-sol"],
       explicitRedFallbacks: ["mistral-small-latest"]
@@ -972,6 +972,50 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     }
   });
 
+  it("keeps a feasible distinct pair when a strict Red pool overlaps Green", async () => {
+    const userId = await openRouterUser("rot-overlap");
+    const { resolveModelRotationForRun, eligibleRotationPool, greenFirstPickPool, LLM_MODEL_ROTATION_SENTINEL } =
+      await import("../src/lib/model-rotation");
+    const { isSameModelLine } = await import("../src/lib/model-identity");
+    const { catalogRotationSelection } = await import("../src/lib/model-rotation-selection");
+    const { pool } = await eligibleRotationPool(userId);
+    const candidates = greenFirstPickPool(catalogRotationSelection(pool).models);
+    const shared = candidates[0]!;
+    const other = candidates.find((id) => !isSameModelLine(id, shared))!;
+    expect(shared).toBeTruthy();
+    expect(other).toBeTruthy();
+    const policy = {
+      llmModel: LLM_MODEL_ROTATION_SENTINEL,
+      redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL,
+      llmRotationModels: [shared, other],
+      redTeamRotationModels: [shared],
+      llmRotationMode: "random" as const,
+      redTeamRotationMode: "random" as const
+    };
+    const out = await resolveModelRotationForRun({
+      userId, accountId: "acct-overlap", runId: randomUUID(), policy, random: () => 0
+    });
+    expect(out.llmModel).toBe(other);
+    expect(out.redTeamLlmModel).toBe(shared);
+    expect(out.emptyReason).toBeUndefined();
+
+    const impossible = await resolveModelRotationForRun({
+      userId, accountId: "acct-overlap", runId: randomUUID(),
+      policy: { ...policy, llmRotationModels: [shared] }, random: () => 0
+    });
+    expect(impossible.llmModel).toBe(shared);
+    expect(impossible.redTeamLlmModel).toBe("");
+    expect(impossible.emptyReason).toBe("empty_pool");
+
+    const pinned = await resolveModelRotationForRun({
+      userId, accountId: "acct-overlap", runId: randomUUID(),
+      policy: { ...policy, rotationPin: { green: shared, label: "preserve Green experiment" } },
+      random: () => 0
+    });
+    expect(pinned.llmModel).toBe(shared);
+    expect(pinned.redTeamLlmModel).toBe("");
+  });
+
   it("keeps a model a pin weighted to 0 out of the backup failover pool too (not just the seat pool)", async () => {
     const userId = await openRouterUser("rot-sel-pin-zero");
     const { resolveModelRotationForRun, eligibleRotationPool, planRotationImplicitFallbacks, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
@@ -1045,6 +1089,33 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
       const [audit] = await pickAudits(userId, runId);
       expect(audit).toMatchObject({ seat: "green", selectionPoolSize: 0, selectionFallback: true });
     }
+  });
+
+  it("does not silently leave an unavailable opt-in model pool", async () => {
+    const userId = await openRouterUser("rot-strict-unavailable");
+    const { resolveModelRotationForRun, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const out = await resolveModelRotationForRun({
+      userId, accountId: "acct-strict", runId: randomUUID(),
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: ["my-custom/not-available"], llmRotationMode: "random" }
+    });
+    expect(out.llmModel).toBe("");
+    expect(out.greenRotationBackupPool).toBeUndefined();
+  });
+
+  it("keeps opt-in in-pool retry candidates and omits the legacy backup pool", async () => {
+    const userId = await openRouterUser("rot-strict-retry");
+    const { resolveModelRotationForRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { pool } = await eligibleRotationPool(userId);
+    const selection = pool.slice(0, 2);
+    expect(selection).toHaveLength(2);
+    const out = await resolveModelRotationForRun({
+      userId, accountId: "acct-strict", runId: randomUUID(),
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: selection, llmRotationMode: "random" },
+      random: () => 0
+    });
+    expect(selection).toContain(out.llmModel);
+    expect(out.greenRotationPool?.every((model) => selection.includes(model))).toBe(true);
+    expect(out.greenRotationBackupPool).toBeUndefined();
   });
 
   it("an empty selection is byte-identical to no selection (no receipts on the audit)", async () => {
@@ -1171,5 +1242,46 @@ describe("sentinel handling at the edges", () => {
     const saved = getPolicy(DEFAULT_REQUEST_USER_ID);
     expect(saved.llmModel).toBe("__rotate__");
     expect(saved.redTeamLlmModel).toBe("__rotate__");
+  });
+});
+
+describe("owner-selected rotation methods", () => {
+  it("counts served aliases and late replies in their canonical role, but not unrelated calls", async () => {
+    const { getDb } = await import("../src/lib/db");
+    const { openRouterSlugFor } = await import("../src/lib/llm-model-catalog");
+    const { rotationServedCounts } = await import("../src/lib/model-rotation");
+    const userId = randomUUID();
+    const accountId = "rotation-usage-test";
+    const model = "claude-sonnet-latest";
+    const wire = openRouterSlugFor(model);
+    expect(wire).not.toBe(model);
+    expect(wire).toBeTruthy();
+    const put = getDb().prepare(
+      `INSERT INTO llm_usage (id, user_id, provider, model, context, key_source, connected_account_id, status, created_at)
+       VALUES (?, ?, 'openrouter', ?, ?, 'user', ?, ?, ?)`
+    );
+    const now = new Date().toISOString();
+    const write = (id: string, context: string, status = "success", account = accountId, user = userId, at = now) =>
+      put.run(randomUUID(), user, id, context, account, status, at);
+    write(model, "strategy");
+    write(wire, "strategy-late");
+    write(wire, "strategy-bear");
+    write(wire, "red-team-late");
+    write(wire, "strategy", "error");
+    write(wire, "chat");
+    write(wire, "strategy", "success", "another-account");
+    write(wire, "strategy", "success", accountId, randomUUID());
+    write(wire, "strategy", "success", accountId, userId, "2020-01-01T00:00:00.000Z");
+    expect(rotationServedCounts(userId, accountId, "green", [model]).get(model)).toBe(2);
+    expect(rotationServedCounts(userId, accountId, "red", [model]).get(model)).toBe(2);
+  });
+
+  it("makes random picks uniform even when coverage counts differ", async () => {
+    const { weightedRotationPick } = await import("../src/lib/model-rotation");
+    const pool = ["thin", "established"];
+    const counts = new Map([["thin", 0], ["established", 100]]);
+    const input = { pool, counts, random: () => 0.6 };
+    expect(weightedRotationPick({ ...input, mode: "random" })?.model).toBe("established");
+    expect(weightedRotationPick({ ...input, mode: "thin-history" })?.model).toBe("thin");
   });
 });

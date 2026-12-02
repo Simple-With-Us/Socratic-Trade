@@ -13,7 +13,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, Lock, Unlock } from "lucide-react";
-import type { ConnectedAccount, LlmReasoningEffort, ScoringWeights, StrategyProfile, StrategyTuningPatch, TradingPolicy } from "@/lib/types";
+import type { ConnectedAccount, LlmReasoningEffort, ModelRotationMode, ScoringWeights, StrategyProfile, StrategyTuningPatch, TradingPolicy } from "@/lib/types";
 import { isDisallowedInteractiveStrategyReasoningConfig, reasoningCapabilityForModel } from "@/lib/llm-reasoning";
 import { reasoningAdviceForModel, recommendedReasoningEffortForModel } from "@/lib/model-reasoning-recommendations";
 import type { DashboardSnapshot } from "../../dashboard-types";
@@ -47,19 +47,20 @@ import { EM_DASH } from "../lib/format";
 import { classify, getAtPath, type FieldDef } from "../lib/policy-diff";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { useAutoSave } from "../lib/useAutoSave";
-import { useConsoleData } from "../lib/useConsoleData";
+import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { useUnsavedChanges } from "../lib/useDirtyGuard";
 import { ALL_DEFS } from "../guardrails/field-defs";
 import { TypedConfirm } from "../components/chrome";
 import { ModelStatsButton } from "../components/model-stats-drawer";
 import { resolveScoringWeightCommit } from "../lib/number-commit";
-import { useToast } from "../ui/toast";
+import { sonnerToast } from "../lib/sonner-toast";
 import { Ago, Btn, Card, Chip, Empty, Field, LiveTag, RawNumInput, Select, TextArea, TextInput, Tooltip } from "../ui/primitives";
 import { SaveStatus } from "../ui/save-status";
 import { Sheet } from "../ui/sheet";
 import { OverlaysPanel } from "./overlays-panel";
 import { RotationModelChecklist } from "./rotation-models";
 import { TuningDryRunPanel } from "./tuning-dry-run";
+import { parsePickerStatsResponse, pickerOptionLabel, type PickerModelStat } from "./model-picker-label";
 
 /** Shipped default weights (src/lib/defaults.ts) — shown as ghost reference. */
 const DEFAULT_WEIGHTS: ScoringWeights = {
@@ -130,6 +131,25 @@ function modelProviderLabel(model: string | undefined): string {
   return group?.label ?? "Custom Provider";
 }
 
+/** Per-seat cost and results for the Green / Red Team picker options (ST-4693), fetched once per
+ *  page from the narrow picker-stats endpoint.  undefined while loading;  an empty map when the
+ *  fetch or the response shape fails, so every option then reads TBD instead of a number nobody
+ *  measured. */
+function usePickerModelStats(): ReadonlyMap<string, PickerModelStat> | undefined {
+  const [stats, setStats] = useState<ReadonlyMap<string, PickerModelStat> | undefined>(undefined);
+  useEffect(() => {
+    const ac = new AbortController();
+    fetch("/api/llm-usage/model-picker-stats", { signal: ac.signal })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((raw: unknown) => setStats(parsePickerStatsResponse(raw)))
+      .catch(() => {
+        if (!ac.signal.aborted) setStats(new Map());
+      });
+    return () => ac.abort();
+  }, []);
+  return stats;
+}
+
 function ModelSelect({
   id,
   value,
@@ -140,7 +160,8 @@ function ModelSelect({
   allowBlank,
   blankLabel,
   blankDisabled,
-  role
+  role,
+  stats
 }: {
   id: string;
   value: string | undefined;
@@ -160,8 +181,11 @@ function ModelSelect({
    *  making an unconfigured seat look like rotation is on even though nothing was ever chosen. */
   blankDisabled?: boolean;
   role: "proposer" | "red-team";
+  /** Per-seat average cost per run and closed-trade results; undefined while loading. */
+  stats: ReadonlyMap<string, PickerModelStat> | undefined;
 }) {
   const selectValue = modelSelectValue(value);
+  const seat = role === "proposer" ? "green" : "red";
   const custom = selectValue === CUSTOM_MODEL_OPTION;
   const customCurrent = value && !isCuratedModel(value) && value !== CUSTOM_MODEL_OPTION && value !== ROTATE_ALL_MODELS_ID ? value : null;
   return (
@@ -188,7 +212,7 @@ function ModelSelect({
         )}
         <option
           value={ROTATE_ALL_MODELS_ID}
-          title="Rotates through every curated model with a resolvable key, favoring models with less accrued history (2x pick weight), so attributed comparative history accrues evenly.  Use only where model-to-model variation is acceptable."
+          title="Rotate through the models selected below.  Choose equal odds or favor models with less history.  Use only where model-to-model variation is acceptable."
         >
           {ROTATE_ALL_MODELS_LABEL}
         </option>
@@ -205,18 +229,11 @@ function ModelSelect({
         )}
         {CURATED_LLM_MODEL_GROUPS.map((group) => (
           <optgroup key={group.provider} label={group.label}>
-            {group.options.map((option) => {
-              const label = role === "proposer" && option.recommendedGreen
-                ? `${option.label} (Rec Green Team)`
-                : role === "red-team" && option.recommendedRed
-                ? `${option.label} (Rec Red Team)`
-                : option.label;
-              return (
-                <option key={option.value} value={option.value}>
-                  {label}
-                </option>
-              );
-            })}
+            {group.options.map((option) => (
+              <option key={option.value} value={option.value}>
+                {pickerOptionLabel(option.label, option.value, seat, stats)}
+              </option>
+            ))}
           </optgroup>
         ))}
         <option value={CUSTOM_MODEL_OPTION}>Custom Model ID...</option>
@@ -375,7 +392,7 @@ function FallbackModelSelect({
         autoComplete="off"
       />
       {open && (
-        <div className="absolute z-10 mt-1 w-full max-h-64 overflow-auto rounded-control border border-[color:var(--con-line)] bg-[color:var(--con-surface-1)] shadow-lg py-1 text-[length:var(--con-fs-sm)] text-[color:var(--con-text)]">
+        <div className="absolute z-10 mt-1 w-full max-h-64 overflow-auto rounded-control border border-[color:var(--con-line)] bg-[color:var(--con-surface)] shadow-lg py-1 text-[length:var(--con-fs-sm)] text-[color:var(--con-fg)]">
           {CURATED_LLM_MODEL_GROUPS.map((group) => (
             <div key={group.label}>
               <div className="px-3 py-1 text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-faint)] bg-[color:var(--con-surface-2)]">
@@ -400,7 +417,7 @@ function FallbackModelSelect({
                         }
                         onChange(Array.from(nextSet).join(", "));
                       }}
-                      className="rounded border border-[color:var(--con-line)] bg-[color:var(--con-surface-1)] text-[color:var(--con-accent)]"
+                      className="rounded border border-[color:var(--con-line)] bg-[color:var(--con-surface)] text-[color:var(--con-accent)]"
                     />
                     <span>{opt.value}</span>
                   </label>
@@ -426,14 +443,14 @@ function RotationEffortNote() {
 }
 
 export default function StrategyPage() {
-  const { snapshot } = useConsoleData();
+  const snapshot = useConsoleSnapshot();
   if (!snapshot) return null;
   return <AccountScopedStrategyPage key={snapshot.policy.connectedAccountId ?? "no-account"} />;
 }
 
 function AccountScopedStrategyPage() {
-  const { snapshot, refresh } = useConsoleData();
-  const toast = useToast();
+  const snapshot = useConsoleSnapshot();
+  const { refresh } = useConsoleActions();
 
   // Prompt: local text while typing, persist on blur (see commitPrompt below).
   const [promptDraft, setPromptDraft] = useState<string | null>(null);
@@ -451,6 +468,10 @@ function AccountScopedStrategyPage() {
   const [localRedRotationModels, setLocalRedRotationModels] = useState<string[] | null>(null);
   const autoSaveGreenRotation = useAutoSave();
   const autoSaveRedRotation = useAutoSave();
+  const [localGreenRotationMode, setLocalGreenRotationMode] = useState<ModelRotationMode | null | undefined>();
+  const [localRedRotationMode, setLocalRedRotationMode] = useState<ModelRotationMode | null | undefined>();
+  const autoSaveGreenRotationMode = useAutoSave();
+  const autoSaveRedRotationMode = useAutoSave();
   // Per-team reasoning overlays (per-team split 2026-07-10). Proposer: plain optimistic value —
   // llmReasoningEffort always resolves (it has a "medium" default). Reviewer: "cleared" = an
   // optimistic explicit-unset (the "Same as Green Team" option) awaiting the server round-trip;
@@ -458,6 +479,7 @@ function AccountScopedStrategyPage() {
   const [localReasoningEffort, setLocalReasoningEffort] = useState<LlmReasoningEffort | null>(null);
   const [localRedTeamReasoningEffort, setLocalRedTeamReasoningEffort] = useState<LlmReasoningEffort | "cleared" | null>(null);
   const autoSaveModels = useAutoSave();
+  const pickerStats = usePickerModelStats();
   // Scoring weights: local text while typing each factor, persist on blur (per-field patch —
   // the server deep-merges scoringWeights, see commitWeight below).
   const [weightsDrafts, setWeightsDrafts] = useState<Partial<Record<keyof ScoringWeights, string>>>({});
@@ -660,6 +682,27 @@ function AccountScopedStrategyPage() {
     });
   };
 
+  const greenRotationMode = localGreenRotationMode === null ? undefined : localGreenRotationMode ?? policy.llmRotationMode;
+  const redRotationMode = localRedRotationMode === null ? undefined : localRedRotationMode ?? policy.redTeamRotationMode;
+  const commitGreenRotationMode = (next: ModelRotationMode | undefined) => {
+    const prev = localGreenRotationMode;
+    if (next === greenRotationMode) return;
+    setLocalGreenRotationMode(next ?? null);
+    autoSaveGreenRotationMode.save(() => savePolicy({ llmRotationMode: next ?? null }, policy.connectedAccountId).then(() => refresh()), {
+      onError: () => setLocalGreenRotationMode(prev),
+      errorTitle: "Green Team rotation mode not saved"
+    });
+  };
+  const commitRedRotationMode = (next: ModelRotationMode | undefined) => {
+    const prev = localRedRotationMode;
+    if (next === redRotationMode) return;
+    setLocalRedRotationMode(next ?? null);
+    autoSaveRedRotationMode.save(() => savePolicy({ redTeamRotationMode: next ?? null }, policy.connectedAccountId).then(() => refresh()), {
+      onError: () => setLocalRedRotationMode(prev),
+      errorTitle: "Red Team rotation mode not saved"
+    });
+  };
+
   // Scoring weights: one factor per blur, skip the write if unchanged, blank, or unparseable.
   const commitWeight = (key: keyof ScoringWeights, saved: number) => {
     const raw = weightsDrafts[key];
@@ -725,6 +768,7 @@ function AccountScopedStrategyPage() {
                     id="llm-model"
                     value={proposerModel}
                     role="proposer"
+                    stats={pickerStats}
                     allowBlank
                     blankDisabled
                     blankLabel="Not set — choose a model"
@@ -748,6 +792,9 @@ function AccountScopedStrategyPage() {
                 value={greenRotationModels}
                 onChange={commitGreenRotationModels}
                 status={autoSaveGreenRotation.status}
+                mode={greenRotationMode}
+                onModeChange={commitGreenRotationMode}
+                modeStatus={autoSaveGreenRotationMode.status}
               />
             )}
             {proposerRotates && <RotationEffortNote />}
@@ -785,6 +832,7 @@ function AccountScopedStrategyPage() {
                     allowBlank
                     blankLabel="Not set"
                     role="red-team"
+                    stats={pickerStats}
                     disabled={autoSaveModels.saving}
                     onPick={(model) => commitRedTeamModel(model, redTeamModel)}
                     onCustomTextChange={(text) => setLocalRedTeamModel(text)}
@@ -805,6 +853,9 @@ function AccountScopedStrategyPage() {
                 value={redRotationModels}
                 onChange={commitRedRotationModels}
                 status={autoSaveRedRotation.status}
+                mode={redRotationMode}
+                onModeChange={commitRedRotationMode}
+                modeStatus={autoSaveRedRotationMode.status}
               />
             )}
             {reviewerRotates && <RotationEffortNote />}
@@ -876,8 +927,8 @@ function AccountScopedStrategyPage() {
           </Field>
         </div>
         {showCustomModelWarning && (
-          // con-warn tokens (not Tailwind amber + dark:): the console theme is driven by
-          // data-theme on .console-root, which Tailwind's dark: variant never sees.
+          // con-warn tokens. The warning sits on the console surface, so it uses the
+          // console token pair. html.dark and data-theme are the same resolved theme.
           <div className="mt-3 text-[length:var(--con-fs-xs)] rounded-[var(--con-radius-sm)] border border-[color:var(--con-warn-border)] bg-[color:var(--con-warn-soft)] text-[color:var(--con-warn)] p-2.5 flex items-start gap-1.5">
             <svg className="h-4 w-4 shrink-0 mt-0.5" viewBox="0 0 20 20" fill="currentColor">
               <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clipRule="evenodd" />
@@ -980,9 +1031,13 @@ function AccountScopedStrategyPage() {
 
       <OverlaysPanel policy={policy} onSaved={refresh} />
 
-      <div id="weight-tuning-preview" className="scroll-mt-28">
-        <TuningDryRunPanel />
-      </div>
+      {/* Operator-only: the preview runs the admin tuning gates and links /admin/backtest-ic,
+          so it mounts only for admins (same flag as the shell's Admin link). */}
+      {snapshot.currentUser?.isAdmin && (
+        <div id="weight-tuning-preview" className="scroll-mt-28">
+          <TuningDryRunPanel />
+        </div>
+      )}
 
       {/* AI review */}
       <AiReviewPanel policy={policy} strategyPrompt={snapshot.strategyPrompt} reality={reality} />
@@ -1027,11 +1082,11 @@ function PresetLibrary({
   setBusy: (value: string | null) => void;
   refresh: () => Promise<void>;
 }) {
-  const toast = useToast();
   const [newName, setNewName] = useState("");
   const [creating, setCreating] = useState(false);
   const [renameId, setRenameId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState<StrategyProfile | null>(null);
 
   const createPreset = async () => {
     const name = newName.trim();
@@ -1040,10 +1095,10 @@ function PresetLibrary({
     try {
       await createProfile({ name, prompt: strategyPrompt, policy, active: false });
       setNewName("");
-      toast.push("pos", "Preset saved", `“${name}” captures this account’s current strategy.`);
+      sonnerToast("pos", "Preset saved", `“${name}” captures this account’s current strategy.`);
       await refresh();
     } catch (error) {
-      toast.push("neg", "Preset not saved", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Preset not saved", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setCreating(false);
     }
@@ -1054,14 +1109,14 @@ function PresetLibrary({
     try {
       if (activeAccount) {
         await copyProfileToAccount(profile.id, activeAccount.id);
-        toast.push("pos", `Applied “${profile.name}”`, "Copied onto this account.  Run state unchanged.");
+        sonnerToast("pos", `Applied “${profile.name}”`, "Copied onto this account.  Run state unchanged.");
       } else {
         await activateProfile(profile.id);
-        toast.push("pos", `Activated “${profile.name}”`, "Applied as the base strategy for new account scope.");
+        sonnerToast("pos", `Activated “${profile.name}”`, "Applied as the base strategy for new account scope.");
       }
       await refresh();
     } catch (error) {
-      toast.push("neg", "Preset not applied", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Preset not applied", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setBusy(null);
     }
@@ -1074,26 +1129,26 @@ function PresetLibrary({
     setBusy(`rename-${profile.id}`);
     try {
       await updateProfile(profile.id, { name });
-      toast.push("pos", "Preset renamed", `Now “${name}”.`);
+      sonnerToast("pos", "Preset renamed", `Now “${name}”.`);
       await refresh();
     } catch (error) {
-      toast.push("neg", "Rename failed", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Rename failed", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setBusy(null);
     }
   };
 
   const removePreset = async (profile: StrategyProfile) => {
-    if (!window.confirm(`Delete preset “${profile.name}”?  This cannot be undone.`)) return;
     setBusy(`delete-${profile.id}`);
     try {
       await deleteProfile(profile.id);
-      toast.push("pos", "Preset deleted", `“${profile.name}” removed from the library.`);
+      sonnerToast("pos", "Preset deleted", `“${profile.name}” removed from the library.`);
       await refresh();
     } catch (error) {
-      toast.push("neg", "Delete failed", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Delete failed", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setBusy(null);
+      setConfirmDelete(null);
     }
   };
 
@@ -1175,7 +1230,7 @@ function PresetLibrary({
                     size="sm"
                     variant="ghost"
                     disabled={busy !== null}
-                    onClick={() => void removePreset(profile)}
+                    onClick={() => setConfirmDelete(profile)}
                   >
                     {busy === `delete-${profile.id}` ? "Deleting…" : "Delete"}
                   </Btn>
@@ -1185,6 +1240,25 @@ function PresetLibrary({
           })}
         </div>
       )}
+      <Sheet
+        open={confirmDelete !== null}
+        onClose={() => setConfirmDelete(null)}
+        title={confirmDelete ? `Delete preset \u201c${confirmDelete.name}\u201d?` : undefined}
+      >
+        {confirmDelete && (
+          <div className="flex flex-col gap-3 text-[length:var(--con-fs-sm)]">
+            <p>This cannot be undone.</p>
+            <div className="flex justify-end gap-2">
+              <Btn variant="ghost" disabled={busy !== null} onClick={() => setConfirmDelete(null)}>
+                Cancel
+              </Btn>
+              <Btn variant="danger" disabled={busy !== null} onClick={() => void removePreset(confirmDelete)}>
+                {busy === `delete-${confirmDelete.id}` ? "Deleting\u2026" : "Delete preset"}
+              </Btn>
+            </div>
+          </div>
+        )}
+      </Sheet>
     </>
   );
 }
@@ -1204,8 +1278,7 @@ function ImportFromAccountControl({
   policy: TradingPolicy;
   currentLabel?: string;
 }) {
-  const { refresh } = useConsoleData();
-  const toast = useToast();
+  const { refresh } = useConsoleActions();
   const [open, setOpen] = useState(false);
   const [sourceId, setSourceId] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1225,10 +1298,10 @@ function ImportFromAccountControl({
     try {
       await importAccountSettings(policy.connectedAccountId, source.id);
       await refresh();
-      toast.push("pos", "Settings imported", `Copied strategy settings from “${source.label}” onto this account.`);
+      sonnerToast("pos", "Settings imported", `Copied strategy settings from “${source.label}” onto this account.`);
       closeSheet();
     } catch (error) {
-      toast.push("neg", "Import failed", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Import failed", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setBusy(false);
     }
@@ -1385,8 +1458,7 @@ function AiReviewPanel({
   strategyPrompt: string;
   reality: RealityInfo;
 }) {
-  const { refresh } = useConsoleData();
-  const toast = useToast();
+  const { refresh } = useConsoleActions();
   const [model, setModel] = useState<string>("");
   const [reviewReasoning, setReviewReasoning] = useState<LlmReasoningEffort | undefined>(undefined);
   const [busy, setBusy] = useState<"review" | "apply" | null>(null);
@@ -1483,7 +1555,7 @@ function AiReviewPanel({
       setRestoredBanner(null);
       setTyped("");
     } catch (error) {
-      toast.push("neg", "Review failed", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Review failed", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setBusy(null);
     }
@@ -1511,9 +1583,9 @@ function AiReviewPanel({
       setReviewId(null);
       setRestoredBanner(null);
       setTyped("");
-      toast.push("pos", "Review changes applied", "Takes effect on the next run.");
+      sonnerToast("pos", "Review changes applied", "Takes effect on the next run.");
     } catch (error) {
-      toast.push("neg", "Not applied", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Not applied", error instanceof ConsoleApiError ? error.message : String(error));
     } finally {
       setBusy(null);
     }

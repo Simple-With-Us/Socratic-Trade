@@ -1,7 +1,8 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
+import { bindDocumentTheme } from "./ui/theme";
 
 export default function GlobalError({ error, reset }: { error: Error & { digest?: string }; reset: () => void }) {
   useEffect(() => {
@@ -10,25 +11,34 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
     void import("@/lib/datadog-rum").then(({ captureRumError }) => captureRumError(error));
   }, [error]);
 
-  const message = error.message?.trim() || "The workspace failed to render.";
+  useLayoutEffect(() => bindDocumentTheme(document, () => {}), []);
+
+  // Fixed copy: raw exception text can carry internals and helps no one here;
+  // the digest below is the support reference.
+  const message = "Something went wrong while loading this page.\u00A0 Try again, or head back to the console.";
   return (
     <html lang="en">
       <body>
-        {/* Dependency-free inline dark-mode override: this file replaces <html>/<body> at the
-            root, so the app's CSS-variable theme system isn't available here. Dark is the app
-            default (src/.../theme.tsx) - without this, a dark-mode user hitting a root crash
-            gets a jarring white flash. Hex values hand-picked to match app/globals.css's .dark
-            block (--bg, --fg, --muted, --accent, --accent-fg, --line). */}
+        {/* This file replaces <html>, so the root boot script is gone. bindDocumentTheme
+            rewrites .dark and data-theme from the same storage key before paint.
+            Hex values match app/globals.css .dark (--bg, --fg, --muted, --accent). */}
         <style>{`
-          @media (prefers-color-scheme: dark) {
-            .global-error-main { background: #0a0a0a !important; color: #f0f0f0 !important; }
-            .global-error-message { color: #b0b0b0 !important; }
-            .global-error-digest { color: #969696 !important; }
-            .global-error-button {
-              border-color: #58c7d3 !important;
-              background: #58c7d3 !important;
-              color: #04130d !important;
-            }
+          html.dark .global-error-main,
+          html[data-theme="dark"] .global-error-main { background: #0a0a0a !important; color: #f0f0f0 !important; }
+          html.dark .global-error-message,
+          html[data-theme="dark"] .global-error-message { color: #b0b0b0 !important; }
+          html.dark .global-error-digest,
+          html[data-theme="dark"] .global-error-digest { color: #969696 !important; }
+          html.dark .global-error-button,
+          html[data-theme="dark"] .global-error-button {
+            border-color: #58c7d3 !important;
+            background: #58c7d3 !important;
+            color: #04130d !important;
+          }
+          html.dark .global-error-link,
+          html[data-theme="dark"] .global-error-link {
+            border-color: #3f3f46 !important;
+            color: #f0f0f0 !important;
           }
         `}</style>
         <main
@@ -54,22 +64,39 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
                 Reference: {error.digest}
               </p>
             )}
-            <button
-              type="button"
-              onClick={reset}
-              className="global-error-button"
-              style={{
-                border: "1px solid #0a0a0a",
-                background: "#0a0a0a",
-                color: "#fff",
-                borderRadius: 6,
-                padding: "10px 14px",
-                font: "inherit",
-                cursor: "pointer"
-              }}
-            >
-              Try again
-            </button>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, justifyContent: "center" }}>
+              <button
+                type="button"
+                onClick={reset}
+                className="global-error-button"
+                style={{
+                  border: "1px solid #0a0a0a",
+                  background: "#0a0a0a",
+                  color: "#fff",
+                  borderRadius: 6,
+                  padding: "10px 14px",
+                  font: "inherit",
+                  cursor: "pointer"
+                }}
+              >
+                Try again
+              </button>
+              <a
+                href="/console"
+                className="global-error-link"
+                style={{
+                  border: "1px solid #cbd5e1",
+                  background: "transparent",
+                  color: "inherit",
+                  borderRadius: 6,
+                  padding: "10px 14px",
+                  font: "inherit",
+                  textDecoration: "none"
+                }}
+              >
+                Back to console
+              </a>
+            </div>
           </div>
         </main>
       </body>

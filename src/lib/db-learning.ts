@@ -9,25 +9,43 @@ import type { LearnedContextRow, LearnedContextPendingRow, LearnedContextPending
 
 // ── Audit-event helpers ────────────────────────────────────────────────────────
 
+export type ListAuditKindFilter = {
+  /** Leave these kinds out of the window (applied in SQL, before LIMIT). */
+  excludeKinds?: readonly string[];
+  /** Only these kinds (applied in SQL, before LIMIT). */
+  onlyKinds?: readonly string[];
+  /** Only rows created at or after this ISO timestamp (applied in SQL, before LIMIT). */
+  sinceCreatedAt?: string;
+};
+
 export function listAudit(
   limit = 100,
   userId: string = "local",
   connectedAccountId?: string,
-  includeUserWide = false
+  includeUserWide = false,
+  kindFilter: ListAuditKindFilter = {}
 ): Array<{ id: string; createdAt: string; kind: string; payload: unknown; connectedAccountId?: string }> {
+  const exclude = kindFilter.excludeKinds ?? [];
+  const only = kindFilter.onlyKinds;
+  if (only && only.length === 0) return [];
+  const kindSql =
+    (exclude.length > 0 ? ` AND kind NOT IN (${exclude.map(() => "?").join(", ")})` : "") +
+    (only ? ` AND kind IN (${only.map(() => "?").join(", ")})` : "") +
+    (kindFilter.sinceCreatedAt ? " AND created_at >= ?" : "");
+  const kindArgs = [...exclude, ...(only ?? []), ...(kindFilter.sinceCreatedAt ? [kindFilter.sinceCreatedAt] : [])];
   const rows = (connectedAccountId
     ? getDb()
       .prepare(
         `SELECT id, connected_account_id, created_at, kind, payload
          FROM audit_events
-         WHERE user_id = ? AND (connected_account_id = ?${includeUserWide ? " OR connected_account_id IS NULL" : ""})
+         WHERE user_id = ? AND (connected_account_id = ?${includeUserWide ? " OR connected_account_id IS NULL" : ""})${kindSql}
          ORDER BY created_at DESC
          LIMIT ?`
       )
-      .all(userId, connectedAccountId, limit)
+      .all(userId, connectedAccountId, ...kindArgs, limit)
     : getDb()
-      .prepare("SELECT id, connected_account_id, created_at, kind, payload FROM audit_events WHERE user_id = ? ORDER BY created_at DESC LIMIT ?")
-      .all(userId, limit)) as Array<{ id: string; connected_account_id: string | null; created_at: string; kind: string; payload: string }>;
+      .prepare(`SELECT id, connected_account_id, created_at, kind, payload FROM audit_events WHERE user_id = ?${kindSql} ORDER BY created_at DESC LIMIT ?`)
+      .all(userId, ...kindArgs, limit)) as Array<{ id: string; connected_account_id: string | null; created_at: string; kind: string; payload: string }>;
   return rows.map((row) => ({
     id: row.id,
     createdAt: row.created_at,
@@ -326,6 +344,8 @@ export interface SkippedCounterfactualCandidateInput {
   connectedAccountId?: string;
   runId: string;
   symbol: string;
+  /** Opening side of a rejected proposal ('buy' | 'short'); absent for signal-snapshot rows. */
+  side?: "buy" | "short";
   snapshotAt: string;
   refPrice: number;
   horizonDays: number;
@@ -343,6 +363,8 @@ export interface SkippedCounterfactualRow {
   userId: string;
   runId: string;
   symbol: string;
+  /** Persisted opening side when known; absent on legacy rows (those matured with long sign). */
+  side?: "buy" | "short";
   snapshotAt: string;
   refPrice: number;
   horizonDays: number;
@@ -372,6 +394,7 @@ type RawSkippedCounterfactualRow = {
   user_id: string;
   run_id: string;
   symbol: string;
+  side: string | null;
   snapshot_at: string;
   ref_price: number;
   horizon_days: number;
@@ -398,6 +421,7 @@ function toSkippedCounterfactualRow(row: RawSkippedCounterfactualRow): SkippedCo
     userId: row.user_id,
     runId: row.run_id,
     symbol: row.symbol,
+    side: row.side === "buy" || row.side === "short" ? row.side : undefined,
     snapshotAt: row.snapshot_at,
     refPrice: row.ref_price,
     horizonDays: row.horizon_days,
@@ -423,6 +447,10 @@ function toSkippedCounterfactualRow(row: RawSkippedCounterfactualRow): SkippedCo
  * to reference the row before/without re-reading it (e.g. enqueueing its intraday sample due-jobs
  * right after insert) can derive the same id rather than duplicating the format. */
 export function skippedCounterfactualId(userId: string, runId: string, symbol: string, horizonDays: number): string {
+  // One scenario per (run, symbol, horizon) by schema (UNIQUE constraint below): the
+  // FIRST persisted side defines the row's maturation sign, and opposite-side readers
+  // convert at read time (performance.ts red-team join). Side is deliberately NOT part
+  // of the ID - a side-scoped ID could not insert a second row under that UNIQUE key.
   return `${userId}:${runId}:${symbol}:${horizonDays}`;
 }
 
@@ -448,6 +476,7 @@ export function insertSkippedCounterfactualCandidate(input: SkippedCounterfactua
       input.sector !== undefined ||
       input.regime !== undefined ||
       input.dominantFactor !== undefined ||
+      input.side !== undefined ||
       (input.bulletins && input.bulletins.length > 0)
     ) {
       db.prepare(
@@ -456,6 +485,7 @@ export function insertSkippedCounterfactualCandidate(input: SkippedCounterfactua
           sector = COALESCE(sector, ?),
           regime = COALESCE(regime, ?),
           dominant_factor = COALESCE(dominant_factor, ?),
+          side = COALESCE(side, ?),
           bulletins = COALESCE(bulletins, ?)
          WHERE id = ? AND user_id = ?`
       ).run(
@@ -463,6 +493,7 @@ export function insertSkippedCounterfactualCandidate(input: SkippedCounterfactua
         input.sector ?? null,
         input.regime ?? null,
         input.dominantFactor ?? null,
+        input.side ?? null,
         input.bulletins && input.bulletins.length > 0 ? JSON.stringify(input.bulletins) : null,
         id,
         userId
@@ -473,10 +504,10 @@ export function insertSkippedCounterfactualCandidate(input: SkippedCounterfactua
   const result = db
     .prepare(
       `INSERT OR IGNORE INTO skipped_candidate_counterfactuals (
-        id, user_id, connected_account_id, run_id, symbol, snapshot_at, ref_price, horizon_days,
+        id, user_id, connected_account_id, run_id, symbol, side, snapshot_at, ref_price, horizon_days,
         target_date, status, score, sector, regime, dominant_factor, bulletins,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -484,6 +515,7 @@ export function insertSkippedCounterfactualCandidate(input: SkippedCounterfactua
       input.connectedAccountId ?? null,
       input.runId,
       input.symbol,
+      input.side ?? null,
       input.snapshotAt,
       input.refPrice,
       input.horizonDays,
@@ -719,15 +751,18 @@ export function updateSkippedCounterfactualOutcomes(
 export function getSkippedCounterfactualByRunSymbol(
   userId: string,
   runId: string,
-  symbol: string
+  symbol: string,
+  side?: "buy" | "short"
 ): SkippedCounterfactualRow | undefined {
   const row = getDb()
     .prepare(
       `SELECT * FROM skipped_candidate_counterfactuals
        WHERE user_id = ? AND run_id = ? AND symbol = ?
-       ORDER BY horizon_days ASC LIMIT 1`
+       ORDER BY horizon_days ASC,
+                CASE WHEN ? IS NOT NULL AND side = ? THEN 0 WHEN side IS NULL THEN 1 ELSE 2 END
+       LIMIT 1`
     )
-    .get(userId, runId, symbol) as RawSkippedCounterfactualRow | undefined;
+    .get(userId, runId, symbol, side ?? null, side ?? null) as RawSkippedCounterfactualRow | undefined;
   return row ? toSkippedCounterfactualRow(row) : undefined;
 }
 
@@ -742,15 +777,17 @@ export function getSkippedCounterfactualByRunSymbolHorizon(
   userId: string,
   runId: string,
   symbol: string,
-  horizonDays: number
+  horizonDays: number,
+  side?: "buy" | "short"
 ): SkippedCounterfactualRow | undefined {
   const row = getDb()
     .prepare(
       `SELECT * FROM skipped_candidate_counterfactuals
        WHERE user_id = ? AND run_id = ? AND symbol = ? AND horizon_days = ?
+       ORDER BY CASE WHEN ? IS NOT NULL AND side = ? THEN 0 WHEN side IS NULL THEN 1 ELSE 2 END
        LIMIT 1`
     )
-    .get(userId, runId, symbol, horizonDays) as RawSkippedCounterfactualRow | undefined;
+    .get(userId, runId, symbol, horizonDays, side ?? null, side ?? null) as RawSkippedCounterfactualRow | undefined;
   return row ? toSkippedCounterfactualRow(row) : undefined;
 }
 
@@ -824,17 +861,19 @@ export function listRecentMaturedSkippedCounterfactuals(
 export function getMaturedSkippedCounterfactualByRunSymbol(
   userId: string,
   runId: string,
-  symbol: string
+  symbol: string,
+  side?: "buy" | "short"
 ): SkippedCounterfactualRow | undefined {
   const row = getDb()
     .prepare(
       `SELECT *
        FROM skipped_candidate_counterfactuals
        WHERE user_id = ? AND run_id = ? AND symbol = ? AND status = 'matured'
-       ORDER BY horizon_days ASC
+       ORDER BY horizon_days ASC,
+                CASE WHEN ? IS NOT NULL AND side = ? THEN 0 WHEN side IS NULL THEN 1 ELSE 2 END
        LIMIT 1`
     )
-    .get(userId, runId, symbol) as RawSkippedCounterfactualRow | undefined;
+    .get(userId, runId, symbol, side ?? null, side ?? null) as RawSkippedCounterfactualRow | undefined;
   return row ? toSkippedCounterfactualRow(row) : undefined;
 }
 
@@ -952,9 +991,10 @@ export function findLiveLearnedContextBySubject(
 }
 
 /**
- * Live FACT rows for a decision: the user's own private rows plus, when includeShared is set,
- * other contributors' opted-in shared rows. Filtered to the given symbols (plus symbol-less
- * rows, which are general facts) and to non-expired rows. READ-ONLY — never mutates.
+ * Live FACT rows (plus owner-approved active private RISK rows) for a decision: the user's own
+ * private rows plus, when includeShared is set, other contributors' opted-in shared FACT rows.
+ * Filtered to the given symbols (plus symbol-less rows, which are general facts) and to non-expired
+ * rows. Unapproved pending risk drafts remain in learned_context_pending and are excluded. READ-ONLY.
  */
 export function listLearnedContextForDecision(
   userId: string,
@@ -968,14 +1008,15 @@ export function listLearnedContextForDecision(
     ? (getDb()
         .prepare(
           `SELECT * FROM learned_context
-           WHERE superseded_by IS NULL AND risk_tier = 'fact'
-             AND (user_id = ? OR scope = 'shared')`
+           WHERE superseded_by IS NULL
+             AND ((risk_tier = 'fact' AND (user_id = ? OR scope = 'shared'))
+               OR (risk_tier = 'risk' AND user_id = ? AND scope = 'private'))`
         )
-        .all(userId) as RawLearnedContextRow[])
+        .all(userId, userId) as RawLearnedContextRow[])
     : (getDb()
         .prepare(
           `SELECT * FROM learned_context
-           WHERE superseded_by IS NULL AND risk_tier = 'fact' AND user_id = ?`
+           WHERE superseded_by IS NULL AND risk_tier IN ('fact', 'risk') AND user_id = ?`
         )
         .all(userId) as RawLearnedContextRow[]);
   return rows

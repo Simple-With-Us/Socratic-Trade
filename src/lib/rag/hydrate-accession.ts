@@ -24,7 +24,8 @@ export type HydrateMissReason =
   | "missing_local_copy"
   | "hydrate_budget"
   | "empty_text"
-  | "invalid_accession";
+  | "invalid_accession"
+  | "asof_filtered";
 
 export type HydrateSource = "chunks.json" | "artifact" | "eight-k" | "fts" | "transcript";
 
@@ -33,6 +34,8 @@ export interface HydrateAccessionInput {
   content_hash?: string;
   itemCode?: string;
   symbol?: string;
+  /** Point-in-time cutoff ISO timestamp; rejects accessions/chunks newer than `asOf`. */
+  asOf?: string;
   /** Injected clock for tests. */
   nowMs?: () => number;
   wallMs?: number;
@@ -55,7 +58,164 @@ type LocalChunk = {
   content_hash?: string;
   section?: string;
   itemCode?: string;
+  acceptance_datetime?: string;
+  published_at?: string;
 };
+
+function parseAsOfMs(asOf: string | undefined): number | undefined {
+  if (typeof asOf !== "string" || !asOf.trim()) return undefined;
+  const parsed = Date.parse(asOf.trim());
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function isTimestampAfterAsOf(stamp: string | undefined | null, asOfMs: number | undefined): boolean {
+  if (asOfMs === undefined || typeof stamp !== "string" || !stamp.trim()) return false;
+  const parsed = Date.parse(stamp.trim());
+  return Number.isFinite(parsed) && parsed > asOfMs;
+}
+
+function isLocalChunkAfterAsOf(chunk: LocalChunk, asOfMs: number | undefined): boolean {
+  if (asOfMs === undefined) return false;
+  return isTimestampAfterAsOf(chunk.acceptance_datetime ?? chunk.published_at, asOfMs);
+}
+
+// Event-loop stall fix (2026-11-25): the chunk_occurrences GLOB probes below cannot use an
+// index (the leading-'*' infix pattern defeats idx_chunk_occurrences_accession) and measured
+// 1.0-1.2 s per call on the production 23 GB database; hydrateAccession runs them per accession
+// inside strategy-run loops, so on the serving connection they stacked into the 90-260 s native
+// stalls that starved /api/live.  Same statements, same row handling, executed on the readonly
+// worker pool instead — the ST-4542 pattern already used by hydrateFromFts in this file.
+const OccurrenceAcceptedAtRowSchema = z.object({ accepted_at: z.string().nullable() });
+const AbstractCreatedAtRowSchema = z.object({ created_at: z.string().nullable() });
+
+async function occurrenceAcceptedAtOffLoop(
+  accession: string,
+  direction: "ASC" | "DESC"
+): Promise<string | null | undefined> {
+  const rows = await sqliteAllOffLoop(
+    `SELECT accepted_at FROM chunk_occurrences
+     WHERE (accession = ? OR accession GLOB ('*:' || ? || ':*') OR accession GLOB (? || ':*'))
+       AND NULLIF(TRIM(accepted_at), '') IS NOT NULL
+     ORDER BY accepted_at ${direction}
+     LIMIT 1`,
+    [accession, accession, accession],
+    databasePath(),
+    OccurrenceAcceptedAtRowSchema
+  );
+  return rows[0]?.accepted_at;
+}
+
+async function abstractCreatedAtOffLoop(
+  accession: string,
+  direction: "ASC" | "DESC"
+): Promise<string | null | undefined> {
+  const rows = await sqliteAllOffLoop(
+    `SELECT created_at FROM document_abstracts WHERE accession_or_event_id = ? ORDER BY created_at ${direction} LIMIT 1`,
+    [accession],
+    databasePath(),
+    AbstractCreatedAtRowSchema
+  );
+  return rows[0]?.created_at;
+}
+
+function isMissingSchemaError(err: unknown): boolean {
+  // Driver-shaped errors only (ST-4572): a bare message match on any error is not
+  // schema evidence.  A synchronous better-sqlite3 failure is a SqliteError carrying
+  // a SQLITE_* code; an off-loop worker failure is reconstructed by sqliteAllOffLoop
+  // as a plain Error stamped with the same driver code (see sqliteOffLoopError).
+  // Wrapped errors are walked through their cause chain, as isLocalDbFaultError does.
+  let current: unknown = err;
+  const seen = new Set<unknown>();
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof Error && /no such (table|column)/i.test(current.message)) {
+      const code = (current as { code?: unknown }).code;
+      if (current.name === "SqliteError" || (typeof code === "string" && code.startsWith("SQLITE_"))) {
+        return true;
+      }
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
+
+async function isAccessionAfterAsOf(accession: string, input: HydrateAccessionInput, asOfMs: number | undefined): Promise<boolean> {
+  if (asOfMs === undefined) return false;
+  try {
+    const db = getDb();
+    const match = TRANSCRIPT_ACC_RE.exec(accession);
+    if (match) {
+      const symbol = String(input.symbol ?? match[1] ?? "").trim().toUpperCase();
+      const year = Number(match[2]);
+      const quarter = Number(match[3]);
+      if (symbol && Number.isFinite(year) && Number.isFinite(quarter)) {
+        const tRow = db
+          .prepare(
+            `SELECT event_date, fetched_at FROM earningscalls_transcripts
+             WHERE symbol = ? AND fiscal_year = ? AND fiscal_quarter = ?
+             LIMIT 1`
+          )
+          .get(symbol, year, quarter) as { event_date?: string | null; fetched_at?: string | null } | undefined;
+        if (tRow && isTimestampAfterAsOf(tRow.event_date ?? tRow.fetched_at, asOfMs)) {
+          return true;
+        }
+        const artifact = readRoicTranscriptArtifact(symbol, year, quarter);
+        if (artifact && isTimestampAfterAsOf(artifact.date ?? artifact.fetchedAt, asOfMs)) {
+          return true;
+        }
+      }
+    }
+
+    const filingRow = db
+      .prepare("SELECT accepted_at, filed_at FROM sec_filings WHERE accession = ? LIMIT 1")
+      .get(accession) as { accepted_at?: string | null; filed_at?: string | null } | undefined;
+    if (filingRow && isTimestampAfterAsOf(filingRow.accepted_at || filingRow.filed_at, asOfMs)) {
+      return true;
+    }
+
+    // Chunk and abstract rows only exclude the accession when even the earliest row postdates
+    // asOf.  A mix of old and new rows keeps the accession so pickFromLocalChunks can return the
+    // pre-cutoff chunks instead of dropping valid point-in-time evidence.
+    const occAcceptedAt = await occurrenceAcceptedAtOffLoop(accession, "ASC");
+    if (isTimestampAfterAsOf(occAcceptedAt, asOfMs)) {
+      return true;
+    }
+
+    const absCreatedAt = await abstractCreatedAtOffLoop(accession, "ASC");
+    if (isTimestampAfterAsOf(absCreatedAt, asOfMs)) {
+      return true;
+    }
+  } catch (err) {
+    // Schema may be absent in lightweight tests; that is the only failure allowed to
+    // fall through to false.  Any other failure (off-loop worker timeout, queue
+    // rejection, SQLITE_BUSY) fails closed: the accession is treated as postdating
+    // asOf rather than leaking post-cutoff text through the unfiltered fallbacks.
+    if (!isMissingSchemaError(err)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when any chunk-occurrence or abstract row for the accession postdates asOf.  The local
+ * chunk paths filter row by row, but the 8-K sidecar, FTS and transcript fallbacks return text
+ * with no per-row cutoff, so a straddling accession must stop before them (fail closed).
+ */
+async function hasRowsAfterAsOf(accession: string, asOfMs: number | undefined): Promise<boolean> {
+  if (asOfMs === undefined) return false;
+  try {
+    const occAcceptedAt = await occurrenceAcceptedAtOffLoop(accession, "DESC");
+    if (isTimestampAfterAsOf(occAcceptedAt, asOfMs)) return true;
+    const absCreatedAt = await abstractCreatedAtOffLoop(accession, "DESC");
+    if (isTimestampAfterAsOf(absCreatedAt, asOfMs)) return true;
+  } catch (err) {
+    // Schema may be absent in lightweight tests; that is the only failure allowed to
+    // fall through to false.  Any other failure (off-loop worker timeout, queue
+    // rejection, SQLITE_BUSY) fails closed: the accession is treated as postdating
+    // asOf rather than leaking post-cutoff text through the unfiltered fallbacks.
+    if (!isMissingSchemaError(err)) return true;
+  }
+  return false;
+}
 
 function nowFn(input: HydrateAccessionInput): () => number {
   return input.nowMs ?? Date.now;
@@ -96,9 +256,15 @@ function chunkBody(chunk: LocalChunk): string {
 
 function pickFromLocalChunks(
   chunks: LocalChunk[],
-  input: HydrateAccessionInput
-): { text: string; contentHash?: string; itemCode?: string } | null {
+  input: HydrateAccessionInput,
+  asOfMs?: number
+): { text: string; contentHash?: string; itemCode?: string; asOfFiltered?: boolean } | null {
   if (chunks.length === 0) return null;
+  if (asOfMs !== undefined && chunks.some((chunk) => isLocalChunkAfterAsOf(chunk, asOfMs))) {
+    const eligible = chunks.filter((chunk) => !isLocalChunkAfterAsOf(chunk, asOfMs));
+    if (eligible.length === 0) return { text: "", asOfFiltered: true };
+    chunks = eligible;
+  }
   const hash = String(input.content_hash ?? "").trim();
   if (hash) {
     const byHash = chunks.find((chunk) => String(chunk.content_hash ?? "").trim() === hash);
@@ -341,7 +507,13 @@ export async function hydrateAccession(input: HydrateAccessionInput): Promise<Hy
     const accession = normalizeHydrateAccession(input.accession);
     if (!accession) return miss("invalid_accession");
 
+    const asOfMs = parseAsOfMs(input.asOf);
+    if (await isAccessionAfterAsOf(accession, input, asOfMs)) {
+      return miss("asof_filtered");
+    }
+
     if (TRANSCRIPT_ACC_RE.test(accession)) {
+      if (await hasRowsAfterAsOf(accession, asOfMs)) return miss("asof_filtered");
       const transcript = await hydrateTranscript(accession, input);
       if (transcript) return transcript;
       if (timedOut(started, input)) return miss("hydrate_budget");
@@ -354,16 +526,21 @@ export async function hydrateAccession(input: HydrateAccessionInput): Promise<Hy
     if (timedOut(started, input)) return miss("hydrate_budget");
     const chunksRaw = loadChunksJson(accession, cik);
     if (chunksRaw) {
-      const picked = pickFromLocalChunks(parseChunksJson(chunksRaw), input);
+      const picked = pickFromLocalChunks(parseChunksJson(chunksRaw), input, asOfMs);
+      if (picked?.asOfFiltered) return miss("asof_filtered");
       if (picked?.text) return hit(picked.text, "chunks.json", picked);
     }
 
     if (timedOut(started, input)) return miss("hydrate_budget");
     const sectionsRaw = loadSectionsJson(accession, cik);
     if (sectionsRaw) {
-      const picked = pickFromLocalChunks(parseSectionsJson(sectionsRaw), input);
+      const picked = pickFromLocalChunks(parseSectionsJson(sectionsRaw), input, asOfMs);
+      if (picked?.asOfFiltered) return miss("asof_filtered");
       if (picked?.text) return hit(picked.text, "artifact", picked);
     }
+
+    // Past this point no path filters by row, so a straddling accession is filtered here.
+    if (await hasRowsAfterAsOf(accession, asOfMs)) return miss("asof_filtered");
 
     if (timedOut(started, input)) return miss("hydrate_budget");
     const eightKRaw = loadEightKSidecar(accession);

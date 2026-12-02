@@ -22,6 +22,9 @@ interface FetchRecord {
 
 beforeEach(async () => {
   vi.resetModules();
+  // The probe cache is pinned on globalThis (shared across Next.js bundle copies), so
+  // vi.resetModules() alone no longer gives each test a fresh one.
+  globalThis.__stTradierProbeCache?.clear();
   vi.unstubAllGlobals();
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-tradier-${randomUUID()}.db`)}`;
   // Wednesday 15:00 ET, outside the 16-minute sandbox deferral window, so existing
@@ -1333,7 +1336,37 @@ describe("Tradier adapter — probeOrderCapability classification", () => {
     const result = await getTradierGateway("local").probeOrderCapability!(ACCT);
     expect(result.ok).toBe(false);
     expect(result.reason).toMatch(/Tradier order capability probe failed:/);
+    // ST-4636: an auth failure is a real answer, never tagged transient, so it still halts at once.
+    expect(result.transientFailure).toBeUndefined();
     expect(records.filter((r) => r.method === "POST")).toHaveLength(1);
+  });
+
+  // ST-4636 (production 2026-11-16): a preview that never answered was returned as a plain
+  // { ok: false } and halted the sandbox account on the first timeout.  It is now tagged as a
+  // transient timeout, and the tag survives the 2-minute failure cache.
+  it("tags a timed-out preview as a transient timeout, on the fresh result and the cached one", async () => {
+    await seedTradier({ environment: "paper" });
+    let posts = 0;
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "POST" && String(url).includes(`/accounts/${ACCT}/orders`)) {
+        posts += 1;
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      }
+      throw new Error(`unexpected fetch ${method} ${String(url)}`);
+    });
+    const { getTradierGateway } = await import("../src/lib/tradier");
+    const gateway = getTradierGateway("local");
+    const fresh = await gateway.probeOrderCapability!(ACCT);
+    expect(fresh.ok).toBe(false);
+    expect(fresh.reason).toMatch(/^Tradier order capability probe timed out:/);
+    expect(fresh.transientFailure).toBe("timeout");
+    const postsAfterFresh = posts;
+    const cached = await gateway.probeOrderCapability!(ACCT);
+    // Same answer, marked as cached so broker-health does not count it as a new failure.
+    expect(fresh.cached).toBeUndefined();
+    expect(cached).toEqual({ ...fresh, cached: true });
+    expect(posts).toBe(postsAfterFresh);
   });
 
   it("treats the preview as healthy when the sentence clears inside the retry budget", async () => {
@@ -2004,3 +2037,64 @@ describe("Tradier adapter — HTTP 400 Unexpected server error on the order path
   });
 });
 
+
+describe("portfolio cash request origin", () => {
+  it("stamps each fresh balances request rather than consumer completion time", async () => {
+    await seedTradier();
+    const observed: number[] = [];
+    vi.stubGlobal("fetch", async () => {
+      observed.push(Date.now());
+      await new Promise((resolve) => setTimeout(resolve, 8));
+      return new Response(JSON.stringify({balances:{account_number:ACCT,total_equity:10000,total_cash:6000,market_value:4000}}),{status:200});
+    });
+    const { getTradierGateway } = await import("../src/lib/tradier");
+    const gateway = getTradierGateway("local");
+    const before = Date.now();
+    const first = await gateway.getPortfolio(ACCT);
+    expect(Date.parse(first.cashRequestStartedAt!)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(first.cashRequestStartedAt!)).toBeLessThanOrEqual(observed[0]!);
+    const nextBefore = Date.now();
+    const second = await gateway.getPortfolio(ACCT);
+    expect(Date.parse(second.cashRequestStartedAt!)).toBeGreaterThanOrEqual(nextBefore);
+    expect(observed).toHaveLength(2);
+  });
+});
+
+describe("Tradier transfer ledger amounts", () => {
+  async function fetchLedger(pages: unknown[]) {
+    await seedTradier();
+    const { records } = installFetchMock(pages.map((body, index) => ({
+      match: (url: string, method: string) => method === "GET" &&
+        new URL(url).pathname.endsWith("/history") && new URL(url).searchParams.get("page") === String(index + 1),
+      body
+    })));
+    const { fetchTradierTransferLedger } = await import("../src/lib/tradier");
+    const result = await fetchTradierTransferLedger("local");
+    return { result, calls: records.length };
+  }
+
+  const trade = { history: { event: { type: "trade", amount: 10 } } };
+  const empty = { history: { event: [] } };
+
+  it.each([undefined, null, false, "", "   ", "not-a-number", "0xff"])(
+    "does not treat an invalid capital amount (%s) as an authoritative zero",
+    async (amount) => {
+      const invalid = { history: { event: { type: "wire", amount } } };
+      expect((await fetchLedger([trade, invalid, empty])).result).toEqual({
+        ok: false, activities: [], error: "history holds a capital movement with an invalid amount"
+      });
+    }
+  );
+
+  it("keeps real zero as a no-op, signed decimals, and explicit empty continuation", async () => {
+    const capital = { history: { event: [
+      { type: "wire", amount: "-12.50", date: "2026-11-05T00:00:00Z" },
+      { type: "ach", amount: 0, date: "2026-11-06T00:00:00Z" }
+    ] } };
+    const parsed = await fetchLedger([trade, capital, empty]);
+    expect(parsed.calls).toBe(3);
+    expect(parsed.result.ok).toBe(true);
+    expect(parsed.result.activities).toMatchObject([{ activity_type: "CSW", net_amount: "-12.5" }]);
+    expect((await fetchLedger([empty])).result.ok).toBe(false);
+  });
+});

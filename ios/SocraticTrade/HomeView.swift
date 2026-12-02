@@ -29,6 +29,7 @@ struct HomeView: View {
             PerformanceOverviewCard(snapshot: snapshot, selectedTab: $selectedTab)
             DeskShortcutsCard(selectedTab: $selectedTab)
             ScheduleOverviewCard(snapshot: snapshot)
+            LatestStrategyRunCard(snapshot: snapshot)
             HomeAttentionCard(snapshot: snapshot, selectedTab: $selectedTab)
         }
         .navigationTitle("Home")
@@ -178,7 +179,7 @@ private struct ChecklistRow: View {
 
 /// Ready state: equity + open P&L + agent state + primary CTA (Run once or Review N proposals).
 private struct ReadyHomeHero: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     let snapshot: MobileSnapshot
     let onReviewProposals: () -> Void
 
@@ -194,6 +195,26 @@ private struct ReadyHomeHero: View {
     }
 
     private var pendingCount: Int { snapshot.pendingProposals.count }
+
+    /// `live` / `paper` — the same split every performance figure on this screen uses.
+    private var accountMode: String {
+        usesLiveMetrics ? "live" : "paper"
+    }
+
+    /// Broker-verified day P&L (R2a, OD-10e).  The tile is driven by the server's own
+    /// prior-close/flow basis; when that is absent the value is "—" and the tile says why,
+    /// rather than presenting an unexplained equity jump as profit.
+    private var dayPnl: DayPnl? {
+        DayPnlMath.derive(
+            curve: usesLiveMetrics
+                ? (snapshot.performance?.liveEquityCurve ?? [])
+                : (snapshot.performance?.paperEquityCurve ?? []),
+            currentEquity: snapshot.portfolio?.totalMarketValue,
+            currentCash: snapshot.portfolio?.cash,
+            hints: snapshot.performance?.dayPnlHints,
+            mode: accountMode
+        )
+    }
 
     /// Console-shared run-state word — market-aware, so this pill can never claim
     /// "Running" while the console says "Paused · market closed".
@@ -213,10 +234,14 @@ private struct ReadyHomeHero: View {
                                     systemImage: "doc.text"
                                 )
                             }
-                            Text(store.displayedActiveAccount(in: snapshot)?.label ?? "Ready")
-                                .font(.appCaption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            if snapshot.connectedAccounts.count > 1 {
+                                AccountSwitcherMenu(snapshot: snapshot)
+                            } else {
+                                Text(store.displayedActiveAccount(in: snapshot)?.label ?? "Ready")
+                                    .font(.appCaption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
                         if snapshot.portfolio != nil {
                             Text(AppFormat.money(snapshot.portfolio?.totalMarketValue))
@@ -250,11 +275,19 @@ private struct ReadyHomeHero: View {
                     }
                 }
 
-                HStack(spacing: 12) {
+                // Three tiles in one grid: two money figures plus the queue count.  The grid keeps
+                // a two-up phone row and widens to three on an iPad instead of squeezing.
+                AppMetricGrid(minimumTileWidth: 150) {
                     MetricTile(
                         title: "Open P&L",
                         value: AppFormat.money(openPnl),
                         tint: pnlColor(openPnl)
+                    )
+                    MetricTile(
+                        title: "Today's P&L",
+                        value: dayPnl.map { AppFormat.money($0.pnl) } ?? "—",
+                        detail: dayPnl?.basis.detail ?? "cash flow not verified",
+                        tint: pnlColor(dayPnl?.pnl)
                     )
                     MetricTile(
                         title: "Proposals for Review",
@@ -318,8 +351,75 @@ private enum HomeSheet: String, Identifiable {
     var id: String { rawValue }
 }
 
+/// Compact account picker for the Home hero.
+///
+/// The website console has a one-tap scope picker in its header.  On the phone the only
+/// way to switch accounts was gear → sheet → scroll down to Connected Accounts, which is
+/// the native parity gap.  It appears only when more than one account is connected, and it
+/// switches through the same account-activate command the settings rows use.
+private struct AccountSwitcherMenu: View {
+    @Environment(MobileStore.self) private var store
+    let snapshot: MobileSnapshot
+
+    private var activeAccount: ConnectedAccount? {
+        store.displayedActiveAccount(in: snapshot)
+    }
+
+    /// Active account first, then the rest — the same order the website picker reads.
+    private var orderedAccounts: [ConnectedAccount] {
+        let accounts = snapshot.connectedAccounts
+        guard let active = activeAccount else { return accounts }
+        return [active] + accounts.filter { $0.id != active.id }
+    }
+
+    private var isSwitching: Bool { store.pendingAccountId != nil }
+
+    var body: some View {
+        Menu {
+            ForEach(orderedAccounts) { account in
+                Button {
+                    Task { await store.activateAccount(account) }
+                } label: {
+                    Label {
+                        Text(label(for: account))
+                    } icon: {
+                        Image(systemName: store.isAccountActive(account) ? "checkmark" : "circle")
+                    }
+                }
+                .disabled(isSwitching)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(triggerLabel)
+                    .font(.appCaption.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.appCaption2.weight(.semibold))
+            }
+            .foregroundStyle(.secondary)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Switch account, \(triggerLabel)")
+        .accessibilityHint("Switches which account this app shows")
+    }
+
+    private var triggerLabel: String {
+        guard let account = activeAccount else { return "Ready" }
+        return label(for: account)
+    }
+
+    /// "Alpaca Paper — MFK9": the account label plus the last four of the account number,
+    /// matching the website console's scope picker.
+    private func label(for account: ConnectedAccount) -> String {
+        let number = account.accountNumber ?? ""
+        guard number.count >= 4 else { return account.label }
+        return "\(account.label) — \(number.suffix(4))"
+    }
+}
+
 private struct AgentOverviewCard: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     let snapshot: MobileSnapshot
     var showInlineReadiness: Bool = true
 
@@ -384,7 +484,7 @@ private struct AgentOverviewCard: View {
 }
 
 private struct StrategyControlsCard: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
 
     let snapshot: MobileSnapshot
 
@@ -553,7 +653,7 @@ private struct StrategyControlsCard: View {
 }
 
 private struct PortfolioOverviewCard: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     let snapshot: MobileSnapshot
 
     private var isLive: Bool {
@@ -572,8 +672,10 @@ private struct PortfolioOverviewCard: View {
         VStack(spacing: 10) {
             SectionHeading("Portfolio")
             if let portfolio = snapshot.portfolio {
+                // R2a (OD-10e): equity lives once, on the Home hero ("Account card").
+                // This card keeps the flows equity cannot tell you — buying power, cash,
+                // and how many positions — plus the trend chart.
                 AppMetricGrid {
-                    MetricTile(title: "Equity", value: AppFormat.money(portfolio.totalMarketValue))
                     MetricTile(title: "Buying Power", value: AppFormat.money(portfolio.buyingPower))
                     MetricTile(title: "Cash", value: AppFormat.money(portfolio.cash))
                     MetricTile(
@@ -603,7 +705,7 @@ private struct PortfolioOverviewCard: View {
 }
 
 private struct DeskShortcutsCard: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     @Binding var selectedTab: AppTab
 
     var body: some View {
@@ -638,7 +740,7 @@ private struct DeskShortcutsCard: View {
 }
 
 private struct PerformanceOverviewCard: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     let snapshot: MobileSnapshot
     @Binding var selectedTab: AppTab
 
@@ -652,13 +754,6 @@ private struct PerformanceOverviewCard: View {
         }
         let hasFills = (snapshot.performance?.fills?.isEmpty == false)
         return AccountMetrics.displayedRealized(ledger: ledger, hasFillHistory: hasFills)
-    }
-
-    private var unrealized: Double? {
-        let ledger = snapshot.performance.flatMap {
-            usesLiveMetrics ? $0.liveUnrealizedPnl : $0.paperUnrealizedPnl
-        }
-        return AccountMetrics.displayedUnrealized(positions: snapshot.positions, ledger: ledger)
     }
 
     private var accountSubtitle: String? {
@@ -684,16 +779,13 @@ private struct PerformanceOverviewCard: View {
                     .font(.appCaption.weight(.semibold))
             }
             if let performance = snapshot.performance {
+                // R2a (OD-10e): unrealized ("open") P&L lives once, on the Home hero.
+                // This card keeps the realized/quality side of the ledger.
                 AppMetricGrid {
                     MetricTile(
                         title: "Realized P&L",
                         value: AppFormat.money(realized),
                         tint: pnlColor(realized)
-                    )
-                    MetricTile(
-                        title: "Unrealized P&L",
-                        value: AppFormat.money(unrealized),
-                        tint: pnlColor(unrealized)
                     )
                     MetricTile(
                         title: "Win Rate",
@@ -760,15 +852,16 @@ private struct PerformanceOverviewCard: View {
                             Text("vs SPY")
                                 .font(.appCaption)
                                 .foregroundStyle(.secondary)
-                            Text(
-                                unavailable.reason == "insufficient-history" ||
-                                    unavailable.reason == "insufficient-overlap"
-                                    ? "Not enough history yet — this needs two days of equity history.  It fills in on its own."
-                                    : "Benchmark unavailable right now.  Nothing is estimated in the meantime."
-                            )
-                            .font(.appCaption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                            Text(unavailable.userCopy)
+                                .font(.appCaption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let cause = unavailable.causeLine {
+                                Text(cause)
+                                    .font(.appCaption2)
+                                    .foregroundStyle(.tertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                 }
@@ -807,6 +900,51 @@ private struct ScheduleOverviewCard: View {
                 )
             }
         }
+    }
+}
+
+/// Compact newest-run summary — the same status words and counts as Activity's run rows
+/// (StrategyRunSummary).  `strategyRuns` arrives newest first from the server, the same
+/// order StrategyRunsSection renders, so the first element is the latest run.
+private struct LatestStrategyRunCard: View {
+    let snapshot: MobileSnapshot
+
+    var body: some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionHeading("Latest Strategy Run")
+                if let run = snapshot.strategyRuns.first {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(whenLine(run))
+                            .font(.appSubheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        StatusPill(
+                            StrategyRunSummary.statusLabel(run.status),
+                            color: StrategyRunSummary.tone(for: run.status).pillColor,
+                            systemImage: "arrow.triangle.2.circlepath"
+                        )
+                    }
+                    Text(StrategyRunSummary.countLine(run))
+                        .font(.appCaption)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Text("No strategy runs yet.")
+                        .font(.appSubheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func whenLine(_ run: StrategyRunItem) -> String {
+        if let finished = run.finishedAt {
+            // Neutral verb: failed and skipped runs also carry finishedAt, and the
+            // adjacent status pill already says which outcome this was.
+            return "Finished \(AppFormat.dateTime(finished))"
+        }
+        return "Started \(AppFormat.dateTime(run.startedAt))"
     }
 }
 
@@ -878,28 +1016,109 @@ private struct AttentionRow: View {
 
 struct AccountSettingsView: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
-    @EnvironmentObject private var store: MobileStore
-    @EnvironmentObject private var push: PushNotificationCoordinator
-    @Environment(AppLockController.self) private var appLock
-
-    @State private var deleteIdentity = ""
-    @State private var deletePhrase = ""
+    @Environment(MobileStore.self) private var store
 
     var body: some View {
         NavigationStack {
-            Form {
-                identitySection
-                accountsSection
-                alertsSection
-                policySection
-                GuardrailTighteningSection()
-                LlmBudgetSection()
-                DataSourcesSection()
-                securitySection
-                legalSection
-                sessionSection
-                deletionSection
+            List {
+                // R2e (OD-10e): settings is a short index, and each group is a pushed
+                // subpage.  The old single form stacked eleven sections into one scroll,
+                // so finding Alerts meant scrolling past policy, budget, and data sources.
+                Section("Account") {
+                    NavigationLink {
+                        AccountProfileSettingsPage()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "Profile & Accounts",
+                            detail: "Your login and the broker accounts this app can use",
+                            systemImage: "person.crop.circle"
+                        )
+                    }
+                    NavigationLink {
+                        TradingSettingsPage()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "Trading",
+                            detail: "Current policy and the guardrail caps you can change here",
+                            systemImage: "shield.checkered"
+                        )
+                    }
+                }
+
+                Section("Alerts & Data") {
+                    NavigationLink {
+                        AlertsSettingsPage()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "Alerts",
+                            detail: "Notification events and this iPhone’s push permission",
+                            systemImage: "bell.badge"
+                        )
+                    }
+                    NavigationLink {
+                        AiBudgetSettingsPage()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "Daily AI Budget",
+                            detail: "Optional model and research spend cap",
+                            systemImage: "gauge.with.dots.needle.50percent"
+                        )
+                    }
+                    NavigationLink {
+                        DataSourcesSettingsPage()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "Data Sources",
+                            detail: "Which quote, fundamentals, and research feeds are on",
+                            systemImage: "antenna.radiowaves.left.and.right"
+                        )
+                    }
+                }
+
+                Section("Security") {
+                    NavigationLink {
+                        SecuritySettingsPage()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "App Lock",
+                            detail: "Face ID, Touch ID, or passcode after launch",
+                            systemImage: "lock.shield"
+                        )
+                    }
+                }
+
+                Section("Legal") {
+                    NavigationLink {
+                        LegalSettingsPage()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "Terms, Privacy, and Shared Data",
+                            detail: "The notice, both documents, and what stays private",
+                            systemImage: "doc.text"
+                        )
+                    }
+                    NavigationLink {
+                        DeleteAccountSettingsPage()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "Delete Account",
+                            detail: "Review and confirm permanent deletion",
+                            systemImage: "trash",
+                            tint: AppPalette.negative
+                        )
+                    }
+                }
+
+                Section {
+                    Button("Sign Out", role: .destructive) {
+                        Task {
+                            await store.signOut()
+                            dismiss()
+                        }
+                    }
+                } footer: {
+                    Text("Signing out only leaves this phone.  Broker and provider keys stay with your account.")
+                }
             }
             .navigationTitle("Account & Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -907,12 +1126,47 @@ struct AccountSettingsView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
-                // ONE keyboard accessory for the whole Form, not one per row.  Number pads
-                // have no Return key, so before this there was no way to dismiss them from
-                // the keyboard at all — and now that blur is the commit point, dismissing
-                // IS saving.  Resigning first responder is what SwiftUI's @FocusState
-                // watches, so this reaches every field in the Form without any of them
-                // knowing about it.
+            }
+            .storeTransientAlerts()
+        }
+    }
+}
+
+/// One row of the settings index.  Kept in one place so every subpage entry looks the same.
+private struct SettingsIndexRow: View {
+    let title: String
+    let detail: String
+    let systemImage: String
+    var tint: Color = AppPalette.accent
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.appBody)
+                .foregroundStyle(tint)
+                .frame(width: 30, height: 30)
+                .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.appBody.weight(.medium))
+                Text(detail)
+                    .font(.appCaption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: - Settings subpages
+
+/// Every subpage reuses ONE keyboard accessory: number pads have no Return key, so
+/// resigning first responder is the only commit point those fields have.
+private struct SettingsKeyboardDone: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("Done") {
@@ -925,20 +1179,34 @@ struct AccountSettingsView: View {
                     }
                 }
             }
-            .storeTransientAlerts()
-        }
     }
+}
 
-    @ViewBuilder
-    private var identitySection: some View {
-        Section("User Info") {
-            LabeledContent("Name", value: store.snapshot?.currentUser?.name ?? "—")
-            LabeledContent("Email", value: store.snapshot?.currentUser?.email ?? "—")
-            LabeledContent(
-                "Provider",
-                value: store.snapshot?.currentUser?.loginProvider.map { $0.lowercased() } ?? "not reported"
-            )
+private extension View {
+    func settingsKeyboardDone() -> some View {
+        modifier(SettingsKeyboardDone())
+    }
+}
+
+private struct AccountProfileSettingsPage: View {
+    @Environment(\.openURL) private var openURL
+    @Environment(MobileStore.self) private var store
+
+    var body: some View {
+        Form {
+            Section("User Info") {
+                LabeledContent("Name", value: store.snapshot?.currentUser?.name ?? "—")
+                LabeledContent("Email", value: store.snapshot?.currentUser?.email ?? "—")
+                LabeledContent(
+                    "Provider",
+                    value: store.snapshot?.currentUser?.loginProvider.map { $0.lowercased() } ?? "not reported"
+                )
+            }
+            accountsSection
         }
+        .navigationTitle("Profile & Accounts")
+        .navigationBarTitleDisplayMode(.inline)
+        .storeTransientAlerts()
     }
 
     @ViewBuilder
@@ -979,6 +1247,28 @@ struct AccountSettingsView: View {
             Link("Open Connections", destination: URL(string: "https://socratictrade.com/console/connections")!)
         }
     }
+}
+
+private struct TradingSettingsPage: View {
+    @Environment(MobileStore.self) private var store
+
+    var body: some View {
+        Form {
+            policySection
+            Section("Strategy") {
+                NavigationLink {
+                    StrategyModelSettingsView(accountID: store.snapshot?.policy.connectedAccountId)
+                } label: {
+                    Label("Green & Red Team Models", systemImage: "cpu")
+                }
+            }
+            GuardrailTighteningSection()
+        }
+        .navigationTitle("Trading")
+        .navigationBarTitleDisplayMode(.inline)
+        .settingsKeyboardDone()
+        .storeTransientAlerts()
+    }
 
     @ViewBuilder
     private var policySection: some View {
@@ -996,123 +1286,177 @@ struct AccountSettingsView: View {
             }
         }
     }
+}
 
-    /// Push state, stated plainly.  If the prompt was denied or the registration failed, this
-    /// says so — the app never implies alerts are arriving when they are not.
-    @ViewBuilder
-    private var alertsSection: some View {
-        Section {
-            LabeledContent("Push Alerts") {
-                Text(push.state.isWorking ? "On" : "Off")
-                    .foregroundStyle(push.state.isWorking ? AppPalette.positive : .secondary)
-            }
-            switch push.state {
-            case .notRequested, .unknown:
-                Button("Turn On Alerts") {
-                    Task { await push.requestAuthorization() }
+private struct AlertsSettingsPage: View {
+    @Environment(\.openURL) private var openURL
+    @EnvironmentObject private var push: PushNotificationCoordinator
+
+    @Environment(MobileStore.self) private var store
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Push Alerts") {
+                    Text(push.state.isWorking ? "On" : "Off")
+                        .foregroundStyle(push.state.isWorking ? AppPalette.positive : .secondary)
                 }
-            case .denied:
-                Button("Open iOS Settings") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        openURL(url)
+                switch push.state {
+                case .notRequested, .unknown:
+                    Button("Turn On Alerts") {
+                        Task { await push.requestAuthorization() }
                     }
+                case .denied:
+                    Button("Open iOS Settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(url)
+                        }
+                    }
+                case .failed:
+                    Button("Try Again") {
+                        Task { await push.registerIfAlreadyAuthorized() }
+                    }
+                case .awaitingToken, .registered:
+                    EmptyView()
                 }
-            case .failed:
-                Button("Try Again") {
-                    Task { await push.registerIfAlreadyAuthorized() }
-                }
-            case .awaitingToken, .registered:
-                EmptyView()
+            } header: {
+                Text("Alerts")
+            } footer: {
+                Text(push.state.summary)
             }
-        } header: {
-            Text("Alerts")
-        } footer: {
-            Text(push.state.summary)
-        }
-        .task { await push.refreshState() }
-    }
-
-    @ViewBuilder
-    private var securitySection: some View {
-        Section {
-            Toggle("Require App Lock", isOn: Binding(
-                get: { appLock.isEnabled },
-                set: { appLock.isEnabled = $0 }
-            ))
-        } header: {
-            Text("Security")
-        } footer: {
-            if !appLock.isEnabled, let message = appLock.lastErrorMessage {
-                Text(message)
-            } else {
-                Text("When on, Face ID, Touch ID, or your device passcode is required after launch and after the app has been in the background for more than one minute.")
+            .task { await push.refreshState() }
+            Section {
+                NavigationLink {
+                    NotificationEventSettingsPage(client: store.client)
+                        .id(store.sessionEpoch)
+                } label: {
+                    Label("Event Notifications", systemImage: "bell.badge")
+                }
+            } footer: {
+                Text("Applies to every account under your login.  This is separate from push permission on this iPhone.")
             }
         }
+        .navigationTitle("Alerts")
+        .navigationBarTitleDisplayMode(.inline)
     }
+}
 
-    @ViewBuilder
-    private var legalSection: some View {
-        Section {
-            LabeledContent("Notice", value: "Not investment advice.  You set authority.")
-            Link("Terms", destination: URL(string: "https://socratictrade.com/terms-and-conditions")!)
-            Link("Privacy", destination: URL(string: "https://socratictrade.com/privacy-policy")!)
-        } header: {
-            Text("Legal")
-        } footer: {
-            Text("After you accept, this notice stays dismissed until the terms change.  You can delete your account in the section below.")
+private struct AiBudgetSettingsPage: View {
+    var body: some View {
+        Form {
+            LlmBudgetSection()
         }
+        .navigationTitle("Daily AI Budget")
+        .navigationBarTitleDisplayMode(.inline)
+        .settingsKeyboardDone()
+        .storeTransientAlerts()
     }
+}
 
-    private var sessionSection: some View {
-        Section {
-            Button("Sign Out", role: .destructive) {
-                Task {
-                    await store.signOut()
-                    dismiss()
+private struct DataSourcesSettingsPage: View {
+    var body: some View {
+        Form {
+            DataSourcesSection()
+        }
+        .navigationTitle("Data Sources")
+        .navigationBarTitleDisplayMode(.inline)
+        .settingsKeyboardDone()
+        .storeTransientAlerts()
+    }
+}
+
+private struct SecuritySettingsPage: View {
+    @Environment(AppLockController.self) private var appLock
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Require App Lock", isOn: Binding(
+                    get: { appLock.isEnabled },
+                    set: { appLock.isEnabled = $0 }
+                ))
+            } header: {
+                Text("Security")
+            } footer: {
+                if !appLock.isEnabled, let message = appLock.lastErrorMessage {
+                    Text(message)
+                } else {
+                    Text("When on, Face ID, Touch ID, or your device passcode is required after launch and after the app has been in the background for more than one minute.")
                 }
             }
-        } footer: {
-            Text("Signing out only leaves this phone.  Broker and provider keys stay with your account.")
         }
+        .navigationTitle("App Lock")
+        .navigationBarTitleDisplayMode(.inline)
     }
+}
 
-    @ViewBuilder
-    private var deletionSection: some View {
-        Section {
-            if let deletion = store.deletionRequest {
-                ForEach(Array(deletion.steps.enumerated()), id: \.offset) { index, step in
-                    Label(step, systemImage: "\(index + 1).circle")
-                        .font(.appSubheadline)
-                }
-
-                TextField(deletion.email ?? deletion.userId, text: $deleteIdentity)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField(deletion.requiredText, text: $deletePhrase)
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled()
-
-                Button("Delete Account and Sign Out", role: .destructive) {
-                    confirmDeletion()
-                }
-                .disabled(deletionConfirmationDisabled(deletion))
-
-                Button("Hide Deletion Details") {
-                    store.clearAccountDeletionPreview()
-                    deleteIdentity = ""
-                    deletePhrase = ""
-                }
-            } else {
-                Button("Review Account Deletion", role: .destructive) {
-                    Task { await store.loadAccountDeletionPreview() }
-                }
-                .disabled(store.isDeletingAccount)
+private struct LegalSettingsPage: View {
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Notice", value: "Not investment advice.  You set authority.")
+                Link("Terms", destination: URL(string: "https://socratictrade.com/terms-and-conditions")!)
+                Link("Privacy", destination: URL(string: "https://socratictrade.com/privacy-policy")!)
+            } header: {
+                Text("Legal")
+            } footer: {
+                Text("After you accept, this notice stays dismissed until the terms change.  You can delete your account from Account & Settings.")
             }
-        } header: {
-            Text("Delete Account")
-        } footer: {
-            Text("Reviewing is read-only and does not pause the agent.  Final confirmation deletes this app account, saved keys, proposals, fills, watchlists, alerts, and learned context.  Revoke broker logins separately if you want those gone too.")
         }
+        .navigationTitle("Legal")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct DeleteAccountSettingsPage: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @Environment(MobileStore.self) private var store
+
+    @State private var deleteIdentity = ""
+    @State private var deletePhrase = ""
+
+    var body: some View {
+        Form {
+            Section {
+                if let deletion = store.deletionRequest {
+                    ForEach(Array(deletion.steps.enumerated()), id: \.offset) { index, step in
+                        Label(step, systemImage: "\(index + 1).circle")
+                            .font(.appSubheadline)
+                    }
+
+                    TextField(deletion.email ?? deletion.userId, text: $deleteIdentity)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField(deletion.requiredText, text: $deletePhrase)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+
+                    Button("Delete Account and Sign Out", role: .destructive) {
+                        confirmDeletion()
+                    }
+                    .disabled(deletionConfirmationDisabled(deletion))
+
+                    Button("Hide Deletion Details") {
+                        store.clearAccountDeletionPreview()
+                        deleteIdentity = ""
+                        deletePhrase = ""
+                    }
+                } else {
+                    Button("Review Account Deletion", role: .destructive) {
+                        Task { await store.loadAccountDeletionPreview() }
+                    }
+                    .disabled(store.isDeletingAccount)
+                }
+            } header: {
+                Text("Delete Account")
+            } footer: {
+                Text("Reviewing is read-only and does not pause the agent.  Final confirmation deletes this app account, saved keys, proposals, fills, watchlists, alerts, and learned context.  Revoke broker logins separately if you want those gone too.")
+            }
+        }
+        .navigationTitle("Delete Account")
+        .navigationBarTitleDisplayMode(.inline)
+        .storeTransientAlerts()
     }
 
     private func deletionConfirmationDisabled(_ deletion: AccountDeletionRequest) -> Bool {
@@ -1136,7 +1480,7 @@ struct AccountSettingsView: View {
 }
 
 private struct ConnectedAccountSettingsRow: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
 
     let account: ConnectedAccount
 
@@ -1212,17 +1556,14 @@ private struct ConnectedAccountSettingsRow: View {
 
     private func activate() {
         Task {
-            await store.submit(
-                "account.activate",
-                payload: ["accountId": account.id],
-                operationID: operationID
-            )
+            // Same path as the Home hero picker: one command, one operation id.
+            await store.activateAccount(account)
         }
     }
 }
 
 struct LlmBudgetSection: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
 
     /// Named so the field that just LOST focus can be committed by name — `onChange` on a
     /// `@FocusState` hands back the previous value, which is the one worth saving.

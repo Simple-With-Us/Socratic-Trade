@@ -59,11 +59,30 @@ export function dailyExecutionStats(
   const dayStart = startOfDayInTimeZone(now, timeZone);
   // Phase 2 fix: use persisted estimated_notional so share-qty market orders
   // (which have no limitPrice) count correctly against the daily cap.
+  //
+  // ST-4643 (audit F3) / ST-4690: the predicate is the original
+  //   datetime(coalesce(placed_at, created_at)) >= datetime(:dayStart)
+  // and is intentionally kept as-is. datetime() normalizes every parseable stored shape (space
+  // separator, UTC offsets, with or without fractional seconds), which a raw text comparison on
+  // placed_at/created_at does not: a UNION ALL of `placed_at >= ?` branches undercounted such rows
+  // and so loosened the daily cap. No expression index is used: datetime(x) on a stored value
+  // like 'now' is non-deterministic and SQLite refuses it in an index (CREATE INDEX fails, and so
+  // would later writes). An existing (user_id, account_number, ...) prefix index serves the read (planner choice, e.g.
+  // idx_trade_proposals_user_account_status_created); the time test is a per-row
+  // filter over that account's matching-status rows.
+  // An EMPTY (not NULL) placed_at gives datetime('') = NULL and is excluded, as it always was.
+  const dayStartIso = dayStart.toISOString();
   const rows = getDb()
     .prepare(
-      "SELECT proposal, estimated_notional FROM trade_proposals WHERE datetime(coalesce(placed_at, created_at)) >= datetime(?) AND account_number = ? AND user_id = ? AND status IN ('placed', 'filled', 'paper', 'placing')"
+      `SELECT proposal, estimated_notional FROM trade_proposals
+       WHERE datetime(coalesce(placed_at, created_at)) >= datetime(?)
+         AND account_number = ? AND user_id = ? AND status IN ('placed', 'filled', 'paper', 'placing')`
     )
-    .all(dayStart.toISOString(), scopeAccount(accountNumber), userId) as Array<{ proposal: string; estimated_notional: number | null }>;
+    .all(
+      dayStartIso,
+      scopeAccount(accountNumber),
+      userId
+  ) as Array<{ proposal: string; estimated_notional: number | null }>;
 
   return rows.reduce(
     (acc, row) => {
@@ -90,6 +109,12 @@ export function dailyExecutionStats(
 /**
  * Order notional executed within a rolling window of `minutes` (R1 hourly cap). Mirrors
  * dailyExecutionStats but on an arbitrary lookback rather than the calendar day.
+ *
+ * Preserve the original datetime predicate for all SQLite-accepted timestamp shapes, including
+ * space separators, UTC offsets and the special 'now' value. Plain text comparisons can undercount
+ * these cap inputs. No expression index is added: datetime('now') is nondeterministic, so such an
+ * index can reject existing rows at migration time and future writes. Query optimization remains
+ * separate work; correctness takes precedence over the earlier range-seek claim.
  */
 export function notionalInLastMinutes(accountNumber: string, minutes: number, now = new Date(), userId: string = "local"): { orderCount: number; openingOrderCount: number; notional: number } {
   const cutoff = new Date(now.getTime() - minutes * 60_000);
@@ -522,7 +547,7 @@ export function staleSweepFailureExemptsAutoHalt(cause: StaleRunningSweepCause):
 /**
  * Manual Run once persists `strategy_run_requests.id` and then passes that same UUID to
  * `runStrategyOnce` as `runId`, so the request row and the `strategy_runs` row share an id.
- * `queueStrategyRunRequest` refuses a second click while any request for that user is still
+ * `queueStrategyRunRequest` refuses a second click while any request for that user and account is still
  * `queued` or `running`.  Closing the matching open request here is the write-path coupling:
  * a terminal run must not leave the request in `running` (the 2026-08-18 Roth orphan
  * `0e5ccd66` was sweep-failed while its request stayed `running`, so the next Manual Run once

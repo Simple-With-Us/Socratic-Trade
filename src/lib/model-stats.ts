@@ -74,6 +74,16 @@ export interface UsageRowLike {
   billedCostUsd?: number;
 }
 
+/** One (strategy run, model, llm_usage context) spend row — llm-usage.ts getLlmUsageByStrategyRun. */
+export interface RunUsageRowLike {
+  runId: string;
+  model: string | null;
+  context: string | null;
+  calls: number;
+  costUsd: number;
+  pricedCalls?: number;
+}
+
 /** One llm_call_latency audit event (payload is the raw audit JSON). */
 export interface LatencyEventLike {
   payload: unknown;
@@ -134,6 +144,13 @@ export interface ModelRoleStats {
    *  Strategist section (historical spend on running AI review, per model) but computed for every
    *  role from the same cost aggregation. */
   totalCostUsd: number | null;
+  /** Strategy runs in the window in which this model served this seat (ST-4693).  0 for
+   *  strategist rows.  A run where failover moved the seat to another model counts for each
+   *  model that was billed in it. */
+  runs: number;
+  /** This model's own spend in this seat, per run it served (USD); null when runs === 0.  Never
+   *  a benchmark or predecessor estimate:  the pickers show TBD instead. */
+  avgCostPerRunUsd: number | null;
   /** Live p50 latency (ms) from llm_call_latency audits; null when no samples. */
   p50LatencyMs: number | null;
   /** Number of successful live latency samples behind p50LatencyMs. */
@@ -204,6 +221,16 @@ export function roleForUsageContext(context: string | null | undefined): ModelRo
   return null;
 }
 
+/** Map an llm_usage context to the seat whose per-run spend it is (ST-4693).  Unlike
+ *  roleForUsageContext it also counts late replies ("strategy-late", "red-team-late"):  a reply
+ *  that arrived after the soft timeout was still billed to that run.  Strategist is never a
+ *  per-run seat. */
+export function runRoleForUsageContext(context: string | null | undefined): Exclude<ModelRole, "strategist"> | null {
+  if (context === "strategy" || context === "strategy-late") return "green";
+  if (context === "strategy-bear" || context === "red-team" || context === "red-team-late") return "red";
+  return null;
+}
+
 /** Map an llm_call_latency step to a picker role; null = unknown step. */
 export function roleForLatencyStep(step: string | null | undefined): ModelRole | null {
   if (step === "bull") return "green";
@@ -230,6 +257,8 @@ export interface AggregateModelStatsInput {
   closedLots: ClosedLotLike[];
   /** Optional extra model ids (e.g. the picker catalog) that must appear even with zero data anywhere. */
   models?: string[];
+  /** Per-run Green / Red spend (getLlmUsageByStrategyRun).  Feeds runs + avgCostPerRunUsd. */
+  runUsageRows?: RunUsageRowLike[];
   /** Per-model reviewer (Red Team) veto value-add — pass getRedTeamEfficacy(userId).byModel.
    *  Applied to RED rows only; the "unattributed" bucket is filtered out (never a catalog model). */
   reviewerPerfByModel?: Array<{
@@ -293,6 +322,24 @@ export function aggregateModelStats(input: AggregateModelStatsInput): ModelRoleS
       bucket.callsWithTokens += calls;
     }
     usageData.set(k, bucket);
+  }
+
+  // Per-run spend per (model, role):  distinct runs the model served in the seat, and the spend
+  // summed across them.  A run with several calls (failover retries, one Red debate per
+  // proposal, a late reply) is still one run.
+  const runSpend = new Map<string, { runIds: Set<string>; totalCostUsd: number; missingCost: boolean }>();
+  for (const row of input.runUsageRows ?? []) {
+    const role = runRoleForUsageContext(row.context);
+    if (!role || !row.model || !row.runId) continue;
+    const model = cleanModelId(row.model);
+    if (!model) continue;
+    modelSet.add(model);
+    const k = key(model, role);
+    const bucket = runSpend.get(k) ?? { runIds: new Set<string>(), totalCostUsd: 0, missingCost: false };
+    bucket.runIds.add(row.runId);
+    if (!Number.isFinite(row.costUsd) || (row.pricedCalls ?? row.calls) < row.calls) bucket.missingCost = true;
+    bucket.totalCostUsd += Number.isFinite(row.costUsd) ? row.costUsd : 0;
+    runSpend.set(k, bucket);
   }
 
   // Live latency samples per (model, role). Only successful calls count — an instant
@@ -396,10 +443,14 @@ export function aggregateModelStats(input: AggregateModelStatsInput): ModelRoleS
           totalPnlUsd: Number(lots.reduce((s, l) => s + l.pnl, 0).toFixed(2))
         };
       }
+      const spend = runSpend.get(key(model, role));
+      const runs = spend?.runIds.size ?? 0;
       out.push({
         model,
         role,
         liveCalls: c?.calls ?? 0,
+        runs,
+        avgCostPerRunUsd: spend && runs > 0 && !spend.missingCost ? spend.totalCostUsd / runs : null,
         avgCostUsd: c && c.calls > 0 ? Number((c.totalCostUsd / c.calls).toFixed(6)) : null,
         totalCostUsd: c && c.calls > 0 ? Number(c.totalCostUsd.toFixed(6)) : null,
         p50LatencyMs: medianMs(lat),

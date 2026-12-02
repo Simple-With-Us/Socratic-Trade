@@ -45,12 +45,14 @@ import {
   getSocraticOutcomeCoverage,
   listFillEvents,
   listFillEventsByProposalId,
+  listSocraticDecisionCasesNeedingLessons,
   listSocraticDecisionCasesNeedingOutcome,
   markDueJobUnresolvable,
   updateSkippedCounterfactualOutcomes,
   writeSocraticDecisionLessons,
   writeSocraticDecisionOutcome
 } from "./db";
+import { drainMemoryWriteOutbox } from "./db-memory-outbox";
 import { fetchDailyOHLC } from "./history";
 import type { OHLCBar } from "./indicators";
 import { ingestLearned } from "./learned-context/store";
@@ -60,7 +62,7 @@ import { humanizeLlmError } from "./llm-errors";
 import { resolveLlmEndpoint } from "./llm-provider";
 import { LLM_OUTPUT_TOKEN_CAPS, llmFetch } from "./llm-request";
 import { extractLlmUsage, providerRequestIdFromPayload, recordLlmUsage } from "./llm-usage";
-import { addTradingDays } from "./market-calendar";
+import { addTradingDays, marketDateOf } from "./market-calendar";
 import { normalizeSymbol } from "./money";
 import { withLlmGeneration } from "./observability";
 import {
@@ -182,6 +184,11 @@ export async function matureSocraticDecisionOutcomes(
   const gradingMode = resolveOutcomeGradingMode(userId, options.connectedAccountId);
   const benchmarkMode = resolveBenchmarkMode(userId, options.connectedAccountId);
 
+  // ST-4678: replay any failed fail-open memory writes (closed-lot experiences, decision re-index,
+  // coach-URL lesson vectors) on this periodic pass. Bounded and fail-safe — the drain never throws,
+  // and an empty outbox is a single cheap SELECT, so it adds nothing to the common case.
+  await drainMemoryWriteOutbox(20);
+
   const cases = listSocraticDecisionCasesNeedingOutcome(userId, {
     limit,
     measuredBefore: new Date(now - recheckMs).toISOString(),
@@ -254,14 +261,39 @@ export async function matureSocraticDecisionOutcomes(
   // ── Per-decision post-mortem lessons (budget-gated, batch-capped, receipt on every skip) ──────
   let lessonsWritten = 0;
   let lessonsSkipped = 0;
-  const lessonCandidates = newlyClosed.filter(
+  const newlyClosedCandidates = newlyClosed.filter(
     (c) => c.outcome && c.outcome.status !== "unresolvable" && c.outcome.outcomes.some((row) => row.resolution === "ok")
   );
+  // Retry pass (ST-4651): terminal cases whose lessons were deferred/skipped in their closing run
+  // (batch cap, over budget, no key, LLM error) are invisible to the outcome rescan above, so
+  // without this their lessons are lost forever. Fill only the cap slots the newly-closed cases
+  // leave free; the rescan excludes cases that already carry real post-mortem lessons, and the
+  // matured outcomes themselves are never re-graded or rewritten here.
+  const newlyClosedIds = new Set(newlyClosed.map((c) => c.id));
+  const remainingLessonSlots = lessonBatchCap - newlyClosedCandidates.length;
+  const retryCandidates =
+    remainingLessonSlots > 0
+      ? listSocraticDecisionCasesNeedingLessons(userId, {
+          // Newly-closed cases are terminal in the DB by now and occupy rescan slots; over-fetch
+          // by their count, then dedupe, so enough genuinely-owed cases remain.
+          limit: remainingLessonSlots + newlyClosedCandidates.length,
+          connectedAccountId: options.connectedAccountId
+        })
+          .filter(
+            (c) =>
+              !newlyClosedIds.has(c.id) &&
+              c.outcome &&
+              c.outcome.status !== "unresolvable" &&
+              c.outcome.outcomes.some((row) => row.resolution === "ok")
+          )
+          .slice(0, remainingLessonSlots)
+      : [];
+  const lessonCandidates = [...newlyClosedCandidates, ...retryCandidates];
   // Alpha mode additionally wants alphaStatus resolved before grading a lesson — but a case whose
   // spyExcessPct could not be measured falls back to RAW grading with a receipt (never blocks
   // lesson generation; the candidate list is unchanged either way).
   if (gradingMode === "alpha") {
-    for (const candidate of lessonCandidates) {
+    for (const candidate of newlyClosedCandidates) {
       if (!candidate.outcome?.alphaStatus) {
         audit(
           "outcome_alpha_grading",
@@ -540,8 +572,9 @@ async function measureCase(
     }
   } else {
     // blocked / rejected (incl. Bear vetoes) -> counterfactual forward return from refPrice.
+    const decisionSide = decisionCase.side === "buy" || decisionCase.side === "short" ? decisionCase.side : undefined;
     const counterfactual =
-      decisionCase.runId ? getSkippedCounterfactualByRunSymbol(ctx.userId, decisionCase.runId, symbol) : undefined;
+      decisionCase.runId ? getSkippedCounterfactualByRunSymbol(ctx.userId, decisionCase.runId, symbol, decisionSide) : undefined;
     if (counterfactual) {
       basisPrice = counterfactual.refPrice;
       basisAtMs = Date.parse(counterfactual.snapshotAt);
@@ -611,9 +644,13 @@ async function measureCase(
   const bars = await ctx.getBars(symbol);
   const sector = sectorForDecisionCase(decisionCase.evidence, symbol, counterfactualSector);
   const benchmark = await resolveGradingBenchmark(ctx, sector);
+  // Market (America/New_York) day, not the UTC date: an after-hours ET fill must anchor its
+  // daily horizons on its own session, same as counterfactual-learning.ts (ST-4589 B12).
+  const basisIso = new Date(basisAt).toISOString();
+  const basisDate = marketDateOf(basisIso) ?? basisIso.slice(0, 10);
   const dailyRows = computeDailyHorizonRows({
     basisPrice,
-    basisDate: new Date(basisAt).toISOString().slice(0, 10),
+    basisDate,
     side: decisionCase.side,
     bars,
     benchmark,
@@ -641,7 +678,7 @@ async function measureCase(
           stopLoss: sniper.stopLoss,
           takeProfit: sniper.takeProfit,
           bars,
-          basisDate: new Date(basisAt).toISOString().slice(0, 10)
+          basisDate
         });
       } catch {
         return undefined;
@@ -836,11 +873,31 @@ export async function drainDueIntradaySampleJobs(
         continue;
       }
 
+      // The persisted row's side wins over the job payload's: a side backfilled after
+      // enqueue (rejected proposal joining a side-less signal row) must sign the sample
+      // even though the already-queued payload still carries no side.
+      let effectiveSide = payload.side;
+      if (
+        payload.caseKind === "counterfactual" &&
+        payload.side !== "buy" &&
+        payload.side !== "short" &&
+        payload.runId &&
+        payload.horizonDays !== undefined
+      ) {
+        const owning = getSkippedCounterfactualByRunSymbolHorizon(
+          job.userId ?? "local",
+          payload.runId,
+          payload.symbol,
+          payload.horizonDays,
+undefined
+        );
+        effectiveSide = owning?.side ?? payload.side;
+      }
       const quotePrice = pastWindow ? undefined : await fetchQuote(payload.symbol, job.userId).catch(() => undefined);
       const rows = computeIntradayHorizonRows({
         basisPrice: payload.basisPrice,
         basisAtMs: payload.basisAtMs,
-        side: payload.side,
+        side: effectiveSide,
         nowMs: now,
         quotePrice,
         priceBasisPrefix: payload.priceBasisPrefix,
@@ -898,7 +955,7 @@ function readExistingOutcomes(payload: IntradaySampleJobPayload, userId: string)
     return getSocraticDecisionCase(payload.caseId, userId)?.outcome?.outcomes;
   }
   if (!payload.runId || payload.horizonDays === undefined) return undefined;
-  const counterfactual = getSkippedCounterfactualByRunSymbolHorizon(userId, payload.runId, payload.symbol, payload.horizonDays);
+  const counterfactual = getSkippedCounterfactualByRunSymbolHorizon(userId, payload.runId, payload.symbol, payload.horizonDays, payload.side === "short" ? "short" : payload.side === "buy" ? "buy" : undefined);
   return counterfactual?.outcomes;
 }
 
@@ -936,7 +993,7 @@ async function writeIntradaySampleRow(
   }
 
   if (!payload.runId || payload.horizonDays === undefined) return false;
-  const counterfactual = getSkippedCounterfactualByRunSymbolHorizon(userId, payload.runId, payload.symbol, payload.horizonDays);
+  const counterfactual = getSkippedCounterfactualByRunSymbolHorizon(userId, payload.runId, payload.symbol, payload.horizonDays, payload.side === "short" ? "short" : payload.side === "buy" ? "buy" : undefined);
   if (!counterfactual) return false;
   const outcomes = mergeHorizonRows(counterfactual.outcomes, [row]);
   // The counterfactual pipeline's own writer (markSkippedCounterfactualMatured /
@@ -1129,14 +1186,16 @@ async function generatePostMortemLessons(
     );
   }
 
-  for (const { lesson, direction } of parsed.lessons) {
+  for (let idx = 0; idx < parsed.lessons.length; idx++) {
+    const { lesson, direction } = parsed.lessons[idx]!;
     try {
       const envNote = accountEnvironment ? ` on a ${accountEnvironment} broker account` : "";
+      const regimeSegment = decisionCase.regime ? `:${decisionCase.regime}` : "";
       await ingestLearned(
         userId,
         {
           kind: "decision",
-          subject: `decision_lesson:${decisionCase.symbol ?? "portfolio"}:${decisionCase.thesisTag ?? "untagged"}`,
+          subject: `decision_lesson:${decisionCase.symbol ?? "portfolio"}:${decisionCase.thesisTag ?? "untagged"}${regimeSegment}:${decisionCase.id}:${idx}`,
           value: `${lesson} (direction: ${direction}; from the ${decisionCase.symbol ?? "portfolio"} ${decisionCase.status} decision${envNote}, outcome ${outcome.status})`,
           symbol: decisionCase.symbol,
           // Distinct from the generic "inferred" source so a lesson written HERE is identifiable in

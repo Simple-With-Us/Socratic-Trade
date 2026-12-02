@@ -28,10 +28,11 @@ import { reasoningAdviceForModel, recommendedReasoningEffortForModel } from "@/l
 import { deriveReality } from "../lib/derive";
 import { cx, fmtExact } from "../lib/format";
 import { redirectToLogin } from "../lib/api";
-import { useConsoleData } from "../lib/useConsoleData";
+import { useConsoleSnapshot } from "../lib/useConsoleData";
+import { useMediaQuery } from "../lib/use-media-query";
 import { ModelBadge } from "../ui/provider-logo";
 import { Chip, Select, TextInput, Tooltip } from "../ui/primitives";
-import { useToast } from "../ui/toast";
+import { sonnerToast } from "../lib/sonner-toast";
 import { DraftTicket } from "./draft-card";
 import { AssistantMarkdown } from "./markdown";
 import {
@@ -131,8 +132,11 @@ async function apiErrorMessage(res: Response, fallback: string): Promise<string>
 }
 
 export function AssistantChat() {
-  const { snapshot } = useConsoleData();
-  const toast = useToast();
+  const snapshot = useConsoleSnapshot();
+  // A touch keyboard has no Shift — "Enter sends" made a second line
+  // impossible on a phone (audit #3). On a coarse pointer Enter adds a line
+  // break and the visible Send button sends.
+  const coarsePointer = useMediaQuery("(pointer: coarse)");
   const [messages, setMessages] = useState<Msg[]>([]);
   const [historyState, setHistoryState] = useState<"loading" | "ready" | "failed">("loading");
   const [input, setInput] = useState("");
@@ -286,11 +290,11 @@ export function AssistantChat() {
       const text = (override ?? input).trim();
       if (!text || sending || clearing || keyMissing) return;
       if (modelUnselected) {
-        toast.push("warn", "Choose a model", "Coach has no hidden model default.  Pick the model you want to answer.");
+        sonnerToast("warn", "Choose a model", "Coach has no hidden model default.  Pick the model you want to answer.");
         return;
       }
       if (customPending) {
-        toast.push("warn", "Enter a model id", "Type a model id next to the picker, or choose a listed model.");
+        sonnerToast("warn", "Enter a model id", "Type a model id next to the picker, or choose a listed model.");
         return;
       }
       if (override === undefined) setInput("");
@@ -351,13 +355,13 @@ export function AssistantChat() {
         if (clearGenRef.current !== gen) return;
         const message = e instanceof Error ? e.message : "Chat request failed.";
         setMessages((m) => m.map((x) => (x.id === userId ? { ...x, failed: true } : x)));
-        toast.push("neg", "Message not answered", message);
+        sonnerToast("neg", "Message not answered", message);
       } finally {
         setSending(false);
         setInFlightClientTurnId(null);
       }
     },
-    [input, sending, clearing, keyMissing, customPending, modelUnselected, model, reasoningEffort, toast]
+    [input, sending, clearing, keyMissing, customPending, modelUnselected, model, reasoningEffort]
   );
 
   const clearConversation = async () => {
@@ -378,13 +382,13 @@ export function AssistantChat() {
       clearGenRef.current += 1; // any still-unfinished send drops its late reply
       localEchoRef.current = true;
       setMessages([]);
-      toast.push(
+      sonnerToast(
         "info",
         "Conversation cleared",
         "Your whole assistant transcript was deleted — it is one conversation shared across all your accounts.  Staged proposals are untouched."
       );
     } catch {
-      toast.push("neg", "Could not clear", "The transcript is unchanged — try again.");
+      sonnerToast("neg", "Could not clear", "The transcript is unchanged — try again.");
     } finally {
       setClearing(false);
     }
@@ -634,7 +638,11 @@ export function AssistantChat() {
               autoResize();
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              // A touch keyboard has no Shift, so "Enter sends" left the owner
+              // unable to write a second line (audit #3). On a coarse pointer
+              // Enter inserts a newline and the visible Send button sends; on a
+              // keyboard Enter still sends and Shift+Enter adds a line break.
+              if (e.key === "Enter" && !e.shiftKey && !coarsePointer) {
                 e.preventDefault();
                 void send();
               }
@@ -643,7 +651,11 @@ export function AssistantChat() {
             disabled={keyMissing}
             className="con-textarea flex-1 leading-normal"
             style={{ resize: "none", minHeight: "2.25rem", maxHeight: "9rem" }}
-            title="Your message to the assistant.  Enter sends; Shift+Enter adds a line break."
+            title={
+              coarsePointer
+                ? "Your message to the assistant.  Enter adds a line break; tap Send to send."
+                : "Your message to the assistant.  Enter sends; Shift+Enter adds a line break."
+            }
             aria-label="Message the assistant"
           />
           <Tooltip
@@ -688,7 +700,11 @@ export function AssistantChat() {
               Answers use live data and your account.  Orders come back as drafts — nothing places without your approval.
             </span>
           </Tooltip>
-          <span className="hidden sm:inline">Enter to send · Shift+Enter for a line break</span>
+          <span>
+            {coarsePointer
+              ? "Enter adds a line break · tap Send to send"
+              : "Enter to send · Shift+Enter for a line break"}
+          </span>
         </div>
       </div>
     </section>

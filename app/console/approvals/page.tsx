@@ -5,7 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { ListFilter, ShieldAlert } from "lucide-react";
 import type { ExecutionMode, PendingProposal } from "@/lib/types";
 import { deriveReality, deriveStateInfo, activeConnectedAccount } from "../lib/derive";
-import { useConsoleData } from "../lib/useConsoleData";
+import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { bulkApproveProposals, LiveConfirmationRequiredError, rejectProposal, type ApproveResult } from "../lib/api";
 import { fmtMoney, SENTENCE_GAP } from "../lib/format";
 import { fetchPendingLearnedContext } from "../lib/learned-context";
@@ -25,7 +25,7 @@ import {
   type ApprovalSideFilter,
   type ApprovalSort
 } from "./triage";
-import { useToast } from "../ui/toast";
+import { sonnerToast } from "../lib/sonner-toast";
 import { destinationLabel } from "../components/nav";
 import { proposalElementId, readProposalQuery, scrollDeepLinkTarget } from "../lib/deep-link-focus";
 
@@ -61,8 +61,8 @@ export default function ApprovalsPage() {
 
 function ApprovalsPageInner() {
   const searchParams = useSearchParams();
-  const { snapshot, refresh } = useConsoleData();
-  const toast = useToast();
+  const snapshot = useConsoleSnapshot();
+  const { refresh } = useConsoleActions();
   const [query, setQuery] = useState("");
   const [side, setSide] = useState<ApprovalSideFilter>("all");
   const [reality, setReality] = useState<ApprovalRealityFilter>("all");
@@ -192,13 +192,13 @@ function ApprovalsPageInner() {
       const detailParts = [`${blocked} blocked on re-check`, failed > 0 ? `${failed} failed` : undefined].filter(Boolean);
       const detail = [...detailParts, ...failureDetails.slice(0, 3)].join(" · ");
       if (placed > 0) {
-        toast.push(
+        sonnerToast(
           failed > 0 ? "warn" : "pos",
           `Approved ${placed} proposal${placed === 1 ? "" : "s"}`,
           detail || undefined
         );
       } else {
-        toast.push(
+        sonnerToast(
           "warn",
           failed > 0 ? "Approval batch failed" : "Blocked at approval time",
           detail || "No approvals were placed."
@@ -213,7 +213,7 @@ function ApprovalsPageInner() {
       }
       failed += selected.length;
       const reasons = error instanceof Error ? error.message : "request failed";
-      toast.push("warn", "Approval batch failed", reasons || "No approvals were submitted.");
+      sonnerToast("warn", "Approval batch failed", reasons || "No approvals were submitted.");
     } finally {
       setBulkBusy(null);
     }
@@ -223,7 +223,7 @@ function ApprovalsPageInner() {
     const selected = filtered.filter((proposal) => effectiveSelectedIds.has(proposal.id));
     if (selected.length === 0) return;
     if (selected.length > BULK_APPROVE_MAX_REQUESTS) {
-      toast.push("warn", "Too many approvals selected", `Select ${BULK_APPROVE_MAX_REQUESTS} or fewer proposals per batch to stay inside the order rate limit.`);
+      sonnerToast("warn", "Too many approvals selected", `Select ${BULK_APPROVE_MAX_REQUESTS} or fewer proposals per batch to stay inside the order rate limit.`);
       return;
     }
     if (requiresTypedLiveApproval && selected.some((proposal) => approvalIsLive(proposal, currentMode))) {
@@ -262,7 +262,7 @@ function ApprovalsPageInner() {
       }
       await refresh();
       resetSelection();
-      toast.push(
+      sonnerToast(
         failed > 0 ? "warn" : "info",
         `Rejected ${rejected} proposal${rejected === 1 ? "" : "s"}`,
         failed > 0 ? `${failed} failed` : "The ideas keep being scored after you pass."
@@ -439,14 +439,15 @@ function ApprovalsPageInner() {
               {pending.length === 0 ? (
                 <>
                   <p className="font-semibold">Nothing waiting for your judgment.</p>
-                  {/* One paragraph, sentence-gap separated (owner copy rule 2026-08-08). "Run once"
-                      is icon-only in the phone chrome (see RunOnceButton in chrome.tsx), so the copy
-                      names the lightning glyph it renders as. */}
+                  {/* One paragraph, sentence-gap separated (owner copy rule 2026-08-08). On phones
+                      "Run once" lives inside the top bar's ⋯ overflow menu (ST-4637; see
+                      BarOverflowMenu in chrome.tsx), so the copy names the lightning glyph it
+                      renders as. */}
                   <p className="mt-1 text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">
                     When a run stages a trade that needs your approval, it shows up here.{SENTENCE_GAP}
                     Need a cycle now? Use <strong className="font-semibold text-[color:var(--con-fg)]">Run Once</strong>{" "}
                     — the <span aria-hidden>⚡</span> lightning button in the
-                    top bar
+                    top bar (on phones: inside the ⋯ menu)
                     {stopped ? (
                       <>
                         {" "}

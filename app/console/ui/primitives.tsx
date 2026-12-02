@@ -2,12 +2,17 @@
 
 /** Console UI primitives. Own design system — no imports from app/ui/*. */
 
-import { useState, useEffect, useId, useRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useId, useRef, type CSSProperties, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
 import { cx, fmtExact, timeAgo, EM_DASH } from "../lib/format";
 import { isInteractiveTooltipTrigger } from "../lib/tooltip-trigger";
-import { AnimatePresence, motion } from "motion/react";
+import { createPortal } from "react-dom";
+import { tooltipPosition } from "../lib/tooltip-position";
 
 export { isInteractiveTooltipTrigger } from "../lib/tooltip-trigger";
+
+/** How long the tooltip node stays mounted after it closes, so the CSS
+ *  fade-out (`.con-tooltip`, console.css) can finish before the node goes. */
+const TOOLTIP_EXIT_MS = 160;
 
 // ── Card ─────────────────────────────────────────────────────────────────────
 
@@ -19,13 +24,17 @@ export function Card({
   className,
   padded = true,
   collapsible = false,
-  defaultOpen = true
+  defaultOpen = true,
+  stackAction = false
 }: {
   title?: ReactNode;
   action?: ReactNode;
   children: ReactNode;
   className?: string;
   padded?: boolean;
+  /** On narrow screens, put `action` on its own row under the title so a
+   *  cluster of buttons does not sit in a cramped side column. */
+  stackAction?: boolean;
   /** Render the card as a collapsible disclosure (native <details>) with the title as the
    *  summary and a chevron. Requires a title. Off by default so existing cards are unchanged. */
   collapsible?: boolean;
@@ -54,7 +63,14 @@ export function Card({
   return (
     <section className={cx("con-card", className)}>
       {(title || action) && (
-        <header className="flex items-center justify-between gap-3 px-4 pt-3.5 pb-1">
+        <header
+          className={cx(
+            "flex gap-3 px-4 pt-3.5 pb-1",
+            stackAction
+              ? "flex-col items-stretch sm:flex-row sm:items-center sm:justify-between"
+              : "items-center justify-between"
+          )}
+        >
           {title ? <h2 className="con-card-title">{title}</h2> : <span />}
           {action}
         </header>
@@ -425,10 +441,12 @@ export function Dash() {
  *  every timestamp. */
 export function Ago({ iso }: { iso: string | null | undefined }) {
   if (!iso) return <Dash />;
+  const exact = fmtExact(iso);
   return (
-    <Tooltip content={fmtExact(iso)}>
+    <Tooltip content={exact} focusable={false}>
       <time dateTime={iso} className="cursor-default whitespace-nowrap">
-        {timeAgo(iso)}
+        <span aria-hidden="true">{timeAgo(iso)}</span>
+        <span className="sr-only">{exact}</span>
       </time>
     </Tooltip>
   );
@@ -456,25 +474,104 @@ export function Tooltip({
   children,
   content,
   className,
-  align = "center"
+  align = "center",
+  focusable = true
 }: {
   children: ReactNode;
   content: ReactNode;
   className?: string;
   align?: "center" | "left" | "right";
+  /** Set false only when the child already exposes the tooltip text to assistive
+   *  tech another way (Ago's visually-hidden exact timestamp): the trigger then stays out of the tab
+   *  order and the tooltip is hover/touch only. Explanatory tooltips keep the
+   *  default so they stay keyboard-reachable (#2561). */
+  focusable?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  // True while the tooltip node should be in the DOM — open, or still fading
+  // out (see the portal at the bottom of this component).
+  const [shown, setShown] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
   const tooltipId = useId();
+  const contentRef = useRef<HTMLDivElement>(null);
+  const openAtPointerDown = useRef(false);
+  const [position, setPosition] = useState<CSSProperties | null>(null);
+  // The portal target is resolved in the layout effect below (refs may not be read during
+  // render); until then, and outside the console, fall back to body.
+  const [portalTarget, setPortalTarget] = useState<Element | null>(null);
+
+  /** Open the tooltip and put the node in the DOM. */
+  const show = useCallback(() => {
+    setOpen(true);
+    setShown(true);
+  }, []);
+  /** Close it; the node stays for the length of the fade-out. */
+  const hide = useCallback(() => {
+    setOpen(false);
+  }, []);
+
+  // Unmount the node once the fade-out is over. The timer (not the effect
+  // body) is what clears the flag, so no state is written synchronously in an
+  // effect.
+  useEffect(() => {
+    if (open) return;
+    const timer = window.setTimeout(() => setShown(false), TOOLTIP_EXIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const trigger = ref.current;
+    const tooltip = contentRef.current;
+    if (!trigger || !tooltip) return;
+    const update = () => {
+      const inherited = getComputedStyle(trigger);
+      // The tooltip portals into the nearest .console-root (see below), so it inherits the
+      // console's --con-*/--brand-* tokens directly instead of hand-copying them. Keep the
+      // trigger's font so a mono/serif trigger's tooltip still matches its face.
+      setPortalTarget(trigger.closest(".console-root"));
+      const next: CSSProperties = {
+        fontFamily: inherited.fontFamily,
+        ...tooltipPosition(trigger.getBoundingClientRect(), { width: tooltip.offsetWidth, height: tooltip.offsetHeight },
+          { width: window.innerWidth, height: window.innerHeight }, align)
+      };
+      setPosition((previous) => previous && Object.keys(previous).length === Object.keys(next).length &&
+        Object.entries(next).every(([key, value]) => previous[key as keyof CSSProperties] === value) ? previous : next);
+    };
+    let frame = 0;
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; update(); });
+    };
+    update();
+    window.addEventListener("resize", schedule);
+    window.addEventListener("scroll", schedule, true);
+    const resize = new ResizeObserver(schedule);
+    resize.observe(trigger);
+    resize.observe(tooltip);
+    const theme = new MutationObserver(schedule);
+    const consoleRoot = trigger.closest(".console-root");
+    if (consoleRoot) theme.observe(consoleRoot, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
+    const scheme = window.matchMedia("(prefers-color-scheme: dark)");
+    scheme.addEventListener("change", schedule);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", schedule);
+      window.removeEventListener("scroll", schedule, true);
+      scheme.removeEventListener("change", schedule);
+      resize.disconnect();
+      theme.disconnect();
+    };
+  }, [open, align, content, portalTarget]);
 
   useEffect(() => {
     if (!open) return;
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key === "Escape") hide();
     }
     function handleClickOutside(event: MouseEvent | TouchEvent) {
       if (ref.current && !ref.current.contains(event.target as Node)) {
-        setOpen(false);
+        hide();
       }
     }
     document.addEventListener("keydown", handleKeyDown);
@@ -485,60 +582,71 @@ export function Tooltip({
       document.removeEventListener("mousedown", handleClickOutside);
       document.removeEventListener("touchstart", handleClickOutside);
     };
-  }, [open]);
+  }, [open, hide]);
 
   if (!content) return <>{children}</>;
 
-  const alignClass =
-    align === "right"
-      ? "right-0 translate-x-0"
-      : align === "left"
-      ? "left-0 translate-x-0"
-      : "left-1/2 -translate-x-1/2";
-
   const interactive = isInteractiveTooltipTrigger(children);
+  const tabStop = focusable && !interactive;
 
   return (
     <span
       ref={ref}
       className={cx(
         "group relative inline-flex cursor-pointer",
-        !interactive &&
+        tabStop &&
           "rounded-[var(--con-radius-sm)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--con-accent)]",
         className
       )}
-      tabIndex={interactive ? undefined : 0}
-      aria-describedby={tooltipId}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-      onClick={() => setOpen((prev) => !prev)}
-      onFocus={() => setOpen(true)}
+      tabIndex={tabStop ? 0 : undefined}
+      aria-describedby={focusable ? tooltipId : undefined}
+      onMouseEnter={show}
+      onMouseLeave={hide}
+      onPointerDown={() => { openAtPointerDown.current = open; }}
+      onClick={(event) => {
+        if (event.detail === 0 ? open : openAtPointerDown.current) {
+          hide();
+        } else {
+          show();
+        }
+      }}
+      onFocus={show}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOpen(false);
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) hide();
       }}
     >
       {children}
-      <span id={tooltipId} className="sr-only">
+      <span id={tooltipId} className="sr-only" aria-hidden={!focusable ? true : undefined}>
         {content}
       </span>
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            initial={{ opacity: 0, y: 2, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 2, scale: 0.98 }}
-            transition={{ duration: 0.15, ease: "easeOut" }}
-            role="tooltip"
-            aria-hidden
-            className={cx(
-              "pointer-events-none absolute bottom-full z-[100] mb-2 w-max max-w-xs rounded-[var(--con-radius-sm)] border border-[color:var(--con-line-strong)] bg-[color:var(--con-surface)] px-2.5 py-1.5 text-center text-[length:var(--con-fs-xs)] font-medium leading-snug text-[color:var(--con-fg)] shadow-[var(--con-shadow-lg)] whitespace-pre-line",
-              alignClass
-            )}
-          >
-            {content}
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* The tooltip's fade used to be a `motion` (framer-motion) animation on
+          this one element — which shipped the whole animation runtime in the
+          shared console bundle for a 150ms opacity/translate (audit #4). It is
+          a CSS transition now (see `.con-tooltip` in console.css), and the
+          `motion` import is gone from the console tree entirely.
+
+          `shown` keeps the node mounted for the length of the fade-out, so the
+          exit still animates; the timer lives in the effect below and the
+          open paths set it directly, so no state is written synchronously
+          inside an effect. */}
+      {typeof document !== "undefined" && shown && createPortal(
+        <div
+          ref={contentRef}
+          style={position ?? { visibility: "hidden" }}
+          role="tooltip"
+          aria-hidden
+          className={cx(
+            "con-tooltip pointer-events-none fixed z-[1400] w-max max-w-[min(20rem,calc(100vw-1.5rem))] rounded-[var(--con-radius-sm)] border border-[color:var(--con-line-strong)] bg-[color:var(--con-surface)] px-2.5 py-1.5 text-center text-[length:var(--con-fs-xs)] font-medium leading-snug text-[color:var(--con-fg)] shadow-[var(--con-shadow-lg)] whitespace-pre-line",
+            open && "con-tooltip-open"
+          )}
+        >
+          {content}
+        </div>,
+        // Portal into the console root so the tooltip inherits its design tokens; fall back to
+        // body outside the console. .console-root has no transform, so fixed positioning still
+        // resolves against the viewport and the computed coordinates are unchanged.
+        portalTarget ?? document.body
+      )}
     </span>
   );
 }

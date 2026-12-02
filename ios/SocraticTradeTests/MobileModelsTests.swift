@@ -2,6 +2,40 @@ import XCTest
 @testable import SocraticTrade
 
 final class MobileModelsTests: XCTestCase {
+    /// The snapshot cache is a FILE now.  Point it at a scratch file for the duration of a
+    /// test and restore the default afterwards.
+    private lazy var temporaryCacheURL: URL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("socratic-snapshot-cache-\(UUID().uuidString).json")
+
+    @MainActor
+    private func useTemporarySnapshotCache() throws -> URL {
+        SnapshotCache.fileURL = temporaryCacheURL
+        return temporaryCacheURL
+    }
+
+    @MainActor
+    private func restoreDefaultSnapshotCache() {
+        SnapshotCache.fileURL = SnapshotCache.defaultFileURL()
+        try? FileManager.default.removeItem(at: temporaryCacheURL)
+    }
+
+    func test_each_benchmark_unavailable_reason_has_its_own_words_and_never_an_estimate() throws {
+        let reasons = ["insufficient-history", "insufficient-overlap", "stale-series", "no-bars", "fetch-failed", "snapshot-timing-unknown"]
+        var seen = Set<String>()
+        for reason in reasons {
+            let json = "{\"reason\":\"\(reason)\",\"detail\":\"why\"}"
+            let value = try JSONDecoder().decode(BenchmarkUnavailability.self, from: Data(json.utf8))
+            XCTAssertEqual(value.causeLine, "why")
+            XCTAssertFalse(value.userCopy.contains("%") && !value.userCopy.contains("0.00%"))
+            seen.insert(value.userCopy)
+        }
+        // insufficient-history and insufficient-overlap share one sentence; the other four differ.
+        XCTAssertEqual(seen.count, 5)
+        let unknown = BenchmarkUnavailability(reason: "something-new", detail: nil)
+        XCTAssertEqual(unknown.userCopy, "Benchmark unavailable right now.  Nothing is estimated in the meantime.")
+        XCTAssertNil(unknown.causeLine)
+    }
+
     func testSnapshotDecodesEveryMobileDashboardSection() throws {
         let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(fullSnapshotJSON.utf8))
 
@@ -445,11 +479,33 @@ final class MobileModelsTests: XCTestCase {
             ""
         ]
 
-        let dispatches = lines.reduce(into: 0) { count, line in
-            if parser.consume(line: line) { count += 1 }
+        var frames: [SSEFrame] = []
+        for line in lines {
+            if let frame = parser.consume(line: line) { frames.append(frame) }
         }
 
-        XCTAssertEqual(dispatches, 2)
+        XCTAssertEqual(frames.count, 2)
+        // The event name rides along so the store can tell a chat turn from an order.
+        XCTAssertEqual(frames.map(\.eventName), ["mobile.command", "dashboard.refresh"])
+    }
+
+    func testSSEAccumulatorIgnoresHeartbeatComments() {
+        var parser = SSEFrameAccumulator()
+        XCTAssertNil(parser.consume(line: ": ping"))
+        XCTAssertNil(parser.consume(line: ": connected"))
+        XCTAssertNil(parser.consume(line: ""))
+        XCTAssertNil(parser.consume(line: "data: {\"id\":\"one\"}"))
+        let frame = parser.consume(line: "")
+        XCTAssertNotNil(frame)
+        XCTAssertNil(frame?.eventName)
+    }
+
+    func testSSEAccumulatorIgnoresAnEventOnlyFrame() {
+        // A frame that carries a name but no data must not be dispatched: it would cost a
+        // snapshot download for nothing.
+        var parser = SSEFrameAccumulator()
+        XCTAssertNil(parser.consume(line: "event: dashboard.dirty"))
+        XCTAssertNil(parser.consume(line: ""))
     }
 
     func testCloudflareOriginDownErrorsAreUserReadable() {
@@ -751,14 +807,18 @@ final class MobileModelsTests: XCTestCase {
     func testClearLocalSessionRemovesDiskSnapshot() throws {
         // The app caches the RAW response bytes (MobileStore.saveCachedSnapshot(rawData), fed by
         // client.snapshotData()); it never re-encodes a MobileSnapshot, which is why the model is
-        // Decodable-only.  Seed the cache the same way the app writes it.
+        // Decodable-only.  Seed the cache the same way the app writes it — as a FILE now.
         let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(minimalSnapshotJSON.utf8))
         let data = Data(minimalSnapshotJSON.utf8)
-        let cacheKey = "cached_mobile_snapshot_data"
         let cacheTimestampKey = "cached_mobile_snapshot_saved_at"
         let defaults = UserDefaults.standard
-        defaults.set(data, forKey: cacheKey)
+        let cacheURL = try useTemporarySnapshotCache()
+        try data.write(to: cacheURL, options: .atomic)
         defaults.set(Date(timeIntervalSince1970: 1_700_000_000).timeIntervalSince1970, forKey: cacheTimestampKey)
+        defer {
+            defaults.removeObject(forKey: cacheTimestampKey)
+            restoreDefaultSnapshotCache()
+        }
 
         let store = MobileStore(
             client: MobileAPIClient(baseURL: URL(string: "https://socratictrade.com")!),
@@ -766,47 +826,55 @@ final class MobileModelsTests: XCTestCase {
         )
         store.clearLocalSession()
 
-        XCTAssertNil(defaults.data(forKey: cacheKey))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path))
         XCTAssertEqual(defaults.double(forKey: cacheTimestampKey), 0)
         XCTAssertFalse(store.isAuthenticated)
         XCTAssertNil(store.snapshot)
     }
 
     @MainActor
-    func testInitUsesPersistedSnapshotTimestamp() throws {
+    func testInitUsesPersistedSnapshotTimestamp() async throws {
         // The app caches the RAW response bytes (MobileStore.saveCachedSnapshot(rawData), fed by
         // client.snapshotData()); it never re-encodes a MobileSnapshot, which is why the model is
-        // Decodable-only.  Seed the cache the same way the app writes it.
+        // Decodable-only.  Seed the cache the same way the app writes it — as a FILE now.
         let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(minimalSnapshotJSON.utf8))
         let data = Data(minimalSnapshotJSON.utf8)
-        let cacheKey = "cached_mobile_snapshot_data"
         let cacheTimestampKey = "cached_mobile_snapshot_saved_at"
         let savedAt = Date(timeIntervalSince1970: 1_700_000_000)
         let defaults = UserDefaults.standard
-        defaults.set(data, forKey: cacheKey)
+        let cacheURL = try useTemporarySnapshotCache()
+        try data.write(to: cacheURL, options: .atomic)
         defaults.set(savedAt.timeIntervalSince1970, forKey: cacheTimestampKey)
         defer {
-            defaults.removeObject(forKey: cacheKey)
             defaults.removeObject(forKey: cacheTimestampKey)
+            restoreDefaultSnapshotCache()
         }
 
         let store = MobileStore(client: MobileAPIClient(baseURL: URL(string: "https://socratictrade.com")!))
-        XCTAssertNotNil(store.snapshot)
+        // The decode runs off the main actor, so the snapshot lands a beat later — but the
+        // timestamp is known synchronously and never needs the payload.
         XCTAssertEqual(store.lastUpdatedAt?.timeIntervalSince1970, savedAt.timeIntervalSince1970)
+        XCTAssertNil(store.snapshot)
+        await store.restoreCachedSnapshotIfNeeded()
+        XCTAssertNotNil(store.snapshot)
     }
 
     @MainActor
-    func testColdLaunchAfterSignOutDoesNotRestoreCachedSnapshot() throws {
+    func testColdLaunchAfterSignOutDoesNotRestoreCachedSnapshot() async throws {
         // The app caches the RAW response bytes (MobileStore.saveCachedSnapshot(rawData), fed by
         // client.snapshotData()); it never re-encodes a MobileSnapshot, which is why the model is
-        // Decodable-only.  Seed the cache the same way the app writes it.
+        // Decodable-only.  Seed the cache the same way the app writes it — as a FILE now.
         let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(minimalSnapshotJSON.utf8))
         let data = Data(minimalSnapshotJSON.utf8)
-        let cacheKey = "cached_mobile_snapshot_data"
         let cacheTimestampKey = "cached_mobile_snapshot_saved_at"
         let defaults = UserDefaults.standard
-        defaults.set(data, forKey: cacheKey)
+        let cacheURL = try useTemporarySnapshotCache()
+        try data.write(to: cacheURL, options: .atomic)
         defaults.set(Date().timeIntervalSince1970, forKey: cacheTimestampKey)
+        defer {
+            defaults.removeObject(forKey: cacheTimestampKey)
+            restoreDefaultSnapshotCache()
+        }
 
         let store = MobileStore(
             client: MobileAPIClient(baseURL: URL(string: "https://socratictrade.com")!),
@@ -815,21 +883,19 @@ final class MobileModelsTests: XCTestCase {
         store.clearLocalSession()
 
         let relaunched = MobileStore(client: MobileAPIClient(baseURL: URL(string: "https://socratictrade.com")!))
+        await relaunched.restoreCachedSnapshotIfNeeded()
         XCTAssertNil(relaunched.snapshot)
         XCTAssertFalse(relaunched.isAuthenticated)
         XCTAssertNil(relaunched.lastUpdatedAt)
-
-        defaults.removeObject(forKey: cacheKey)
-        defaults.removeObject(forKey: cacheTimestampKey)
     }
 
     @MainActor
     func testClearAccountScopedUIStateDropsSnapshotBeforeDiskCache() throws {
         let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(minimalSnapshotJSON.utf8))
         let data = Data(minimalSnapshotJSON.utf8)
-        let cacheKey = "cached_mobile_snapshot_data"
-        let defaults = UserDefaults.standard
-        defaults.set(data, forKey: cacheKey)
+        let cacheURL = try useTemporarySnapshotCache()
+        try data.write(to: cacheURL, options: .atomic)
+        defer { restoreDefaultSnapshotCache() }
 
         let store = MobileStore(
             client: MobileAPIClient(baseURL: URL(string: "https://socratictrade.com")!),
@@ -839,9 +905,9 @@ final class MobileModelsTests: XCTestCase {
 
         XCTAssertNil(store.snapshot)
         XCTAssertFalse(store.isAuthenticated)
-        XCTAssertNotNil(defaults.data(forKey: cacheKey))
-
-        defaults.removeObject(forKey: cacheKey)
+        // In-memory state is dropped; the on-disk cache is deliberately kept so an
+        // authenticated push delete can still run after sign-out begins.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
     }
 
     @MainActor
@@ -1080,3 +1146,129 @@ private final class MobileTestURLProtocol: URLProtocol {
 
     override func stopLoading() {}
 }
+
+/// Broker side strings can arrive uppercased; long-side coloring must not depend on case.
+final class OrderSideNormalizationTests: XCTestCase {
+    func testUppercaseSideIsLongSide() throws {
+        let fill = try JSONDecoder().decode(
+            FillEvent.self,
+            from: Data(#"{"id":"fill-2","symbol":"GOOG","side":"BUY","quantity":1,"price":10,"notional":10,"status":"filled","filledAt":"2026-08-13T20:00:00.000Z"}"#.utf8)
+        )
+        XCTAssertTrue(fill.isLongSide)
+        let order = try JSONDecoder().decode(
+            EquityOrder.self,
+            from: Data(#"{"id":"order-2","symbol":"GOOG","side":"COVER","type":"limit","state":"queued"}"#.utf8)
+        )
+        XCTAssertTrue(order.isLongSide)
+    }
+
+    func testSellAndShortAreNotLongSide() throws {
+        let fill = try JSONDecoder().decode(
+            FillEvent.self,
+            from: Data(#"{"id":"fill-3","symbol":"GOOG","side":"Short","quantity":1,"price":10,"notional":10,"status":"filled","filledAt":"2026-08-13T20:00:00.000Z"}"#.utf8)
+        )
+        XCTAssertFalse(fill.isLongSide)
+    }
+}
+
+/// ST-4670 safety-warning parity: the new proposal/policy fields decode additively —
+/// present values surface, absence stays nil, and legacy payloads keep decoding.
+final class ProposalSafetyDecodeTests: XCTestCase {
+    func testProposalSafetyFieldsDecodeWhenPresent() throws {
+        let pending = try JSONDecoder().decode(
+            PendingProposal.self,
+            from: Data(#"""
+            {
+              "id": "p-safety",
+              "createdAt": "2026-11-24T15:00:00.000Z",
+              "decision": {
+                "approved": false,
+                "reasons": [],
+                "washSale": { "handling": "disregard", "symbol": "AAPL", "outcome": "ira_disregarded", "note": "IRA wash-sale rule disregarded by your Tax rules; this purchase is annotated and audited." }
+              },
+              "proposal": {
+                "symbol": "AAPL",
+                "side": "buy",
+                "type": "market",
+                "quantity": 5,
+                "timeInForce": "day",
+                "stopPlan": { "style": "none", "rationale": "Earnings gap risk is the thesis; a stop would lock in noise." },
+                "holdReason": "red_team_unavailable",
+                "humanReviewReasons": [
+                  { "code": "initial_red_team", "title": "Red Team could not run", "summary": "No model critiqued this trade." }
+                ],
+                "dataAdjustments": ["confidence_capped_degraded_data: capped at 60 on delayed quotes"]
+              }
+            }
+            """#.utf8)
+        )
+        XCTAssertEqual(pending.proposal.stopPlan?.style, "none")
+        XCTAssertEqual(pending.proposal.stopPlan?.rationale, "Earnings gap risk is the thesis; a stop would lock in noise.")
+        XCTAssertEqual(pending.proposal.holdReason, "red_team_unavailable")
+        XCTAssertEqual(pending.proposal.humanReviewReasons?.count, 1)
+        XCTAssertEqual(pending.proposal.humanReviewReasons?.first?.code, "initial_red_team")
+        XCTAssertEqual(pending.proposal.humanReviewReasons?.first?.title, "Red Team could not run")
+        XCTAssertEqual(pending.proposal.humanReviewReasons?.first?.summary, "No model critiqued this trade.")
+        XCTAssertEqual(pending.proposal.dataAdjustments?.count, 1)
+        XCTAssertEqual(pending.decision?.washSale?.note, "IRA wash-sale rule disregarded by your Tax rules; this purchase is annotated and audited.")
+    }
+
+    func testProposalSafetyFieldsAbsentDecodeNil() throws {
+        let pending = try JSONDecoder().decode(
+            PendingProposal.self,
+            from: Data(#"""
+            {
+              "id": "p-legacy",
+              "proposal": {
+                "symbol": "MSFT",
+                "side": "buy",
+                "type": "market",
+                "quantity": 3,
+                "timeInForce": "day"
+              }
+            }
+            """#.utf8)
+        )
+        XCTAssertNil(pending.proposal.stopPlan)
+        XCTAssertNil(pending.proposal.holdReason)
+        XCTAssertNil(pending.proposal.humanReviewReasons)
+        XCTAssertNil(pending.proposal.dataAdjustments)
+        XCTAssertNil(pending.decision)
+        // A decision without a wash-sale audit still decodes; the note stays nil.
+        let withDecision = try JSONDecoder().decode(
+            PendingProposal.self,
+            from: Data(#"""
+            {
+              "id": "p-gate",
+              "decision": { "approved": true, "reasons": [] },
+              "proposal": { "symbol": "MSFT", "side": "buy", "type": "market", "timeInForce": "day" }
+            }
+            """#.utf8)
+        )
+        XCTAssertNil(withDecision.decision?.washSale)
+    }
+
+    func testPolicyExpiryMinutesDecodesAndAbsenceIsNil() throws {
+        let withExpiry = try JSONDecoder().decode(
+            PolicySummary.self,
+            from: Data(#"{"systemState":"active","strategyAuthority":"propose","proposalExpiryMinutes":90}"#.utf8)
+        )
+        XCTAssertEqual(withExpiry.proposalExpiryMinutes, 90)
+        let withoutExpiry = try JSONDecoder().decode(
+            PolicySummary.self,
+            from: Data(#"{"systemState":"active","strategyAuthority":"propose"}"#.utf8)
+        )
+        XCTAssertNil(withoutExpiry.proposalExpiryMinutes)
+        XCTAssertNil(PolicySummary.default.proposalExpiryMinutes)
+    }
+}
+
+#if DEBUG
+/// Pins the preview fixture decode so snapshot-shape drift fails in CI, not in a preview trap.
+final class PreviewFixturesTests: XCTestCase {
+    func testPreviewSnapshotDecodes() {
+        XCTAssertEqual(PreviewFixtures.snapshot.marketSession, "regular")
+        XCTAssertFalse(PreviewFixtures.snapshot.positions.isEmpty)
+    }
+}
+#endif

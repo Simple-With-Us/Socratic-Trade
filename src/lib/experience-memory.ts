@@ -37,9 +37,11 @@
  */
 import { envFlagOn } from "./rag/env-flag";
 import { normalizeSymbol } from "./money";
+import { enqueueMemoryWrite } from "./db-memory-outbox";
 import type { ContextDocument, RetrievalStatus, RetrievedChunk, StoreContextsResult } from "./vector-db";
 import type { FillEvent, FillSource, MarketFactorBreakdown, TradeProposal } from "./types";
 import { bumpVectorDocRetrieved } from "./db-memory-lifecycle";
+import { applyMemoryDecayWeighting, memoryDecayWeightingEnabled } from "./memory-decay";
 
 /** Source tag for closed-lot experience vectors — the "dedicated namespace" within the index. */
 export const EXPERIENCE_MEMORY_SOURCE = "experience-memory";
@@ -112,6 +114,10 @@ export interface ClosedLotExperienceInput {
   /** ENTRY proposal id — the key of the experience vector per the review spec. */
   entryProposalId?: string;
   exitProposalId?: string;
+  /** Closing fill id — accession disambiguator for proposal-less exits (bracket legs). */
+  exitFillId?: string;
+  /** Honest marker when the close was a broker-native bracket leg, not an app exit proposal. */
+  exitKind?: "bracket";
   thesisTag?: string;
   entryMarketRegime?: string;
   sector?: string;
@@ -182,7 +188,7 @@ export function buildClosedLotExperienceDocument(input: ClosedLotExperienceInput
       source: EXPERIENCE_MEMORY_SOURCE,
       // Keyed by the ENTRY proposalId (the decision the outcome belongs to); the exit fill id
       // disambiguates partial closes of one entry across multiple exits.
-      accession: `exp:${input.entryProposalId ?? "no-proposal"}:${input.exitProposalId ?? "manual"}`,
+      accession: `exp:${input.entryProposalId ?? "no-proposal"}:${input.exitProposalId ?? input.exitFillId ?? "manual"}`,
       timestamp: input.exitAt,
       doc_type: "socratic-decision",
       memory_kind: "experience",
@@ -196,6 +202,8 @@ export function buildClosedLotExperienceDocument(input: ClosedLotExperienceInput
       ...(typeof input.mfe === "number" ? { mfe: round2(input.mfe) } : {}),
       ...(input.entryProposalId ? { proposal_id: input.entryProposalId } : {}),
       ...(input.exitProposalId ? { exit_proposal_id: input.exitProposalId } : {}),
+      ...(input.exitFillId ? { exit_fill_id: input.exitFillId } : {}),
+      ...(input.exitKind ? { exit_kind: input.exitKind } : {}),
       ...(input.entryRunId ? { run_id: input.entryRunId } : {}),
       ...(input.exitRunId ? { exit_run_id: input.exitRunId } : {}),
       ...(input.thesisTag ? { thesis_tag: input.thesisTag } : {}),
@@ -242,8 +250,12 @@ export interface RecordClosedLotExperienceInput {
   source: FillSource;
   /** The just-inserted closing (sell/cover) fill. */
   closingFill: FillEvent;
-  /** The closing proposal (exit reason / mechanical-exit tags). */
-  closingProposal: TradeProposal;
+  /** The closing proposal (exit reason / mechanical-exit tags). Absent for broker-native
+   *  bracket exit legs, which have no app proposal — never synthesized (ST-4653). */
+  closingProposal?: TradeProposal;
+  /** Bracket container (parent) broker order id of a broker-originated exit leg. When set, the
+   *  experience is written ONLY for the FIFO lot provably opened by that container's opening fill. */
+  bracketParentOrderId?: string;
 }
 
 /**
@@ -254,13 +266,25 @@ export interface RecordClosedLotExperienceInput {
  * experience document per closed entry-lot.
  *
  * Best-effort by design: returns null (never throws) when the vector store isn't configured, the
- * closing fill isn't an accounting fill yet (live fills are `pending_reconciliation` until the
- * broker confirms — a known v1 gap, noted in the rollout), or no matching open lot existed.
+ * closing fill isn't an accounting fill yet, or no matching open lot existed. Live fills sit at
+ * `pending_reconciliation` until the broker confirms — that is NOT a lost write: strategy-execution.ts
+ * re-fires this hook when the receipt flips to `filled` (the only point live closed lots ever become
+ * experience memory), and ST-4653 broker-native bracket exit legs fire it from fill-reconciliation.ts.
+ * A genuine vector-store failure is enqueued to the memory-write outbox (db-memory-outbox.ts) for
+ * bounded durable retry rather than dropped.
+ *
+ * Proposal-optional bracket path (ST-4653): a broker-native bracket exit leg has no closing
+ * proposal. With `bracketParentOrderId` set, the write happens only for the FIFO lot opened by
+ * that container's opening fill, is tagged exit_kind "bracket" / risk_exit, and keys its
+ * accession by the entry proposal + closing fill id. Booking dedupe (broker order id) plus
+ * storeContexts content-hash dedup keep replays from duplicating the experience.
  */
-export async function recordClosedLotExperience(
+export async function recordClosedLotExperienceCore(
   input: RecordClosedLotExperienceInput
 ): Promise<StoreContextsResult | null> {
   if (!experienceMemoryEnabled()) return null;
+  // Opening fills never close a lot — guard here as well as at call sites.
+  if (input.closingFill.side !== "sell" && input.closingFill.side !== "cover") return null;
   try {
     const userId = input.userId ?? "local";
     const [{ listFillEvents }, { calculatePnl }, { storeContexts }] = await Promise.all([
@@ -271,22 +295,52 @@ export async function recordClosedLotExperience(
     const fills = listFillEvents(input.accountNumber, input.source, undefined, userId);
     const { closedLots } = calculatePnl(fills);
     const closingSymbol = normalizeSymbol(input.closingFill.symbol);
-    const matched = closedLots.filter(
+    let matched = closedLots.filter(
       (lot) => lot.symbol === closingSymbol && lot.exitAt === input.closingFill.filledAt
     );
+    // Bracket legs (ST-4653): key strictly by the FIFO entry lot opened by the bracket
+    // container's opening fill (brokerOrderId === parent container id). No provable entry
+    // fill, no FIFO lot at its entry stamp/price, or an ambiguous same-stamp/price opening
+    // set means no write — never guess which lot a broker exit closed.
+    let bracketEntryFill: FillEvent | undefined;
+    if (input.bracketParentOrderId) {
+      bracketEntryFill = fills.find(
+        (fill) =>
+          fill.brokerOrderId === input.bracketParentOrderId &&
+          (fill.side === "buy" || fill.side === "short") &&
+          normalizeSymbol(fill.symbol) === closingSymbol
+      );
+      if (!bracketEntryFill) return null;
+      const sameStampOpenings = fills.filter(
+        (fill) =>
+          normalizeSymbol(fill.symbol) === closingSymbol &&
+          fill.side === bracketEntryFill!.side &&
+          fill.filledAt === bracketEntryFill!.filledAt &&
+          fill.price === bracketEntryFill!.price &&
+          fill.id !== bracketEntryFill!.id
+      );
+      if (sameStampOpenings.length > 0) return null;
+      matched = matched.filter(
+        (lot) => lot.entryAt === bracketEntryFill!.filledAt && lot.entryPrice === bracketEntryFill!.price
+      );
+    }
     if (matched.length === 0) return null;
 
-    const riskExit = RISK_EXIT_THESIS_TAGS.has(input.closingProposal.tradeThesisTag);
+    const riskExit = input.bracketParentOrderId
+      ? true
+      : Boolean(input.closingProposal && RISK_EXIT_THESIS_TAGS.has(input.closingProposal.tradeThesisTag));
     const documents: ContextDocument[] = matched.map((lot) => {
       // Resolve the ENTRY fill for this lot (proposalId key + entry-state snapshot). entryAt +
       // symbol + entry side is unique per fill row in practice (one fill per proposal placement).
       const wantEntrySide = lot.side === "short" ? "short" : "buy";
-      const entryFill = fills.find(
-        (fill) =>
-          normalizeSymbol(fill.symbol) === closingSymbol &&
-          fill.side === wantEntrySide &&
-          fill.filledAt === lot.entryAt
-      );
+      const entryFill =
+        bracketEntryFill ??
+        fills.find(
+          (fill) =>
+            normalizeSymbol(fill.symbol) === closingSymbol &&
+            fill.side === wantEntrySide &&
+            fill.filledAt === lot.entryAt
+        );
       const entryProposal = proposalFromFillRaw(entryFill);
       return buildClosedLotExperienceDocument({
         userId,
@@ -303,6 +357,9 @@ export async function recordClosedLotExperience(
         exitRunId: input.closingFill.runId,
         entryProposalId: entryFill?.proposalId,
         exitProposalId: input.closingFill.proposalId,
+        ...(input.bracketParentOrderId
+          ? { exitFillId: input.closingFill.id, exitKind: "bracket" as const }
+          : {}),
         thesisTag: lot.thesisTag,
         entryMarketRegime: lot.regime,
         sector: lot.sector,
@@ -310,8 +367,13 @@ export async function recordClosedLotExperience(
         factorBreakdown: factorBreakdownFromFillRaw(entryFill),
         entryBreadthPct: breadthFromFillRaw(entryFill),
         entryRationale: entryProposal?.rationale,
-        exitThesisTag: input.closingProposal.tradeThesisTag,
-        exitRationale: input.closingProposal.rationale,
+        exitThesisTag:
+          input.closingProposal?.tradeThesisTag ?? (input.bracketParentOrderId ? "Bracket Exit" : undefined),
+        exitRationale:
+          input.closingProposal?.rationale ??
+          (input.bracketParentOrderId
+            ? "Broker-native bracket exit leg executed at the broker (no app exit proposal)."
+            : undefined),
         riskExit,
         mae: lot.mae,
         mfe: lot.mfe
@@ -323,11 +385,29 @@ export async function recordClosedLotExperience(
       scope: "private"
     });
   } catch (err) {
+    // Propagate genuine write failures: the public wrapper below enqueues a durable retry, and the
+    // outbox drain calls this core directly so it can count the failure toward the attempt cap.
+    throw err;
+  }
+}
+
+/**
+ * Fail-open public wrapper (the money-path write hook): never throws. On a genuine write failure it
+ * warns, enqueues the input to the memory-write outbox for bounded durable retry (ST-4678), and
+ * returns null — exactly the prior best-effort contract, plus the retry.
+ */
+export async function recordClosedLotExperience(
+  input: RecordClosedLotExperienceInput
+): Promise<StoreContextsResult | null> {
+  try {
+    return await recordClosedLotExperienceCore(input);
+  } catch (err) {
     // The experience write must never affect fill recording or the money path.
     console.warn(
       "[experience-memory] closed-lot experience write failed:",
       err instanceof Error ? err.message : String(err)
     );
+    enqueueMemoryWrite("closed-lot-experience", input, input.userId ?? "local", err);
     return null;
   }
 }
@@ -885,6 +965,20 @@ export async function retrieveDecisionExperiences(
       (chunk) =>
         chunkMeta(chunk, "run_id") !== input.runId && chunkMeta(chunk, "exit_run_id") !== input.runId
     );
+    // Soft-archive exclusion (OD-7, 2026-11-25): the weekly soft-archive sweep marks losing
+    // aged docs archived_at; that mark's only read-side consumer is here. Fail-open exactly
+    // like every lifecycle read -- a missing migration/table, a busy DB, or any error leaves
+    // the eligible order untouched (an unreadable archive ledger can never empty the prompt).
+    let live = eligible;
+    try {
+      const { listArchivedVectorIds } = await import("./db-memory-lifecycle");
+      const archivedIds = listArchivedVectorIds(input.userId, eligible.map((chunk) => chunk.id));
+      if (archivedIds.size > 0) {
+        live = eligible.filter((chunk) => !archivedIds.has(chunk.id));
+      }
+    } catch {
+      // Fail open to the incoming order.
+    }
     // Advisory usefulness re-rank (retrieval-usefulness join, handoff 4.1): doc types whose past
     // injections preceded better matured outcomes rank somewhat higher. RANK-STABLE: the nudge is
     // a bounded ±10% multiplier on an RRF-style positional base over the INCOMING order, so the
@@ -892,12 +986,14 @@ export async function retrieveDecisionExperiences(
     // preserved exactly when multipliers are equal (neutral prior for unseen kinds, off-switch
     // RETRIEVAL_USEFULNESS_WEIGHTING=off). NEVER excludes a kind and NEVER fails retrieval — any
     // error falls open to the incoming order above.
-    let ordered = eligible;
+    let ordered = live;
     try {
       const { applyRetrievalUsefulnessWeighting } = await import("./retrieval-usefulness");
-      ordered = applyRetrievalUsefulnessWeighting(eligible, input.userId);
+      ordered = applyRetrievalUsefulnessWeighting(live, input.userId);
     } catch {
-      ordered = eligible;
+      // Kody 4701858671: never fall back past the archived-id filter — a throw here must
+      // keep the live set, or soft-archived ids re-enter the prompt on the weighting error path.
+      ordered = live;
     }
     // Past-decision case affinity (ST-4539): the pass above is deliberately CROSS-SYMBOL
     // (`matchAllSymbols: true`), so before ST-4539 a prior on the very ticker being decided —
@@ -914,6 +1010,21 @@ export async function retrieveDecisionExperiences(
       ordered = applyPastCaseAffinityWeighting(ordered, caseAffinityContextFromCandidates(input));
     } catch {
       // Fail open to the incoming order — `ordered` is already the usefulness-weighted order.
+    }
+    // Bounded recency nudge (ST-4652): composed LAST, after the usefulness and affinity
+    // re-ranks, so outcome-earned importance and same-symbol affinity keep their say and
+    // recency only perturbs within its documented +/-15% positional band. ON by default
+    // (OD-7, owner-approved 2026-11-25); `RAG_MEMORY_DECAY_WEIGHTING=off` returns `ordered`
+    // untouched, preserving the pre-ST-4652 ordering byte-for-byte. Age is read from each
+    // chunk's own stamped date, so a missing vector_doc_lifecycle row can never change the
+    // order; undated chunks are neutral. Pure in-memory pass -- no extra query, embed, or
+    // DB read.
+    try {
+      if (memoryDecayWeightingEnabled()) {
+        ordered = applyMemoryDecayWeighting(ordered, Date.now());
+      }
+    } catch {
+      // Fail open to the incoming order — `ordered` is already the affinity-weighted order.
     }
     chunks = ordered.slice(0, k);
 

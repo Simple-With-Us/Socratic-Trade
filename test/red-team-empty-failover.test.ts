@@ -73,7 +73,17 @@ describe("debateProposal — malformed-content failover (prod 2026-07-28..30 'Re
   it("empty content from the primary fails over to the fallback reviewer, which serves the verdict", async () => {
     const { debateProposal } = await import("../src/lib/red-team");
     await setupWithFallback("RT_FO_EMPTY");
-    const calledModels = stubPrimaryFailure("");
+    const calledModels: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      const { model = "" } = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      calledModels.push(model);
+      const isFallback = model.includes("claude");
+      return Response.json({
+        model,
+        usage: { prompt_tokens: 100, completion_tokens: isFallback ? 20 : 0, cost: isFallback ? 0.015 : 0.002 },
+        choices: [{ message: { content: isFallback ? FALLBACK_VERDICT : "" } }]
+      });
+    });
 
     const result = await debateProposal(buyProposal(), undefined);
     expect(result.available).toBe(true);
@@ -83,6 +93,12 @@ describe("debateProposal — malformed-content failover (prod 2026-07-28..30 'Re
     expect(calledModels.length).toBe(2);
     expect(calledModels[0]).toContain("gpt-4.1-mini");
     expect(calledModels[1]).toContain("claude");
+    expect(result.model).toContain("claude");
+    const { getDb } = await import("../src/lib/db");
+    const rows = getDb().prepare(
+      "SELECT status, cost_usd FROM llm_usage WHERE context = 'red-team' ORDER BY cost_usd"
+    ).all();
+    expect(rows).toEqual([{ status: null, cost_usd: 0.002 }, { status: null, cost_usd: 0.015 }]);
   });
 
   it("multiple conflicting verdict blocks from the primary fail over instead of declaring unavailable", async () => {

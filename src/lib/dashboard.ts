@@ -1,3 +1,5 @@
+import { getLlmUsageByStrategyRun } from "./llm-usage";
+import { attachRunModelReceipts } from "./strategy-run-model-receipts";
 import {
   audit,
   dailyExecutionStats,
@@ -30,7 +32,7 @@ import {
   getRedTeamCriticFailureStats
 } from "./db";
 import { getSymbolLatestPrices } from "./db-fundamentals";
-import { buildAuditFeed, buildSymbolMetaBySymbol, buildUnifiedFeed } from "./dashboard-feed";
+import { buildAuditFeed, buildSymbolMetaBySymbol, buildUnifiedFeed, OPS_AUDIT_KINDS } from "./dashboard-feed";
 import { applyPositionPriceFallback } from "./dashboard-price-fallback";
 import type { StrategyDecisionLike } from "./dashboard-feed";
 import { currentMarketSession } from "./market-hours";
@@ -38,6 +40,8 @@ import { isUnusableEmptyMarketScan } from "./scan-singleflight";
 import { normalizeSymbol } from "./money";
 import { isDelayedYahooFallbackQuote } from "./quote-delayed-fallback";
 import { cascadeFreshMaxAgeMs, fetchFreshQuotesCascade, isQuoteFresh, resolveVenueQuoteMode } from "./quotes-cascade";
+import { isAlpacaPaperAccount } from "./alpaca-paper-quotes";
+import { alignBrokerQuoteRecord, choosePaperPrice, paperDelayedPricePolicy } from "./paper-delayed-price-policy";
 import {
   calculatePnl,
   getPerformanceSummary,
@@ -50,8 +54,10 @@ import {
   type PrefetchedPnl
 } from "./performance";
 import { computeSpyBenchmarkDetailed, type SpyBenchmarkResult } from "./benchmark";
-import { brokerFlowOnDay, isBrokerTransferActivity } from "./broker-cash-flows";
-import { isoDate } from "./cash-flows";
+import { brokerFlowOnDay, isBrokerTransferActivity, isVerifiedEmptyAlpacaPaperLedger } from "./broker-cash-flows";
+import { computeDayPnlInferredHint, isoDate } from "./cash-flows";
+import { fetchTradierTransferLedger } from "./tradier";
+import { recordBenchmarkState } from "./benchmark-state";
 import { fetchAlpacaDailyEquityHistory, fetchAlpacaNonTradeActivities } from "./alpaca-account-insights";
 import { centralTradingDayKey } from "./trading-day";
 import { getTaxSummary, overlayAccountTaxationType } from "./tax";
@@ -90,6 +96,7 @@ import {
   projectMarketScanForClient,
   projectOrdersForClientSnapshot
 } from "./dashboard-snapshot-projection";
+import { latestPersistedMarketScan } from "./market-scan-latest";
 
 export {
   DASHBOARD_SNAPSHOT_TTL_MS,
@@ -233,11 +240,51 @@ function approveBlockingTimeouts(timedOutSections: readonly string[]): string[] 
   return timedOutSections.filter((section) => blocking.has(section));
 }
 
+/** Audit rows behind the Activity Audit Log and the run cards.  Live 2026-11-30: background ingest
+ *  receipts (disclosure_rag_embed, roic_transcript_refresh, vector_store, due-jobs drains — all
+ *  OPS_AUDIT_KINDS, user-wide) logged 500+ rows in the four hours after two manual Run once runs,
+ *  so a single newest-100 window held only System-bucket noise and both runs' cards (strategy_run
+ *  and its runId group) never reached the feed — the owner saw "nothing in Activity".  Take the
+ *  decision window WITHOUT ops kinds, plus a small ops window so the collapsed System bucket still
+ *  renders, and merge newest-first. */
+export const ACTIVITY_AUDIT_LIMIT = 100;
+export const ACTIVITY_OPS_AUDIT_LIMIT = 25;
+/** Positive guarantee for run cards: the decisions window excludes only OPS kinds, so another
+ *  telemetry flood (llm_call_latency, signal_snapshot, ...) could still fill it.  The newest runs
+ *  are read by kind (an index-friendly IN), bounded to the last day and a handful of rows so the
+ *  extra read never parses more than a few strategy_run payloads and never resurfaces stale runs. */
+export const ACTIVITY_RUN_AUDIT_LIMIT = 5;
+export const ACTIVITY_RUN_AUDIT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const ACTIVITY_RUN_AUDIT_KINDS = ["strategy_run"] as const;
+export function listActivityAudit(
+  userId: string,
+  connectedAccountId?: string
+): ReturnType<typeof listAudit> {
+  const opsKinds = [...OPS_AUDIT_KINDS];
+  const decisions = listAudit(ACTIVITY_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
+    excludeKinds: opsKinds
+  });
+  const ops = listAudit(ACTIVITY_OPS_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
+    onlyKinds: opsKinds
+  });
+  const runs = listAudit(ACTIVITY_RUN_AUDIT_LIMIT, userId, connectedAccountId, Boolean(connectedAccountId), {
+    onlyKinds: ACTIVITY_RUN_AUDIT_KINDS,
+    sinceCreatedAt: new Date(Date.now() - ACTIVITY_RUN_AUDIT_WINDOW_MS).toISOString()
+  });
+  const seen = new Set<string>();
+  const merged = [...decisions, ...runs, ...ops].filter((e) => (seen.has(e.id) ? false : (seen.add(e.id), true)));
+  return merged.sort((a, b) =>
+    a.createdAt === b.createdAt ? 0 : a.createdAt < b.createdAt ? 1 : -1
+  );
+}
+
 /** Advisory-audit rate limiter: the dashboard snapshot recomputes on every console load, so an
  *  ongoing condition (dead SPY feed, unverified inferred transfer) would otherwise write a row
  *  per refresh. One row per kind per window is plenty for an advisory; uses the stamp-only audit
  *  read (payload never parsed). Never throws into the snapshot path. */
 const ADVISORY_AUDIT_WINDOW_MS = 6 * 60 * 60 * 1000;
+/** Advisory audit rows older than this never become notification chips. */
+const ADVISORY_NOTIFICATION_WINDOW_MS = 24 * 60 * 60 * 1000;
 function auditAdvisoryRateLimited(kind: string, payload: unknown, userId: string, connectedAccountId?: string): void {
   try {
     const last = latestAuditStampByKind(kind, userId, connectedAccountId);
@@ -470,6 +517,23 @@ function markSnapshotPartial<T extends object>(value: T, reason: string): T & { 
 
 /** DB-only snapshot used when a cold compute is still running past the phone budget.  No broker
  *  or provider calls.  The in-flight compute keeps going and fills the cache for the next poll. */
+function strategyRunsWithModelReceipts(userId: string, connectedAccountId?: string) {
+  const runs = listStrategyRuns(40, userId, connectedAccountId);
+  const oldest = runs.at(-1);
+  if (!oldest) return runs;
+  try {
+    return attachRunModelReceipts(runs, getLlmUsageByStrategyRun({
+      userId,
+      sinceIso: oldest.startedAt,
+      connectedAccountId,
+      includeReceiptDetails: true
+    }));
+  } catch {
+    // A ledger read must never hide the stored run history.
+    return runs;
+  }
+}
+
 function degradedDashboardSnapshot(
   userId: string,
   currentUser: string | CurrentUserDisplay | undefined,
@@ -553,7 +617,7 @@ function degradedDashboardSnapshot(
     dailyStats: { orderCount: 0, openingOrderCount: 0, notional: 0 },
     strategyRuns: (() => {
       try {
-        return listStrategyRuns(40, userId, policy.connectedAccountId);
+        return strategyRunsWithModelReceipts(userId, policy.connectedAccountId);
       } catch {
         return [];
       }
@@ -709,6 +773,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
     orders: EquityOrder[];
     portfolioReadError?: string;
     currentPrices: Record<string, number>;
+    priceDelay?: { label: "15-min delayed"; asOf: string };
   }> = (async () => {
     let brokerAccountReadError: string | undefined;
     const handleAccountsReadFailure = (message: string) => {
@@ -794,6 +859,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
       let options: OptionPosition[] = [];
       let orders: EquityOrder[] = [];
       let currentPrices: Record<string, number> = {};
+      let priceDelay: { label: "15-min delayed"; asOf: string } | undefined;
 
       if (targetAccountNumber && gateway) {
         // Options depend only on the account number, so fetch them concurrently with the
@@ -929,6 +995,13 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
               console.warn("[dashboard] fetchFreshQuotesCascade fallback error:", err);
             }
           }
+          if (isAlpacaPaperAccount(activeAccount)) {
+            const paperPolicy = paperDelayedPricePolicy(activeAccount, snapshotStartedAt);
+            quotes = alignBrokerQuoteRecord(quotes, paperPolicy);
+            if (paperPolicy.asOf) {
+              priceDelay = { label: paperPolicy.label, asOf: paperPolicy.asOf };
+            }
+          }
           currentPrices = Object.fromEntries(
             Object.values(quotes)
               .filter((quote) => typeof quote.price === "number" && quote.price > 0)
@@ -938,6 +1011,13 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
           // it from position.marketValue would show a derived cost basis as if it
           // were a live quote (applyPositionPriceFallback).
           currentPrices = applyPositionPriceFallback(currentPrices, positions, venueMode);
+          if (priceDelay) {
+            positions = positions.map((position) => {
+              const delayed = currentPrices[normalizeSymbol(position.symbol)];
+              if (delayed === undefined || !Number.isFinite(position.quantity) || position.quantity === 0) return position;
+              return { ...position, marketValue: Math.round(delayed * position.quantity * 100) / 100 };
+            });
+          }
         }
       }
 
@@ -946,7 +1026,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
       // "open order" — src/lib/order-role-context.ts. No-ops (returns orders unchanged) when there's no
       // resolved account number to scope the underlying tracking-table reads to.
       const rolesAttachedOrders = attachOrderRoles(orders, userId, targetAccountNumber ?? "");
-      return { accountNumber: targetAccountNumber, portfolio, positions, options, orders: rolesAttachedOrders, currentPrices };
+      return { accountNumber: targetAccountNumber, portfolio, positions, options, orders: rolesAttachedOrders, currentPrices, priceDelay };
     })();
 
     const [rawAccounts, portfolioData] = await Promise.all([accountsPromise, portfolioChainPromise]);
@@ -985,7 +1065,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
       });
     }
 
-    return { accounts, liveAccounts, brokerAccountReadError, accountNumber: portfolioData.accountNumber, portfolio: portfolioData.portfolio, positions: portfolioData.positions, options: portfolioData.options, orders: portfolioData.orders, portfolioReadError, currentPrices: portfolioData.currentPrices };
+    return { accounts, liveAccounts, brokerAccountReadError, accountNumber: portfolioData.accountNumber, portfolio: portfolioData.portfolio, positions: portfolioData.positions, options: portfolioData.options, orders: portfolioData.orders, portfolioReadError, currentPrices: portfolioData.currentPrices, priceDelay: portfolioData.priceDelay };
   })();
 
   const robinhoodMcpHealthPromise: Promise<RobinhoodMcpHealth | undefined> =
@@ -1051,7 +1131,8 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
     options,
     orders,
     portfolioReadError,
-    currentPrices
+    currentPrices,
+    priceDelay
   } = brokerChain;
 
   const accountReadiness = accountReadinessForSnapshot({
@@ -1111,7 +1192,12 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
       equity: snapshot.equity,
       source: scorecardSource,
       cash: snapshot.cash,
-      positionsValue: snapshot.positionsValue
+      positionsValue: snapshot.positionsValue,
+      // Preserve own-run alignment and the request's lower bound, without
+      // pretending either timestamp identifies exact broker cash capture.
+      runId: snapshot.runId,
+      runStartedAt: snapshot.runStartedAt,
+      cashRequestStartedAt: snapshot.cashRequestStartedAt
     }));
     let curveForBenchmark = dailyCurve.length >= 2 ? dailyCurve : curve;
     // Broker-history fallback: local snapshots are only written by strategy runs, so an
@@ -1156,6 +1242,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
               equity: displayPortfolio.totalMarketValue,
               source: scorecardSource,
               cash: displayPortfolio.cash,
+              cashRequestStartedAt: displayPortfolio.cashRequestStartedAt,
               positionsValue: displayPortfolio.equityMarketValue
             }
           ]
@@ -1165,31 +1252,77 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
     const benchmarkFills = scorecardSource === "live" ? liveFills : paperFills;
     const activityWait = snapshotSectionWaitMs(snapshotStartedAt, 4_000);
     let brokerActivities: Awaited<ReturnType<typeof fetchAlpacaNonTradeActivities>>["activities"] = [];
+    let brokerLedgerComplete = false;
     if (activeAccount?.broker === "alpaca") {
       if (activityWait <= 0) {
         timedOutSections.push("fetchAlpacaNonTradeActivities");
       } else {
-        brokerActivities = await withDeadline(
+        const ledger = await withDeadline<Awaited<ReturnType<typeof fetchAlpacaNonTradeActivities>> | null>(
           // category=non_trade_activity, classified client-side in broker-cash-flows: a server-side
           // activity_types filter once carried a non-Alpaca code ("DIVTX") and could not name every
           // IRA cash type (2026-09-24).  Same fallback-aware reader as the drawdown HWM and the ops
           // routes, so a rejected `category` degrades to the documented type list, not to [].
-          fetchAlpacaNonTradeActivities(userId, { connectedAccountId: activeAccount?.id }).then((ledger) => ledger.activities),
+          fetchAlpacaNonTradeActivities(userId, { connectedAccountId: activeAccount.id }),
           activityWait,
-          () => [],
+          () => null,
           "fetchAlpacaNonTradeActivities",
           timedOutSections
         );
+        brokerActivities = ledger?.activities ?? [];
+        brokerLedgerComplete = isVerifiedEmptyAlpacaPaperLedger(
+          ledger, activeAccount.environment === "paper" && scorecardSource === "paper"
+        );
+      }
+    }
+    // Tradier: its own history is the transfer ledger (read-only). Only a complete, non-empty read
+    // makes the ledger authoritative; any failure leaves the existing no-guessing behavior.
+    if (activeAccount?.broker === "tradier") {
+      if (activityWait <= 0) {
+        timedOutSections.push("fetchTradierTransferLedger");
+      } else {
+        const ledger = await withDeadline(
+          fetchTradierTransferLedger(userId, activeAccount.id),
+          activityWait,
+          () => ({ ok: false, activities: [] as typeof brokerActivities }),
+          "fetchTradierTransferLedger",
+          timedOutSections
+        );
+        if (ledger.ok) {
+          brokerActivities = ledger.activities;
+          brokerLedgerComplete = true;
+        }
       }
     }
     const todayKey = centralTradingDayKey(new Date());
-    // Only transfer-class rows make the broker ledger authoritative for today's flow (a category
-    // read also returns splits / option events, which must not suppress the inference fallback).
-    if (brokerActivities.some(isBrokerTransferActivity)) {
+    // Reported movements or a verified complete ledger are authoritative for today's flow.
+    // A partial read with only non-transfer rows still cannot prove zero.
+    if (brokerLedgerComplete || brokerActivities.some(isBrokerTransferActivity)) {
       performance.dayPnlHints = {
         todayBrokerFlow: brokerFlowOnDay(brokerActivities, todayKey),
         cashFlowSource: "broker"
       };
+    } else {
+      // No broker transfer ledger: the console's day-P&L falls back to equity/fill inference,
+      // and PerformanceSummary.fills is display-truncated to the newest 100 fills — a ledger
+      // that outgrew the tail would drop fills the inference needs and mint a phantom transfer.
+      // Compute the inferred flow HERE, where the full per-mode ledger is already prefetched
+      // (listFillEvents with no limit argument = the unbounded per-account, per-source ledger),
+      // and ship it as a self-describing hint (day key, baseline, portfolio inputs) so a stale
+      // or mismatched consumer provably ignores it. Best-effort: any failure leaves the hint
+      // absent and the console keeps its tail-bounded fallback — never a broken snapshot.
+      try {
+        const todayInferredFlow = computeDayPnlInferredHint({
+          liveCurve: performance.liveEquityCurve,
+          paperCurve: performance.paperEquityCurve,
+          liveFills,
+          paperFills,
+          mode: scorecardSource,
+          portfolio: displayPortfolio
+        });
+        if (todayInferredFlow) performance.dayPnlHints = { todayInferredFlow };
+      } catch {
+        // absent hint -> console fallback; do not fail the snapshot over a display hint
+      }
     }
     const benchmarkWait = snapshotSectionWaitMs(snapshotStartedAt, 4_000);
     let benchmarkResult: SpyBenchmarkResult = {
@@ -1200,7 +1333,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
       timedOutSections.push("computeSpyBenchmark");
     } else {
       benchmarkResult = await withDeadline<SpyBenchmarkResult>(
-        computeSpyBenchmarkDetailed(tippedCurve, userId, Date.now(), benchmarkFills, brokerActivities).catch((error) => ({
+        computeSpyBenchmarkDetailed(tippedCurve, userId, Date.now(), benchmarkFills, brokerActivities, { brokerLedgerComplete }).catch((error) => ({
           comparison: null,
           unavailable: { reason: "fetch-failed" as const, detail: messageFromUnknownError(error).slice(0, 200) }
         })),
@@ -1210,6 +1343,21 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
         timedOutSections
       );
     }
+    // Ops visibility (token-gated /api/ops/snapshot): the last result per account, names and numbers only.
+    recordBenchmarkState(activeAccount?.id ?? policy.connectedAccountId, {
+      status: benchmarkResult.comparison ? "ok" : "unavailable",
+      reason: benchmarkResult.unavailable?.reason ?? null,
+      detail: benchmarkResult.unavailable?.detail?.slice(0, 200) ?? null,
+      cashFlowSource: benchmarkResult.comparison?.cashFlowSource ?? null,
+      brokerLedgerComplete,
+      benchmarkSymbol: benchmarkResult.comparison?.benchmarkSymbol ?? "SPY",
+      startDate: benchmarkResult.comparison?.startDate ?? null,
+      endDate: benchmarkResult.comparison?.endDate ?? null,
+      accountReturnPct: benchmarkResult.comparison?.accountReturnPct ?? null,
+      benchmarkReturnPct: benchmarkResult.comparison?.benchmarkReturnPct ?? null,
+      excessReturnPct: benchmarkResult.comparison?.excessReturnPct ?? null,
+      timedOutSections: timedOutSections.filter((name) => name === "computeSpyBenchmark" || name === "fetchTradierTransferLedger")
+    });
     if (benchmarkResult.comparison) {
       performance.benchmark = benchmarkResult.comparison;
       // #2557: an inferred transfer failed the equity-delta sanity bound — it was shown but
@@ -1233,7 +1381,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
       const { reason, detail } = benchmarkResult.unavailable;
       // Feed failures get a first-class "benchmark unavailable" state + one advisory audit;
       // young-account insufficiency keeps the quiet "not computable yet" copy (no audit).
-      if (reason === "insufficient-history" || reason === "insufficient-overlap") {
+      if (reason === "insufficient-history" || reason === "insufficient-overlap" || reason === "snapshot-timing-unknown") {
         // Name it instead of leaving the card silently absent (the Alpaca Paper
         // symptom: no explanation anywhere). No audit — this is a young/cold
         // account, not an outage.
@@ -1243,6 +1391,16 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
         performance.benchmarkUnavailable = benchmarkResult.unavailable;
         auditAdvisoryRateLimited(
           "benchmark_unavailable",
+          { benchmarkSymbol: "SPY", reason, detail },
+          userId,
+          policy.connectedAccountId
+        );
+      }
+      if (reason === "snapshot-timing-unknown") {
+        // Own kind: the advisory window is per kind, so this row must not suppress a later feed
+        // failure row (and the reverse).  The card itself is set in the branch above.
+        auditAdvisoryRateLimited(
+          "benchmark_timing_unknown",
           { benchmarkSymbol: "SPY", reason, detail },
           userId,
           policy.connectedAccountId
@@ -1296,13 +1454,14 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
     ? ({ ...(latestRunAudit.payload as StrategyDecisionLike), createdAt: latestRunAudit.createdAt } satisfies StrategyDecisionLike)
     : undefined;
 
-  const latestScanAudit = (policy.connectedAccountId
-    ? latestAuditByKind("market_scan", userId, policy.connectedAccountId)
-    : undefined) ?? latestAuditByKind("market_scan", userId);
-  
-  const standaloneScanPayload = latestScanAudit?.payload as { scan?: MarketScan } | undefined;
-  const standaloneScanRaw = standaloneScanPayload?.scan
-    ? { ...standaloneScanPayload.scan, createdAt: latestScanAudit!.createdAt }
+  // ST-4641: the standalone `market_scan` tape lives in the durable `market_scan_latest` row
+  // (one per user+scope); the `market_scan` audit row now stores only a bounded summary, so it
+  // can no longer be the source of the console's last-good scan.  The shared reader keeps the
+  // legacy pre-ST-4641 audit fallback (and backfills it into the table once), so the console
+  // behaves exactly like the freshness lane and /api/scan across the deploy boundary.
+  const latestMarketScan = latestPersistedMarketScan(userId, policy.connectedAccountId);
+  const standaloneScanRaw = latestMarketScan
+    ? { ...latestMarketScan.scan, createdAt: latestMarketScan.entry.createdAt }
     : undefined;
   // Abort/empty 200s (d0359642: 505 scanned, 0 quotes) must not replace last-good.
   const standaloneScan = standaloneScanRaw && !isUnusableEmptyMarketScan(standaloneScanRaw)
@@ -1346,11 +1505,13 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
   // review panel shows the whole backlog. Provenance is preserved via `connectedAccountId`.
   // This also matches the decision-detail page, which already fetched proposals user-wide.
   const socraticFrameworkProposals = listSocraticFrameworkProposals(userId, { limit: 25 });
-  const audit = policy.connectedAccountId
-    ? listAudit(100, userId, policy.connectedAccountId, true)
-    : listAudit(100, userId);
+  const audit = listActivityAudit(userId, policy.connectedAccountId);
 
+  // The decisions window is no longer an implicit "newest 100 of everything", so bound advisory
+  // chips explicitly: an old veto or anomaly must not render as a fresh "sent" notification.
+  const advisoryCutoffMs = Date.now() - ADVISORY_NOTIFICATION_WINDOW_MS;
   const advisoryAudits = audit
+    .filter((e) => Date.parse(e.createdAt) >= advisoryCutoffMs)
     .filter((e) =>
       [
         "deterministic_bear_veto",
@@ -1436,11 +1597,23 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
   // Loaded for every order symbol; the client keeps its own preference order (held mark → scan
   // → this store → "—") and always age-tags the store's as_of. Best-effort: a read failure just
   // omits the map.
+  const delayedLatestPrices = (symbols: string[]) => {
+    const prices = getSymbolLatestPrices(symbols);
+    if (!isAlpacaPaperAccount(activeAccount)) return prices;
+    const paperPolicy = paperDelayedPricePolicy(activeAccount, snapshotStartedAt);
+    const kept: typeof prices = {};
+    for (const [symbol, row] of Object.entries(prices)) {
+      const chosen = choosePaperPrice([{ price: row.price, asOf: row.asOf, provider: row.source }], paperPolicy);
+      if (chosen.withheld || chosen.price === undefined || !chosen.asOf) continue;
+      kept[symbol] = { price: chosen.price, asOf: chosen.asOf, source: row.source };
+    }
+    return kept;
+  };
   const orderPriceFallbacks = (() => {
     try {
       const symbols = [...new Set(orders.map((order) => order.symbol))];
       if (symbols.length === 0) return undefined;
-      const prices = getSymbolLatestPrices(symbols);
+      const prices = delayedLatestPrices(symbols);
       return Object.keys(prices).length > 0 ? prices : undefined;
     } catch {
       return undefined;
@@ -1495,7 +1668,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
         ...pendingProposals.map((item) => item.proposal.symbol),
         ...recentProposals.map((item) => item.proposal.symbol)
       ];
-      const prices = getSymbolLatestPrices(symbols);
+      const prices = delayedLatestPrices(symbols);
       return Object.keys(prices).length > 0 ? prices : undefined;
     } catch {
       return undefined;
@@ -1590,6 +1763,12 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
     );
   }
 
+  const accountPaperPolicy = paperDelayedPricePolicy(activeAccount, snapshotStartedAt);
+  const resolvedPriceDelay = priceDelay ?? (
+    accountPaperPolicy.active && accountPaperPolicy.asOf
+      ? { label: accountPaperPolicy.label, asOf: accountPaperPolicy.asOf }
+      : undefined
+  );
   const blockingTimeouts = approveBlockingTimeouts(timedOutSections);
   const partialReason = blockingTimeouts.length > 0
     ? `Snapshot section timed out (${blockingTimeouts.join(", ")}).  Partial data is shown so the request stays inside the phone's 30s limit.`
@@ -1629,6 +1808,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
     unifiedFeed,
     latestStrategyRun: clientLatestStrategyRun,
     latestScan: clientLatestScan,
+    ...(resolvedPriceDelay ? { priceDelay: resolvedPriceDelay } : {}),
     weeklyMarketDigest: weeklyMarketDigestForScan(
       userId,
       newestScan &&
@@ -1638,7 +1818,7 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
         : undefined
     ),
     dailyStats,
-    strategyRuns: listStrategyRuns(40, userId, policy.connectedAccountId),
+    strategyRuns: strategyRunsWithModelReceipts(userId, policy.connectedAccountId),
     pendingProposals: pendingProposalsWithPerf,
     recentProposals: recentProposalsWithPerf,
     performance,

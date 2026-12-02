@@ -1,13 +1,23 @@
 import SwiftUI
 
 struct ProposalsView: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
 
     @State private var confirmingProposal: PendingProposal?
     @State private var confirmationText = ""
     @State private var presentedSymbol: PresentedSymbol?
+    /// Triage choices persist across launches (key convention: appLock.enabled.v1, mobileTabs.v1).
+    @AppStorage("proposals.filter.v1") private var proposalFilter: ProposalTriageFilter = .all
+    @AppStorage("proposals.sort.v1") private var proposalSort: ProposalSortOrder = .newest
     /// Set when a deep link named one proposal: that card is scrolled to and ringed.
     @Binding private var focusedProposalId: String?
+    /// Session-only triage override for a deep-linked landing: shows .all WITHOUT touching the
+    /// persisted `proposals.filter.v1` choice (Kody 68B7ma — a persisted write erased the user's
+    /// saved selection across launches). Cleared as soon as the user picks a chip themselves.
+    @State private var deepLinkFilterOverride: ProposalTriageFilter?
+    /// The focus id the override was seeded FOR: a view re-appearance (Kody 68Dw1F) must not
+    /// re-clobber a chip the user picked since then, so the seed runs once per focus target.
+    @State private var seededForFocusId: String?
 
     init(focusedProposalId: Binding<String?> = .constant(nil)) {
         self._focusedProposalId = focusedProposalId
@@ -17,6 +27,29 @@ struct ProposalsView: View {
         SnapshotScaffold(scrollTarget: focusedProposalId) { snapshot in
             ProposalQueueSummary(snapshot: snapshot)
                 .cardSpansAllColumns()
+                .onAppear {
+                    // onChange never fires for the value a deep link arrives WITH, so seed the
+                    // landing override directly — but only once per focus target (Kody 68CPFw /
+                    // 68Dw1F): a re-appearance while the focus still holds must not re-clobber a
+                    // chip the user picked in between.
+                    if let target = focusedProposalId, target != seededForFocusId {
+                        deepLinkFilterOverride = .all
+                        seededForFocusId = target
+                    }
+                }
+                .onChange(of: focusedProposalId) { _, target in
+                    if let target, target != seededForFocusId {
+                        deepLinkFilterOverride = .all
+                        seededForFocusId = target
+                    } else if target == nil {
+                        // Kody 68OKt0: the focus expired and cleared — reset the seed marker so a
+                        // LATER deep link to the SAME proposal id seeds again instead of skipping.
+                        seededForFocusId = nil
+                    }
+                }
+                .onChange(of: proposalFilter) { _, _ in
+                    deepLinkFilterOverride = nil
+                }
             if snapshot.pendingProposals.isEmpty {
                 EmptyStateCard(
                     title: "No proposals waiting",
@@ -24,44 +57,69 @@ struct ProposalsView: View {
                     systemImage: "checkmark.seal"
                 )
             } else {
-                ForEach(snapshot.pendingProposals) { proposal in
-                    let feedback = store.proposalActionFeedback(proposalId: proposal.id)
-                    ProposalCard(
-                        proposal: proposal,
-                        feedback: feedback,
-                        approveBusy: store.isBusy(approveOperationID(proposal)),
-                        rejectBusy: store.isBusy(rejectOperationID(proposal)),
-                        retryBusy: store.isBusy(retryOperationID(proposal)),
-                        approveDisabled: !store.canSubmit("proposal.approve"),
-                        rejectDisabled: !store.canSubmit("proposal.reject"),
-                        retryDisabled: !store.canSubmit("proposal.retry_red_team"),
-                        requiresTypedConfirmation: requiresLiveConfirmation(proposal, snapshot: snapshot),
-                        openingInExitOnly: openingInExitOnly(proposal, snapshot: snapshot),
-                        approve: { approve(proposal, snapshot: snapshot) },
-                        reject: { reject(proposal) },
-                        retryRedTeam: { retryRedTeam(proposal) },
-                        presentedSymbol: $presentedSymbol
+                ProposalTriageBar(
+                    filter: Binding(
+                        get: { deepLinkFilterOverride ?? proposalFilter },
+                        set: { newValue in
+                            proposalFilter = newValue
+                            deepLinkFilterOverride = nil
+                        }
+                    ),
+                    sort: $proposalSort
+                )
+                .cardSpansAllColumns()
+                let visible = sortedProposals(
+                    snapshot.pendingProposals.filter { matchesProposalFilter($0, filter: deepLinkFilterOverride ?? proposalFilter) },
+                    by: proposalSort
+                )
+                if visible.isEmpty {
+                    EmptyStateCard(
+                        title: "No Matching Proposals",
+                        message: "No proposals match this filter.",
+                        systemImage: "line.3.horizontal.decrease.circle"
                     )
-                    // Swipe is REJECT-only — approval always goes through the buttons
-                    // (and, for live orders, the typed confirmation).  Same handler and
-                    // ceremony as the on-card Reject button.
-                    .swipeRevealAction(
-                        title: "Reject",
-                        systemImage: "xmark",
-                        tint: AppPalette.negative,
-                        isEnabled: store.canSubmit("proposal.reject")
-                            && !store.isBusy(rejectOperationID(proposal))
-                            && feedback?.isInFlight != true
-                            && feedback?.isSettledSuccess != true
-                    ) {
-                        reject(proposal)
-                    }
-                    .id(proposal.id)
-                    .overlay {
-                        if focusedProposalId == proposal.id {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .stroke(AppPalette.accent, lineWidth: 2)
-                                .allowsHitTesting(false)
+                } else {
+                    ForEach(visible) { proposal in
+                        let feedback = store.proposalActionFeedback(proposalId: proposal.id)
+                        ProposalCard(
+                            proposal: proposal,
+                            positions: snapshot.positions,
+                            proposalExpiryMinutes: snapshot.policy.proposalExpiryMinutes,
+                            feedback: feedback,
+                            approveBusy: store.isBusy(approveOperationID(proposal)),
+                            rejectBusy: store.isBusy(rejectOperationID(proposal)),
+                            retryBusy: store.isBusy(retryOperationID(proposal)),
+                            approveDisabled: !store.canSubmit("proposal.approve"),
+                            rejectDisabled: !store.canSubmit("proposal.reject"),
+                            retryDisabled: !store.canSubmit("proposal.retry_red_team"),
+                            requiresTypedConfirmation: requiresLiveConfirmation(proposal, snapshot: snapshot),
+                            openingInExitOnly: openingInExitOnly(proposal, snapshot: snapshot),
+                            approve: { approve(proposal, snapshot: snapshot) },
+                            reject: { reject(proposal) },
+                            retryRedTeam: { retryRedTeam(proposal) },
+                            presentedSymbol: $presentedSymbol
+                        )
+                        // Swipe is REJECT-only — approval always goes through the buttons
+                        // (and, for live orders, the typed confirmation).  Same handler and
+                        // ceremony as the on-card Reject button.
+                        .swipeRevealAction(
+                            title: "Reject",
+                            systemImage: "xmark",
+                            tint: AppPalette.negative,
+                            isEnabled: store.canSubmit("proposal.reject")
+                                && !store.isBusy(rejectOperationID(proposal))
+                                && feedback?.isInFlight != true
+                                && feedback?.isSettledSuccess != true
+                        ) {
+                            reject(proposal)
+                        }
+                        .id(proposal.id)
+                        .overlay {
+                            if focusedProposalId == proposal.id {
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .stroke(AppPalette.accent, lineWidth: 2)
+                                    .allowsHitTesting(false)
+                            }
                         }
                     }
                 }
@@ -202,6 +260,113 @@ struct ProposalsView: View {
     }
 }
 
+/// Triage buckets for the pending queue.  Every row here is status "proposed" server-side
+/// (listPendingProposals returns only that status), so the buckets split on the decision
+/// receipts the card decodes: holds that need an owner call, Red Team rejections, and the
+/// rest.  Buckets may overlap — a held Red rejection appears under both.
+enum ProposalTriageFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case needsReview = "Needs Review"
+    case redRejected = "Red Rejected"
+    case ready = "Ready"
+
+    var id: String { rawValue }
+}
+
+enum ProposalSortOrder: String, CaseIterable, Identifiable {
+    case newest = "Newest"
+    case oldest = "Oldest"
+    case confidence = "Confidence"
+
+    var id: String { rawValue }
+}
+
+func matchesProposalFilter(_ proposal: PendingProposal, filter: ProposalTriageFilter) -> Bool {
+    let needsReview = (proposal.proposal.holdReason?.isEmpty == false)
+        || !(proposal.proposal.humanReviewReasons ?? []).isEmpty
+    let redRejected = proposal.proposal.redTeamVerdict?.rejected == true
+        || proposal.proposal.redTeamVerdict?.verdict == "reject"
+    switch filter {
+    case .all: return true
+    case .needsReview: return needsReview
+    case .redRejected: return redRejected
+    case .ready: return !needsReview && !redRejected
+    }
+}
+
+/// Deterministic ordering: unreadable dates and missing scores sort last, ties break on id
+/// so the queue never shuffles between renders.
+func sortedProposals(_ proposals: [PendingProposal], by order: ProposalSortOrder) -> [PendingProposal] {
+    // Parse every createdAt ONCE: the comparator used to re-parse ISO dates on each comparison,
+    // allocating formatters inside ProposalISODate.parse for an O(n log n) re-parse cost.
+    // uniquingKeysWith: duplicate ids must degrade to first-wins, never trap the queue render.
+    let parsed = Dictionary(proposals.map { ($0.id, ProposalISODate.parse($0.createdAt)) }, uniquingKeysWith: { first, _ in first })
+    return proposals.sorted { a, b in
+        switch order {
+        case .newest, .oldest:
+            let da = parsed[a.id] ?? nil
+            let db = parsed[b.id] ?? nil
+            if let da, let db, da != db {
+                return order == .newest ? da > db : da < db
+            }
+            if (da == nil) != (db == nil) { return da != nil }
+            return a.id < b.id
+        case .confidence:
+            let ca = a.proposal.confidenceScore
+            let cb = b.proposal.confidenceScore
+            if let ca, let cb, ca != cb { return ca > cb }
+            if (ca == nil) != (cb == nil) { return ca != nil }
+            return a.id < b.id
+        }
+    }
+}
+
+/// One compact control row above the queue: filter chips (Activity's Alerts Center idiom)
+/// plus a sort menu.  Choices persist via the parent's @AppStorage.
+private struct ProposalTriageBar: View {
+    @Binding var filter: ProposalTriageFilter
+    @Binding var sort: ProposalSortOrder
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ProposalTriageFilter.allCases) { option in
+                        Button {
+                            filter = option
+                        } label: {
+                            Text(option.rawValue)
+                                .font(.appCaption.weight(filter == option ? .bold : .semibold))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(
+                                    filter == option ? AppPalette.accent.opacity(0.14) : Color.clear,
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(filter == option ? AppPalette.accent : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(filter == option ? .isSelected : [])
+                    }
+                }
+            }
+            Menu {
+                ForEach(ProposalSortOrder.allCases) { option in
+                    Button {
+                        sort = option
+                    } label: {
+                        Label(option.rawValue, systemImage: sort == option ? "checkmark" : "circle")
+                    }
+                }
+            } label: {
+                Label("Sort", systemImage: "arrow.up.arrow.down")
+                    .font(.appCaption.weight(.semibold))
+            }
+            .accessibilityLabel("Sort Proposals")
+        }
+    }
+}
+
 private struct ProposalQueueSummary: View {
     let snapshot: MobileSnapshot
 
@@ -230,6 +395,8 @@ private struct ProposalQueueSummary: View {
 
 private struct ProposalCard: View {
     let proposal: PendingProposal
+    let positions: [Position]
+    let proposalExpiryMinutes: Int?
     let feedback: ProposalActionFeedback?
     let approveBusy: Bool
     let rejectBusy: Bool
@@ -243,6 +410,11 @@ private struct ProposalCard: View {
     let reject: () -> Void
     let retryRedTeam: () -> Void
     @Binding var presentedSymbol: PresentedSymbol?
+
+    /// R1a (OD-10e): the card opens compact — the decision, the money, the buttons — and
+    /// the full receipt (prices, provenance, both written cases, Red Team) expands on demand.
+    /// Approve/Reject never move behind the disclosure; they stay on the card.
+    @State private var showsReceipt = false
 
     private var sideColor: Color {
         switch proposal.proposal.side.lowercased() {
@@ -261,61 +433,29 @@ private struct ProposalCard: View {
 
     var body: some View {
         AppCard {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .center, spacing: 10) {
-                    SymbolTapButton(
-                        symbol: proposal.proposal.symbol.uppercased(),
-                        logoSize: 32,
-                        font: .title2.weight(.bold)
-                    ) {
-                        presentedSymbol = PresentedSymbol(symbol: proposal.proposal.symbol)
-                    }
-                    StatusPill(proposal.proposal.side.uppercased(), color: sideColor)
-                    Spacer()
-                    Text(AppFormat.money(proposal.estimatedNotional))
-                        .font(.appHeadline)
-                }
+            VStack(alignment: .leading, spacing: 12) {
+                header
 
-                HStack(spacing: 8) {
-                    if proposal.executionMode == "broker/paper" {
-                        StatusPill(
-                            executionModeLabel,
-                            color: AppPalette.accent.opacity(0.75),
-                            systemImage: executionModeSystemImage
-                        )
-                    }
-                    if let confidence = proposal.proposal.confidenceScore {
-                        StatusPill("\(Int(confidence.rounded()))% confidence", color: AppPalette.accent)
-                    }
-                    if let performance = proposal.performanceSinceProposalPct {
-                        StatusPill(
-                            AppFormat.percent(performance, signed: true),
-                            color: performance >= 0 ? AppPalette.positive : AppPalette.negative
-                        )
-                    }
-                }
+                secondaryPills
 
+                // The compact decision: what is being ordered, at what reference price, and
+                // where it is aiming.  Everything else is receipt material.
                 VStack(alignment: .leading, spacing: 7) {
                     DetailLine(label: "Order", value: orderDescription)
-                    DetailLine(label: "Proposed", value: priceReview.proposedValue ?? "—")
                     DetailLine(label: "Now", value: priceReview.nowValue)
                     DetailLine(label: "Target", value: priceReview.targetValue)
-                    if let delay = priceReview.delayValue {
-                        DetailLine(label: "Delay", value: delay)
+                    if let stop = priceReview.stop, stop > 0 {
+                        DetailLine(label: "Stop", value: AppFormat.money(stop))
                     }
-                    if priceReview.showsDelayedFallback {
-                        StatusPill(
-                            priceReview.delayedFallbackStamp,
-                            color: AppPalette.warning,
-                            systemImage: "clock.badge.exclamationmark"
-                        )
-                        Text(priceReview.delayedFallbackNote)
+                    if let note = noStopNote {
+                        Label(note, systemImage: "exclamationmark.shield.fill")
                             .font(.appCaption)
                             .foregroundStyle(AppPalette.warning)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if let stop = priceReview.stop, stop > 0 {
-                        DetailLine(label: "Stop", value: AppFormat.money(stop))
+                    ProposalRiskRewardLadder(review: priceReview)
+                    if let value = exitPnlValue {
+                        DetailLine(label: "Est. P/L if filled", value: value)
                     }
                     if let thesis = proposal.proposal.tradeThesisTag, !thesis.isEmpty {
                         DetailLine(label: "Thesis", value: thesis)
@@ -330,6 +470,7 @@ private struct ProposalCard: View {
                     if let revalidated = proposal.lastRevalidatedAt {
                         DetailLine(label: "Checked", value: AppFormat.dateTime(revalidated))
                     }
+
                 }
 
                 if openingInExitOnly {
@@ -339,6 +480,7 @@ private struct ProposalCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                receipt
                 if let rationale = proposal.proposal.greenTeamRationale ?? proposal.proposal.rationale,
                    !rationale.isEmpty {
                     Text(rationale)
@@ -360,6 +502,39 @@ private struct ProposalCard: View {
                         .foregroundStyle(.secondary)
                 }
 
+                if let reasons = proposal.proposal.humanReviewReasons, !reasons.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Why your approval is required", systemImage: "exclamationmark.circle")
+                            .font(.appCaption.weight(.semibold))
+                            .foregroundStyle(AppPalette.warning)
+                        ForEach(reasons.indices, id: \.self) { index in
+                            let reason = reasons[index]
+                            VStack(alignment: .leading, spacing: 2) {
+                                if let title = reason.title, !title.isEmpty {
+                                    Text(title)
+                                        .font(.appCaption.weight(.semibold))
+                                }
+                                if let summary = reason.summary, !summary.isEmpty {
+                                    Text(summary)
+                                        .font(.appCaption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppPalette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if let note = proposal.decision?.washSale?.note, !note.isEmpty {
+                    Label(note, systemImage: "exclamationmark.triangle")
+                        .font(.appCaption.weight(.semibold))
+                        .foregroundStyle(AppPalette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if let verdict = proposal.proposal.redTeamVerdict {
                     RedTeamReview(
                         verdict: verdict,
@@ -369,7 +544,32 @@ private struct ProposalCard: View {
                     )
                 }
 
+
+                if let adjustments = proposal.proposal.dataAdjustments, !adjustments.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Data Adjustments")
+                            .font(.appCaption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(adjustments.indices, id: \.self) { index in
+                            Text(adjustments[index])
+                                .font(.appCaption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+
                 Divider()
+
+                if let expiry = ProposalSafetyMath.expiryNote(
+                    createdAt: proposal.createdAt,
+                    expiryMinutes: proposalExpiryMinutes,
+                    now: Date()
+                ) {
+                    Label(expiry, systemImage: "hourglass")
+                        .font(.appCaption)
+                        .foregroundStyle(AppPalette.warning)
+                }
 
                 if requiresTypedConfirmation {
                     Label(DeskCopy.proposalTypedConfirmHint, systemImage: "keyboard.badge.ellipsis")
@@ -395,6 +595,143 @@ private struct ProposalCard: View {
         }
     }
 
+    private var header: some View {
+        HStack(alignment: .center, spacing: 10) {
+            SymbolTapButton(
+                symbol: proposal.proposal.symbol.uppercased(),
+                logoSize: 32,
+                font: .title2.weight(.bold)
+            ) {
+                presentedSymbol = PresentedSymbol(symbol: proposal.proposal.symbol)
+            }
+            StatusPill(proposal.proposal.side.uppercased(), color: sideColor)
+            Spacer()
+            Text(AppFormat.money(proposal.estimatedNotional))
+                .font(.appHeadline)
+        }
+    }
+
+    @ViewBuilder
+    private var secondaryPills: some View {
+        HStack(spacing: 8) {
+            if proposal.executionMode == "broker/paper" {
+                StatusPill(
+                    executionModeLabel,
+                    color: AppPalette.accent.opacity(0.75),
+                    systemImage: executionModeSystemImage
+                )
+            }
+            // Batch 3's hold-reason pill lives here with the rest of the secondary pills —
+            // the lead's union merge left a second HStack that rendered the
+            // paper/confidence/performance set twice (Kody 68sngP).
+            if let holdLabel = ProposalSafetyMath.holdReasonLabel(proposal.proposal.holdReason) {
+                StatusPill(holdLabel, color: AppPalette.warning, systemImage: "exclamationmark.circle")
+            }
+            if let confidence = proposal.proposal.confidenceScore {
+                StatusPill("\(Int(confidence.rounded()))% confidence", color: AppPalette.accent)
+            }
+            if let performance = proposal.performanceSinceProposalPct {
+                StatusPill(
+                    AppFormat.percent(performance, signed: true),
+                    color: performance >= 0 ? AppPalette.positive : AppPalette.negative
+                )
+            }
+        }
+    }
+
+    /// The expandable receipt: every price, stamp, and written case behind the decision.
+    private var receipt: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showsReceipt.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: showsReceipt ? "chevron.down" : "chevron.right")
+                        .font(.appCaption2.weight(.bold))
+                    Text(showsReceipt ? "Hide Receipt" : "Show Receipt")
+                        .font(.appSubheadline.weight(.semibold))
+                    Spacer(minLength: 0)
+                    if let verdict = proposal.proposal.redTeamVerdict {
+                        StatusPill(
+                            RedTeamHeadline.shortLabel(verdict),
+                            color: RedTeamHeadline.color(verdict)
+                        )
+                    }
+                }
+                .foregroundStyle(AppPalette.accent)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(showsReceipt ? "Collapses the full receipt" : "Expands prices, provenance, and both written cases")
+
+            if showsReceipt {
+                VStack(alignment: .leading, spacing: 7) {
+                    DetailLine(label: "Proposed", value: priceReview.proposedValue ?? "—")
+                    DetailLine(label: "Now", value: priceReview.nowValue)
+                    DetailLine(label: "Target", value: priceReview.targetValue)
+                    if let delay = priceReview.delayValue {
+                        DetailLine(label: "Delay", value: delay)
+                    }
+                    if let stop = priceReview.stop, stop > 0 {
+                        DetailLine(label: "Stop", value: AppFormat.money(stop))
+                    }
+                    if let thesis = proposal.proposal.tradeThesisTag, !thesis.isEmpty {
+                        DetailLine(label: "Thesis", value: thesis)
+                    }
+                    if let regime = proposal.proposal.entryMarketRegime, !regime.isEmpty {
+                        DetailLine(label: "Regime", value: regime)
+                    }
+                    if let model = proposal.proposal.proposedByModel, !model.isEmpty {
+                        DetailLine(label: "Proposed by", value: model)
+                    }
+                    DetailLine(label: "Created", value: AppFormat.dateTime(proposal.createdAt))
+                    if let revalidated = proposal.lastRevalidatedAt {
+                        DetailLine(label: "Checked", value: AppFormat.dateTime(revalidated))
+                    }
+                }
+
+                if priceReview.showsDelayedFallback {
+                    StatusPill(
+                        priceReview.delayedFallbackStamp,
+                        color: AppPalette.warning,
+                        systemImage: "clock.badge.exclamationmark"
+                    )
+                    Text(priceReview.delayedFallbackNote)
+                        .font(.appCaption)
+                        .foregroundStyle(AppPalette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let note = priceReview.missingTargetNote {
+                    Label(note, systemImage: "target")
+                        .font(.appCaption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let note = proposal.revalidationNote, !note.isEmpty {
+                    Label(note, systemImage: "arrow.triangle.2.circlepath")
+                        .font(.appCaption)
+                        .foregroundStyle(.secondary)
+                }
+
+                ProposalDebatePanel(proposal: proposal)
+
+                if let verdict = proposal.proposal.redTeamVerdict {
+                    RedTeamReview(
+                        verdict: verdict,
+                        retryBusy: retryBusy,
+                        retryDisabled: retryDisabled || actionInFlight,
+                        retry: retryRedTeam
+                    )
+                }
+            }
+        }
+    }
+
     private var executionModeLabel: String {
         proposal.executionMode == "broker/paper" ? DeskCopy.paperAccountWord : ""
     }
@@ -405,6 +742,31 @@ private struct ProposalCard: View {
 
     private var priceReview: ProposalPriceReview {
         ProposalPriceReview.from(proposal)
+    }
+
+    /// stopPlan "none" is a genuine no-stop choice and is never silent (web parity:
+    /// approval-card.tsx "the LLM chose to carry NO stop-loss on this position").
+    private var noStopNote: String? {
+        guard proposal.proposal.stopPlan?.style?.lowercased() == "none" else { return nil }
+        if let rationale = proposal.proposal.stopPlan?.rationale?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !rationale.isEmpty {
+            return "No stop-loss on this position — the model chose to carry none (\"\(rationale)\")."
+        }
+        return "No stop-loss on this position — the model chose to carry none."
+    }
+
+    private var exitPnl: ExitPnlEstimate? {
+        ProposalSafetyMath.exitEstimatedPnl(
+            proposal: proposal.proposal,
+            currentPrice: proposal.proposalCurrentPrice,
+            positions: positions
+        )
+    }
+
+    private var exitPnlValue: String? {
+        guard let estimate = exitPnl else { return nil }
+        let sign = estimate.pnl > 0 ? "+" : ""
+        return "\(sign)\(AppFormat.money(estimate.pnl)) (\(AppFormat.percent(estimate.pnlPct, signed: true)))"
     }
 
     private var orderDescription: String {
@@ -540,6 +902,135 @@ private struct ProposalActionFeedbackBanner: View {
     }
 }
 
+/// R1d (OD-10e): the two written cases — Green's thesis and Red's challenge — shown side
+/// by side when the width allows, stacked when it does not, with the proposal's scorecard
+/// underneath.  Both texts come from the current payload; per-claim citations still need a
+/// server wire field, so none are implied here.
+private struct ProposalDebatePanel: View {
+    let proposal: PendingProposal
+
+    private var greenCase: String? {
+        let text = proposal.proposal.greenTeamRationale ?? proposal.proposal.rationale
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
+    private var redCase: String? {
+        guard let verdict = proposal.proposal.redTeamVerdict else { return nil }
+        let text = verdict.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    private var scorecard: ProposalScorecardSnippet.SniperPoints? {
+        proposal.proposal.scorecard?.sniperPoints
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeading("Debate", subtitle: "the written case for and against")
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 10) {
+                    greenColumn
+                    redColumn
+                }
+                VStack(spacing: 10) {
+                    greenColumn
+                    redColumn
+                }
+            }
+            scorecardGrid
+        }
+        .padding(12)
+        .background(AppPalette.accent.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .contain)
+    }
+
+    private var greenColumn: some View {
+        debateColumn(
+            title: "Green Team",
+            systemImage: "leaf.fill",
+            color: AppPalette.positive,
+            text: greenCase,
+            emptyCopy: "No written desk case on this proposal."
+        )
+    }
+
+    private var redColumn: some View {
+        let verdict = proposal.proposal.redTeamVerdict
+        let color = verdict.map { RedTeamHeadline.color($0) } ?? AppPalette.warning
+        return debateColumn(
+            title: verdict.map { RedTeamHeadline.shortLabel($0) } ?? "Red Team",
+            systemImage: "shield.checkered",
+            color: color,
+            text: redCase,
+            emptyCopy: verdict == nil
+                ? "Red Team review was not attached."
+                : "No written challenge on this proposal."
+        )
+    }
+
+    private func debateColumn(
+        title: String,
+        systemImage: String,
+        color: Color,
+        text: String?,
+        emptyCopy: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: systemImage)
+                .font(.appCaption.weight(.semibold))
+                .foregroundStyle(color)
+            Text(text ?? emptyCopy)
+                .font(.appCaption)
+                .foregroundStyle(text == nil ? .secondary : .primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var scorecardGrid: some View {
+        if let scorecard,
+           scorecard.idealBuy != nil || scorecard.takeProfit != nil || scorecard.stopLoss != nil {
+            AppMetricGrid(minimumTileWidth: 104) {
+                if let idealBuy = scorecard.idealBuy {
+                    MetricTile(title: "Ideal Buy", value: AppFormat.money(idealBuy))
+                }
+                if let takeProfit = scorecard.takeProfit {
+                    MetricTile(title: "Take Profit", value: AppFormat.money(takeProfit), tint: AppPalette.positive)
+                }
+                if let stopLoss = scorecard.stopLoss {
+                    MetricTile(title: "Stop Loss", value: AppFormat.money(stopLoss), tint: AppPalette.negative)
+                }
+            }
+        } else {
+            Text("No scorecard was attached to this proposal.")
+                .font(.appCaption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// One place for the words and colour a Red Team outcome gets, so the collapsed pill, the
+/// debate column, and the expanded review block cannot drift apart.
+private enum RedTeamHeadline {
+    static func shortLabel(_ verdict: RedTeamVerdict) -> String {
+        guard verdict.available else { return "No Verdict" }
+        switch verdict.verdict {
+        case "approve-at-half": return "Half Size"
+        case "reject": return "Rejected"
+        default: return verdict.rejected ? "Rejected" : "Approved"
+        }
+    }
+
+    static func color(_ verdict: RedTeamVerdict) -> Color {
+        guard verdict.available else { return AppPalette.warning }
+        return verdict.rejected ? AppPalette.negative : AppPalette.positive
+    }
+}
+
 private struct RedTeamReview: View {
     let verdict: RedTeamVerdict
     let retryBusy: Bool
@@ -610,9 +1101,12 @@ private struct DetailLine: View {
             Text(label)
                 .font(.appCaption)
                 .foregroundStyle(.secondary)
-                .frame(width: 58, alignment: .leading)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: 58, alignment: .leading)
             Text(value)
                 .font(.appSubheadline)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
     }

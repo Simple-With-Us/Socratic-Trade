@@ -19,8 +19,8 @@ import { normalizeReasoningEffortForModel, reasoningCapabilityForModel } from "@
 import { reasoningAdviceForModel, recommendedReasoningEffortForModel } from "@/lib/model-reasoning-recommendations";
 import { savePolicy, ConsoleApiError } from "../lib/api";
 import { resolveLearningReviewNumberCommit } from "../lib/number-commit";
-import { useConsoleData } from "../lib/useConsoleData";
-import { useToast } from "../ui/toast";
+import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
+import { sonnerToast } from "../lib/sonner-toast";
 import { Card, Field, RawNumInput, Select, Toggle } from "../ui/primitives";
 
 const DEFAULT_MIN_NEW_LESSONS = 5;
@@ -53,12 +53,12 @@ const NORMALIZED_REVIEW_MODEL_OPTIONS = [
   reviewModelOption("gpt-6-luna", "gpt-6-luna — lower-cost current-generation audit · $"),
   reviewModelOption("claude-fable-latest", "claude-fable-latest (5.1) — most capable Claude · $$$"),
   reviewModelOption("claude-opus-latest", "claude-opus-latest (5.5) — premium Claude reasoning · $$$"),
-  reviewModelOption("gemini-pro-latest", "gemini-pro-latest (4 Argon) — deepest Gemini reasoning · $$$")
+  reviewModelOption("gemini-4-neon", "gemini-4-neon — Gemini 4 mid-tier, successor to Pro · $$$")
 ];
 
 export function LearningReviewCard() {
-  const { snapshot, refresh } = useConsoleData();
-  const toast = useToast();
+  const snapshot = useConsoleSnapshot();
+  const { refresh } = useConsoleActions();
   const [busy, setBusy] = useState(false);
   const [rawDrafts, setRawDrafts] = useState<{ learningReviewMinNewLessons?: string; learningReviewMaxWaitDays?: string }>({});
 
@@ -92,10 +92,10 @@ export function LearningReviewCard() {
     try {
       await savePolicy(patch);
       await refresh();
-      toast.push("pos", saved);
+      sonnerToast("pos", saved);
       return true;
     } catch (error) {
-      toast.push("neg", "Not saved", error instanceof ConsoleApiError ? error.message : String(error));
+      sonnerToast("neg", "Not saved", error instanceof ConsoleApiError ? error.message : String(error));
       return false;
     } finally {
       setBusy(false);

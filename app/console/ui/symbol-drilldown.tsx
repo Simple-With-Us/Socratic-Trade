@@ -17,8 +17,8 @@
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { MarketQuote, MarketQuoteSummary } from "@/lib/types";
-import { useConsoleDataOptional } from "../lib/useConsoleData";
-import { cx, fmtMoney, fmtPct, EM_DASH } from "../lib/format";
+import { useConsoleSnapshotOptional, useHasConsoleData } from "../lib/useConsoleData";
+import { cx, fmtMoney, fmtPct, paperDelayNote, EM_DASH } from "../lib/format";
 import { Chip } from "./primitives";
 import { useSymbolDrawer } from "./symbol-drawer";
 import { TickerLogo } from "./ticker-logo";
@@ -36,9 +36,11 @@ import {
   SignalSummarySection,
   SourcesSection
 } from "./drilldown-sections";
-import { activateAccount, redirectToLogin } from "../lib/api";
+import { redirectToLogin } from "../lib/api";
 import { deriveProtection } from "../lib/derive";
-import type { SymbolDesk } from "@/lib/symbol-desk";
+import { useDirtyActionGuard } from "../lib/useDirtyGuard";
+import { useGuardedAccountSwitch } from "../lib/use-account-switch";
+import type { PeerAccountHolding, SymbolDesk } from "@/lib/symbol-desk";
 
 // ── Data ─────────────────────────────────────────────────────────────────────
 
@@ -53,9 +55,9 @@ interface HistoryBar {
 
 type HistoryState =
   | { status: "loading" }
-  | { status: "empty" }
   | { status: "error" }
-  | { status: "ready"; bars: HistoryBar[] };
+  | { status: "empty"; paperDelayed?: boolean }
+  | { status: "ready"; bars: HistoryBar[]; paperDelayed?: boolean };
 
 function useHistory(symbol: string, enabled: boolean): HistoryState {
   const [state, setState] = useState<HistoryState>({ status: "loading" });
@@ -72,10 +74,11 @@ function useHistory(symbol: string, enabled: boolean): HistoryState {
           return;
         }
         if (!res.ok) throw new Error(`history ${res.status}`);
-        const json: { bars?: HistoryBar[] } = await res.json();
+        const json: { bars?: HistoryBar[]; priceDelay?: { label?: string } } = await res.json();
         const bars = (json.bars ?? []).filter((b) => typeof b.close === "number" && Number.isFinite(b.close));
         if (controller.signal.aborted) return;
-        setState(bars.length >= 2 ? { status: "ready", bars } : { status: "empty" });
+        const paperDelayed = Boolean(json.priceDelay);
+        setState(bars.length >= 2 ? { status: "ready", bars, paperDelayed } : { status: "empty", paperDelayed });
       } catch (err) {
         if (!controller.signal.aborted) setState({ status: "error" });
       }
@@ -257,9 +260,8 @@ export function SymbolDrilldownSheet({
   // snapshot fetch there by design — see app/admin/layout.tsx). `hasAccountData` distinguishes
   // "no provider, so exposure is genuinely unknown" from "provider present, snapshot just hasn't
   // loaded/has nothing" — the two need different copy below (see ExposureSection call).
-  const consoleData = useConsoleDataOptional();
-  const hasAccountData = consoleData !== null;
-  const snapshot = consoleData?.snapshot ?? null;
+  const hasAccountData = useHasConsoleData();
+  const snapshot = useConsoleSnapshotOptional();
   const { updateDrawerTitle } = useSymbolDrawer();
   const normalized = symbol.trim().toUpperCase();
   const history = useHistory(normalized, true);
@@ -383,6 +385,11 @@ export function SymbolDrilldownSheet({
           >
             {fmtMoney(price)}
           </span>
+          {paperDelayNote(view?.priceDelayLabel || (history.status !== "loading" && history.status !== "error" && history.paperDelayed)) && (
+            <span className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+              {paperDelayNote(true)}
+            </span>
+          )}
           {typeof dayChangePct === "number" && (
             <span
               className="con-num cursor-default text-[length:var(--con-fs-sm)] font-semibold"
@@ -452,13 +459,7 @@ export function SymbolDrilldownSheet({
             {protection && (
               <ExitPlanSection symbol={normalized} protection={protection} exit={desk?.exit} />
             )}
-            <PeerAccountsSection
-              symbol={normalized}
-              peers={desk?.peerAccounts ?? []}
-              onSwitch={(accountId) => {
-                void activateAccount(accountId);
-              }}
-            />
+            <PeerAccountSwitch symbol={normalized} peers={desk?.peerAccounts ?? []} />
             <LastCallSection lastCall={desk?.lastCall} />
           </>
         ) : (
@@ -518,6 +519,23 @@ export function SymbolDrilldownSheet({
           </p>
         )}
     </div>
+  );
+}
+
+/** Peer-account switch affordance, split out so its guard/toast hooks run ONLY inside the
+ *  console shell (where account data — and ToastProvider — exist). /admin mounts the drawer
+ *  without ConsoleDataProvider, so this never renders there. Routes through the same guarded
+ *  switch as the header scope selector: dirty-form guard, error toast, then a full reload that
+ *  also closes the drawer — instead of a bare activateAccount that left stale UI interactive. */
+function PeerAccountSwitch({ symbol, peers }: { symbol: string; peers: PeerAccountHolding[] }) {
+  const guardAction = useDirtyActionGuard();
+  const guardedSwitch = useGuardedAccountSwitch();
+  return (
+    <PeerAccountsSection
+      symbol={symbol}
+      peers={peers}
+      onSwitch={(accountId) => guardAction(() => void guardedSwitch(accountId).catch(() => {}))}
+    />
   );
 }
 

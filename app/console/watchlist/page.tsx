@@ -13,9 +13,11 @@ import { useSearchParams } from "next/navigation";
 import { BellPlus, Plus, Trash2 } from "lucide-react";
 import type { PriceAlert, WatchlistItem } from "@/lib/types";
 import { DEEP_LINK_FOCUS_CLASS, readSymbolQuery, scrollDeepLinkTarget, symbolElementId } from "../lib/deep-link-focus";
-import { cx, fmtMoney, EM_DASH } from "../lib/format";
+import { useIsDesktopConsole } from "../lib/use-media-query";
+import { redirectToLogin } from "../lib/api";
+import { cx, fmtMoney, paperDelayNote, EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
-import { useToast } from "../ui/toast";
+import { sonnerToast } from "../lib/sonner-toast";
 import { Ago, Btn, Card, Chip, Dash, Empty, Field, NumInput, Select, TextInput } from "../ui/primitives";
 import { SymbolButton } from "../ui/symbol-drilldown";
 
@@ -29,6 +31,7 @@ interface WatchlistQuote {
 interface WatchlistData {
   items: WatchlistItem[];
   quotes: Record<string, WatchlistQuote>;
+  priceDelay?: { label: "15-min delayed"; asOf: string };
 }
 
 const POLL_MS = 30_000;
@@ -48,7 +51,9 @@ export default function WatchlistPage() {
 
 function WatchlistPageInner() {
   const searchParams = useSearchParams();
-  const toast = useToast();
+  // W20 / ST-4689: mount ONE tree per breakpoint (scan-table pattern) instead of
+  // keeping the phone card list and the desktop table in the DOM together.
+  const isDesktop = useIsDesktopConsole();
   const [data, setData] = useState<WatchlistData | null>(null);
   const [alerts, setAlerts] = useState<PriceAlert[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -70,11 +75,17 @@ function WatchlistPageInner() {
         fetch("/api/watchlist", { cache: "no-store" }),
         fetch("/api/alerts", { cache: "no-store" })
       ]);
-      if (!wlRes.ok) throw new Error(await readError(wlRes, `Watchlist failed (${wlRes.status}).`));
-      if (!alRes.ok) throw new Error(await readError(alRes, `Alerts failed (${alRes.status}).`));
+      if (!wlRes.ok) {
+        if (wlRes.status === 401) redirectToLogin();
+        throw new Error(await readError(wlRes, `Watchlist failed (${wlRes.status}).`));
+      }
+      if (!alRes.ok) {
+        if (alRes.status === 401) redirectToLogin();
+        throw new Error(await readError(alRes, `Alerts failed (${alRes.status}).`));
+      }
       const wl = (await wlRes.json()) as WatchlistData;
       const al = (await alRes.json()) as { alerts: PriceAlert[] };
-      setData({ items: wl.items ?? [], quotes: wl.quotes ?? {} });
+      setData({ items: wl.items ?? [], quotes: wl.quotes ?? {}, priceDelay: wl.priceDelay });
       setAlerts(al.alerts ?? []);
       setLoadError(null);
     } catch (error) {
@@ -109,13 +120,16 @@ function WatchlistPageInner() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ symbol })
       });
-      if (!res.ok) throw new Error(await readError(res, "Could not add the symbol."));
+      if (!res.ok) {
+        if (res.status === 401) redirectToLogin();
+        throw new Error(await readError(res, "Could not add the symbol."));
+      }
       const item = (await res.json()) as WatchlistItem & { deduped?: boolean };
       setNewSymbol("");
       await refresh();
-      toast.push("pos", item.deduped ? `${symbol} was already on the watchlist` : `${symbol} added`);
+      sonnerToast("pos", item.deduped ? `${symbol} was already on the watchlist` : `${symbol} added`);
     } catch (error) {
-      toast.push("neg", "Not added", error instanceof Error ? error.message : undefined);
+      sonnerToast("neg", "Not added", error instanceof Error ? error.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -125,11 +139,14 @@ function WatchlistPageInner() {
     setBusy(true);
     try {
       const res = await fetch(`/api/watchlist?symbol=${encodeURIComponent(symbol)}`, { method: "DELETE" });
-      if (!res.ok) throw new Error(await readError(res, "Could not remove the symbol."));
+      if (!res.ok) {
+        if (res.status === 401) redirectToLogin();
+        throw new Error(await readError(res, "Could not remove the symbol."));
+      }
       await refresh();
-      toast.push("info", `${symbol} removed`, "Its price alerts stay armed until you delete them below.");
+      sonnerToast("info", `${symbol} removed`, "Its price alerts stay armed until you delete them below.");
     } catch (error) {
-      toast.push("neg", "Not removed", error instanceof Error ? error.message : undefined);
+      sonnerToast("neg", "Not removed", error instanceof Error ? error.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -139,7 +156,7 @@ function WatchlistPageInner() {
     const symbol = alertSymbol.trim().toUpperCase();
     const price = Number(alertPrice);
     if (!symbol || !Number.isFinite(price) || price <= 0) {
-      toast.push("neg", "Alert needs a symbol and a price above zero");
+      sonnerToast("neg", "Alert needs a symbol and a price above zero");
       return;
     }
     setBusy(true);
@@ -149,13 +166,16 @@ function WatchlistPageInner() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ symbol, op: alertOp, price, note: alertNote.trim() || undefined })
       });
-      if (!res.ok) throw new Error(await readError(res, "Could not create the alert."));
+      if (!res.ok) {
+        if (res.status === 401) redirectToLogin();
+        throw new Error(await readError(res, "Could not create the alert."));
+      }
       setAlertPrice("");
       setAlertNote("");
       await refresh();
-      toast.push("pos", `Alert armed: ${symbol} ${alertOp === ">" ? "above" : "below"} ${fmtMoney(price)}`);
+      sonnerToast("pos", `Alert armed: ${symbol} ${alertOp === ">" ? "above" : "below"} ${fmtMoney(price)}`);
     } catch (error) {
-      toast.push("neg", "Alert not created", error instanceof Error ? error.message : undefined);
+      sonnerToast("neg", "Alert not created", error instanceof Error ? error.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -165,11 +185,14 @@ function WatchlistPageInner() {
     setBusy(true);
     try {
       const res = await fetch(`/api/alerts?id=${encodeURIComponent(alert.id)}`, { method: "DELETE" });
-      if (!res.ok) throw new Error(await readError(res, "Could not delete the alert."));
+      if (!res.ok) {
+        if (res.status === 401) redirectToLogin();
+        throw new Error(await readError(res, "Could not delete the alert."));
+      }
       await refresh();
-      toast.push("info", `Alert deleted for ${alert.symbol}`);
+      sonnerToast("info", `Alert deleted for ${alert.symbol}`);
     } catch (error) {
-      toast.push("neg", "Not deleted", error instanceof Error ? error.message : undefined);
+      sonnerToast("neg", "Not deleted", error instanceof Error ? error.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -197,6 +220,19 @@ function WatchlistPageInner() {
     ]);
   }, [focusedSymbol, data, alerts]);
 
+  // First-load failure has no last-good data to keep: both cards would sit on
+  // "Loading..." forever. Later refresh failures keep the data on screen and
+  // only raise the staleness chip in the header.
+  const firstLoadFailed = loadError !== null && data === null && alerts === null;
+  const renderFirstLoadError = () => (
+    <Empty>
+      Could not load this page. {loadError}{" "}
+      <Btn size="sm" variant="primary" onClick={() => void refresh()}>
+        Retry
+      </Btn>
+    </Empty>
+  );
+
   return (
     <div className={`${CONSOLE_PAGE_WIDTH} flex flex-col gap-4`}>
       <div className="flex flex-wrap items-center gap-2">
@@ -204,7 +240,7 @@ function WatchlistPageInner() {
         <span className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
           yours across every account — watching costs nothing and trades nothing
         </span>
-        {loadError && (
+        {loadError && !firstLoadFailed && (
           <Chip tone="warn" title={loadError}>
             refresh failing — showing last good data
           </Chip>
@@ -240,13 +276,21 @@ function WatchlistPageInner() {
         }
         padded={false}
       >
-        {data === null ? (
+        {data?.priceDelay && (
+          <p className="border-b border-[color:var(--con-line)] px-4 py-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+            {paperDelayNote(data.priceDelay)}
+          </p>
+        )}
+        {firstLoadFailed ? (
+          renderFirstLoadError()
+        ) : data === null ? (
           <Empty>Loading watchlist…</Empty>
         ) : data.items.length === 0 ? (
           <Empty>Nothing watched yet.  Add a ticker above — watching is free and never trades.</Empty>
         ) : (
           <>
-            <div className="hidden overflow-x-auto lg:block">
+            {isDesktop && (
+            <div className="overflow-x-auto">
               <table className="con-table">
                 <thead>
                   <tr>
@@ -260,89 +304,42 @@ function WatchlistPageInner() {
                   </tr>
                 </thead>
                 <tbody>
-                  {data.items.map((item) => {
-                    const quote = data.quotes[item.symbol];
-                    const armed = armedBySymbol.get(item.symbol) ?? 0;
-                    const focused = focusedSymbol === item.symbol.toUpperCase();
-                    return (
-                      <tr
-                        key={item.symbol}
-                        id={focused ? symbolElementId(item.symbol.toUpperCase()) : undefined}
-                        className={focused ? DEEP_LINK_FOCUS_CLASS : undefined}
-                      >
-                        <td className="con-mono font-semibold">
-                          <SymbolButton symbol={item.symbol} />
-                        </td>
-                        <td
-                          className="num con-num"
-                          title={
-                            typeof quote?.price === "number"
-                              ? `${item.symbol}: ${fmtMoney(quote.price)}${quote.provider ? ` via ${quote.provider}` : ""}.  Quotes may be delayed.`
-                              : "No quote available — quotes come from the active account's data source and may be delayed."
-                          }
-                        >
-                          {typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}
-                        </td>
-                        <td className="num con-num" title={armed > 0 ? `${armed} armed alert${armed === 1 ? "" : "s"} on ${item.symbol} — listed below.` : `No armed alerts on ${item.symbol}.`}>
-                          {armed > 0 ? armed : <Dash />}
-                        </td>
-                        <td>
-                          <Ago iso={item.addedAt} />
-                        </td>
-                        <td className="num">
-                          <WatchlistRowActions
-                            symbol={item.symbol}
-                            busy={busy}
-                            onAlert={() => prefillAlert(item.symbol)}
-                            onRemove={() => void removeSymbol(item.symbol)}
-                          />
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {data.items.map((item) => (
+                    <WatchlistRow
+                      key={item.symbol}
+                      item={item}
+                      quote={data.quotes[item.symbol]}
+                      priceDelay={data.priceDelay}
+                      armed={armedBySymbol.get(item.symbol) ?? 0}
+                      focused={focusedSymbol === item.symbol.toUpperCase()}
+                      busy={busy}
+                      layout="table"
+                      onAlert={() => prefillAlert(item.symbol)}
+                      onRemove={() => void removeSymbol(item.symbol)}
+                    />
+                  ))}
                 </tbody>
               </table>
             </div>
-            <div className="flex flex-col gap-2 px-2 pb-3 pt-2 lg:hidden">
-              {data.items.map((item) => {
-                const quote = data.quotes[item.symbol];
-                const armed = armedBySymbol.get(item.symbol) ?? 0;
-                const focused = focusedSymbol === item.symbol.toUpperCase();
-                return (
-                  <div
-                    key={item.symbol}
-                    id={focused ? symbolElementId(item.symbol.toUpperCase(), "card") : undefined}
-                    className={cx(
-                      "con-row flex flex-col gap-2 rounded-control border border-[color:var(--con-line)] p-3",
-                      focused && DEEP_LINK_FOCUS_CLASS
-                    )}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <SymbolButton symbol={item.symbol} />
-                        <span className="mt-1 block text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
-                          added <Ago iso={item.addedAt} />
-                        </span>
-                      </div>
-                      <div className="con-num text-right text-[length:var(--con-fs-md)] font-semibold">
-                        {typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
-                        {armed > 0 ? `${armed} armed alert${armed === 1 ? "" : "s"}` : "no armed alerts"}
-                      </span>
-                      <WatchlistRowActions
-                        symbol={item.symbol}
-                        busy={busy}
-                        onAlert={() => prefillAlert(item.symbol)}
-                        onRemove={() => void removeSymbol(item.symbol)}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
+            )}
+            {!isDesktop && (
+            <div className="flex flex-col gap-2 px-2 pb-3 pt-2">
+              {data.items.map((item) => (
+                <WatchlistRow
+                  key={item.symbol}
+                  item={item}
+                  quote={data.quotes[item.symbol]}
+                  priceDelay={data.priceDelay}
+                  armed={armedBySymbol.get(item.symbol) ?? 0}
+                  focused={focusedSymbol === item.symbol.toUpperCase()}
+                  busy={busy}
+                  layout="card"
+                  onAlert={() => prefillAlert(item.symbol)}
+                  onRemove={() => void removeSymbol(item.symbol)}
+                />
+              ))}
             </div>
+            )}
           </>
         )}
       </Card>
@@ -413,7 +410,9 @@ function WatchlistPageInner() {
           </div>
         </div>
 
-        {alerts === null ? (
+        {firstLoadFailed ? (
+          renderFirstLoadError()
+        ) : alerts === null ? (
           <Empty>Loading alerts…</Empty>
         ) : alerts.length === 0 ? (
           <Empty>No price alerts yet.  Arm one above, or use the Alert button on a watched symbol.</Empty>
@@ -464,10 +463,11 @@ function WatchlistPageInner() {
                     size="sm"
                     variant="ghost"
                     disabled={busy}
+                    aria-label={`Delete alert for ${alert.symbol} ${alert.op === ">" ? "above" : "below"} ${fmtMoney(alert.price)}`}
                     onClick={() => void removeAlert(alert)}
                     title="Delete this alert.  Armed alerts stop watching; triggered ones just leave the list."
                   >
-                    <Trash2 size={13} />
+                    <Trash2 size={13} aria-hidden />
                   </Btn>
                 </div>
               ))}
@@ -505,12 +505,98 @@ function WatchlistRowActions({
         size="sm"
         variant="ghost"
         disabled={busy}
+        aria-label={`Stop watching ${symbol}`}
         onClick={onRemove}
         title={`Stop watching ${symbol}.  Its alerts are separate and stay armed until deleted.`}
         align="right"
       >
-        <Trash2 size={13} />
+        <Trash2 size={13} aria-hidden />
       </Btn>
     </div>
+  );
+}
+
+/** One watchlist row, rendered as the desktop table row or the phone card (W20 /
+ *  ST-4689).  Both call sites share this component — the quote, armed-count and
+ *  age formatting live here once, so the two layouts cannot drift apart. */
+function WatchlistRow({
+  item,
+  quote,
+  priceDelay,
+  armed,
+  focused,
+  busy,
+  layout,
+  onAlert,
+  onRemove
+}: {
+  item: WatchlistItem;
+  quote?: WatchlistQuote;
+  priceDelay?: WatchlistData["priceDelay"];
+  armed: number;
+  focused: boolean;
+  busy: boolean;
+  layout: "table" | "card";
+  onAlert: () => void;
+  onRemove: () => void;
+}) {
+  if (layout === "card") {
+    return (
+      <div
+        id={focused ? symbolElementId(item.symbol.toUpperCase(), "card") : undefined}
+        className={cx(
+          "con-row flex flex-col gap-2 rounded-control border border-[color:var(--con-line)] p-3",
+          focused && DEEP_LINK_FOCUS_CLASS
+        )}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <SymbolButton symbol={item.symbol} />
+            <span className="mt-1 block text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+              added <Ago iso={item.addedAt} />
+            </span>
+          </div>
+          <div className="con-num text-right text-[length:var(--con-fs-md)] font-semibold">
+            {typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+            {armed > 0 ? `${armed} armed alert${armed === 1 ? "" : "s"}` : "no armed alerts"}
+          </span>
+          <WatchlistRowActions symbol={item.symbol} busy={busy} onAlert={onAlert} onRemove={onRemove} />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <tr
+      id={focused ? symbolElementId(item.symbol.toUpperCase()) : undefined}
+      className={focused ? DEEP_LINK_FOCUS_CLASS : undefined}
+    >
+      <td className="con-mono font-semibold">
+        <SymbolButton symbol={item.symbol} />
+      </td>
+      <td
+        className="num con-num"
+        title={
+          typeof quote?.price === "number"
+            ? `${item.symbol}: ${fmtMoney(quote.price)}${quote.provider ? ` via ${quote.provider}` : ""}${priceDelay ? `.${SENTENCE_GAP}${paperDelayNote(priceDelay)}` : `.${SENTENCE_GAP}Quotes may be delayed.`}`
+            : "No quote available — quotes come from the active account's data source and may be delayed."
+        }
+      >
+        {typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}
+      </td>
+      <td className="num con-num" title={armed > 0 ? `${armed} armed alert${armed === 1 ? "" : "s"} on ${item.symbol} — listed below.` : `No armed alerts on ${item.symbol}.`}>
+        {armed > 0 ? armed : <Dash />}
+      </td>
+      <td>
+        <Ago iso={item.addedAt} />
+      </td>
+      <td className="num">
+        <WatchlistRowActions symbol={item.symbol} busy={busy} onAlert={onAlert} onRemove={onRemove} />
+      </td>
+    </tr>
   );
 }

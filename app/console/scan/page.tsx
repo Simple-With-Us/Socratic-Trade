@@ -12,7 +12,7 @@
  *  - A failed refresh is a non-blocking notice; the last good scan stays up.
  *  - Missing data renders as "—"; P/E's "n/a" means negative/zero earnings. */
 
-import { useRef, useState, type KeyboardEvent } from "react";
+import { useMemo, useRef, type KeyboardEvent } from "react";
 import { RefreshCw } from "lucide-react";
 import type { MarketScan } from "@/lib/types";
 import type { CongressScoreVerdictRead } from "@/lib/congress-score-gate";
@@ -22,20 +22,22 @@ import { activeConnectedAccount } from "../lib/derive";
 import { cx, fmtExact, EM_DASH } from "../lib/format";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { formatScanCandidateBreakdown, scanCandidateBreakdown } from "../lib/scan";
-import { useConsoleData } from "../lib/useConsoleData";
+import { scanTabChoiceKey } from "../lib/session-choice";
+import { useSessionChoice } from "../lib/useSessionChoice";
+import { useConsoleSnapshot } from "../lib/useConsoleData";
 import { Ago, Btn, Card, Chip, Empty, type ChipTone } from "../ui/primitives";
-import { useToast } from "../ui/toast";
+import { sonnerToast } from "../lib/sonner-toast";
 import { ScanTable } from "./scan-table";
 import { SmartMoneySection } from "./smart-money";
 import { asFullMarketScan, newestScan, useLiveScan } from "./use-live-scan";
 import { destinationLabel } from "../components/nav";
 import { WeeklyDigestCard } from "../components/weekly-digest-card";
 
-type Tab = "scan" | "smart";
+const SCAN_TABS = ["scan", "smart"] as const;
+type Tab = (typeof SCAN_TABS)[number];
 
 export default function ScanPage() {
-  const { snapshot } = useConsoleData();
-  const toast = useToast();
+  const snapshot = useConsoleSnapshot();
   // Scope the live scan to the active account: /api/scan runs against the
   // server's CURRENT active policy, so switching accounts in the chrome (this
   // page stays mounted) must drop and refetch a scan taken under the previous
@@ -45,7 +47,13 @@ export default function ScanPage() {
     ? `${activeConnectedAccount(snapshot)?.id ?? ""}:${snapshot.policy.accountNumber ?? ""}`
     : null;
   const live = useLiveScan(scopeKey);
-  const [tab, setTab] = useState<Tab>("scan");
+  // W31 / OD-11: symbols the active account currently holds — the basis of the
+  // scan table's Held filter chip.
+  const heldSymbols = useMemo(
+    () => new Set<string>((snapshot?.positions ?? []).map((p) => p.symbol)),
+    [snapshot]
+  );
+  const [tab, setTab] = useSessionChoice<Tab>(scanTabChoiceKey(snapshot ? activeConnectedAccount(snapshot) : undefined), SCAN_TABS, "scan");
   const tabRefs = useRef<Partial<Record<Tab, HTMLButtonElement | null>>>({});
 
   // Validate the run-captured scan before trusting it — historical/compact
@@ -71,13 +79,13 @@ export default function ScanPage() {
     const outcome = await live.refresh();
     if (outcome.status === "ok") {
       const secs = Math.max(1, Math.round((Date.now() - started) / 1000));
-      toast.push(
+      sonnerToast(
         "pos",
         "Scan refreshed",
         `${outcome.scan.topCandidates.length} candidate${outcome.scan.topCandidates.length === 1 ? "" : "s"} from ${outcome.scan.scannedSymbols} scanned symbols in ${secs}s.`
       );
     } else if (outcome.status === "error") {
-      toast.push("neg", "Scan refresh failed", `${outcome.message} The last good scan stays on screen.`);
+      sonnerToast("neg", "Scan refresh failed", `${outcome.message} The last good scan stays on screen.`);
     }
   };
 
@@ -89,12 +97,12 @@ export default function ScanPage() {
   const tabDefs = [
     {
       id: "scan" as Tab,
-      label: scan ? `Market scan (${scan.topCandidates.length})` : "Market scan",
+      label: scan ? `Market Scan (${scan.topCandidates.length})` : "Market Scan",
       title: "Screened and scored candidates from the market scan, with per-field source attribution."
     },
     {
       id: "smart" as Tab,
-      label: smartCount > 0 ? `Smart money (${smartCount})` : "Smart money",
+      label: smartCount > 0 ? `Smart Money (${smartCount})` : "Smart Money",
       title: "Recently disclosed congressional trades and insider (Form 4) activity — everything on file, not just scan overlaps."
     }
   ] as const;
@@ -119,7 +127,7 @@ export default function ScanPage() {
             title={
               isFresh
                 ? "This scan was generated within the last 15 minutes."
-                : "Captured earlier.  Hit Refresh scan for a current view."
+                : "Captured earlier.\u00A0 Hit Refresh Scan for a current view."
             }
           >
             {/* Ago already renders "…ago" — no trailing "old" (read "1h ago old"). */}
@@ -149,7 +157,7 @@ export default function ScanPage() {
           title="Run a fresh market scan now — re-screens the universe and re-pulls quotes and enrichment.  Read-only: it never places trades.  Can take up to ~25 seconds when caches are cold."
         >
           <RefreshCw size={13} className={cx(live.refreshing && "animate-spin")} aria-hidden />
-          {live.refreshing ? "Scanning…" : "Refresh scan"}
+          {live.refreshing ? "Scanning…" : "Refresh Scan"}
         </Btn>
       </div>
 
@@ -197,6 +205,7 @@ export default function ScanPage() {
             policyLimit={snapshot.policy.marketScanCandidateLimit}
             congressScoreVerdict={snapshot.smartMoney?.congressScoreVerdict}
             gatingEnabled={snapshot.policy.tuning?.congressGoNoGoGating ?? false}
+            heldSymbols={snapshot ? heldSymbols : undefined}
           />
         ) : (
           <SmartMoneySection snapshot={snapshot} />
@@ -214,7 +223,8 @@ function MarketScanTab({
   onRefresh,
   policyLimit,
   congressScoreVerdict,
-  gatingEnabled
+  gatingEnabled,
+  heldSymbols
 }: {
   scan: MarketScan | null;
   refreshing: boolean;
@@ -224,6 +234,7 @@ function MarketScanTab({
   policyLimit?: number;
   congressScoreVerdict?: CongressScoreVerdictRead | null;
   gatingEnabled?: boolean;
+  heldSymbols?: ReadonlySet<string>;
 }) {
   // No scan at all: friendly empty state that explains how to get one.
   if (!scan) {
@@ -244,7 +255,7 @@ function MarketScanTab({
             </Empty>
             <div className="flex justify-center pb-2">
               <Btn variant="primary" onClick={onRefresh} title="Run a fresh market scan now.  Read-only: it never places trades.">
-                Run scan
+                Run Scan
               </Btn>
             </div>
           </>
@@ -431,7 +442,12 @@ function MarketScanTab({
                 : "The scan returned no ranked names.  Refresh after quotes recover."}
           </Empty>
         ) : (
-          <ScanTable scan={scan} />
+          <ScanTable
+            scan={scan}
+            // W31 / OD-11: the Held chip filters scan candidates to the active
+            // account's open positions — derived from the same snapshot.
+            heldSymbols={heldSymbols}
+          />
         )}
       </Card>
     </div>

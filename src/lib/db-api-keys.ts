@@ -2000,9 +2000,41 @@ export function findChatTurnByClientId(userId: string, clientTurnId: string): Ch
   return row ? mapChatTurn(row) : null;
 }
 
+/**
+ * A user's chat turns, oldest-first, capped at the NEWEST `limit`.
+ *
+ * ST-4643 (audit F7): the read used to SELECT EVERY turn of the user and slice the window in
+ * Node, parsing each row's citations JSON on the way.  The cap is now pushed into SQL with the
+ * newest-DESC-subquery pattern `listFillEvents` already uses (db-fills.ts): take the newest
+ * `limit` rows, then restore chronological order in the outer query.
+ *
+ * `limit <= 0` keeps its old meaning (no cap) — the write side already bounds the table
+ * (trimChatTurns, MAX_TURNS = 100), so this path is a safety net, not a hot path.
+ */
 export function listChatTurns(userId: string, limit: number = 100, connectedAccountId?: string | null): ChatTurn[] {
   let rows: RawChatTurnRow[];
-  if (connectedAccountId !== undefined) {
+  if (limit > 0) {
+    if (connectedAccountId !== undefined) {
+      rows = getDb()
+        .prepare(
+          `SELECT * FROM (
+             SELECT rowid AS _ct_rowid, * FROM chat_turns
+             WHERE user_id = ? AND (connected_account_id = ? OR connected_account_id IS NULL)
+             ORDER BY created_at DESC, rowid DESC LIMIT ?
+           ) newest ORDER BY created_at ASC, _ct_rowid ASC`
+        )
+        .all(userId, connectedAccountId, limit) as RawChatTurnRow[];
+    } else {
+      rows = getDb()
+        .prepare(
+          `SELECT * FROM (
+             SELECT rowid AS _ct_rowid, * FROM chat_turns WHERE user_id = ?
+             ORDER BY created_at DESC, rowid DESC LIMIT ?
+           ) newest ORDER BY created_at ASC, _ct_rowid ASC`
+        )
+        .all(userId, limit) as RawChatTurnRow[];
+    }
+  } else if (connectedAccountId !== undefined) {
     rows = getDb()
       .prepare("SELECT * FROM chat_turns WHERE user_id = ? AND (connected_account_id = ? OR connected_account_id IS NULL) ORDER BY created_at ASC, rowid ASC")
       .all(userId, connectedAccountId) as RawChatTurnRow[];
@@ -2011,8 +2043,7 @@ export function listChatTurns(userId: string, limit: number = 100, connectedAcco
       .prepare("SELECT * FROM chat_turns WHERE user_id = ? ORDER BY created_at ASC, rowid ASC")
       .all(userId) as RawChatTurnRow[];
   }
-  const mapped = rows.map(mapChatTurn);
-  return limit > 0 && mapped.length > limit ? mapped.slice(mapped.length - limit) : mapped;
+  return rows.map(mapChatTurn);
 }
 
 /**
@@ -2095,6 +2126,36 @@ export function listLiveMemory(userId: string): MemoryItem[] {
   const rows = getDb()
     .prepare("SELECT * FROM user_memory WHERE user_id = ? AND superseded_by IS NULL ORDER BY asserted_at DESC")
     .all(userId) as RawMemoryRow[];
+  return rows.map(mapMemory);
+}
+
+/**
+ * OD-9 D4a prompt feed: live HARD memory rows only, newest per subject, newest-asserted
+ * first, bounded in SQL.  Pushes the hard filter, the per-subject dedupe and the LIMIT
+ * into the query so the proposeTrades cost does not grow with the full memory history
+ * (Kody #5488 perf finding).  The per-subject winner is ordered by asserted_at first and
+ * rowid only as the tiebreak (Kody #5488 follow-up 68LooK: MAX(rowid) alone returns the
+ * wrong revision when insert order diverges from asserted_at), and blank/whitespace
+ * subjects are excluded so chat noise can never claim a cap slot.
+ */
+export function listHardLiveMemory(userId: string, limit: number): MemoryItem[] {
+  const bounded = Math.max(0, Math.min(24, Math.floor(limit)));
+  if (bounded === 0) return [];
+  const rows = getDb()
+    .prepare(
+      `SELECT * FROM (
+         SELECT *, ROW_NUMBER() OVER (
+           PARTITION BY subject
+           ORDER BY asserted_at DESC, rowid DESC
+         ) AS subject_rank
+         FROM user_memory
+         WHERE user_id = ? AND hard = 1 AND superseded_by IS NULL AND TRIM(subject) <> ''
+       )
+       WHERE subject_rank = 1
+       ORDER BY asserted_at DESC
+       LIMIT ?`
+    )
+    .all(userId, bounded) as RawMemoryRow[];
   return rows.map(mapMemory);
 }
 

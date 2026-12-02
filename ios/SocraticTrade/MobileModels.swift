@@ -408,6 +408,10 @@ struct PolicySummary: Decodable {
     /// Mirrors the server snapshot's policy.runDuringExtendedHours (app/api/mobile/snapshot).
     /// nil ≠ false: older payloads without the field cannot answer the market-window question.
     let runDuringExtendedHours: Bool?
+    /// Pending-proposal lifetime in minutes (web `policy.proposalExpiryMinutes`, approval-card
+    /// expiry countdown).  Not serialized by /api/mobile/snapshot today — nil on every current
+    /// payload; decoded additively so the countdown renders the day the server ships it.
+    let proposalExpiryMinutes: Int?
 
     static let `default` = PolicySummary(
         systemState: "stopped",
@@ -425,11 +429,12 @@ struct PolicySummary: Decodable {
         maxDailyPctOfNav: nil,
         maxDailyOrders: nil,
         requireTypedConfirmation: true,
-        runDuringExtendedHours: false
+        runDuringExtendedHours: false,
+        proposalExpiryMinutes: nil
     )
 
     private enum CodingKeys: String, CodingKey {
-        case systemState, strategyAuthority, accountNumber, connectedAccountId, includedIndices, additionalSymbols, blocklist, holdingHorizon, runCadenceMinutes, maxOrderNotional, maxOrderPctOfNav, maxDailyNotional, maxDailyPctOfNav, maxDailyOrders, requireTypedConfirmation, runDuringExtendedHours
+        case systemState, strategyAuthority, accountNumber, connectedAccountId, includedIndices, additionalSymbols, blocklist, holdingHorizon, runCadenceMinutes, maxOrderNotional, maxOrderPctOfNav, maxDailyNotional, maxDailyPctOfNav, maxDailyOrders, requireTypedConfirmation, runDuringExtendedHours, proposalExpiryMinutes
     }
 
     init(
@@ -448,7 +453,8 @@ struct PolicySummary: Decodable {
         maxDailyPctOfNav: Double?,
         maxDailyOrders: Int?,
         requireTypedConfirmation: Bool?,
-        runDuringExtendedHours: Bool?
+        runDuringExtendedHours: Bool?,
+        proposalExpiryMinutes: Int? = nil
     ) {
         self.systemState = systemState
         self.strategyAuthority = strategyAuthority
@@ -466,6 +472,7 @@ struct PolicySummary: Decodable {
         self.maxDailyOrders = maxDailyOrders
         self.requireTypedConfirmation = requireTypedConfirmation
         self.runDuringExtendedHours = runDuringExtendedHours
+        self.proposalExpiryMinutes = proposalExpiryMinutes
     }
 
     init(from decoder: Decoder) throws {
@@ -486,6 +493,7 @@ struct PolicySummary: Decodable {
         maxDailyOrders = try? values.decodeIfPresent(Int.self, forKey: .maxDailyOrders)
         requireTypedConfirmation = try? values.decodeIfPresent(Bool.self, forKey: .requireTypedConfirmation)
         runDuringExtendedHours = try? values.decodeIfPresent(Bool.self, forKey: .runDuringExtendedHours)
+        proposalExpiryMinutes = try? values.decodeIfPresent(Int.self, forKey: .proposalExpiryMinutes)
     }
 }
 
@@ -630,6 +638,9 @@ struct EquityOrder: Decodable, Identifiable {
     let timeInForce: String?
     let createdAt: String?
     let updatedAt: String?
+
+    /// True for buy/cover (long-side coloring), case-insensitive.
+    var isLongSide: Bool { side.isLongOrderSide }
 }
 
 struct PendingProposal: Decodable, Identifiable {
@@ -646,6 +657,9 @@ struct PendingProposal: Decodable, Identifiable {
     let delayedFallback: Bool?
     let quoteProvider: String?
     let proposal: Proposal
+    /// Enough of the persisted PolicyDecision to surface the wash-sale annotation on the card.
+    /// Optional: payloads that omit it simply render no annotation.
+    let decision: ProposalDecisionSummary?
 }
 
 struct Proposal: Decodable {
@@ -672,6 +686,41 @@ struct Proposal: Decodable {
     let quoteProvider: String?
     let scorecard: ProposalScorecardSnippet?
     let redTeamVerdict: RedTeamVerdict?
+    /// Per-position stop choice (server `StopPlan`).  "none" is a genuine no-stop decision and
+    /// is surfaced loudly on the card; absent on legacy proposals and every exit.
+    let stopPlan: ProposalStopPlan?
+    /// Coarse hold bucket for a proposal awaiting approval (server `HoldReasonCode`).
+    let holdReason: String?
+    /// Structured holds that require an owner decision (server `HumanReviewReasonReceipt`).
+    let humanReviewReasons: [HumanReviewReasonReceipt]?
+    /// Deterministic repair-ladder receipts — named corrections/fallbacks, never silent edits.
+    let dataAdjustments: [String]?
+}
+
+/// The proposal's persisted stop plan (src/lib/types.ts `StopPlan`).  Only the style and the
+/// no-stop rationale are needed on the phone; every other enforcement detail stays server-side.
+struct ProposalStopPlan: Decodable {
+    let style: String?
+    let rationale: String?
+}
+
+/// One structured reason an otherwise reviewable proposal needs an owner decision
+/// (src/lib/types.ts `HumanReviewReasonReceipt`).  Fields are optional so a partial receipt
+/// still renders whatever it carries.
+struct HumanReviewReasonReceipt: Decodable {
+    let code: String?
+    let title: String?
+    let summary: String?
+}
+
+/// Slice of the server `PolicyDecision` the card renders: the wash-sale gate audit's
+/// human-facing note (present whenever a BUY hit a wash-sale lock — never silent).
+struct ProposalDecisionSummary: Decodable {
+    let washSale: WashSaleNote?
+
+    struct WashSaleNote: Decodable {
+        let note: String?
+    }
 }
 
 /// Enough of the server scorecard to recover a target/stop when the bracket legs are missing.
@@ -804,11 +853,39 @@ struct PerformanceSummary: Decodable {
     let benchmark: BenchmarkComparison?
     let benchmarkUnavailable: BenchmarkUnavailability?
     let fills: [FillEvent]?
+    /// Broker-authoritative day-P&L basis, when the server could establish one.  Optional:
+    /// viewing a day's P&L stays available only when this proves the flow.
+    let dayPnlHints: DayPnlHints?
 }
 
 struct BenchmarkUnavailability: Decodable {
     let reason: String
     let detail: String?
+
+    /// The card's words, one per server reason, matching the web Results page.  An unknown reason
+    /// gets the plain "unavailable" copy and never an estimate.
+    var userCopy: String {
+        switch reason {
+        case "insufficient-history", "insufficient-overlap":
+            return "Not enough history yet: this needs two days of equity history.  It fills in on its own."
+        case "stale-series":
+            return "The SPY price series is stale: it ends before your account window, so a comparison would show 0.00% for a dead feed.  Nothing is estimated."
+        case "no-bars":
+            return "No SPY price history came back from any provider.  Nothing is estimated."
+        case "fetch-failed":
+            return "The SPY price fetch failed.  Nothing is estimated."
+        case "snapshot-timing-unknown":
+            return "Snapshot cash timing is unknown: a trade overlaps the run window, so a transfer would be a guess.  No return is shown for an uncertain interval."
+        default:
+            return "Benchmark unavailable right now.  Nothing is estimated in the meantime."
+        }
+    }
+
+    /// The server's own cause line, when it sent one.
+    var causeLine: String? {
+        guard let detail, !detail.isEmpty else { return nil }
+        return detail
+    }
 }
 
 struct EquityCurvePoint: Decodable, Identifiable, Equatable {
@@ -884,6 +961,14 @@ struct BenchmarkComparison: Decodable {
     let dollarExcess: Double?
 }
 
+extension String {
+    /// Broker side strings arrive in any case ("BUY" vs "buy"); compare normalized.
+    fileprivate var isLongOrderSide: Bool {
+        let normalized = lowercased()
+        return normalized == "buy" || normalized == "cover"
+    }
+}
+
 struct FillEvent: Decodable, Identifiable, Equatable {
     let id: String
     let symbol: String
@@ -893,6 +978,9 @@ struct FillEvent: Decodable, Identifiable, Equatable {
     let notional: Double
     let status: String
     let filledAt: String
+
+    /// True for buy/cover (long-side coloring), case-insensitive.
+    var isLongSide: Bool { side.isLongOrderSide }
 }
 
 struct SchedulerSummary: Decodable {
@@ -919,6 +1007,102 @@ struct PriceAlert: Decodable, Identifiable {
     let createdAt: String?
     let triggeredAt: String?
     let triggeredPrice: Double?
+}
+
+/// One row of GET `/api/watchlist` `quotes` (a BrokerQuote subset).  The dictionary
+/// key is the symbol, so this decodes the price fields only — a response that omits a
+/// field degrades to "—" rather than dropping the quote.
+struct WatchlistQuote: Decodable, Equatable {
+    let price: Double?
+    let prevClose: Double?
+    let change: Double?
+    let changePct: Double?
+    let asOf: String?
+    /// "15-min delayed" when the price was aligned to the Alpaca paper clock.
+    let priceDelayLabel: String?
+    /// True when this is the delayed Yahoo fallback tape.
+    let delayedFallback: Bool?
+
+    /// Percent change from the previous close, falling back to a computed value when
+    /// the provider sent only the two prices.  Never fabricates a denominator.
+    var displayChangePct: Double? {
+        if let changePct, changePct.isFinite { return changePct }
+        guard let price, let prevClose, prevClose > 0 else { return nil }
+        return (price - prevClose) / prevClose * 100
+    }
+}
+
+/// GET `/api/watchlist` — the same payload the web console's watchlist uses.  That route
+/// returns one batched quote record for every watched symbol, so the phone gets live
+/// prices without a per-symbol quote cascade.
+struct WatchlistQuotesResponse: Decodable {
+    let items: [WatchlistItem]
+    /// Nullable on an empty watchlist (the server returns `{}` there).
+    let quotes: [String: WatchlistQuote]?
+    /// Present when the active account prices off the delayed paper clock.
+    let priceDelay: PaperPriceDelay?
+
+    private enum CodingKeys: String, CodingKey {
+        case items
+        case quotes
+        case priceDelay
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        // Explicit decode, per-row tolerant (Kody 68snYf): the container must be a real
+        // array of rows or this THROWS — the old `try?` silently turned any malformed
+        // items payload into an empty list and hid the contract break.  One malformed ROW
+        // drops only itself, matching the snapshot's money-path convention.
+        let rows = try values.decodeIfPresent([FailableDecodable<WatchlistItem>].self, forKey: .items) ?? []
+        items = rows.compactMap(\.value)
+        quotes = (try? values.decodeIfPresent([String: WatchlistQuote].self, forKey: .quotes)) ?? nil
+        priceDelay = (try? values.decodeIfPresent(PaperPriceDelay.self, forKey: .priceDelay)) ?? nil
+    }
+}
+
+/// One row of GET `/api/learned-context` (the Intelligence hub's read-only learning inbox).
+/// The web console owns approve/reject/delete; the phone lists what the desk has already
+/// recorded, so a decoded row needs only the display fields.
+struct LearnedContextItem: Decodable, Identifiable, Equatable {
+    let id: String
+    let scope: String?
+    let kind: String?
+    let subject: String
+    let symbol: String?
+    let value: String
+    let source: String?
+    let origin: String?
+    let riskTier: String?
+    let confidence: Double?
+    let assertedAt: String?
+    let expiresAt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case scope
+        case kind
+        case subject
+        case symbol
+        case value
+        case source
+        case origin
+        case riskTier
+        case confidence
+        case assertedAt
+        case expiresAt
+    }
+
+    /// "risk" / "strategy-directive" rows were explicitly approved by the owner; "fact"
+    /// rows were silent.  The label says which, without implying an action here.
+    var tierLabel: String {
+        switch (riskTier ?? "").lowercased() {
+        case "risk": return "Approved risk rule"
+        case "strategy-directive": return "Approved directive"
+        case "fact": return "Fact"
+        default: return "Lesson"
+        }
+    }
 }
 
 /// One persisted inbox row from `/api/mobile/snapshot` `notifications`.
@@ -1074,6 +1258,7 @@ struct SymbolQuoteInfo: Decodable {
     let price: Double?
     let intradayChangePct: Double?
     let asOf: String?
+    let priceDelayLabel: String?
     let sector: String?
     let industry: String?
     let volume: Double?

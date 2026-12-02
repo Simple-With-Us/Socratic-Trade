@@ -493,6 +493,89 @@ describe("outcome engine — the outcome writer", () => {
     expect(skipReceipt).toBeTruthy();
     expect((skipReceipt?.payload as { reason?: string }).reason).toBe("llm_empty");
   });
+
+  it("generates batch-cap-deferred lessons on a LATER run without re-grading or duplicating (ST-4651)", async () => {
+    const userId = `oe-lesson-retry-${randomUUID()}`;
+    const { insertSkippedCounterfactualCandidate, upsertSocraticDecisionCase, getSocraticDecisionCase } = await import("../src/lib/db");
+    const { matureSocraticDecisionOutcomes } = await import("../src/lib/outcome-engine");
+
+    // Two blocked cases on the same symbol/bars, distinct runs (counterfactuals key on run+symbol).
+    for (const n of [1, 2]) {
+      upsertSocraticDecisionCase({
+        userId,
+        runId: `run-retry-${n}`,
+        proposalId: `prop-retry-${n}`,
+        symbol: "MSFT",
+        side: "buy",
+        status: "blocked",
+        authority: "decide",
+        thesis: "Value",
+        rationale: "Cheap on FCF.",
+        action: "BUY MSFT $500"
+      });
+      insertSkippedCounterfactualCandidate({
+        userId,
+        runId: `run-retry-${n}`,
+        symbol: "MSFT",
+        snapshotAt: "2026-06-10T14:30:00.000Z",
+        refPrice: 50,
+        horizonDays: 5,
+        targetDate: "2026-06-17"
+      });
+    }
+
+    let llmCalls = 0;
+    const llm = async () => {
+      llmCalls += 1;
+      return JSON.stringify({
+        lessons: [{ lesson: "Blocked value setups with this shape kept working; revisit the gate.", direction: "adjust-timing" }],
+        verdictOnBelief: "The belief was right.",
+        whichDissentMattered: "none"
+      });
+    };
+    const runOpts = {
+      now: NOW,
+      fetchOHLC: makeFetchOHLC({ MSFT: MSFT_BARS, SPY: SPY_BARS }),
+      fetchQuote: async () => undefined,
+      llm
+    };
+
+    // Run 1: both cases close, but the per-run lesson cap (1) defers the second case's lessons.
+    const first = await matureSocraticDecisionOutcomes(userId, { ...runOpts, lessonBatchCap: 1 });
+    expect(first.closed).toBe(2);
+    expect(first.lessonsWritten).toBe(1);
+    expect(first.lessonsSkipped).toBe(1);
+    expect(llmCalls).toBe(1);
+    const afterFirst = [getSocraticDecisionCase("prop-retry-1", userId), getSocraticDecisionCase("prop-retry-2", userId)];
+    const withLessons = afterFirst.filter((c) => c?.lessons.some((l) => l.startsWith("Belief verdict:")));
+    const deferred = afterFirst.filter((c) => !c?.lessons.some((l) => l.startsWith("Belief verdict:")));
+    expect(withLessons).toHaveLength(1);
+    expect(deferred).toHaveLength(1);
+    const settledLessons = [...(withLessons[0]?.lessons ?? [])];
+    const settledOutcome = JSON.stringify(withLessons[0]?.outcome);
+    const deferredId = deferred[0]?.id as string;
+    const deferredOutcome = JSON.stringify(deferred[0]?.outcome);
+
+    // Run 2: nothing needs an outcome (both terminal), yet the deferred case gains its lessons —
+    // exactly one more LLM call, outcomes untouched, settled case's lessons not duplicated.
+    const second = await matureSocraticDecisionOutcomes(userId, runOpts);
+    expect(second.scanned).toBe(0);
+    expect(second.measured).toBe(0);
+    expect(second.lessonsWritten).toBe(1);
+    expect(llmCalls).toBe(2);
+    const deferredAfter = getSocraticDecisionCase(deferredId, userId);
+    expect(deferredAfter?.lessons.some((l) => l.startsWith("Belief verdict:"))).toBe(true);
+    expect(JSON.stringify(deferredAfter?.outcome)).toBe(deferredOutcome);
+    const settledAfter = getSocraticDecisionCase(withLessons[0]?.id as string, userId);
+    expect(settledAfter?.lessons).toEqual(settledLessons);
+    expect(JSON.stringify(settledAfter?.outcome)).toBe(settledOutcome);
+
+    // Run 3: idempotent — no case is lesson-pending, so no LLM call and no writes.
+    const third = await matureSocraticDecisionOutcomes(userId, runOpts);
+    expect(third.lessonsWritten).toBe(0);
+    expect(third.lessonsSkipped).toBe(0);
+    expect(llmCalls).toBe(2);
+  });
 });
 
 describe("counterfactual materializer — multi-horizon rows on skipped candidates", () => {
@@ -985,5 +1068,173 @@ describe("callLessonLlm — empty-model guard (rotation sentinel / no-defaults)"
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("writes distinct decision_lesson subject keys with decisionId:idx and regime for multi-lesson outputs so Lesson #2 never overwrites Lesson #1 (ST-4665)", async () => {
+    const userId = `oe-multilesson-${randomUUID()}`;
+    const { insertFillEvent, listLearnedContext, upsertSocraticDecisionCase } = await import("../src/lib/db");
+    const { matureSocraticDecisionOutcomes } = await import("../src/lib/outcome-engine");
+
+    upsertSocraticDecisionCase({
+      userId,
+      runId: "run-ml",
+      proposalId: "prop-ml",
+      accountNumber: "acct",
+      symbol: "AAPL",
+      side: "buy",
+      status: "placed",
+      authority: "decide",
+      thesis: "Momentum breakout",
+      thesisTag: "Momentum-Breakout",
+      regime: "Tech-Bull",
+      rationale: "Breakout above 50d.",
+      action: "BUY AAPL $1000"
+    });
+    insertFillEvent({
+      userId,
+      proposalId: "prop-ml",
+      runId: "run-ml",
+      accountNumber: "acct",
+      source: "paper",
+      symbol: "AAPL",
+      side: "buy",
+      quantity: 5,
+      price: 100,
+      notional: 500,
+      status: "filled",
+      filledAt: "2026-06-10T14:30:00.000Z"
+    });
+    insertFillEvent({
+      userId,
+      proposalId: "prop-ml-exit",
+      runId: "run-ml-2",
+      accountNumber: "acct",
+      source: "paper",
+      symbol: "AAPL",
+      side: "sell",
+      quantity: 5,
+      price: 90,
+      notional: 450,
+      status: "filled",
+      filledAt: "2026-06-16T14:30:00.000Z"
+    });
+
+    const result = await matureSocraticDecisionOutcomes(userId, {
+      now: NOW,
+      fetchOHLC: makeFetchOHLC({ AAPL: AAPL_BARS, SPY: SPY_BARS }),
+      fetchQuote: async () => undefined,
+      llm: async () =>
+        JSON.stringify({
+          lessons: [
+            { lesson: "AAPL hardware supply-chain lead times widened prior to the quarterly earnings call.", direction: "avoid" },
+            { lesson: "AAPL services revenue growth decelerated when enterprise cloud renewal cycles lengthened.", direction: "repeat" }
+          ],
+          verdictOnBelief: "The belief was wrong on hardware timing.",
+          whichDissentMattered: "Supply-chain lead times"
+        })
+    });
+
+    expect(result.lessonsWritten).toBe(1);
+    const learnedRows = listLearnedContext(userId);
+    expect(learnedRows.length).toBe(2);
+    const subjects = learnedRows.map((r) => r.subject).sort();
+    expect(subjects[0]).toMatch(/^decision_lesson:AAPL:Momentum-Breakout:Tech-Bull:.*:0$/);
+    expect(subjects[1]).toMatch(/^decision_lesson:AAPL:Momentum-Breakout:Tech-Bull:.*:1$/);
+    expect(subjects[0]).not.toBe(subjects[1]);
+  });
+});
+
+describe("outcome daily horizons — market-day basis anchor", () => {
+  it("anchors the 1d horizon on the ET market day for an after-hours fill, not the UTC date", async () => {
+    const userId = `oe-afterhours-${randomUUID()}`;
+    const { insertFillEvent, upsertConnectedAccount, upsertSocraticDecisionCase, getSocraticDecisionCase } = await import("../src/lib/db");
+    const { matureSocraticDecisionOutcomes } = await import("../src/lib/outcome-engine");
+    const connectedAccountId = randomUUID();
+    upsertConnectedAccount({
+      id: connectedAccountId,
+      userId,
+      broker: "test",
+      environment: "paper",
+      accountNumber: "acct-ah",
+      label: "After-hours fixture",
+      isActive: true
+    });
+    upsertSocraticDecisionCase({
+      userId,
+      connectedAccountId,
+      runId: "run-ah",
+      proposalId: "prop-ah",
+      accountNumber: "acct-ah",
+      symbol: "AHRS",
+      side: "buy",
+      status: "placed",
+      authority: "decide",
+      thesis: "Momentum",
+      rationale: "After-hours anchor regression.",
+      action: "BUY AHRS $1000",
+      thesisTag: "Momentum",
+      regime: "Risk-On"
+    });
+    // Monday 2026-01-05 19:30 ET stored as 2026-01-06T00:30Z — the UTC date is already Tuesday.
+    insertFillEvent({
+      userId,
+      proposalId: "prop-ah",
+      runId: "run-ah",
+      accountNumber: "acct-ah",
+      source: "paper",
+      symbol: "AHRS",
+      side: "buy",
+      quantity: 10,
+      price: 100,
+      notional: 1000,
+      status: "filled",
+      filledAt: "2026-01-06T00:30:00.000Z"
+    });
+    insertFillEvent({
+      userId,
+      proposalId: "prop-ah-exit",
+      runId: "run-ah-exit",
+      accountNumber: "acct-ah",
+      source: "paper",
+      symbol: "AHRS",
+      side: "sell",
+      quantity: 10,
+      price: 115,
+      notional: 1150,
+      status: "filled",
+      filledAt: "2026-01-12T15:00:00.000Z"
+    });
+
+    const result = await matureSocraticDecisionOutcomes(userId, {
+      now: Date.parse("2026-01-20T00:00:00.000Z"),
+      fetchOHLC: makeFetchOHLC({
+        AHRS: [
+          { time: "2026-01-06", close: 110 },
+          { time: "2026-01-07", close: 120 },
+          { time: "2026-01-12", close: 115 }
+        ],
+        SPY: [
+          { time: "2026-01-05", close: 500 },
+          { time: "2026-01-06", close: 500 },
+          { time: "2026-01-12", close: 500 }
+        ]
+      }),
+      fetchQuote: async () => undefined,
+      llm: async () =>
+        JSON.stringify({
+          lessons: [{ lesson: "After-hours entries anchored on their own session.", direction: "repeat" }],
+          verdictOnBelief: "ok",
+          whichDissentMattered: "none"
+        })
+    });
+
+    expect(result.measured).toBe(1);
+    const rows = getSocraticDecisionCase("prop-ah", userId)?.outcome?.outcomes ?? [];
+    const oneDay = rows.find((r) => r.horizon === "1d");
+    // Market basis Mon Jan 5 -> +1 trading day -> Tue Jan 6 close 110 (+10%).
+    // The old UTC slice anchored Tue Jan 6 -> Wed Jan 7 close 120 (+20%).
+    expect(oneDay?.resolution).toBe("ok");
+    expect(oneDay?.returnPct).toBe(10);
+    expect(oneDay?.priceBasis).toContain("daily_close(2026-01-06)");
   });
 });

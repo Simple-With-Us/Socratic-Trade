@@ -16,8 +16,6 @@ export interface ModelOption {
   value: string;
   label: string;
   tier: "" | "$" | "$$" | "$$$";
-  recommendedGreen?: boolean;
-  recommendedRed?: boolean;
 }
 
 export interface ModelGroup {
@@ -38,7 +36,7 @@ export const CUSTOM_MODEL_ID_SEED = "custom-model-id";
  * LLM_MODEL_ROTATION_SENTINEL in src/lib/llm-request.ts.
  */
 export const ROTATE_ALL_MODELS_ID = "__rotate__";
-export const ROTATE_ALL_MODELS_LABEL = "Rotate eligible models (comparative measurement)";
+export const ROTATE_ALL_MODELS_LABEL = "Rotate a model pool";
 
 const PROVIDER_LABEL: Record<CatalogProviderId, string> = {
   openai: "OpenAI",
@@ -74,9 +72,7 @@ export const CURATED_LLM_MODEL_GROUPS: ModelGroup[] = PROVIDER_ORDER.map((provid
   options: LLM_MODEL_CATALOG.filter((row) => row.provider === provider).map((row) => ({
     value: row.displaySlug,
     label: row.label,
-    tier: row.tier,
-    recommendedGreen: row.recommendedGreen,
-    recommendedRed: row.recommendedRed
+    tier: row.tier
   }))
 }));
 

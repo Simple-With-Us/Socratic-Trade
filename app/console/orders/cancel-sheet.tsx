@@ -9,8 +9,8 @@
 import { useState } from "react";
 import type { RealityInfo } from "../lib/derive";
 import { fmtQty } from "../lib/format";
-import { useConsoleData } from "../lib/useConsoleData";
-import { useToast } from "../ui/toast";
+import { useConsoleActions } from "../lib/useConsoleData";
+import { sonnerToast } from "../lib/sonner-toast";
 import { Btn, Chip } from "../ui/primitives";
 import { Sheet } from "../ui/sheet";
 import { SymbolButton } from "../ui/symbol-drilldown";
@@ -30,8 +30,7 @@ export function CancelOrderSheet({
   open: boolean;
   onClose: () => void;
 }) {
-  const { refresh } = useConsoleData();
-  const toast = useToast();
+  const { refresh } = useConsoleActions();
   const [busy, setBusy] = useState(false);
   const [dustWarning, setDustWarning] = useState<string | null>(null);
 
@@ -50,7 +49,7 @@ export function CancelOrderSheet({
     try {
       const result = await cancelOrder(order.id);
       await refresh();
-      toast.push(
+      sonnerToast(
         "pos",
         `Cancel request sent for ${order.symbol}`,
         result.state
@@ -65,7 +64,7 @@ export function CancelOrderSheet({
         close();
       }
     } catch (error) {
-      toast.push("neg", "Cancel failed", error instanceof OrdersApiError ? error.message : String(error));
+      sonnerToast("neg", "Cancel failed", error instanceof OrdersApiError ? error.message : String(error));
     } finally {
       setBusy(false);
     }
