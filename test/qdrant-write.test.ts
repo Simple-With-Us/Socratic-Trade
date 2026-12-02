@@ -4,7 +4,7 @@
  *     Qdrant selected fails closed (no silent Pinecone); DB override > env boolean > env string
  *   - uuid5 point-id scheme matching scripts/qdrant/pinecone-to-qdrant-copy.py
  *   - upsert payload keeps pc_id + ns
- *   - delete-by-ids uses ns + pc_id filter (never Pinecone health wrap)
+ *   - delete-by-ids deletes by deterministic point id (no unindexed pc_id payload filter)
  *   - meterQdrantUpsert books provider "qdrant" with zero write units
  *
  * HTTP is mocked (vi.stubGlobal fetch) — no live network.  DB uses the temp-SQLite pattern.
