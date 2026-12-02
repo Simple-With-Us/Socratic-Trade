@@ -5,7 +5,7 @@
  * module owns upserts, deletes, payload patches, and metadata inventory so runtime default no
  * longer touches Pinecone (whose write units are exhausted and paging Alerts Center).
  *
- * Backend sele });ction (checked fresh per write, flippable without redeploy):
+ * Backend selection (checked fresh per write, flippable without redeploy):
  *   1. Admin > Operations DB override for the catalogued boolean knob RAG_VECTOR_WRITE_QDRANT
  *   2. env RAG_VECTOR_WRITE_QDRANT (truthy/falsy, same parsing as every server knob)
  *   3. env RAG_VECTOR_WRITE_BACKEND ("qdrant" | "pinecone")
