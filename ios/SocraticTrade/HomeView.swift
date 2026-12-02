@@ -1051,7 +1051,7 @@ struct AccountSettingsView: View {
                     } label: {
                         SettingsIndexRow(
                             title: "Alerts",
-                            detail: "Push permission and delivery state",
+                            detail: "Notification events and this iPhone’s push permission",
                             systemImage: "bell.badge"
                         )
                     }
@@ -1285,6 +1285,8 @@ private struct AlertsSettingsPage: View {
     @Environment(\.openURL) private var openURL
     @EnvironmentObject private var push: PushNotificationCoordinator
 
+    @Environment(MobileStore.self) private var store
+
     var body: some View {
         Form {
             Section {
@@ -1316,6 +1318,16 @@ private struct AlertsSettingsPage: View {
                 Text(push.state.summary)
             }
             .task { await push.refreshState() }
+            Section {
+                NavigationLink {
+                    NotificationEventSettingsPage(client: store.client)
+                        .id(store.sessionEpoch)
+                } label: {
+                    Label("Event Notifications", systemImage: "bell.badge")
+                }
+            } footer: {
+                Text("Applies to every account under your login.  This is separate from push permission on this iPhone.")
+            }
         }
         .navigationTitle("Alerts")
         .navigationBarTitleDisplayMode(.inline)

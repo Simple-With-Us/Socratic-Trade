@@ -1,3 +1,9 @@
+## 2026-12-02 [JET] ST-4704: iOS event notification filters
+
+Settings → Alerts → Event Notifications edits the same user-wide filter as the web console. It is separate from iPhone push permission and the Delivery screen. Nothing changes until Save, and an old revision cannot overwrite a newer web edit. Unknown event IDs and unrelated preferences stay intact.
+
+**Next:** hosted iOS build and XCTest, review, standard server and TestFlight rollout. Delivery channel editing is a separate follow-up. See [rollout](docs/rollouts/2026-12-02-st-4704-ios-event-notifications.md).
+
 ## 2026-12-01 [JET] ST-4700: Green and Red model receipts in Strategy Runs
 
 Show each team's served model, or explicitly label the requested model when no served ID was captured. Unknown cost stays unknown. No change to trading or model routing. See docs/rollouts/2026-12-01-st-4700-strategy-run-models.md. Next: exact-head review and hosted verification.

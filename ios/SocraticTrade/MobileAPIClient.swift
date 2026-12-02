@@ -513,6 +513,19 @@ struct MobileAPIClient {
         return request
     }
 
+    func notificationEventSettings() async throws -> NotificationEventSettings {
+        try await get("/api/mobile/notification-events")
+    }
+
+    func saveNotificationEventSettings(
+        expectedRevision: String, changes: [NotificationEventSettings.Change]
+    ) async throws -> NotificationEventSettings {
+        try await sendJSON("/api/mobile/notification-events", method: "PUT", body: [
+            "expectedRevision": expectedRevision,
+            "changes": changes.map { ["id": $0.id, "enabled": $0.enabled] as [String: Any] }
+        ])
+    }
+
     func acknowledgeNotifications(ids: [String]) async throws -> Int {
         let envelope: AcknowledgeNotificationsResponse = try await sendJSON(
             "/api/notifications/ack",
