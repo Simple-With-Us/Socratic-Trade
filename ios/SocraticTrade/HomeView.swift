@@ -1255,6 +1255,13 @@ private struct TradingSettingsPage: View {
     var body: some View {
         Form {
             policySection
+            Section("Strategy") {
+                NavigationLink {
+                    StrategyModelSettingsView(accountID: store.snapshot?.policy.connectedAccountId)
+                } label: {
+                    Label("Green & Red Team Models", systemImage: "cpu")
+                }
+            }
             GuardrailTighteningSection()
         }
         .navigationTitle("Trading")

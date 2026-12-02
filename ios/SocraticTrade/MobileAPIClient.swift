@@ -405,6 +405,27 @@ struct MobileAPIClient {
         try await get("/api/policy")
     }
 
+    func strategyModels(accountID: String) async throws -> StrategyModelReceipt {
+        var req = request(path: "/api/mobile/strategy-models")
+        guard let url = req.url,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw MobileAPIError.network(URLError(.badURL))
+        }
+        components.queryItems = [URLQueryItem(name: "accountId", value: accountID)]
+        req.url = components.url
+        return try await send(req, captureFailures: false, maxTransientRetries: 1)
+    }
+
+    func saveStrategyModels(
+        accountID: String, revision: String, patch: [String: Any]
+    ) async throws -> StrategyModelReceipt {
+        try await sendJSON(
+            "/api/mobile/strategy-models",
+            method: "PUT",
+            body: ["accountId": accountID, "expectedRevision": revision, "patch": patch]
+        )
+    }
+
     func sourceFeatures() async throws -> SourceFeaturesResponse {
         try await get("/api/settings/source-features")
     }

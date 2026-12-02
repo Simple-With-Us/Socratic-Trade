@@ -1709,6 +1709,16 @@ final class MobileStore {
         try await client.patchSourceFeatures(settings)
     }
 
+    func fetchStrategyModels(accountID: String) async throws -> StrategyModelReceipt {
+        try await client.strategyModels(accountID: accountID)
+    }
+
+    func saveStrategyModels(
+        accountID: String, revision: String, patch: [String: Any]
+    ) async throws -> StrategyModelReceipt {
+        try await client.saveStrategyModels(accountID: accountID, revision: revision, patch: patch)
+    }
+
     func fetchLlmBudget() async throws -> LlmBudgetResponse {
         try await client.llmBudget()
     }
