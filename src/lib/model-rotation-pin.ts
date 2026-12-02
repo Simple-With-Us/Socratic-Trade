@@ -8,9 +8,8 @@
 // gpt-5.5 and gpt-5.4-nano is cheap now, but not proven."  It "answers whether gpt-5.5 and
 // gpt-5.4-nano are worse, or just unlucky in their calendar period."
 //
-// The alternative half of that sentence ("split models by account") is NOT this file's job — it
-// depends on the per-(user, account, seat) scoping of the representation ledger, which the pin must
-// leave exactly as it is.  The pin is scoped by construction: it is read from the CALLER'S policy
+// The alternative half of that sentence ("split models by account") is NOT this file's job: each
+// account already carries its own seat models and sets.  The pin is scoped by construction: it is read from the CALLER'S policy
 // (per user, per account) and validated against THAT seat's own eligible pool, so a pin on one
 // account can never move another account's picks, and there is no module-level pin state anywhere
 // in this file that a second account could inherit.
@@ -30,11 +29,13 @@
 // behaviour; it is always declared in an audit row and in the logs.
 //
 // REVERSIBLE BY CONSTRUCTION: nothing here mutates the ledger or the pool.  A pin only overrides
-// the weights for the run in which it is present, and picks made under a pin are excluded from the
-// representation counts the next run reads (see `rotationSeatRepresentation`), so removing the pin
-// restores the learned behavior exactly rather than approximately.  `expiresAt` is the second half
-// of "reversible-obviously": a forgotten experiment window self-expires instead of distorting
-// reports forever.
+// the weights for the run in which it is present, so removing the pin restores the learned rule.
+// Since ST-4692 the learned weights read how much history each model has in the app
+// (`modelSetHistoryCounts` in model-rotation.ts: `llm_usage` rows, all time), not the pick audits,
+// so the calls a pinned window really made DO count as that model's history afterwards — they are
+// real history.  The `pinned` stamp on the pick audit is what still lets a report set an
+// experiment window apart.  `expiresAt` is the second half of "reversible-obviously": a forgotten
+// experiment window self-expires instead of distorting reports forever.
 //
 // TRUSTED, NOT BELIEVED: every field is validated here.  An unknown model id, a non-numeric or
 // out-of-range weight, a malformed pin, an elapsed expiry, a force naming a model this seat cannot
@@ -63,7 +64,8 @@ export interface ModelRotationPin {
   /**
    * Weight overrides layered over the learned representation weights, keyed by catalog model id.
    * 0 excludes the model from the seat for the window; positive values bias sampling toward it.
-   * Models not listed keep their learned weight (2 underrepresented / 1 at-or-above-median).
+   * Models not listed keep their learned weight (thin-history mode: 4 / 2 / 1 by history depth;
+   * random mode: 1).
    */
   weights?: Record<string, number> | null;
   /** Operator label for the experiment — echoed verbatim into every audit row and log line, so a
@@ -75,7 +77,7 @@ export interface ModelRotationPin {
 }
 
 /**
- * Upper bound on a pin weight.  The learned weights are 1 and 2, so anything past this is a typo or
+ * Upper bound on a pin weight.  The learned weights are 1, 2 and 4, so anything past this is a typo or
  * a mis-scaled experiment constant, not an intent worth honoring: a weight of 1e9 would silently
  * collapse the pool onto one model while looking configured.
  */

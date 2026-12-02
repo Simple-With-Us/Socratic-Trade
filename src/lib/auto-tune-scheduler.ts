@@ -8,6 +8,7 @@
 import { getInternalSetting, setInternalSetting } from "./db-settings";
 import { getPolicy } from "./db";
 import { acquireStrategyLock, releaseStrategyLock } from "./db-execution";
+import { describeLlmThrownFailure, isDatabaseError, recordLlmSideCallFailure } from "./db-socratic";
 import { releaseLlmReservation, reserveLlmRunBudget } from "./llm-budget";
 import { startStrategyLockGuard, StrategyLockOwnershipLostError } from "./strategy-lock-guard";
 import { applyAutonomousWeightTuning, type AutonomousWeightApplyResult } from "./strategy-tuning";
@@ -56,6 +57,11 @@ export async function maybeAutoTuneWeights(
   }
   const lockGuard = startStrategyLockGuard({ owner: lockOwner, userId, connectedAccountId: accountId });
   let reservationId: string | undefined;
+  // ST-4692 review G-C-4: the tuner (and its LLM call) is running between these two marks.  Only a
+  // failure thrown there is recorded as an llm_side_call_failed; the policy, cadence and budget
+  // work around it is not an LLM call.
+  let tunerStarted = false;
+  let tunerReturned = false;
   try {
     lockGuard.assertOwned();
     const policy = getPolicy(userId, accountId);
@@ -77,7 +83,9 @@ export async function maybeAutoTuneWeights(
     reservationId = reservation.reservationId;
 
     const assertOwned = () => lockGuard.assertOwned();
+    tunerStarted = true;
     const result = await applyAutonomousWeightTuning(userId, undefined, accountId, assertOwned);
+    tunerReturned = true;
     lockGuard.assertOwned();
     // Advance only after the account-bound attempt completed under the lease. A transient failure
     // or ownership loss retries on the next successful strategy run instead of burning 24 hours.
@@ -85,6 +93,21 @@ export async function maybeAutoTuneWeights(
     return { ran: true, ...result };
   } catch (err) {
     console.error("[auto-tune] autonomous weight tuning error:", err);
+    // ST-4692 W11: the specific error is recorded (it used to reach the console only).  A lease
+    // handed to another owner is not a failed call and stays a plain skip.  The tuner's own LLM
+    // call (strategy-tuning.ts) throws its humanized sentence without the status or the model, so
+    // the detail is that sentence, redacted; recordLlmSideCallFailure never throws.
+    // Recorded only for a failure inside the tuner, and never for a database error (the tuner also
+    // reads and writes the policy): neither is an LLM call (ST-4692 review G-C-4).
+    if (tunerStarted && !tunerReturned && !(err instanceof StrategyLockOwnershipLostError) && !isDatabaseError(err)) {
+      recordLlmSideCallFailure({
+        job: "auto-tune",
+        context: "strategy-tuning",
+        userId,
+        connectedAccountId: accountId,
+        failure: describeLlmThrownFailure(err)
+      });
+    }
     return {
       ran: false,
       skippedReason: err instanceof StrategyLockOwnershipLostError ? "lease_lost" : "error"

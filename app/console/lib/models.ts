@@ -124,6 +124,7 @@ const MODEL_DISPLAY_NAME: Record<string, string> = {
   "gemini-pro-latest": "Gemini Pro",
   "gemini-4-hydrogen": "Gemini 4 Hydrogen",
   "gemini-4-neon": "Gemini 4 Neon",
+  "gemini-4-carbon": "Gemini 4 Carbon",
   "gemini-2.5-flash-lite": "Gemini Flash Lite",
   "gemini-2.5-flash": "Gemini Flash",
   "gemini-2.5-pro": "Gemini Pro",

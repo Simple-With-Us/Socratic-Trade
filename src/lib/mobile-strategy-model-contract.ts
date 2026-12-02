@@ -18,8 +18,14 @@ const fields = {
 type ModelField = keyof typeof fields;
 type ModelPolicy = Pick<TradingPolicy, ModelField>;
 
+// The web schema keeps the method fields as plain strings so the web route's 400 can name the
+// field (normalizeRotationMode); the phone contract pins the two stored values here as well.
+const rotationMode = z.enum(["random", "thin-history"]).nullable().optional();
+
 const modelPatch = PolicyUpdateSchema.pick(fields).extend({
-  llmModel: z.string().trim().min(1).max(64).optional()
+  llmModel: z.string().trim().min(1).max(64).optional(),
+  llmRotationMode: rotationMode,
+  redTeamRotationMode: rotationMode
 }).strict().refine(
   (patch) => Object.values(patch).some((value) => value !== undefined),
   { message: "Choose at least one model setting to change." }

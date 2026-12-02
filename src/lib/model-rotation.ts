@@ -20,31 +20,58 @@
 // `resolveOpenAiModel` (llm-request.ts) covers consumers that read the persisted policy outside a
 // run (chat, lesson pass, tuning): they fail closed, never serving the literal sentinel.
 //
-// REPRESENTATION-WEIGHTED PICK (owner request 2026-08-06 — replaces the per-seat round-robin
-// counters): each rotating seat SAMPLES its model from the eligible pool, weighted by how
-// underrepresented each candidate is in this (user, account, seat)'s own recent rotation history —
-// the committed `model_rotation_pick` audits over the trailing 30 days. Candidates whose
-// representation count is BELOW the median of the candidate set carry weight 2 (zero-usage models
-// always do — they are maximally underrepresented); at-or-above-median candidates carry weight 1.
-// An underrepresented model is therefore twice as likely to be picked as an overrepresented one,
-// which can still be picked. When BOTH seats rotate, a run never serves the SAME model to both:
-// red samples from the pool minus green's pick (pool >= 2 only — a 1-model pool degenerates to
-// same-model by necessity). The RNG is injectable (`random` on the input) so tests stay
-// deterministic. The pick audit is
+// THE PICK (ST-4692, owner: "random, or weighted semi-heavily toward models with less history in
+// ST"): each rotating seat SAMPLES its model from its set, in the mode the owner chose for that
+// seat (`llmRotationMode` / `redTeamRotationMode`, unset = thin-history).  `random` gives every
+// candidate weight 1.  `thin-history` weighs each candidate by how much history that model has in
+// this app for that user and seat: every `llm_usage` row the seat ever wrote for it, on any
+// account, all time (see `modelSetHistoryCounts`).  Against the median count of the candidate
+// set: no history, or under a quarter of the median, carries weight 4; under the median, weight 2;
+// the rest weight 1 — never 0, so a well-covered model is still picked.  This replaced the 30-day
+// count of `model_rotation_pick` audits (ST-4589): that basis credited the pick rather than the
+// model that actually served, forgot everything older than a month, and counted Red picks on runs
+// where Red never reviewed anything.  A run never serves Green's model line to Red: Red samples
+// from its pool minus Green's model, and when nothing else is left Red has no reviewer and the
+// opening is held for a human.  The ONE exception is the owner's explicit pairing of one model on
+// both seats (`isOwnerExplicitSameModelPair`, ST-4692 review lead decision D1).  Green's draw in
+// turn avoids a model line that would leave Red with no reviewer whenever it has another member.
+// History is counted per model's OWN id (`ownModelId`, lead decision D5), and a member that keeps
+// failing is capped at weight 1 (./model-rotation-failure-streak).  The RNG is injectable (`random`
+// on the input) so tests stay deterministic.
+//
+// MODEL SETS (ST-4692): a seat that rotates over the owner's own selection draws only from it.  Its
+// failover chain is the other eligible members first, in a weighted draw without replacement using
+// the same mode, then the seat's optional named fallback list in the owner's order (owner ruling
+// 7, Dec 2, 2026; `namedFallbacksAfterSet`), and nothing else.
+// Custom model ids in a set are candidates when their endpoint resolves, and a retired model typed
+// by hand is served as typed (lead decision D3).  Lead decision D2: a NON-EMPTY stored set never
+// falls back to the whole pool.  Members cooling down after a 403/404 are skipped unless every
+// keyed member is cooling (fail open inside the set); when nothing in the set can be served the
+// seat has no model (Green's run fails closed naming the set; Red's opening is held).
+//
+// The pick audit is
 // COMMITTED LATE: `resolveModelRotationForRun` computes the picks early (so the budget preview can
 // price the concrete models) but returns a `commit()` the caller only invokes once the run is
 // actually committed to serving the LLM — after account validation and the usage-budget skip gate.
-// The committed audit IS the representation ledger, so a run that aborts earlier writes nothing
-// and never skews the weights with a pick that generated no proposal (no `proposedByModel` to
-// match). Per-account run locks serialize same-account runs, so the read-early / commit-late
-// window has no TOCTOU. Legacy `model_rotation:<userId>:<accountId>:<seat>` internal-settings
+// A run that aborts earlier writes no pick audit.  Per-account run locks serialize same-account
+// runs.  Legacy `model_rotation:<userId>:<accountId>:<seat>` internal-settings
 // pointer rows are no longer read or written (account-deletion cleanup still recognizes the
 // prefix for old rows).
 import { audit, getDb, resolveLlmCredential } from "./db";
-import { CATALOG_ROTATION_POOL, isCodeCliOnlyModel } from "./llm-model-catalog";
-import { codeCliOnlyModelServable, modelCredentialService, modelServableOnUserRoute,normalizeOpenRouterModelId, stripOpenRouterTilde } from "./llm-provider";
+import { CATALOG_ROTATION_POOL, displaySlugFor, isCodeCliOnlyModel } from "./llm-model-catalog";
+import { boundedProviderErrorDetail } from "./llm-errors";
+import {
+  codeCliOnlyModelServable,
+  isUnavailableModelResolutionError,
+  modelCredentialService,
+  modelServableOnUserRoute,
+  normalizeOpenRouterModelId,
+  resolveLlmEndpoint,
+  stripOpenRouterTilde
+} from "./llm-provider";
 import { isModelRotationSentinel, LLM_MODEL_ROTATION_SENTINEL } from "./llm-request";
 import { isSameModelLine } from "./model-identity";
+import { ownModelId } from "./model-own-id";
 import {
   resolveRotationSeatPin,
   type ModelRotationPin,
@@ -52,10 +79,21 @@ import {
   type RotationSeatPinResolution
 } from "./model-rotation-pin";
 import { recommendedReasoningEffortForModel } from "./model-reasoning-recommendations";
-import { catalogRotationSelection, canonicalRotationModelId } from "./model-rotation-selection";
-import { runRoleForUsageContext } from "./model-stats";
+import { rotationMemberFailureStreak } from "./model-rotation-failure-streak";
+import {
+  isConfiguredModelSet,
+  isOwnerExplicitSameModelPair,
+  modelSelectionModeFor,
+  resolveModelSetRotationMode,
+  ROTATION_SELECTION_MAX_ENTRIES,
+  rotationSetSelection,
+  servableSetMemberIds,
+  setMemberModelId,
+  storedSeatModelLines,
+  type StoredSeatModelPolicy
+} from "./model-rotation-selection";
 import { getOpenRouterUserModelAvailability, isOpenRouterModelAvailable } from "./openrouter-model-availability";
-import type { LlmReasoningEffort, ModelRotationMode } from "./types";
+import type { LlmReasoningEffort, ModelSeatUnavailableReason, ModelSelectionMode, ModelSetRotationMode } from "./types";
 
 export { isModelRotationSentinel, LLM_MODEL_ROTATION_SENTINEL };
 // Re-exported so the owner of `types.ts` can type `TradingPolicy.rotationPin` by importing from
@@ -158,22 +196,69 @@ export function isOpenRouterModerationRefusal(detail: string | undefined | null)
  *   catalog, which is true for every key: cooled catalog-wide.
  * - 403 = true for ONE key or ONE request: cooled only for `scope.userId`, and never at all when
  *   the body is a moderation refusal (`isOpenRouterModerationRefusal`) or no user is given.
+ * - ST-4692 review (verify-sets-3): a 404 that names the user is ALSO recorded for that user.  The
+ *   owner's model sets read only the user's own cooldowns (`isOpenRouterModelCoolingDownForUser`),
+ *   because OpenRouter can answer 404 for an account-specific routing miss (a data-policy setting
+ *   of one key), and one user's 404 must not empty another user's set or its in-set failover
+ *   chain for six hours.  Whole-pool rotation keeps reading the catalog-wide key as before.
  *
  * Returns whether a cooldown was recorded.
+ *
+ * ST-4692 W9: every cooldown this sets for a named user is audited as
+ * `openrouter_slug_cooldown_set` { userId, model, status, until, scope, runId?, providerDetail? } — the map
+ * itself is in memory and was never audited, so a set member that silently stopped being drawn for
+ * six hours left no trace.  The audit chain is per user, and both production callers (the Green and
+ * Red attempt loops) always name the user; a call without one sets the cooldown unaudited.
  */
 export function recordOpenRouterModelNotFound(
   model: string,
-  scope: { status?: number; userId?: string; detail?: string } = {}
+  /** `runId` is recorded on the audit only (so the run's timeline shows the cooldown); it never
+   *  changes which keys are set. */
+  scope: { status?: number; userId?: string; detail?: string; runId?: string } = {}
 ): boolean {
   const until = Date.now() + OPENROUTER_MODEL_NOT_FOUND_COOLDOWN_MS;
   if (scope.status === 403) {
     if (isOpenRouterModerationRefusal(scope.detail)) return false;
     if (!scope.userId) return false;
     openRouterModelNotFoundCooldowns.set(openRouterUserModelCooldownKey(model, scope.userId), { until });
+    auditOpenRouterSlugCooldown(model, scope, until, "user");
     return true;
   }
   openRouterModelNotFoundCooldowns.set(openRouterModelCooldownKey(model), { until });
+  if (scope.userId) openRouterModelNotFoundCooldowns.set(openRouterUserModelCooldownKey(model, scope.userId), { until });
+  auditOpenRouterSlugCooldown(model, scope, until, "catalog");
   return true;
+}
+
+/** The `openrouter_slug_cooldown_set` audit (W9).  `scope` says which entries were set: "user"
+ *  (a 403, this user only) or "catalog" (a 404: catalog-wide, and for this user too).  The provider
+ *  detail is the redacted, capped description of the raw body.  Never throws: it runs inside the
+ *  Green and Red attempt loops. */
+function auditOpenRouterSlugCooldown(
+  model: string,
+  scope: { status?: number; userId?: string; detail?: string; runId?: string },
+  until: number,
+  cooled: "user" | "catalog"
+): void {
+  if (!scope.userId) return;
+  try {
+    const providerDetail = boundedProviderErrorDetail(scope.detail, { status: scope.status, model }) || undefined;
+    audit(
+      "openrouter_slug_cooldown_set",
+      {
+        userId: scope.userId,
+        model,
+        status: scope.status ?? null,
+        until: new Date(until).toISOString(),
+        scope: cooled,
+        ...(scope.runId ? { runId: scope.runId } : {}),
+        ...(providerDetail ? { providerDetail } : {})
+      },
+      scope.userId
+    );
+  } catch (err) {
+    console.error("[model-rotation] failed to audit the OpenRouter slug cooldown:", err instanceof Error ? err.message : String(err));
+  }
 }
 
 function isCooldownKeyActive(key: string, now: number): boolean {
@@ -191,6 +276,13 @@ function isCooldownKeyActive(key: string, now: number): boolean {
  *  deterministic tests; an expired entry is pruned lazily on read. */
 export function isOpenRouterModelCoolingDown(model: string, now: number = Date.now(), userId?: string): boolean {
   if (isCooldownKeyActive(openRouterModelCooldownKey(model), now)) return true;
+  return userId ? isCooldownKeyActive(openRouterUserModelCooldownKey(model, userId), now) : false;
+}
+
+/** True while `model` is cooling down for THIS user only: a 403 or 404 that this user's own call
+ *  got.  What the owner's model sets read (ST-4692 review, verify-sets-3): another user's 404 must
+ *  not narrow this user's set draw or in-set failover chain.  False without a user. */
+export function isOpenRouterModelCoolingDownForUser(model: string, now: number = Date.now(), userId?: string): boolean {
   return userId ? isCooldownKeyActive(openRouterUserModelCooldownKey(model, userId), now) : false;
 }
 
@@ -274,11 +366,15 @@ export function applyRotationUserModelAllowlist(
 
 export const MODEL_ROTATION_POOL: readonly string[] = CATALOG_ROTATION_POOL;
 
-/** Owner request (2026-08-06, verbatim intent): a model UNDERREPRESENTED in the rotation's own
- *  statistics is twice as likely to be picked as an overrepresented one — which can still be
- *  picked (weight 1, never 0). */
+/** Thin-history tiers (ST-4692, owner: "weighted semi-heavily toward models with less history in
+ *  ST").  A candidate with no history, or under a quarter of the candidate set's median, is four
+ *  times as likely as a well-covered one; one merely below the median is twice as likely; the rest
+ *  can still be picked (weight 1, never 0). */
+export const ROTATION_THIN_HISTORY_WEIGHT = 4;
 export const ROTATION_UNDERREPRESENTED_WEIGHT = 2;
 export const ROTATION_REPRESENTED_WEIGHT = 1;
+/** Share of the median below which a candidate counts as thin history. */
+export const ROTATION_THIN_HISTORY_MEDIAN_SHARE = 0.25;
 /**
  * When the Green seat is rotating and the owner has not configured `llmFallbackModels`,
  * append this many other eligible pool models as implicit failover for empty/malformed
@@ -353,16 +449,21 @@ export function implicitGreenRotationFallbacks(
  *   actually proposed (a Green FAILOVER onto a model in Red's chain) — see red-team.ts.
  * - Comparison is by model line (`isSameModelLine`), so a namespaced or wire spelling of a fixed
  *   seat's model cannot slip through.
- * - Owner-configured fallbacks win unchanged: a seat with explicit fallbacks gets no implicit
- *   chain, exactly as before.
+ * - WITHOUT an owner selection (the seat draws from the whole pool) owner-configured fallbacks win
+ *   unchanged: a seat with explicit fallbacks gets no implicit chain, exactly as before.
+ * - WITH an owner selection that served (ST-4692, `greenSetFailoverOrder` / `redSetFailoverOrder`):
+ *   the returned chain is the other members of that set, in the weighted order the seat drew for
+ *   this run.  It never continues into the default pool.  Owner ruling 7 (Dec 2, 2026, replacing
+ *   lead decision D2's "named list not used"): after every chosen model the run moves on to the
+ *   seat's optional named fallback list, in the order the owner listed it.  The caller appends
+ *   that tail with `namedFallbacksAfterSet`; `greenInSet` / `redInSet` tell it to build the chain
+ *   as in-set chain + named tail even when the in-set part is empty (a one-model set), so nothing
+ *   outside the chosen models and the named list is ever used.
+ *
+ * (ST-4692 merge: main's PR #5525 `usesExplicitRotationPool` — a set is the seat's only pool only
+ * when a draw method is saved — is not kept.  Here a NON-EMPTY stored set is always the seat's
+ * only pool, whatever the method (lead decision D2, which equals main's "no broad implicit backup").)
  */
-export function usesExplicitRotationPool(
-  mode: ModelRotationMode | null | undefined,
-  models: readonly string[] | null | undefined
-): boolean {
-  return (mode === "random" || mode === "thin-history") && Array.isArray(models) && models.length > 0;
-}
-
 export function planRotationImplicitFallbacks(input: {
   userId?: string;
   /** Eligible pools from `resolveModelRotationForRun` — present only for a rotating seat. */
@@ -377,53 +478,147 @@ export function planRotationImplicitFallbacks(input: {
   redPrimary?: string | null;
   explicitGreenFallbacks?: readonly string[];
   explicitRedFallbacks?: readonly string[];
-  /** ST-4589: when a seat rotates over the owner's selection, its rotation pool above is that
-   *  selection and this is the whole default pool.  The chain tries the selected models first,
-   *  then the ordinary implicit chain from this pool, so a run still completes if every selected
-   *  model is down.  Absent = no selection (chain unchanged). */
-  greenRotationBackupPool?: readonly string[];
-  redRotationBackupPool?: readonly string[];
+  /** ST-4692: the seat's own set minus its pick, in this run's weighted draw order
+   *  (`RotationSeatReceipt.failoverOrder`).  Present only when the seat drew from the owner's
+   *  selection; absent = no selection (today's whole-pool chain and named-fallback rule). */
+  greenSetFailoverOrder?: readonly string[];
+  redSetFailoverOrder?: readonly string[];
   now?: number;
-}): { green: string[]; red: string[] } {
+}): { green: string[]; red: string[]; greenInSet?: true; redInSet?: true } {
   const now = input.now ?? Date.now();
+  const cap = Math.min(ROTATION_IMPLICIT_GREEN_FAILOVERS, ROTATION_IMPLICIT_FAILOVER_HARD_CAP);
   const without = (pool: readonly string[], others: Array<string | null | undefined>): string[] =>
     pool.filter((model) => !others.some((other) => isSameModelLine(model, other)));
-  const chain = (
-    pool: readonly string[],
-    backup: readonly string[] | undefined,
+  // In-set chain: the drawn order, minus the pick, the other seat's model and anything that just
+  // 403'd or 404'd for THIS user (verify-sets-3: another user's 404 does not empty this user's
+  // chain).  The order is already random or thin-history weighted, so it is kept as drawn.
+  // ST-4692 review (lead decision D4): inside ONE seat's set members are distinct by their own id,
+  // so only the pick itself is dropped and a custom sibling of it (claude-3-5-sonnet-20241022 next
+  // to claude-sonnet-latest) stays a real failover.  The OTHER seat's model is still compared by
+  // model line, the cautious reading across seats.
+  const inSetChain = (
+    order: readonly string[],
     pick: string,
     others: Array<string | null | undefined>
   ): string[] => {
-    const selected = implicitGreenRotationFallbacks(without(pool, others), pick, [], now, input.userId);
-    if (!backup) return selected;
-    const rest = implicitGreenRotationFallbacks(without(backup, others), pick, selected, now, input.userId);
-    return [...selected, ...rest].slice(0, Math.min(ROTATION_IMPLICIT_GREEN_FAILOVERS, ROTATION_IMPLICIT_FAILOVER_HARD_CAP));
+    const pickOwn = ownModelId(pick);
+    const seen = new Set<string>();
+    const chain: string[] = [];
+    for (const model of without(order, others)) {
+      const own = ownModelId(model) || model;
+      if (own === pickOwn || seen.has(own) || isOpenRouterModelCoolingDownForUser(model, now, input.userId)) continue;
+      seen.add(own);
+      chain.push(model);
+    }
+    return chain.slice(0, cap);
   };
-  const green =
-    input.greenRotationPool && input.greenPick && (input.explicitGreenFallbacks ?? []).length === 0
-      ? chain(input.greenRotationPool, input.greenRotationBackupPool, input.greenPick, [input.redPrimary, input.redPick])
+  const greenInSet = Boolean(input.greenSetFailoverOrder && input.greenPick);
+  const redInSet = Boolean(input.redSetFailoverOrder && input.redPick);
+  const green = greenInSet
+    ? inSetChain(input.greenSetFailoverOrder!, input.greenPick!, [input.redPrimary, input.redPick])
+    : input.greenRotationPool && input.greenPick && (input.explicitGreenFallbacks ?? []).length === 0
+      ? implicitGreenRotationFallbacks(without(input.greenRotationPool, [input.redPrimary, input.redPick]), input.greenPick, [], now, input.userId)
       : [];
-  const red =
-    input.redRotationPool && input.redPick && (input.explicitRedFallbacks ?? []).length === 0
-      ? chain(input.redRotationPool, input.redRotationBackupPool, input.redPick, [input.greenPrimary, input.greenPick])
+  const red = redInSet
+    ? inSetChain(input.redSetFailoverOrder!, input.redPick!, [input.greenPrimary, input.greenPick])
+    : input.redRotationPool && input.redPick && (input.explicitRedFallbacks ?? []).length === 0
+      ? implicitGreenRotationFallbacks(without(input.redRotationPool, [input.greenPrimary, input.greenPick]), input.redPick, [], now, input.userId)
       : [];
-  return { green, red };
+  return { green, red, ...(greenInSet ? { greenInSet: true as const } : {}), ...(redInSet ? { redInSet: true as const } : {}) };
 }
-/** Trailing window for representation counts — safely inside the 90-day audit_events retention
- *  (`model_rotation_pick` is not an observability-pruned kind; src/lib/audit-prune.ts). */
-export const ROTATION_REPRESENTATION_WINDOW_DAYS = 30;
 
 /**
- * Pure weighting rule (unit-testable without a DB): weight 2 for candidates whose representation
- * count is BELOW the median of the candidate set, weight 1 at-or-above. Zero-usage models are
- * maximally underrepresented and ALWAYS get weight 2 — even when at/above a zero median (e.g.
- * counts [0, 0, 5]: median 0, but the two unserved models must still be favored). Empty stats
- * (all zero) degrade to uniform weight 2 across the board — i.e. uniform sampling.
+ * The named fallback tail of a seat that draws from the owner's chosen models.  Owner ruling 7
+ * (Dec 2, 2026): "can still have named fallbacks optionally though should fallback to other
+ * options within the list before the fallback options that are optionally listed."  So a seat's
+ * chain is its other chosen models first (in the draw order of its method), then these entries,
+ * in the order the owner listed them, and nothing else (no broad implicit backup).
+ *
+ * An entry that is itself one of the chosen models (compared by the model's own id, lead decision
+ * D4) or the model this seat starts with is left out here: the chosen part of the chain already
+ * covers it, tried or skipped for a recorded reason (cooling, no key, the other team's model).
+ * Blank entries and the rotation sentinel are not models.  Entries on the other team's model line
+ * are KEPT here: Green's tail is reordered by `orderGreenNamedFallbacksForRed` (D1) and Red skips
+ * a reviewer on the proposer's line at call time, with a recorded reason (red-team.ts).
+ */
+export function namedFallbacksAfterSet(input: {
+  /** The seat's stored named list (`llmFallbackModels` / `redTeamFallbackModels`). */
+  named: readonly unknown[] | null | undefined;
+  /** The seat's STORED set (`llmRotationModels` / `redTeamRotationModels`). */
+  storedSet: unknown;
+  /** The model the seat starts with this run. */
+  pick?: string | null;
+}): string[] {
+  const { catalog, custom } = rotationSetSelection(input.storedSet);
+  const taken = new Set([...catalog, ...custom, input.pick ?? ""].map((model) => ownModelId(model)).filter(Boolean));
+  const tail: string[] = [];
+  for (const entry of Array.isArray(input.named) ? input.named : []) {
+    if (typeof entry !== "string") continue;
+    const model = entry.trim();
+    if (!model || isModelRotationSentinel(model)) continue;
+    const own = ownModelId(model) || model;
+    if (taken.has(own)) continue;
+    taken.add(own);
+    tail.push(model);
+  }
+  return tail;
+}
+
+/**
+ * Green's NAMED fallback list, ordered so a Green failover does not leave Red without a reviewer
+ * when Green has another choice (ST-4692 review, lead decision D1: "Green's failover avoids a line
+ * that would leave Red without a reviewer ... whenever Green has another servable member").
+ *
+ * Red loses its reviewer only when EVERY model Red can review with this run (its run primary and
+ * its run chain) is on one model line and Green's proposal comes from that line: the primary is
+ * skipped as the proposer's line and nothing else is left.  Entries of Green's list on that one
+ * line move behind the others, in their stored order; they are kept, so they still serve when
+ * nothing else does (and the opening is then held, never reviewed by its proposer).  Unchanged
+ * when Red has two or more lines, when Red has no model, and for the owner's explicit same-model
+ * pairing (`isOwnerExplicitSameModelPair`), where Red may review that line.  The in-set and
+ * whole-pool implicit chains already leave Red's models out (`planRotationImplicitFallbacks`).
+ */
+export function orderGreenNamedFallbacksForRed(input: {
+  fallbacks: readonly string[];
+  /** The model Red starts with this run, after any rotation draw and budget downgrade. */
+  redPrimary?: string | null;
+  /** Red's failover chain this run: its named list, or the in-set / implicit chain. */
+  redChain?: readonly unknown[] | null;
+  /** `isOwnerExplicitSameModelPair` on the STORED policy. */
+  ownerExplicitPair?: boolean;
+}): string[] {
+  const fallbacks = [...input.fallbacks];
+  const redPrimary = typeof input.redPrimary === "string" ? input.redPrimary.trim() : "";
+  if (input.ownerExplicitPair || !redPrimary || isModelRotationSentinel(redPrimary)) return fallbacks;
+  const redChain = Array.isArray(input.redChain)
+    ? input.redChain.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "" && !isModelRotationSentinel(entry))
+    : [];
+  const criticalLine = soleModelLine([redPrimary, ...redChain.map((entry) => entry.trim())]);
+  if (!criticalLine) return fallbacks;
+  const onRedLine = (entry: string): boolean => typeof entry === "string" && isSameModelLine(entry, criticalLine);
+  return [...fallbacks.filter((entry) => !onRedLine(entry)), ...fallbacks.filter((entry) => onRedLine(entry))];
+}
+
+/**
+ * Pure weighting rule (unit-testable without a DB).
+ *
+ * `random`: every candidate carries weight 1.
+ *
+ * `thin-history` (the default): tiered on each candidate's history count against the median count
+ * of the candidate set.  No history, or under a quarter of the median: weight 4.  Under the
+ * median: weight 2.  Otherwise weight 1.  A zero-history model is ALWAYS weight 4, even when the
+ * median is itself zero (counts [0, 0, 5]: the two unserved models must still be favoured).  Equal
+ * counts degrade to uniform sampling (all 4 when nobody has history, all 1 otherwise).
  */
 export function rotationRepresentationWeights(
   pool: readonly string[],
-  counts: ReadonlyMap<string, number>
+  counts: ReadonlyMap<string, number>,
+  mode: ModelSetRotationMode = "thin-history",
+  /** ST-4692 review (lead decision D5): members that keep failing.  Their weight is capped at 1 so
+   *  a member that never answers (and so never builds history) is not favoured on every run. */
+  demoted?: ReadonlySet<string>
 ): number[] {
+  if (mode === "random") return pool.map(() => ROTATION_REPRESENTED_WEIGHT);
   const observed = pool.map((model) => {
     const count = counts.get(model);
     return typeof count === "number" && Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0;
@@ -432,17 +627,40 @@ export function rotationRepresentationWeights(
   const sorted = [...observed].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   const median = sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
-  return observed.map((count) =>
-    count === 0 || count < median ? ROTATION_UNDERREPRESENTED_WEIGHT : ROTATION_REPRESENTED_WEIGHT
-  );
+  return observed.map((count, i) => {
+    if (demoted?.has(pool[i]!)) return ROTATION_REPRESENTED_WEIGHT;
+    if (count === 0 || count < ROTATION_THIN_HISTORY_MEDIAN_SHARE * median) return ROTATION_THIN_HISTORY_WEIGHT;
+    return count < median ? ROTATION_UNDERREPRESENTED_WEIGHT : ROTATION_REPRESENTED_WEIGHT;
+  });
+}
+
+/** A failure streak of this length or more caps a member's weight at 1 (lead decision D5). */
+export const ROTATION_FAILURE_STREAK_DEMOTION = 2;
+
+/** The members of `pool` that keep failing for this user and seat (lead decision D5): a streak of
+ *  two or more failed calls with no answer in between, the last under six hours old
+ *  (./model-rotation-failure-streak).  Keyed by each member's own id, so a custom sibling of a
+ *  catalog model has its own streak. */
+export function rotationMembersDemotedForFailures(
+  pool: readonly string[],
+  userId: string,
+  seat: "green" | "red"
+): Set<string> {
+  const demoted = new Set<string>();
+  for (const model of pool) {
+    if (rotationMemberFailureStreak({ userId, seat, model }) >= ROTATION_FAILURE_STREAK_DEMOTION) demoted.add(model);
+  }
+  return demoted;
 }
 
 /** One seat's weighted pick: the model served this run plus the weighting receipts for the audit. */
 export interface WeightedRotationPick {
   model: string;
-  /** Weight the sampled model carried (2 = underrepresented, 1 = at/above the median). */
+  /** Weight the sampled model carried (4 = thin history, 2 = below the median, 1 = the rest, and
+   *  always 1 in random mode). */
   weight: number;
-  /** The model's representation count in the window (committed picks for this user/account/seat). */
+  /** The model's history count the weight was computed from (`modelSetHistoryCounts`): every call
+   *  this seat ever recorded for it, for this user. */
   representation: number;
   /** True when the weight came from a controlled-experiment pin rather than the learned rule
    *  (review "rank 6"). Absent/false on an ordinary learned pick, so a per-model report can keep
@@ -469,11 +687,14 @@ export function weightedRotationPick(input: {
   counts: ReadonlyMap<string, number>;
   random: () => number;
   weightOverrides?: ReadonlyMap<string, number>;
-  mode?: ModelRotationMode;
+  /** ST-4692: how the seat draws.  Absent = thin-history, the owner's default. */
+  mode?: ModelSetRotationMode;
+  /** Lead decision D5: members capped at weight 1 for repeated failures (a pin still overrides). */
+  demoted?: ReadonlySet<string>;
 }): WeightedRotationPick | undefined {
   const { pool, counts } = input;
   if (pool.length === 0) return undefined;
-  const learned = input.mode === "random" ? pool.map(() => 1) : rotationRepresentationWeights(pool, counts);
+  const learned = rotationRepresentationWeights(pool, counts, input.mode, input.demoted);
   const overrides = input.weightOverrides;
   const pinned = overrides
     ? learned.map((weight, i) => {
@@ -519,6 +740,31 @@ export function weightedRotationPick(input: {
 }
 
 /**
+ * A weighted draw WITHOUT replacement over the whole pool: the order a model set fails over in
+ * (ST-4692).  Each step is one `weightedRotationPick` over what is left, so the order follows the
+ * seat's own mode — uniform in random mode, thin history first (on average) otherwise — instead of
+ * a fixed catalog preference.  Weights are recomputed over the remaining members at every step.
+ */
+export function weightedRotationOrder(input: {
+  pool: readonly string[];
+  counts: ReadonlyMap<string, number>;
+  random: () => number;
+  weightOverrides?: ReadonlyMap<string, number>;
+  mode?: ModelSetRotationMode;
+  demoted?: ReadonlySet<string>;
+}): string[] {
+  const remaining = [...input.pool];
+  const order: string[] = [];
+  while (remaining.length > 0) {
+    const pick = weightedRotationPick({ ...input, pool: remaining });
+    if (!pick) break;
+    order.push(pick.model);
+    remaining.splice(remaining.indexOf(pick.model), 1);
+  }
+  return order;
+}
+
+/**
  * The rotation pool restricted to models whose provider credential actually RESOLVES for this
  * user (their own key or the operator failover) — rotation must never inject a guaranteed-failure
  * run by picking a model nobody holds a key for.
@@ -528,16 +774,78 @@ export interface EligibleRotationPool {
   skipped: string[];
   availability: "checked" | "not_checked" | "unavailable";
   availabilityError?: string;
+  /** ST-4692 review: why each skipped candidate was skipped, so a model set that cannot be served
+   *  can say why member by member (lead decision D2).  Absent for a candidate that was not skipped. */
+  skipReasons?: Record<string, RotationSkipReason>;
+  /** Keyed candidates that a fail-open path dropped ONLY because they are inside an OpenRouter
+   *  403/404 cooldown.  A model set still fails open to them when every keyed member is cooling
+   *  (lead decision D2), so they must not read as "no key". */
+  coolingDropped?: string[];
+}
+
+/** Why a rotation candidate is not in this user's eligible pool. */
+export type RotationSkipReason = "no_key" | "not_listed" | "route_unavailable" | "not_resolvable" | "cooling";
+
+/** Plain words for a skip reason, as the owner reads them in a run message or an audit. */
+const SKIP_REASON_WORDS: Record<RotationSkipReason | "no_longer_offered", string> = {
+  no_key: "no API key",
+  not_listed: "not offered for this API key",
+  route_unavailable: "not available on this route",
+  not_resolvable: "could not be resolved",
+  cooling: "cooling down after an access error",
+  no_longer_offered: "no longer offered"
+};
+
+/**
+ * The models of the owner's stored sets that are NOT in the default pool: opt-in catalog rows
+ * (excluded for cost, or Code CLI-only) and custom model ids (ST-4692).  Pass the result to
+ * `eligibleRotationPool` so they are checked like every other candidate.  Shared by the run and by
+ * the Run-once precheck, so both judge the same candidate list.
+ */
+export function rotationSetExtraCandidates(...storedSets: unknown[]): string[] {
+  const extra: string[] = [];
+  for (const stored of storedSets) {
+    const { catalog, custom } = rotationSetSelection(stored);
+    for (const model of [...catalog, ...custom]) {
+      if (!MODEL_ROTATION_POOL.includes(model) && !extra.includes(model)) extra.push(model);
+    }
+  }
+  return extra;
+}
+
+/**
+ * A custom (non-catalog) model id is a candidate only when the endpoint resolver accepts it and a
+ * key resolves for the route it lands on (ST-4692).  An unavailable id (for example a removed
+ * Llama id, or a route that is not ready) is skipped; any other error still propagates.
+ */
+function customRotationCandidateResolves(model: string, userId: string): boolean {
+  if (isModelRotationSentinel(model)) return false;
+  try {
+    const endpoint = resolveLlmEndpoint({ llmModel: model }, userId);
+    return Boolean(endpoint.key && endpoint.model);
+  } catch (error) {
+    if (isUnavailableModelResolutionError(error)) return false;
+    throw error;
+  }
 }
 
 export async function eligibleRotationPool(
   userId: string,
   /** ST-4589: catalog models the owner ticked that are NOT in the default pool (e.g. a model
-   *  excluded for cost).  They go through the same credential + availability checks; callers keep
-   *  them out of the default pool themselves.  Empty = the pre-ST-4589 candidate list exactly. */
+   *  excluded for cost), and ST-4692 custom model ids from a set.  They go through the same
+   *  credential + availability checks; callers keep them out of the default pool themselves.
+   *  Empty = the pre-ST-4589 candidate list exactly. */
   extraCandidates: readonly string[] = []
 ): Promise<EligibleRotationPool> {
-  const candidates = [...MODEL_ROTATION_POOL, ...extraCandidates.filter((model) => !MODEL_ROTATION_POOL.includes(model))];
+  // A custom id has no catalog row to vouch for it, so its endpoint must resolve before it is
+  // even offered to the credential and availability checks below.
+  const unresolvedCustom = extraCandidates.filter(
+    (model) => !MODEL_ROTATION_POOL.includes(model) && !displaySlugFor(model) && !customRotationCandidateResolves(model, userId)
+  );
+  const candidates = [
+    ...MODEL_ROTATION_POOL,
+    ...extraCandidates.filter((model) => !MODEL_ROTATION_POOL.includes(model) && !unresolvedCustom.includes(model))
+  ];
   // Code CLI-only models run nowhere else: eligible only while this user's Meta route is a ready
   // Code CLI route, so neither a pick nor an implicit failover can land on an unservable id.  When
   // they ARE servable they bypass the OpenRouter /models/user allowlist below (OpenRouter never
@@ -550,28 +858,36 @@ export async function eligibleRotationPool(
   const others = candidates.filter((model) => !isCodeCliOnlyModel(model));
   const routeBlocked = others.filter((model) => !modelServableOnUserRoute(model, userId));
   const rest = await eligibleApiRotationPool(userId, others.filter((model) => !routeBlocked.includes(model)));
+  const skipReasons: Record<string, RotationSkipReason> = { ...(rest.skipReasons ?? {}) };
+  for (const model of [...routeBlocked, ...cliOnlyBlocked]) skipReasons[model] = "route_unavailable";
+  for (const model of unresolvedCustom) skipReasons[model] = "not_resolvable";
   return {
     ...rest,
     pool: [...rest.pool, ...cliOnlyReady],
-    skipped: [...rest.skipped, ...routeBlocked, ...cliOnlyBlocked]
+    skipped: [...rest.skipped, ...routeBlocked, ...cliOnlyBlocked, ...unresolvedCustom],
+    skipReasons
   };
 }
 
 async function eligibleApiRotationPool(userId: string, candidates: readonly string[]): Promise<EligibleRotationPool> {
   const skipped: string[] = [];
+  const skipReasons: Record<string, RotationSkipReason> = {};
   const isTest = process.env.NODE_ENV === "test";
   const credentialPool: string[] = [];
   for (const model of candidates) {
     // Match execution: prefer this user's OpenRouter key, then the native family credential.
     if (resolveLlmCredential(modelCredentialService(model, userId), userId).key) credentialPool.push(model);
-    else skipped.push(model);
+    else {
+      skipped.push(model);
+      skipReasons[model] = "no_key";
+    }
   }
-  if (credentialPool.length === 0 || isTest) return { pool: credentialPool, skipped, availability: "not_checked" };
+  if (credentialPool.length === 0 || isTest) return { pool: credentialPool, skipped, skipReasons, availability: "not_checked" };
 
   const credential = resolveLlmCredential("openrouter", userId);
   if (!credential.key) {
     // Native-key pool already filtered.  Do not empty it just because OpenRouter is unused.
-    return { pool: credentialPool, skipped, availability: "not_checked" };
+    return { pool: credentialPool, skipped, skipReasons, availability: "not_checked" };
   }
   const availability = await getOpenRouterUserModelAvailability(credential.key, credential.keyRef);
   if (availability.status === "unavailable") {
@@ -584,115 +900,254 @@ async function eligibleApiRotationPool(userId: string, candidates: readonly stri
     // exclude a working model forever the way the old static list did (review finding llm-10).
     const safe = applyRotationAvailabilityFailOpen(credentialPool, Date.now(), userId);
     const cooling = credentialPool.filter((model) => isOpenRouterModelCoolingDown(model, Date.now(), userId));
+    for (const model of cooling) skipReasons[model] = "cooling";
     return {
       pool: safe,
       skipped: [...skipped, ...cooling],
+      skipReasons,
+      ...(cooling.length > 0 ? { coolingDropped: cooling } : {}),
       availability: "unavailable",
       availabilityError: availability.reason
     };
   }
   if (availability.status === "available") {
     const allowlist = applyRotationUserModelAllowlist(credentialPool, availability.modelIds, userId);
+    // In the fail-open branch the allowlist matched nothing and only cooling slugs were dropped; in
+    // the ordinary branch a skipped slug is one the key's live list does not offer.
+    for (const model of allowlist.skipped) skipReasons[model] = allowlist.emptiedByAllowlist ? "cooling" : "not_listed";
     return {
       pool: allowlist.pool,
       skipped: [...skipped, ...allowlist.skipped],
+      skipReasons,
+      ...(allowlist.emptiedByAllowlist && allowlist.skipped.length > 0 ? { coolingDropped: allowlist.skipped } : {}),
       availability: "checked",
       ...(allowlist.emptiedByAllowlist ? { availabilityError: "allowlist_emptied_pool" } : {})
     };
   }
-  return { pool: credentialPool, skipped, availability: "not_checked" };
+  return { pool: credentialPool, skipped, skipReasons, availability: "not_checked" };
+}
+
+/** The `llm_usage` contexts that are a seat's own decisions (ST-4692).  `strategy-bear` is the
+ *  in-loop Bear adversary that was Red's job until 2026-07-09.  The `-late` contexts are spend for
+ *  an answer the run did not use, so they are not history of a decision. */
+const SEAT_HISTORY_CONTEXTS: Record<"green" | "red", readonly string[]> = {
+  green: ["strategy"],
+  red: ["red-team", "strategy-bear"]
+};
+
+/**
+ * How much history each model has in this app for one user and seat (ST-4692): the count of
+ * `llm_usage` rows the seat wrote, grouped by the model's OWN id (`ownModelId`, lead decision D5):
+ * the wire and display spellings of one catalog row count together, but an older model the catalog
+ * folds forward (gemini-3.5-flash, an alias of gemini-4-hydrogen) keeps its own count, so a model
+ * that has never run is thin history even when its predecessors ran a lot.  Only rows whose status
+ * is NULL or "success" count: a reply with no usable content is written as "error" (lead decision
+ * D8) and is not history of a decision.  All accounts, all time: the owner's question is how much
+ * the app has seen of a model, and `llm_usage` rows are never age-deleted.  ONE grouped query per
+ * seat per run, never one per model.
+ *
+ * Unlike the pick audits this replaced, the count credits the model that actually SERVED (a
+ * failover counts for the model that answered, a fixed-seat run counts too), and a Red count only
+ * grows when Red really reviewed something.  A run under a rotation pin counts like any other: it
+ * is real history, and removing the pin still restores the same rule over the same facts.
+ *
+ * ADVISORY: on any read error the seat degrades to uniform sampling (no counts) rather than
+ * failing the rotation — a pick must not die because its history could not be read.
+ */
+export function modelSetHistoryCounts(userId: string, seat: "green" | "red"): Map<string, number> {
+  const counts = new Map<string, number>();
+  try {
+    const contexts = SEAT_HISTORY_CONTEXTS[seat];
+    const rows = getDb()
+      .prepare(
+        `SELECT model, COUNT(*) AS n FROM llm_usage
+         WHERE user_id = ? AND context IN (${contexts.map(() => "?").join(", ")})
+           AND (status IS NULL OR status = 'success')
+         GROUP BY model`
+      )
+      .all(userId, ...contexts) as Array<{ model: string | null; n: number }>;
+    for (const row of rows) {
+      const own = ownModelId(row.model);
+      const n = Number(row.n);
+      if (!own || !Number.isFinite(n) || n <= 0) continue;
+      counts.set(own, (counts.get(own) ?? 0) + n);
+    }
+  } catch (error) {
+    console.warn(`[model-rotation] history read failed for seat ${seat}; sampling uniformly:`, error);
+  }
+  return counts;
+}
+
+/** History counts keyed by the pool's member ids (display slugs or custom ids), read by each
+ *  member's own id; 0 when unseen. */
+function poolHistoryCounts(pool: readonly string[], history: ReadonlyMap<string, number>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const model of pool) counts.set(model, history.get(ownModelId(model)) ?? 0);
+  return counts;
+}
+
+/** What one rotating seat could draw from this run, and how (ST-4692).  Written on usage rows
+ *  (`selection_mode`) and stamped on proposals (`modelSelection`). */
+export interface RotationSeatReceipt {
+  /** `set-random` or `set-thin-history`: the seat drew its model. */
+  selectionMode: ModelSelectionMode;
+  /** The models the seat could draw from this run: the owner's eligible set, or the whole pool. */
+  set: string[];
+  /** True when `set` is the owner's own selection: failover tries its other members first, then
+   *  the seat's optional named fallback list (owner ruling 7), and nothing else. */
+  ownerSet: boolean;
+  /** Owner set only: its other members in this run's weighted draw order, for
+   *  `planRotationImplicitFallbacks`.  The chosen part of the chain only; the named tail
+   *  (`namedFallbacksAfterSet`) follows it in the run's policy. */
+  failoverOrder?: string[];
+  /** Members whose weight was capped at 1 for repeated failures this draw (lead decision D5). */
+  demotedForFailures?: string[];
+  /** Red only: the owner explicitly put both seats on one model line, and Red drew that line
+   *  (lead decision D1, the only case Red may review with the proposer's line). */
+  ownerExplicitSameModel?: true;
+}
+
+/** Why a rotating seat resolved to "" (see `resolveModelRotationForRun`). */
+export type RotationEmptyReason = "empty_pool" | "availability_unavailable" | "model_set_unservable";
+
+/** Why a seat on a model set has no model, and the sentence the owner reads (ST-4692 review). */
+export interface RotationSeatUnavailable {
+  reason: ModelSeatUnavailableReason;
+  message: string;
+}
+
+/** One configured seat set against this user's eligible pool (lead decision D2). */
+interface SeatSetPool {
+  /** Members this user can serve now (key, route, live availability), cooling or not. */
+  keyed: string[];
+  /** Keyed members inside an OpenRouter 403/404 cooldown recorded for THIS user (verify-sets-3). */
+  cooling: string[];
+  /** Members (and ignored stored entries) that cannot be served, with the reason in plain words. */
+  unservable: Array<{ model: string; reason: string }>;
+}
+
+function seatSetPool(selection: SeatRotationSelection, eligible: EligibleRotationPool, userId: string, now: number): SeatSetPool {
+  const coolingDropped = eligible.coolingDropped ?? [];
+  const keyed = selection.models.filter((model) => eligible.pool.includes(model) || coolingDropped.includes(model));
+  const cooling = keyed.filter((model) => isOpenRouterModelCoolingDownForUser(model, now, userId));
+  const unservable = [
+    ...selection.models
+      .filter((model) => !keyed.includes(model))
+      .map((model) => ({ model, reason: SKIP_REASON_WORDS[eligible.skipReasons?.[model] ?? "no_key"] })),
+    ...selection.ignored.map((entry) => ({ model: setMemberModelId(entry) || entry, reason: SKIP_REASON_WORDS.no_longer_offered }))
+  ];
+  return { keyed, cooling, unservable };
 }
 
 /**
- * Representation counts for one rotating seat: committed `model_rotation_pick` audits for the same
- * (user, account, seat) over the trailing window, keyed by model and seeded with 0 for every pool
- * candidate. Picks of models outside the current candidate pool are ignored — a model that left
- * the pool must not shift the median for the models still in it. Stats are ADVISORY: on any read
- * error the seat degrades to uniform sampling (all-zero counts) rather than failing the rotation —
- * a pick must not die because its history could not be read.
- *
- * Picks made UNDER A PIN are excluded (review "rank 6", 2026-09-25).  This is what makes an
- * experiment reversible-obviously rather than merely reversible: a controlled window deliberately
- * serves models the learned rule would not have chosen, and counting those picks would leave a
- * permanent scar in the weights that outlives the experiment.  With them excluded, removing the pin
- * restores the learned behavior computed from the clean history alone — the property the review
- * asked for when it called the down-weight "reversible".  Legacy rows carry no `pinned` field and
- * are therefore counted, so an account with pre-pin history is unaffected.
+ * For callers that judge a seat BEFORE a run (the Run-once precheck): when the seat's stored list
+ * is a non-empty set (lead decision D2) and none of its members can be served for this user, the
+ * receipt the run would fail closed with; otherwise undefined (no set, or a member can serve).
+ * Judged against the SAME `eligibleRotationPool` result the run uses, so the precheck and the run
+ * never disagree about a set.
  */
-function rotationSeatRepresentation(
-  userId: string,
-  accountId: string | undefined,
+export function modelSetUnservableBeforeRun(
+  storedSet: unknown,
   seat: "green" | "red",
-  pool: readonly string[]
-): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const model of pool) counts.set(model, 0);
-  try {
-    const since = new Date(Date.now() - ROTATION_REPRESENTATION_WINDOW_DAYS * 24 * 3600_000).toISOString();
-    const rows = getDb()
-      .prepare(
-        `SELECT payload FROM audit_events
-         WHERE kind = 'model_rotation_pick' AND user_id = ? AND connected_account_id IS ? AND created_at >= ?`
-      )
-      .all(userId, accountId ?? null, since) as Array<{ payload: string }>;
-    for (const row of rows) {
-      try {
-        const pick = JSON.parse(row.payload) as { seat?: unknown; model?: unknown; pinned?: unknown };
-        if (pick.pinned === true) continue;
-        if (pick.seat !== seat || typeof pick.model !== "string" || !counts.has(pick.model)) continue;
-        counts.set(pick.model, (counts.get(pick.model) ?? 0) + 1);
-      } catch {
-        // An unparseable audit payload never breaks a pick.
-      }
-    }
-  } catch (error) {
-    console.warn(`[model-rotation] representation read failed for seat ${seat}; sampling uniformly:`, error);
-  }
-  return counts;
+  eligible: EligibleRotationPool,
+  userId: string
+): RotationSeatUnavailable | undefined {
+  const selection = seatRotationSelection(storedSet);
+  if (!selection.configured) return undefined;
+  const setPool = seatSetPool(selection, eligible, userId, Date.now());
+  return setPool.keyed.length > 0 ? undefined : setUnservableReceipt(seat, setPool);
 }
 
-/** Actual recent successful decision calls, including fixed-model runs, scoped to this account and role. */
-export function rotationServedCounts(
-  userId: string,
-  accountId: string | undefined,
-  seat: "green" | "red",
-  pool: readonly string[]
-): Map<string, number> {
-  const counts = new Map(pool.map((model) => [model, 0]));
-  try {
-    const since = new Date(Date.now() - ROTATION_REPRESENTATION_WINDOW_DAYS * 86_400_000).toISOString();
-    const rows = getDb().prepare(
-      `SELECT model, context, COUNT(*) AS calls FROM llm_usage
-       WHERE user_id = ? AND connected_account_id IS ? AND created_at >= ?
-         AND (status IS NULL OR status = 'success') AND model IS NOT NULL
-       GROUP BY model, context`
-    ).all(userId, accountId ?? null, since) as Array<{ model: string; context: string | null; calls: number }>;
-    const byId = new Map<string, number>();
-    for (const row of rows) {
-      if (runRoleForUsageContext(row.context) !== seat) continue;
-      const id = canonicalRotationModelId(row.model);
-      byId.set(id, (byId.get(id) ?? 0) + row.calls);
-    }
-    for (const model of pool) counts.set(model, byId.get(canonicalRotationModelId(model)) ?? 0);
-  } catch {
-    // Missing usage history is not a reason to disable the configured pool.
+/** The members not inside a 403/404 cooldown, or all of them when every one is cooling (fail open
+ *  inside the set, lead decision D2): a seat never leaves its own set because its members failed.
+ *  `scope` "set" (an owner's set) reads only this user's own cooldowns (verify-sets-3); "pool" (a
+ *  seat drawing from every offered model) also reads the catalog-wide 404 key, as before. */
+function coolingFailOpen(models: readonly string[], userId: string, now: number, scope: "set" | "pool"): string[] {
+  const cooling = scope === "set" ? isOpenRouterModelCoolingDownForUser : isOpenRouterModelCoolingDown;
+  const warm = models.filter((model) => !cooling(model, now, userId));
+  return warm.length > 0 ? warm : [...models];
+}
+
+/** The single model line `models` are all on, or undefined when they span two or more (or none). */
+function soleModelLine(models: readonly string[]): string | undefined {
+  const first = models[0];
+  if (!first) return undefined;
+  return models.every((model) => isSameModelLine(model, first)) ? first : undefined;
+}
+
+const SENTENCE_GAP = "  ";
+
+function describeUnservable(entries: ReadonlyArray<{ model: string; reason: string }>): string {
+  return entries.map((entry) => `${entry.model} (${entry.reason})`).join(", ");
+}
+
+/** Receipt for a seat whose stored set has no member that can be served (lead decision D2). */
+function setUnservableReceipt(seat: "green" | "red", setPool: SeatSetPool): RotationSeatUnavailable {
+  const team = seat === "green" ? "Green Team" : "Red Team";
+  const detail = setPool.unservable.length > 0 ? `: ${describeUnservable(setPool.unservable)}` : "";
+  return {
+    reason: "no_servable_member",
+    message:
+      `No model in the ${team} model set can run${detail}.${SENTENCE_GAP}` +
+      `Add an API key under Connections → API keys or change the set under Strategy → Models.`
+  };
+}
+
+/**
+ * Receipt for a Red seat left with no reviewer once the proposer's model line is removed (lead
+ * decision D1).  `only_proposer` when every model line the owner STORED in the set is the
+ * proposer's; `others_unservable` when other lines are stored but none can be served now;
+ * `no_servable_member` when nothing in the set can be served at all; `no_eligible_model` for a
+ * seat drawing from every offered model.
+ */
+function redSeatUnavailableReceipt(input: {
+  storedSeats: StoredSeatModelPolicy;
+  redSet: SeatSetPool | undefined;
+  proposer: string | undefined;
+}): RotationSeatUnavailable {
+  const proposer = input.proposer?.trim() || "";
+  const proposerNote = proposer ? ` (${proposer})` : "";
+  const hold = `The opening is held for your approval.`;
+  if (!input.redSet) {
+    return {
+      reason: "no_eligible_model",
+      message: `No Red Team model other than the one that proposed this trade${proposerNote} can review it.${SENTENCE_GAP}${hold}`
+    };
   }
-  return counts;
+  if (input.redSet.keyed.length === 0) {
+    const none = setUnservableReceipt("red", input.redSet);
+    return { reason: none.reason, message: `${none.message}${SENTENCE_GAP}${hold}` };
+  }
+  const storedLines = storedSeatModelLines(input.storedSeats, "red");
+  const otherLines = proposer ? storedLines.filter((line) => !isSameModelLine(line, proposer)) : storedLines;
+  if (otherLines.length === 0) {
+    return {
+      reason: "only_proposer",
+      message:
+        `The Red Team model set holds no model other than the one that proposed this trade${proposerNote}.${SENTENCE_GAP}` +
+        `${hold}${SENTENCE_GAP}Add another model to the Red Team set under Strategy → Models.`
+    };
+  }
+  const others = input.redSet.unservable.filter((entry) => !proposer || !isSameModelLine(entry.model, proposer));
+  return {
+    reason: "others_unservable",
+    message:
+      `No Red Team set member other than the one that proposed this trade${proposerNote} can run` +
+      `${others.length > 0 ? `: ${describeUnservable(others)}` : ""}.${SENTENCE_GAP}${hold}`
+  };
 }
 
 /**
  * Resolve the rotation sentinel(s) on a policy into CONCRETE models for one strategy run, and return
- * a `commit()` that PERSISTS the side effect (the `model_rotation_pick` audit — which doubles as the
- * representation ledger the NEXT run's weights are computed from). Each rotating seat samples its
- * model representation-weighted (see `rotationRepresentationWeights`): models underrepresented in
- * this (user, account, seat)'s committed rotation history over the trailing window are twice as
- * likely to be picked as at/above-median ones, which can still be picked. The picks are computed
+ * a `commit()` that PERSISTS the side effect (the `model_rotation_pick` audit). Each rotating seat
+ * samples its model in the mode the owner chose for it (see `rotationRepresentationWeights` and
+ * `modelSetHistoryCounts`). The picks are computed
  * EARLY so the caller's budget preview can reason about the concrete models this run would serve,
  * but the audit is only written when `commit()` is called — the caller invokes it once the run is
  * actually committed to serving the LLM (AFTER account validation + the usage-budget skip gate,
  * immediately before the Green proposeTrades call). A run that aborts before that writes nothing, so
- * an aborted run never skews the representation weights nor logs a phantom pick with no
- * `proposedByModel` to match (Finding 3). `commit` is ALWAYS present (a no-op when neither seat
+ * an aborted run never logs a phantom pick with no `proposedByModel` to match (Finding 3). `commit`
+ * is ALWAYS present (a no-op when neither seat
  * rotates, on an empty eligible pool, or on any storage error). Never throws: an empty credential
  * pool or storage error resolves the rotating seats to "" (the normal unconfigured/fail-closed
  * state under no-defaults) rather than letting the raw sentinel reach a provider. An OpenRouter
@@ -710,11 +1165,15 @@ export async function resolveModelRotationForRun(input: {
     llmModel?: string | null;
     redTeamLlmModel?: string | null;
     rotationPin?: ModelRotationPin | null;
-    /** ST-4589 owner-chosen rotation sets (catalog display slugs); empty/absent = whole pool. */
+    /** Owner-chosen model sets (catalog display slugs and custom ids); empty/absent = whole pool. */
     llmRotationModels?: string[] | null;
     redTeamRotationModels?: string[] | null;
-    llmRotationMode?: ModelRotationMode | null;
-    redTeamRotationMode?: ModelRotationMode | null;
+    /** ST-4692 how each seat draws from its set; absent = thin-history. */
+    llmRotationMode?: ModelSetRotationMode | null;
+    redTeamRotationMode?: ModelSetRotationMode | null;
+    /** The stored efforts: a custom id in a set has no curated recommendation and runs at these. */
+    llmReasoningEffort?: LlmReasoningEffort | null;
+    redTeamReasoningEffort?: LlmReasoningEffort | null;
   };
   random?: () => number;
 }): Promise<{
@@ -726,8 +1185,15 @@ export async function resolveModelRotationForRun(input: {
   llmReasoningEffort?: LlmReasoningEffort;
   /** Same auto-set for a rotating RED seat (the reviewer's own per-team effort field). */
   redTeamReasoningEffort?: LlmReasoningEffort;
-  /** Set when a rotating GREEN/RED seat resolved to "" so the run can show the honest message. */
-  emptyReason?: "empty_pool" | "availability_unavailable";
+  /** Set when a rotating GREEN/RED seat resolved to "" so the run can show the honest message.
+   *  `model_set_unservable`: Green's own stored set has no member that can be served (D2). */
+  emptyReason?: RotationEmptyReason;
+  /** ST-4692 review (D2): why Green's stored set left it with no model, and the sentence to show.
+   *  Present only when Green rotates over a non-empty stored set and nothing in it can serve. */
+  greenUnavailable?: RotationSeatUnavailable;
+  /** ST-4692 review (D1, D2): why Red has no reviewer this run (the set holds only the proposer's
+   *  line, its other members cannot be served, or nothing in it can).  The opening is held. */
+  redUnavailable?: RotationSeatUnavailable;
   /** Eligible Green rotation pool for this user (credential-filtered).  Present only when the
    *  Green seat is rotating and the pool is non-empty — used to append implicit failover
    *  models when `llmFallbackModels` is unset (issue #2577). */
@@ -739,10 +1205,10 @@ export async function resolveModelRotationForRun(input: {
    *  not hold every opening for human approval under Autopilot (2026-09-24 fix), and never offers
    *  Green's own model as Red's fallback (review round 2026-09-25). */
   redRotationPool?: string[];
-  /** ST-4589: present only when a seat rotated over the owner's selection — the whole default
-   *  pool, for `planRotationImplicitFallbacks` to append after the selected models. */
-  greenRotationBackupPool?: string[];
-  redRotationBackupPool?: string[];
+  /** ST-4692: what each rotating seat could draw from and how, for the usage rows, the proposal
+   *  stamp and the in-set failover chain.  Present only for a seat that rotated and got a pick. */
+  greenSeat?: RotationSeatReceipt;
+  redSeat?: RotationSeatReceipt;
   /** The controlled-experiment pin in force for this run (review "rank 6", 2026-09-25): what was
    *  forced, which weights were overridden, and every receipt. Present ONLY when a pin is
    *  configured on the policy — an unpinned run is byte-identical to the pre-pin behavior, which
@@ -755,55 +1221,78 @@ export async function resolveModelRotationForRun(input: {
   if (!rotateGreen && !rotateRed) return { commit: () => {} };
   try {
     // ST-4589: each rotating seat may carry the owner's own rotation set.  Ticked models outside
-    // the default pool (excluded for cost) are checked for eligibility too — the owner's explicit
-    // tick overrides the default exclusion — but never leak into the default pool below.
+    // the default pool (excluded for cost) and custom ids (ST-4692) are checked for eligibility
+    // too — the owner's explicit choice overrides the default exclusion — but never leak into the
+    // default pool below.
     const greenSelection = rotateGreen ? seatRotationSelection(input.policy.llmRotationModels) : undefined;
     const redSelection = rotateRed ? seatRotationSelection(input.policy.redTeamRotationModels) : undefined;
-    const extraCandidates = [...(greenSelection?.models ?? []), ...(redSelection?.models ?? [])].filter(
-      (model) => !MODEL_ROTATION_POOL.includes(model)
+    const extraCandidates = rotationSetExtraCandidates(
+      rotateGreen ? input.policy.llmRotationModels : undefined,
+      rotateRed ? input.policy.redTeamRotationModels : undefined
     );
-    const { pool: credentialPool, skipped, availability, availabilityError } = await eligibleRotationPool(
-      input.userId,
-      extraCandidates
-    );
+    const greenMode = resolveModelSetRotationMode(input.policy.llmRotationMode);
+    const redMode = resolveModelSetRotationMode(input.policy.redTeamRotationMode);
+    const eligible = await eligibleRotationPool(input.userId, extraCandidates);
+    const { pool: credentialPool, skipped, availability, availabilityError } = eligible;
+    // The default pool (every offered model this user can serve), never widened by a set's extras.
     // Identical to the pre-ST-4589 pool when no selection adds extra candidates.
-    const pool = rotationPoolExcludingCooldown(
-      extraCandidates.length > 0 ? credentialPool.filter((model) => MODEL_ROTATION_POOL.includes(model)) : credentialPool,
-      input.userId
-    );
-    // A seat's base pool: its selection ∩ eligible (credentials + availability + cooldown), or the
-    // whole pool when nothing is selected — or when the selection filters down to nothing eligible
-    // (`selectionFallback`, recorded on the pick audit, never thrown).
+    const defaultCredentialPool =
+      extraCandidates.length > 0 ? credentialPool.filter((model) => MODEL_ROTATION_POOL.includes(model)) : credentialPool;
+    const pool = rotationPoolExcludingCooldown(defaultCredentialPool, input.userId);
     const now = Date.now();
-    const selectionPool = (selection: SeatRotationSelection | undefined): string[] =>
-      selection
-        ? selection.models.filter(
-            (model) => credentialPool.includes(model) && !isOpenRouterModelCoolingDown(model, now, input.userId)
-          )
-        : [];
-    const greenSelected = selectionPool(greenSelection);
-    const redSelected = selectionPool(redSelection);
-    const strictGreen = usesExplicitRotationPool(input.policy.llmRotationMode, input.policy.llmRotationModels);
-    const strictRed = usesExplicitRotationPool(input.policy.redTeamRotationMode, input.policy.redTeamRotationModels);
-    const greenBase = greenSelected.length > 0 || strictGreen ? greenSelected : pool;
-    const redBase = redSelected.length > 0 || strictRed ? redSelected : pool;
-    const selectionReceipt = (selection: SeatRotationSelection | undefined, selected: string[], strict: boolean) =>
+    // Lead decision D1: the ONLY case in which Red may review with the proposer's model line is the
+    // owner's explicit same-model pairing, read off the STORED policy (this input still carries the
+    // sentinel; a run-scoped copy would make a drawn pairing look explicit).
+    const storedSeats: StoredSeatModelPolicy = {
+      llmModel: input.policy.llmModel ?? undefined,
+      llmRotationModels: input.policy.llmRotationModels ?? undefined,
+      redTeamLlmModel: input.policy.redTeamLlmModel ?? undefined,
+      redTeamRotationModels: input.policy.redTeamRotationModels ?? undefined
+    };
+    const explicitPair = isOwnerExplicitSameModelPair(storedSeats);
+    const pairLine = explicitPair ? storedSeatModelLines(storedSeats, "green")[0] : undefined;
+    // Lead decision D2: a seat with a NON-EMPTY stored set draws only from that set, never from the
+    // whole pool (its named fallback list comes only after the set's other members, owner ruling
+    // 7, appended by the caller).  Inside the set the draw skips members
+    // cooling down after a 403/404 unless every keyed member is cooling (fail open inside the set).
+    // A set with nothing servable leaves the seat with no model: Green's run fails closed naming
+    // the set; Red is unavailable and the opening is held for a human.  A sentinel with an EMPTY
+    // stored list keeps its meaning: every offered model, old named-fallback rule.
+    const greenSet = greenSelection?.configured ? seatSetPool(greenSelection, eligible, input.userId, now) : undefined;
+    const redSet = redSelection?.configured ? seatSetPool(redSelection, eligible, input.userId, now) : undefined;
+    const greenBase = greenSet ? coolingFailOpen(greenSet.keyed, input.userId, now, "set") : pool;
+    // Red's keyed base BEFORE the proposer is removed.  The proposer is removed first and the
+    // cooldown applied second (below), so cooling more members can never give Red a better outcome
+    // than cooling fewer.
+    const redKeyed = redSet ? redSet.keyed : defaultCredentialPool;
+    const redCoolingScope = redSet ? "set" : "pool";
+    const selectionReceipt = (selection: SeatRotationSelection | undefined, setPool: SeatSetPool | undefined, drawn: string[]) =>
       selection?.configured
         ? {
             selection: selection.models,
             ...(selection.ignored.length > 0 ? { selectionIgnored: selection.ignored } : {}),
-            selectionPoolSize: selected.length,
-            selectionFallback: selected.length === 0 && !strict
+            selectionPoolSize: drawn.length,
+            // Kept for continuity with older rows: since lead decision D2 a stored set never falls
+            // back to the whole pool, so this is always false.
+            selectionFallback: false,
+            ...(setPool && setPool.unservable.length > 0 ? { unservableMembers: setPool.unservable } : {}),
+            ...(setPool && setPool.cooling.length > 0 ? { coolingMembers: setPool.cooling } : {})
           }
         : {};
-    if ((!rotateGreen || greenBase.length === 0) && (!rotateRed || redBase.length === 0)) {
+    if ((!rotateGreen || greenBase.length === 0) && (!rotateRed || redKeyed.length === 0)) {
       // No provider credential resolves at all — no eligible model to rotate to. Under no-defaults
       // (owner 2026-07-07: DEFAULT_OPENAI_MODEL removed) there is nothing to substitute, so resolve
       // the rotating seat(s) to "" — the SAME unconfigured/fail-closed state any model-less policy
       // reaches — instead of serving the raw "__rotate__" sentinel. The run then fails closed the
       // NORMAL way (key/model precheck → actionable Settings message / route-to-human), never a
       // provider call with a bogus model id.
-      const emptyReason = availability === "unavailable" ? "availability_unavailable" : "empty_pool";
+      const greenUnavailable = rotateGreen && greenSet ? setUnservableReceipt("green", greenSet) : undefined;
+      const redUnavailable = rotateRed && redSet ? redSeatUnavailableReceipt({ storedSeats, redSet, proposer: undefined }) : undefined;
+      const emptyReason: RotationEmptyReason = greenUnavailable
+        ? "model_set_unservable"
+        : availability === "unavailable"
+          ? "availability_unavailable"
+          : "empty_pool";
       audit(
         "model_rotation_pick",
         {
@@ -811,7 +1300,9 @@ export async function resolveModelRotationForRun(input: {
           outcome: emptyReason,
           fallback: "",
           skipped,
-          availabilityError
+          availabilityError,
+          ...(greenUnavailable ? { greenUnavailable, greenSelection: greenSelection?.models } : {}),
+          ...(redUnavailable ? { redUnavailable, redSelection: redSelection?.models } : {})
         },
         input.userId,
         input.accountId
@@ -820,6 +1311,8 @@ export async function resolveModelRotationForRun(input: {
         ...(rotateGreen ? { llmModel: "" } : {}),
         ...(rotateRed ? { redTeamLlmModel: "" } : {}),
         emptyReason,
+        ...(greenUnavailable ? { greenUnavailable } : {}),
+        ...(redUnavailable ? { redUnavailable } : {}),
         commit: () => {}
       };
     }
@@ -831,7 +1324,37 @@ export async function resolveModelRotationForRun(input: {
     // rotation exactly.  A pin that is present but wholly invalid is NOT a reason to serve nothing
     // — it degrades to learned rotation and leaves a receipt (see model-rotation-pin.ts).
     const pinConfigured = input.policy.rotationPin !== null && input.policy.rotationPin !== undefined;
-    const greenCandidates = greenFirstPickPool(greenBase);
+    // Lead decision D1 (findings sets-runtime-4a, ui-copy-intent-4, verify-sets-1): Green's draw
+    // avoids a model line that would leave Red with no reviewer — Red's fixed model, or the one
+    // line every servable member of Red's set is on — whenever Green has another member.  Without
+    // this a Green set could draw the very model Red would review with, and the opening would then
+    // be held (or, before D1, reviewed by its own proposer).  Not for the owner's explicit pairing.
+    // Nor when a live controlled-experiment pin FORCES Green onto that very line while Red draws
+    // from its own set (ST-4692 merge, the "keep feasible review pairs" case of main's PR #5525):
+    // the forced model is the experiment, so it serves and Red is then held, instead of the
+    // avoidance taking the forced model out of Green's pool and so rejecting the pin.  Only that
+    // case: a pin that forces nothing for Green (a Red-only pin, a weights-only pin, an expired or
+    // refused pin) or forces Green onto another line leaves the avoidance on, exactly as with no
+    // pin (merge repair V3), and a fixed Red seat keeps the avoidance under any pin.  The probe is
+    // the pure pin resolver against Green's first-pick pool before the avoidance.
+    const greenFirst = greenFirstPickPool(greenBase);
+    const redCriticalLineCandidate = explicitPair
+      ? undefined
+      : !rotateRed
+        ? input.policy.redTeamLlmModel?.trim() || undefined
+        : soleModelLine(coolingFailOpen(redKeyed, input.userId, now, redCoolingScope));
+    const greenPinProbe =
+      rotateGreen && rotateRed && redSet && redCriticalLineCandidate && pinConfigured
+        ? resolveRotationSeatPin({ pin: input.policy.rotationPin, seat: "green", pool: greenFirst, knownModels: MODEL_ROTATION_POOL })
+        : undefined;
+    const pinForcesGreenOntoRedLine =
+      greenPinProbe?.forcedModel !== undefined &&
+      redCriticalLineCandidate !== undefined &&
+      isSameModelLine(greenPinProbe.forcedModel, redCriticalLineCandidate);
+    const redCriticalLine = pinForcesGreenOntoRedLine ? undefined : redCriticalLineCandidate;
+    const greenAvoiding = redCriticalLine ? greenFirst.filter((model) => !isSameModelLine(model, redCriticalLine)) : greenFirst;
+    const greenAvoidedRedLine = Boolean(redCriticalLine) && greenAvoiding.length > 0 && greenAvoiding.length < greenFirst.length;
+    const greenCandidates = greenAvoiding.length > 0 ? greenAvoiding : greenFirst;
     const greenPin = rotateGreen
       ? resolveRotationSeatPin({
           pin: input.policy.rotationPin,
@@ -844,43 +1367,40 @@ export async function resolveModelRotationForRun(input: {
     // an IMPLICIT FAILOVER (planRotationImplicitFallbacks reads the returned pool): weight 0 in a
     // controlled window means "this model does not serve this seat", not "not first".
     const greenPool = excludeZeroWeighted(greenCandidates, greenPin?.weightOverrides);
-    // A strict Red pool can collapse to nothing after excluding Green's model line.
-    // Where a distinct pair is feasible, avoid drawing a Green model that would cause
-    // that collapse. Leave explicitly pinned experiments on their existing path.
-    const compatibleGreen = rotateGreen && rotateRed && strictRed && !pinConfigured
-      ? greenPool.filter((green) => redBase.some((red) => !isSameModelLine(green, red)))
-      : [];
-    const greenDrawPool = compatibleGreen.length > 0 ? compatibleGreen : greenPool;
+    // ST-4692: one grouped history read per rotating seat per run, shared by the pick and by the
+    // failover order below.  Read in random mode too, so the audit says how thin the pick was.
+    const greenCounts = rotateGreen ? poolHistoryCounts(greenPool, modelSetHistoryCounts(input.userId, "green")) : new Map<string, number>();
+    // Lead decision D5: a member that keeps failing is not favoured (weight capped at 1).
+    const greenDemoted = rotateGreen ? rotationMembersDemotedForFailures(greenPool, input.userId, "green") : new Set<string>();
     const greenPick = rotateGreen
       ? greenPin?.forcedModel !== undefined
         ? forcedRotationPick(greenPin.forcedModel)
         : weightedRotationPick({
-            pool: greenDrawPool,
-            mode: input.policy.llmRotationMode ?? undefined,
-            counts: input.policy.llmRotationMode === "random"
-              ? new Map()
-              : input.policy.llmRotationMode === "thin-history"
-                ? rotationServedCounts(input.userId, input.accountId, "green", greenDrawPool)
-                : rotationSeatRepresentation(input.userId, input.accountId, "green", greenDrawPool),
+            pool: greenPool,
+            counts: greenCounts,
             random,
+            mode: greenMode,
+            demoted: greenDemoted,
             ...(greenPin?.weightOverrides ? { weightOverrides: greenPin.weightOverrides } : {})
           })
       : undefined;
-    // Same-model guarantee: when BOTH seats rotate, a run never serves green's pick to red too —
-    // red samples from the pool MINUS green's model (possible only with >= 2 models; a 1-model
-    // pool degenerates to same-model by necessity). Red's weights are computed over ITS candidate
-    // set (the reduced pool) from RED-seat history only.
-    // Review round 2026-09-25 (follow-up to #3761): the same guarantee now also covers a RED-ONLY
-    // rotation — Red never samples the Green seat's FIXED model either (compared by model line so
-    // any spelling of it matches) — and this reduced pool is what `redRotationPool` exposes, so
-    // Red's implicit failover chain is built from it too.
+    // Same-model guarantee: Red never samples the model line Green serves this run (its pick, or
+    // its fixed model; compared by model line so any spelling matches), and this reduced pool is
+    // what `redRotationPool` exposes, so Red's implicit failover chain is built from it too.
+    // Lead decision D1 (sets-runtime-1, sets-runtime-2): there is NO fallback to Red's full base
+    // any more.  When nothing but the proposer's line is left, Red has no reviewer this run: the
+    // opening is held for a human with a reason.  The one exception is the owner's explicit pairing
+    // of one model on both seats, which lets Red serve that line.
     const greenSeatModel = greenPick?.model ?? (rotateGreen ? undefined : input.policy.llmModel?.trim() || undefined);
-    // ST-4589: with an owner selection, Red's base is that selection; if it holds ONLY Green's
-    // model, the same 1-model degenerate rule applies (Red serves it) — unchanged edge behaviour.
-    const poolWithoutGreen = greenSeatModel
-      ? redBase.filter((model) => !isSameModelLine(model, greenSeatModel))
-      : redBase;
-    const redPoolCandidates = poolWithoutGreen.length > 0 || strictRed ? poolWithoutGreen : redBase;
+    const allowProposerLine = Boolean(explicitPair && greenSeatModel && pairLine && isSameModelLine(greenSeatModel, pairLine));
+    const redNonProposer =
+      greenSeatModel && !allowProposerLine ? redKeyed.filter((model) => !isSameModelLine(model, greenSeatModel)) : redKeyed;
+    // The cooldown is applied AFTER the proposer is removed (monotone; see `redKeyed` above).
+    const redPoolCandidates = coolingFailOpen(redNonProposer, input.userId, now, redCoolingScope);
+    const redUnavailable =
+      rotateRed && redPoolCandidates.length === 0
+        ? redSeatUnavailableReceipt({ storedSeats, redSet, proposer: greenSeatModel })
+        : undefined;
     // Red's pin is validated against the RED seat's pool (already minus Green's model) and is told
     // which model Green serves, so a pin can never route around the same-model guarantee.
     const redPin = rotateRed
@@ -889,24 +1409,66 @@ export async function resolveModelRotationForRun(input: {
           seat: "red",
           pool: redPoolCandidates,
           knownModels: MODEL_ROTATION_POOL,
-          excludeModel: greenSeatModel
+          excludeModel: allowProposerLine ? undefined : greenSeatModel
         })
       : undefined;
     const redPool = excludeZeroWeighted(redPoolCandidates, redPin?.weightOverrides);
+    const redCounts = rotateRed ? poolHistoryCounts(redPool, modelSetHistoryCounts(input.userId, "red")) : new Map<string, number>();
+    const redDemoted = rotateRed ? rotationMembersDemotedForFailures(redPool, input.userId, "red") : new Set<string>();
     const redPick = rotateRed
       ? redPin?.forcedModel !== undefined
         ? forcedRotationPick(redPin.forcedModel)
         : weightedRotationPick({
             pool: redPool,
-            mode: input.policy.redTeamRotationMode ?? undefined,
-            counts: input.policy.redTeamRotationMode === "random"
-              ? new Map()
-              : input.policy.redTeamRotationMode === "thin-history"
-                ? rotationServedCounts(input.userId, input.accountId, "red", redPool)
-                : rotationSeatRepresentation(input.userId, input.accountId, "red", redPool),
+            counts: redCounts,
             random,
+            mode: redMode,
+            demoted: redDemoted,
             ...(redPin?.weightOverrides ? { weightOverrides: redPin.weightOverrides } : {})
           })
+      : undefined;
+    // A Green seat whose own set has nothing servable (the other seat kept the run alive this far).
+    const greenUnavailable = rotateGreen && !greenPick && greenSet ? setUnservableReceipt("green", greenSet) : undefined;
+    // ST-4692 in-set failover: a seat that drew from the owner's own set fails over first to the
+    // other members of that set, in a weighted draw without replacement in the same mode (then to
+    // its named list, owner ruling 7, appended by the caller).  Drawn after BOTH picks so a seeded
+    // rng yields the same picks with or without a set.
+    const seatReceipt = (
+      mode: ModelSetRotationMode,
+      seatPool: string[],
+      ownerSet: boolean,
+      pick: WeightedRotationPick,
+      counts: ReadonlyMap<string, number>,
+      weightOverrides: ReadonlyMap<string, number> | undefined,
+      demoted: ReadonlySet<string>
+    ): RotationSeatReceipt => ({
+      selectionMode: modelSelectionModeFor(true, mode),
+      set: seatPool.slice(0, ROTATION_SELECTION_MAX_ENTRIES),
+      ownerSet,
+      ...(demoted.size > 0 ? { demotedForFailures: seatPool.filter((model) => demoted.has(model)) } : {}),
+      ...(ownerSet
+        ? {
+            failoverOrder: weightedRotationOrder({
+              pool: seatPool.filter((model) => model !== pick.model),
+              counts,
+              random,
+              mode,
+              demoted,
+              ...(weightOverrides ? { weightOverrides } : {})
+            })
+          }
+        : {})
+    });
+    const greenSeat = greenPick
+      ? seatReceipt(greenMode, greenPool, Boolean(greenSet), greenPick, greenCounts, greenPin?.weightOverrides, greenDemoted)
+      : undefined;
+    const redSeat = redPick
+      ? {
+          ...seatReceipt(redMode, redPool, Boolean(redSet), redPick, redCounts, redPin?.weightOverrides, redDemoted),
+          ...(allowProposerLine && greenSeatModel && isSameModelLine(redPick.model, greenSeatModel)
+            ? { ownerExplicitSameModel: true as const }
+            : {})
+        }
       : undefined;
     // A pin that is in force is announced on the log surface the operator already watches, with its
     // label and every receipt — the loud half of "a silent pin would distort every report".
@@ -924,10 +1486,10 @@ export async function resolveModelRotationForRun(input: {
       llmReasoningEffort?: LlmReasoningEffort;
       redTeamReasoningEffort?: LlmReasoningEffort;
     } = {};
-    // Per-seat side effects (the pick audit = the representation ledger) are DEFERRED into `commit`:
-    // the models are known now (so the budget preview can price them) but the ledger must only grow
-    // once the run is committed to serving the LLM. If the caller returns/throws/skips before calling
-    // commit(), nothing is audited — an aborted run never skews the weights (Finding 3).
+    // Per-seat side effects (the pick audit) are DEFERRED into `commit`: the models are known now
+    // (so the budget preview can price them) but the audit trail must only grow once the run is
+    // committed to serving the LLM. If the caller returns/throws/skips before calling commit(),
+    // nothing is audited — an aborted run leaves no phantom pick (Finding 3).
     const commits: Array<() => void> = [];
     // The pin audit is deferred the same way, and written even when the pin was REFUSED: a
     // half-typed experiment is exactly the case an operator needs to see. Same commit-late rule —
@@ -941,11 +1503,19 @@ export async function resolveModelRotationForRun(input: {
       ["red", redPick]
     ] as const) {
       if (!pick) continue;
-      // Rotation owns the rotated seat's reasoning effort too: each served model runs at its
-      // curated recommended level (unknown -> "medium"), overriding the stored per-team effort on
-      // the RUN-SCOPED policy only. The persisted policy keeps the owner's stored effort for
-      // whenever rotation is switched off; call time still re-clamps per model.
-      const reasoningEffort = recommendedReasoningEffortForModel(pick.model, seat);
+      // Rotation owns the rotated seat's reasoning effort too: each served CATALOG model runs at
+      // its curated recommended level, overriding the stored per-team effort on the RUN-SCOPED
+      // policy only. The persisted policy keeps the owner's stored effort for whenever rotation is
+      // switched off; call time still re-clamps per model.  A custom id (ST-4692) has no curated
+      // recommendation, so it runs at the policy's own effort and nothing is overridden.
+      const customPick = !displaySlugFor(pick.model);
+      const storedEffort =
+        seat === "green"
+          ? input.policy.llmReasoningEffort ?? undefined
+          : input.policy.redTeamReasoningEffort ?? input.policy.llmReasoningEffort ?? undefined;
+      const reasoningEffort = customPick ? storedEffort : recommendedReasoningEffortForModel(pick.model, seat);
+      const mode = seat === "green" ? greenMode : redMode;
+      const historyCount = (seat === "green" ? greenCounts : redCounts).get(pick.model) ?? pick.representation;
       commits.push(() => {
         audit(
           "model_rotation_pick",
@@ -954,20 +1524,32 @@ export async function resolveModelRotationForRun(input: {
             seat,
             model: pick.model,
             reasoningEffort,
+            // ST-4692: how the seat drew, and how much history the picked model had when it did.
+            // (main's PR #5525 wrote the raw stored method as `rotationMode`; `mode` above is the
+            // method the draw actually used, so the merge keeps that one field.)
+            mode,
+            historyCount,
             weight: pick.weight,
-            ...((seat === "green" ? input.policy.llmRotationMode : input.policy.redTeamRotationMode)
-              ? { rotationMode: seat === "green" ? input.policy.llmRotationMode : input.policy.redTeamRotationMode }
-              : {}),
             representation: pick.representation,
             poolSize: pool.length,
-            // ST-4589 receipts — absent when the seat has no owner selection, so an unselected
-            // pick audit is byte-identical to the pre-ST-4589 payload.
+            // ST-4692 review: own set or every offered model, members demoted for failing (D5),
+            // the owner's explicit same-model pairing (D1), and a Red line Green stayed off (D1).
+            ownerSet: seat === "green" ? Boolean(greenSet) : Boolean(redSet),
             ...(seat === "green"
-              ? selectionReceipt(greenSelection, greenSelected, strictGreen)
-              : selectionReceipt(redSelection, redSelected, strictRed)),
+              ? greenSeat?.demotedForFailures
+                ? { demotedForFailures: greenSeat.demotedForFailures }
+                : {}
+              : redSeat?.demotedForFailures
+                ? { demotedForFailures: redSeat.demotedForFailures }
+                : {}),
+            ...(seat === "red" && redSeat?.ownerExplicitSameModel ? { ownerExplicitSameModel: true } : {}),
+            ...(seat === "green" && greenAvoidedRedLine ? { avoidedRedLine: redCriticalLine } : {}),
+            // Selection receipts — absent when the seat has no owner selection.
+            ...(seat === "green"
+              ? selectionReceipt(greenSelection, greenSet, greenBase)
+              : selectionReceipt(redSelection, redSet, coolingFailOpen(redKeyed, input.userId, now, redCoolingScope))),
             // Controlled-experiment receipts (review "rank 6").  `pinned: true` is what lets a
-            // later per-model report separate experiment runs from learned rotation — and what
-            // keeps them out of the representation ledger (rotationSeatRepresentation).
+            // later per-model report separate experiment runs from learned rotation.
             ...(pick.pinned
               ? {
                   pinned: true,
@@ -986,26 +1568,72 @@ export async function resolveModelRotationForRun(input: {
       });
       if (seat === "green") {
         out.llmModel = pick.model;
-        out.llmReasoningEffort = reasoningEffort;
+        if (!customPick && reasoningEffort) out.llmReasoningEffort = reasoningEffort;
       } else {
         out.redTeamLlmModel = pick.model;
-        out.redTeamReasoningEffort = reasoningEffort;
+        if (!customPick && reasoningEffort) out.redTeamReasoningEffort = reasoningEffort;
       }
     }
-    // A rotating seat whose own pool came up empty (possible only when a selection made the other
-    // seat's pool non-empty) fails closed to "" like the empty-pool path — never the sentinel.
+    // A rotating seat with no model this run fails closed to "" like the empty-pool path — never
+    // the sentinel.  Its reason rides on the pick audit so the owner can see at run time WHY the
+    // seat was empty (ST-4692 review, ui-copy-intent-2).  Red's row is committed with the run (the
+    // run goes on with Green and holds the opening).  Green's row is written NOW, as the
+    // early-return path above does: a Green seat with no model fails the run closed before the run
+    // ever commits, so a deferred row was never written (green-seat-unavailable-audit-dropped).
+    for (const [seat, unavailable, selection, setPool] of [
+      ["green", rotateGreen && !greenPick ? greenUnavailable : undefined, greenSelection, greenSet],
+      ["red", rotateRed && !redPick ? redUnavailable : undefined, redSelection, redSet]
+    ] as const) {
+      if (!unavailable) continue;
+      const writeRow = () =>
+        audit(
+          "model_rotation_pick",
+          {
+            runId: input.runId,
+            seat,
+            model: "",
+            outcome: "seat_unavailable",
+            reason: unavailable.reason,
+            message: unavailable.message,
+            mode: seat === "green" ? greenMode : redMode,
+            ownerSet: Boolean(setPool),
+            ...(seat === "red" && greenSeatModel ? { proposerModel: greenSeatModel } : {}),
+            ...selectionReceipt(selection, setPool, []),
+            skipped,
+            availability,
+            availabilityError
+          },
+          input.userId,
+          input.accountId
+        );
+      if (seat === "red") {
+        commits.push(writeRow);
+        continue;
+      }
+      try {
+        writeRow();
+      } catch (error) {
+        // A receipt must not decide the run: Green still fails closed with the same message.
+        console.warn("[model-rotation] could not record the Green seat_unavailable pick audit:", error);
+      }
+    }
     const seatEmpty = (rotateGreen && !greenPick) || (rotateRed && !redPick);
     if (rotateGreen && !greenPick) out.llmModel = "";
     if (rotateRed && !redPick) out.redTeamLlmModel = "";
+    const emptyReason: RotationEmptyReason | undefined = !seatEmpty
+      ? undefined
+      : rotateGreen && !greenPick && greenUnavailable
+        ? "model_set_unservable"
+        : "empty_pool";
     return {
       ...out,
-      ...(seatEmpty ? { emptyReason: "empty_pool" as const } : {}),
+      ...(emptyReason ? { emptyReason } : {}),
+      ...(rotateGreen && !greenPick && greenUnavailable ? { greenUnavailable } : {}),
+      ...(rotateRed && !redPick && redUnavailable ? { redUnavailable } : {}),
       ...(rotateGreen && greenPick && greenPool.length > 0 ? { greenRotationPool: greenPool } : {}),
       ...(rotateRed && redPick && redPool.length > 0 ? { redRotationPool: redPool } : {}),
-      // The backup pool feeds the implicit failover chain too, so a model a pin weighted to 0 for
-      // this seat must stay out of it exactly as it stays out of the seat pool.
-      ...(rotateGreen && !strictGreen && greenPick && greenSelected.length > 0 ? { greenRotationBackupPool: excludeZeroWeighted(pool, greenPin?.weightOverrides) } : {}),
-      ...(rotateRed && !strictRed && redPick && redSelected.length > 0 ? { redRotationBackupPool: excludeZeroWeighted(pool, redPin?.weightOverrides) } : {}),
+      ...(greenSeat ? { greenSeat } : {}),
+      ...(redSeat ? { redSeat } : {}),
       ...(pinReport ? { rotationPin: pinReport } : {}),
       commit: () => {
         for (const runCommit of commits) runCommit();
@@ -1025,19 +1653,204 @@ export async function resolveModelRotationForRun(input: {
   }
 }
 
-/** One seat's owner rotation set (ST-4589), read from the stored policy. */
+/** One seat's owner model set (ST-4589, custom ids since ST-4692), read from the stored policy. */
 interface SeatRotationSelection {
-  /** True when the stored list is a non-empty array — the owner asked for a restricted rotation. */
+  /** True when the stored list names at least one member (`isConfiguredModelSet`): the owner asked
+   *  for a restricted rotation, and since lead decision D2 the set is the seat's only pool. */
   configured: boolean;
-  /** Catalog display slugs, catalog order. */
+  /** Catalog display slugs in catalog order, then members served as typed in stored order. */
   models: string[];
-  /** Stored entries rotation cannot serve (not catalog models). */
+  /** Stored entries rotation never serves (unmarked retired catalog rows, malformed entries). */
   ignored: string[];
 }
 
 function seatRotationSelection(raw: unknown): SeatRotationSelection {
-  const { models, ignored } = catalogRotationSelection(raw);
-  return { configured: Array.isArray(raw) && raw.length > 0, models, ignored };
+  const { catalog, custom, ignored } = rotationSetSelection(raw);
+  return { configured: isConfiguredModelSet(raw), models: [...catalog, ...custom], ignored };
+}
+
+/**
+ * Resolve a rotating RED seat for a review that runs OUTSIDE a strategy run (ST-4692): the manual
+ * Red retry and the approval-time final-size re-review both hand `debateProposal` the STORED
+ * policy, whose Red model is still the "__rotate__" sentinel.  Before this the literal sentinel
+ * was sent to the provider as a model id and the review always came back unavailable.
+ *
+ * - The reviewer that already reviewed this proposal is preferred when it is still eligible, so a
+ *   re-review is the same reviewer looking at the final size.
+ * - Otherwise one member is drawn from the Red set in the seat's own mode, honouring a rotation pin
+ *   (forced model and weights, ST-4692 review sets-runtime-8) and capping members that keep
+ *   failing at weight 1 (lead decision D5), exactly as a run does.
+ * - The proposer's model line is never a candidate, with ONE exception (lead decision D1): the
+ *   owner explicitly put both seats on that one model line (`isOwnerExplicitSameModelPair` on the
+ *   stored policy).  Same rule as a run.  With nothing else eligible the caller fails closed and
+ *   the opening is held for a human; `onUnavailable` says why.
+ * - Lead decision D2: a non-empty stored Red set is the seat's only pool (no whole-pool fallback);
+ *   inside it a member cooling down after a 403/404 is skipped unless every remaining member is
+ *   cooling.  The proposer is removed BEFORE the cooldown is applied, as in a run.
+ * - The failover chain follows the run's rules: the owner's set's other members first, then the
+ *   named list (owner ruling 7); with no set, the owner's named list wins, else the whole-pool
+ *   chain.
+ *
+ * Undefined means no eligible reviewer.  Never throws for an unavailable model; storage errors
+ * propagate to the caller, which fails the review closed.
+ */
+export async function resolveRotatingRedSeatOutsideRun(input: {
+  userId: string;
+  /** The STORED policy (the caller holds it: the Red seat is still the sentinel). */
+  policy: {
+    llmModel?: string | null;
+    llmRotationModels?: string[] | null;
+    redTeamLlmModel?: string | null;
+    redTeamRotationModels?: string[] | null;
+    redTeamRotationMode?: ModelSetRotationMode | null;
+    redTeamFallbackModels?: string[] | null;
+    rotationPin?: ModelRotationPin | null;
+  };
+  /** The model that proposed the trade (`proposal.proposedByModel`). */
+  proposerModel?: string | null;
+  /** The reviewer already on the proposal (`proposal.reviewedByModel`), preferred when eligible. */
+  preferredModel?: string | null;
+  random?: () => number;
+  /** Called once, before undefined is returned, with why Red has no reviewer and the sentence to
+   *  show the owner (lead decision D1).  Optional so existing callers keep working. */
+  onUnavailable?: (unavailable: RotationSeatUnavailable) => void;
+}): Promise<
+  | {
+      model: string;
+      /** The chain to use instead of the stored `redTeamFallbackModels`: for the owner's set, its
+       *  other members then the named list's own tail (owner ruling 7); undefined = keep the
+       *  owner's named list (whole-pool rotation with a named list). */
+      fallbacks?: string[];
+      /** Curated effort for a catalog pick; undefined for a custom id (the policy's effort runs). */
+      reasoningEffort?: LlmReasoningEffort;
+      seat: RotationSeatReceipt;
+    }
+  | undefined
+> {
+  const selection = seatRotationSelection(input.policy.redTeamRotationModels);
+  const extraCandidates = rotationSetExtraCandidates(input.policy.redTeamRotationModels);
+  const eligible = await eligibleRotationPool(input.userId, extraCandidates);
+  const now = Date.now();
+  const defaultCredentialPool = eligible.pool.filter((model) => MODEL_ROTATION_POOL.includes(model));
+  const redSet = selection.configured ? seatSetPool(selection, eligible, input.userId, now) : undefined;
+  const ownerSet = Boolean(redSet);
+  const keyed = redSet ? redSet.keyed : defaultCredentialPool;
+  const storedSeats: StoredSeatModelPolicy = {
+    llmModel: input.policy.llmModel ?? undefined,
+    llmRotationModels: input.policy.llmRotationModels ?? undefined,
+    redTeamLlmModel: input.policy.redTeamLlmModel ?? undefined,
+    redTeamRotationModels: input.policy.redTeamRotationModels ?? undefined
+  };
+  const proposer = input.proposerModel?.trim() || undefined;
+  const pairLine = isOwnerExplicitSameModelPair(storedSeats) ? storedSeatModelLines(storedSeats, "red")[0] : undefined;
+  const allowProposerLine = Boolean(proposer && pairLine && isSameModelLine(proposer, pairLine));
+  const nonProposer = proposer && !allowProposerLine ? keyed.filter((model) => !isSameModelLine(model, proposer)) : keyed;
+  const unpinned = coolingFailOpen(nonProposer, input.userId, now, redSet ? "set" : "pool");
+  if (unpinned.length === 0) {
+    input.onUnavailable?.(redSeatUnavailableReceipt({ storedSeats, redSet, proposer }));
+    return undefined;
+  }
+  // The run's pin applies here too (sets-runtime-8): a model weighted to 0 does not serve the seat,
+  // and a forced model wins the draw.  Never routes around the proposer rule (`excludeModel`).
+  const pin = resolveRotationSeatPin({
+    pin: input.policy.rotationPin,
+    seat: "red",
+    pool: unpinned,
+    knownModels: MODEL_ROTATION_POOL,
+    excludeModel: allowProposerLine ? undefined : proposer
+  });
+  const candidates = excludeZeroWeighted(unpinned, pin.weightOverrides);
+  const mode = resolveModelSetRotationMode(input.policy.redTeamRotationMode);
+  const random = input.random ?? Math.random;
+  const counts = poolHistoryCounts(candidates, modelSetHistoryCounts(input.userId, "red"));
+  const demoted = rotationMembersDemotedForFailures(candidates, input.userId, "red");
+  // The earlier reviewer, matched by its own id first (lead decision D4: inside one set a custom
+  // sibling is its own member), then by model line.
+  const preferredRaw = input.preferredModel?.trim();
+  const preferred = preferredRaw
+    ? candidates.find((model) => ownModelId(model) === ownModelId(preferredRaw)) ??
+      candidates.find((model) => isSameModelLine(model, preferredRaw))
+    : undefined;
+  const model =
+    preferred ??
+    pin.forcedModel ??
+    weightedRotationPick({
+      pool: candidates,
+      counts,
+      random,
+      mode,
+      demoted,
+      ...(pin.weightOverrides ? { weightOverrides: pin.weightOverrides } : {})
+    })?.model;
+  if (!model) return undefined;
+  const others = candidates.filter((candidate) => candidate !== model);
+  const cap = Math.min(ROTATION_IMPLICIT_GREEN_FAILOVERS, ROTATION_IMPLICIT_FAILOVER_HARD_CAP);
+  const namedList = Array.isArray(input.policy.redTeamFallbackModels)
+    ? input.policy.redTeamFallbackModels.filter((entry) => typeof entry === "string" && entry.trim())
+    : [];
+  // Owner set: its other members in draw order, then (owner ruling 7) the named list's own tail.
+  const inSetOrder = ownerSet
+    ? weightedRotationOrder({
+        pool: others,
+        counts,
+        random,
+        mode,
+        demoted,
+        ...(pin.weightOverrides ? { weightOverrides: pin.weightOverrides } : {})
+      }).slice(0, cap)
+    : undefined;
+  const fallbacks = inSetOrder
+    ? [...inSetOrder, ...namedFallbacksAfterSet({ named: namedList, storedSet: input.policy.redTeamRotationModels, pick: model })]
+    : namedList.length > 0
+      ? undefined
+      : implicitGreenRotationFallbacks(others, model, [], now, input.userId);
+  const demotedForFailures = candidates.filter((candidate) => demoted.has(candidate));
+  return {
+    model,
+    ...(fallbacks ? { fallbacks } : {}),
+    ...(displaySlugFor(model) ? { reasoningEffort: recommendedReasoningEffortForModel(model, "red") } : {}),
+    seat: {
+      selectionMode: modelSelectionModeFor(true, mode),
+      set: candidates.slice(0, ROTATION_SELECTION_MAX_ENTRIES),
+      ownerSet,
+      ...(inSetOrder ? { failoverOrder: inSetOrder } : {}),
+      ...(demotedForFailures.length > 0 ? { demotedForFailures } : {}),
+      ...(allowProposerLine && proposer && isSameModelLine(model, proposer) ? { ownerExplicitSameModel: true as const } : {})
+    }
+  };
+}
+
+/**
+ * A member of a seat's stored set that THIS user can actually call right now, for consumers that
+ * run outside a strategy run and are about to make the call (framework review, strategy tuning).
+ * ST-4692 review (verify-sets-2): the pure `representativeSeatModel` returns the first catalog
+ * member with no key or route check, so a set led by a Code CLI-only model on a non-Code CLI route
+ * threw out of `resolveLlmEndpoint` (a 500 on the framework review) and a set led by an unkeyed
+ * member skipped although a later member could serve.  This walks the set in stored order (served
+ * ids per lead decision D3, custom ids included) and returns the first member whose endpoint
+ * resolves with a key and a model on the user's route.  Undefined when the seat is not a set or
+ * nothing in it can be served, so the callers keep their honest skip.  Never throws for an
+ * unavailable model; any other error propagates.
+ */
+export function servableSeatSetMember(
+  policy: { llmRotationModels?: unknown; redTeamRotationModels?: unknown } | null | undefined,
+  seat: "green" | "red",
+  userId: string
+): string | undefined {
+  const raw = seat === "green" ? policy?.llmRotationModels : policy?.redTeamRotationModels;
+  for (const model of servableSetMemberIds(raw)) {
+    if (isCodeCliOnlyModel(model) && !codeCliOnlyModelServable(model, userId)) continue;
+    try {
+      const endpoint =
+        seat === "green"
+          ? resolveLlmEndpoint({ llmModel: model }, userId)
+          : resolveLlmEndpoint({ redTeamLlmModel: model }, userId, "https://api.openai.com/v1/chat/completions", "red");
+      if (endpoint.key && endpoint.model) return model;
+    } catch (error) {
+      if (!isUnavailableModelResolutionError(error)) throw error;
+    }
+  }
+  return undefined;
 }
 
 /** Drop the models a pin weighted to 0 from a seat's candidates (and from the pool handed to the
@@ -1056,8 +1869,7 @@ function excludeZeroWeighted(
  * A pin FORCED this model onto the seat, so there is no sampled distribution to report: `weight: 0`
  * means "not a weighted pick" (the audit's `forced: true` is the field a reader keys on) and
  * `representation` is deliberately left 0 rather than guessed, because the pick did not come from
- * the seat's representation ledger.  Marked `pinned` so it stays out of the next run's learned
- * weights (rotationSeatRepresentation).
+ * the seat's weighted draw.  Marked `pinned` so a report can set the experiment window apart.
  */
 function forcedRotationPick(model: string): WeightedRotationPick & { forced: true } {
   return { model, weight: 0, representation: 0, pinned: true, forced: true };

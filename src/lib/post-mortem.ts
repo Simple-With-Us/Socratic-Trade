@@ -1,4 +1,5 @@
 import { getDb, getUserSetting, setUserSetting, deleteUserSetting, audit, getInternalSetting, setInternalSetting, deleteInternalSetting, getPolicy, listConnectedAccounts, listFillEvents, upsertFillExcursionsByKey } from "./db";
+import { cleanLlmFailureText, describeLlmHttpFailure, describeLlmThrownFailure, recordLlmSideCallFailure } from "./db-socratic";
 import { recordLlmUsage, extractLlmUsage, providerRequestIdFromPayload } from "./llm-usage";
 import { calculatePnl, getRegimeScorecard, getThesisScorecard, getThesisRegimeScorecard, getClosedLotsDetailed } from "./performance";
 import { permutationSignificance, significanceConfidence, significanceSentence, type TrackRecordDirection } from "./significance";
@@ -180,6 +181,9 @@ Return a single concise paragraph (<= 130 words) that is specific and directive.
     }
   );
 
+  // ST-4692 W11: true once the reflection call has returned.  The catch below also covers the
+  // learned-context writes after it, which are not LLM failures and stay console only.
+  let reflectionCallReturned = false;
   try {
     const traced = await withLlmGeneration(
       {
@@ -205,23 +209,56 @@ Return a single concise paragraph (<= 130 words) that is specific and directive.
         });
 
         if (!response.ok) {
-          const reason = humanizeLlmError(await response.text().catch(() => ""), { provider, status: response.status });
+          const errorBody = await response.text().catch(() => "");
+          const reason = humanizeLlmError(errorBody, { provider, status: response.status });
           console.warn("Post-mortem LLM call failed:", reason);
           // Attributed failure record (model attribution "incl. failure states") — previously a
           // failed reflection call left NO trace anywhere the owner could see; this is the only
           // audit for this run when the call fails, so it must be written here, not gated behind
           // the success-only block below.
-          audit("post_mortem_reflection", { status: "failed", model, provider, accountNumber, reason }, userId, connectedAccount?.id);
+          // ST-4692 W11: it also keeps the HTTP status and the provider's own detail, and its
+          // reason is redacted and capped (the humanized sentence's fallbacks are not redacted).
+          // This row stays the HTTP failure's only record (no llm_side_call_failed beside it), so
+          // ops reads count it once.
+          const failure = describeLlmHttpFailure(errorBody, { status: response.status, model });
+          audit(
+            "post_mortem_reflection",
+            {
+              status: "failed",
+              model,
+              provider,
+              accountNumber,
+              reason: cleanLlmFailureText(reason),
+              httpStatus: failure.httpStatus,
+              providerDetail: failure.detail
+            },
+            userId,
+            connectedAccount?.id
+          );
           return { text: undefined };
         }
 
         const payload = await response.json();
         recordLlmUsage({ userId, provider, model, context: "post-mortem", keySource, keyRef, connectedAccountId: connectedAccount?.id, ...extractLlmUsage(payload) });
         const text = extractLlmText(payload);
+        if (typeof text !== "string" || !text) {
+          // ST-4692 review G-C-3: an answered call with no text writes no reflection, and used to
+          // leave no record either (the HTTP failure above has its own row and never reaches here).
+          recordLlmSideCallFailure({
+            job: "post-mortem",
+            context: "post-mortem",
+            userId,
+            connectedAccountId: connectedAccount?.id,
+            model,
+            provider,
+            failure: { kind: "empty", detail: "The reflection reply held no text." }
+          });
+        }
 
         return { text: typeof text === "string" ? text : undefined };
       }
     );
+    reflectionCallReturned = true;
 
     if (traced.text) {
       // No policy_change audit: this is an hourly machine write, and the dedicated
@@ -272,6 +309,18 @@ Return a single concise paragraph (<= 130 words) that is specific and directive.
     await writeDeterministicLessonsIfChanged(userId);
   } catch (error) {
     console.error("Failed to generate reflection summary:", error);
+    // A thrown reflection call (timeout, network, unparseable body) used to reach the console only.
+    if (!reflectionCallReturned) {
+      recordLlmSideCallFailure({
+        job: "post-mortem",
+        context: "post-mortem",
+        userId,
+        connectedAccountId: connectedAccount?.id,
+        model,
+        provider,
+        failure: describeLlmThrownFailure(error)
+      });
+    }
   }
 
   // Background: enrich closed lots with MAE/MFE and persist back to fill_events.

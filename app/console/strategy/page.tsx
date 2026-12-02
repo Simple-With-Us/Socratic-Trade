@@ -13,7 +13,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, Lock, Unlock } from "lucide-react";
-import type { ConnectedAccount, LlmReasoningEffort, ModelRotationMode, ScoringWeights, StrategyProfile, StrategyTuningPatch, TradingPolicy } from "@/lib/types";
+import type { ConnectedAccount, LlmReasoningEffort, ModelSetRotationMode, ScoringWeights, StrategyProfile, StrategyTuningPatch, TradingPolicy } from "@/lib/types";
 import { isDisallowedInteractiveStrategyReasoningConfig, reasoningCapabilityForModel } from "@/lib/llm-reasoning";
 import { reasoningAdviceForModel, recommendedReasoningEffortForModel } from "@/lib/model-reasoning-recommendations";
 import type { DashboardSnapshot } from "../../dashboard-types";
@@ -26,8 +26,9 @@ import {
 } from "./reasoning-control";
 // Pure curated-model DATA (no legacy UI components) — the same catalog the rest
 // of the app offers, so the console review picker stays consistent with it.
-import { CURATED_LLM_MODEL_GROUPS, CURATED_LLM_MODEL_IDS, CUSTOM_MODEL_ID_SEED, ROTATE_ALL_MODELS_ID, ROTATE_ALL_MODELS_LABEL } from "../../ui/llm-model-catalog";
+import { CURATED_LLM_MODEL_GROUPS, CURATED_LLM_MODEL_IDS, CUSTOM_MODEL_ID_SEED, ROTATE_ALL_MODELS_ID } from "../../ui/llm-model-catalog";
 import { isRetiredCatalogModel } from "@/lib/llm-model-catalog";
+import { isConfiguredModelSet, plainSetMemberIds, representativeSeatModel, servableSetMemberIds } from "@/lib/model-rotation-selection";
 import {
   activateProfile,
   copyProfileToAccount,
@@ -43,7 +44,7 @@ import {
   type StrategyTuneResult
 } from "../lib/api";
 import { activeConnectedAccount, deriveReality, type RealityInfo } from "../lib/derive";
-import { EM_DASH } from "../lib/format";
+import { EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { classify, getAtPath, type FieldDef } from "../lib/policy-diff";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { useAutoSave } from "../lib/useAutoSave";
@@ -54,11 +55,26 @@ import { TypedConfirm } from "../components/chrome";
 import { ModelStatsButton } from "../components/model-stats-drawer";
 import { resolveScoringWeightCommit } from "../lib/number-commit";
 import { sonnerToast } from "../lib/sonner-toast";
-import { Ago, Btn, Card, Chip, Empty, Field, LiveTag, RawNumInput, Select, TextArea, TextInput, Tooltip } from "../ui/primitives";
+import { Ago, Btn, Card, Chip, Empty, Field, LiveTag, RawNumInput, Segmented, Select, TextArea, TextInput, Tooltip } from "../ui/primitives";
 import { SaveStatus } from "../ui/save-status";
 import { Sheet } from "../ui/sheet";
 import { OverlaysPanel } from "./overlays-panel";
 import { RotationModelChecklist } from "./rotation-models";
+import {
+  INITIAL_SEAT_MODE_STATE,
+  RED_NOT_SET_CHOICE,
+  reasoningEffortLabel,
+  redSetSharesGreenLine,
+  rotationEffortNoteCopy,
+  seatModeReducer,
+  seatModeView,
+  setCustomModelIds,
+  type SeatModeAction,
+  type SeatModeState,
+  type SeatModeView,
+  type SeatModelMode,
+  type StrategySeat
+} from "./seat-mode";
 import { TuningDryRunPanel } from "./tuning-dry-run";
 import { parsePickerStatsResponse, pickerOptionLabel, type PickerModelStat } from "./model-picker-label";
 
@@ -126,7 +142,7 @@ function modelSelectValue(model: string | undefined): string {
 
 function modelProviderLabel(model: string | undefined): string {
   if (!model) return "Not Set";
-  if (model === ROTATE_ALL_MODELS_ID) return "Rotating (a different model each run)";
+  if (model === ROTATE_ALL_MODELS_ID) return "Model Set (one model per run)";
   const group = CURATED_LLM_MODEL_GROUPS.find((g) => g.options.some((option) => option.value === model));
   return group?.label ?? "Custom Provider";
 }
@@ -160,12 +176,15 @@ function ModelSelect({
   allowBlank,
   blankLabel,
   blankDisabled,
+  notSetChoice,
   role,
   stats
 }: {
   id: string;
   value: string | undefined;
-  /** A concrete model choice from the dropdown (curated id, blank, or rotate) — persist immediately. */
+  /** A concrete model choice from the dropdown (curated id or blank) — persist immediately.  The
+   *  rotation sentinel is no longer an option here: the seat's Single Model | Model Set control
+   *  above the select carries that choice (ST-4692). */
   onPick: (model: string) => void;
   /** Local-only update per keystroke while typing a custom id — never persists. */
   onCustomTextChange: (text: string) => void;
@@ -177,9 +196,12 @@ function ModelSelect({
   /** Render the blank option as an unselectable placeholder (native "choose one" pattern) — for a
    *  seat where blank is NOT a valid choice to actively pick (the Proposer), only a display state
    *  for "unconfigured." Without this, a `<select value="">` with no matching `<option value="">`
-   *  falls back to visually showing its FIRST rendered option (the comparative rotation),
-   *  making an unconfigured seat look like rotation is on even though nothing was ever chosen. */
+   *  falls back to visually showing its FIRST rendered option, making an unconfigured seat look
+   *  like a model was chosen even though nothing ever was. */
   blankDisabled?: boolean;
+  /** An explicit "Not Set" option with its own value, for a seat where blank is a real choice but
+   *  the placeholder is showing (Red while a switch back from Model Set is pending, ST-4692). */
+  notSetChoice?: { value: string; label: string };
   role: "proposer" | "red-team";
   /** Per-seat average cost per run and closed-trade results; undefined while loading. */
   stats: ReadonlyMap<string, PickerModelStat> | undefined;
@@ -210,12 +232,7 @@ function ModelSelect({
             {blankLabel ?? "Not Set"}
           </option>
         )}
-        <option
-          value={ROTATE_ALL_MODELS_ID}
-          title="Rotate through the models selected below.  Choose equal odds or favor models with less history.  Use only where model-to-model variation is acceptable."
-        >
-          {ROTATE_ALL_MODELS_LABEL}
-        </option>
+        {notSetChoice && <option value={notSetChoice.value}>{notSetChoice.label}</option>}
         {customCurrent && (
           isRetiredCatalogModel(customCurrent) ? (
             <option value={customCurrent} title={"A model that left the curated list.  It keeps running exactly as stored until you pick another."}>
@@ -371,7 +388,7 @@ function FallbackModelSelect({
       <TextInput
         id={id}
         value={value}
-        placeholder="e.g. gpt-5.4-mini, claude-sonnet-5"
+        placeholder="e.g. gpt-6.1-sol, claude-sonnet-latest"
         onChange={(e) => onChange(e.target.value)}
         onFocus={() => setOpen(true)}
         onBlur={() => {
@@ -431,14 +448,125 @@ function FallbackModelSelect({
   );
 }
 
-/** Copy for a rotating seat, where the manual effort control is deliberately hidden. Matches the
- *  server behavior in src/lib/model-rotation.ts (recommendedReasoningEffortForModel). */
-function RotationEffortNote() {
+/** Copy for a seat on Model Set, where the manual effort control is deliberately hidden.  The text
+ *  is `rotationEffortNoteCopy` in ./seat-mode.ts, which says what the server does and is
+ *  unit-tested there (ST-4692 review, ui-copy-intent-14 item 2 and ui-copy-intent-16). */
+function RotationEffortNote({ customIds, effortLabel }: { customIds: readonly string[]; effortLabel: string }) {
+  return <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">{rotationEffortNoteCopy(customIds, effortLabel)}</p>;
+}
+
+/** Visible help for Single Model | Model Set (a native title on the buttons never reaches touch or
+ *  keyboard users, ST-4692 review ui-copy-intent-14 item 7). */
+const SEAT_MODE_HELP: Record<SeatModelMode, string> = {
+  single: `One model serves every run.${SENTENCE_GAP}The fallback models below are tried in order if it fails.`,
+  set: `Each run picks one model from a set you choose.${SENTENCE_GAP}If it fails, the other models of the set are tried first, then any saved fallback models.`
+};
+
+/** Single Model | Model Set, one per seat (ST-4692).  Storage is unchanged: Model Set is the seat
+ *  model "__rotate__" plus the seat's set.  The transitions live in ./seat-mode.ts. */
+function SeatModeControl({ seatLabel, value, onChange }: { seatLabel: string; value: SeatModelMode; onChange: (mode: SeatModelMode) => void }) {
   return (
-    <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
-      Reasoning is auto-set per rotated model at its curated recommended level (models without a
-      curated recommendation run Medium).
-    </p>
+    <Segmented<SeatModelMode>
+      ariaLabel={`${seatLabel} model choice`}
+      value={value}
+      onChange={onChange}
+      options={[
+        { value: "single", label: "Single Model" },
+        { value: "set", label: "Model Set" }
+      ]}
+    />
+  );
+}
+
+/** What stands where a seat's named fallback field would be while the saved seat is on Model Set.
+ *  The stored list is left untouched; this says when it is used (owner ruling 7, Dec 2, 2026:
+ *  after every other model of the set, in the saved order), so hiding the field hides nothing the
+ *  server still does.  Editing the list while on a set is the team field rework (a later step):
+ *  until then the note names the saved models and says where to change them.
+ *  The one case not changed yet: a set with no model that can run still stops (Green) or holds
+ *  every opening (Red) without trying the saved fallback models, and the note says so. */
+function SetFailoverNote({ seat, set, namedFallbacks }: { seat: StrategySeat; set: readonly string[]; namedFallbacks: readonly string[] }) {
+  const configured = isConfiguredModelSet([...set]);
+  const canRun = servableSetMemberIds([...set]).length > 0;
+  const noneCanRun =
+    seat === "green"
+      ? "so a Green run stops with a message that names the set"
+      : "so the Red Team reviews nothing and every opening waits for your approval";
+  // Red skips a fallback on the model that made the proposal (lead decision D1, recorded per review).
+  const redSkip =
+    seat === "red" ? `${SENTENCE_GAP}A fallback on the model that made the proposal is skipped, unless you set both teams to that model.` : "";
+  const copy = configured
+    ? canRun
+      ? namedFallbacks.length > 0
+        ? `Model Set is on: if the chosen model fails, the other models of the set are tried first, then the saved fallback models in order: ${namedFallbacks.join(", ")}.${redSkip}${SENTENCE_GAP}To change the fallback models, switch to Single Model.`
+        : `Model Set is on: if the chosen model fails, the other models of the set are tried, and no model outside the set.`
+      : `No model in this set can run (each is no longer offered), ${noneCanRun}.${SENTENCE_GAP}The saved fallback models are not used.`
+    : namedFallbacks.length > 0
+      ? `This seat draws from every offered model, so the saved fallback models still apply: ${namedFallbacks.join(", ")}.${SENTENCE_GAP}Tick models to keep failover inside a set.`
+      : "This seat draws from every offered model, and another offered model is tried if the chosen one fails.";
+  return <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">{copy}</p>;
+}
+
+/** What the checklist says while its set holds no model. */
+function seatEmptySetNote(seat: StrategySeat, view: SeatModeView): string {
+  if (view.setNotSavedYet) {
+    return seat === "green"
+      ? `Nothing is ticked yet.${SENTENCE_GAP}Tick the models the Green Team may use; the set is saved with its first model.`
+      : `Nothing is ticked yet.${SENTENCE_GAP}The Red Team stays Not Set, and every opening waits for your approval, until the set is saved with its first model.`;
+  }
+  return `Nothing is ticked, so this seat draws from every offered model (except those marked only when ticked).${SENTENCE_GAP}Tick models to draw from a set you choose.`;
+}
+
+/** Notes shown inside a seat's checklist: a set not saved yet, a set with nothing that can run
+ *  (lead decision D2), and a Red set that holds only the Green Team's model (lead decision D1,
+ *  sets-runtime-1).  Non-blocking: text only, plus the one-save "Use This Set" button. */
+function SeatSetNotes({
+  seat,
+  view,
+  redSharesGreen,
+  onUseStoredSet
+}: {
+  seat: StrategySeat;
+  view: SeatModeView;
+  redSharesGreen?: "explicit-pair" | "may-hold";
+  onUseStoredSet: () => void;
+}) {
+  const team = seat === "green" ? "Green Team" : "Red Team";
+  const members = plainSetMemberIds([...view.set]).length > 0;
+  const canRun = servableSetMemberIds([...view.set]).length > 0;
+  const warn = "mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]";
+  return (
+    <>
+      {view.setNotSavedYet && members && (
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">
+            {`Not saved yet: the ${team} becomes a Model Set when you change a tick${canRun ? " or use this set as it is" : ""}.`}
+          </p>
+          {canRun && (
+            <Btn size="sm" onClick={onUseStoredSet} aria-label={`${team}: use this set`}>
+              Use This Set
+            </Btn>
+          )}
+        </div>
+      )}
+      {view.onSet && members && !canRun && (
+        <p className={warn}>
+          {seat === "green"
+            ? `None of the models in this set can run (each is no longer offered), so a Green run stops with a message that names the set.${SENTENCE_GAP}Tick an offered model, or add one by hand.`
+            : `None of the models in this set can run (each is no longer offered), so every opening waits for your approval.${SENTENCE_GAP}Tick an offered model, or add one by hand.`}
+        </p>
+      )}
+      {redSharesGreen === "may-hold" && (
+        <p className={warn}>
+          {`Every model of this set that can run is also the Green Team's model, and the Red Team never reviews a trade with the model that proposed it.${SENTENCE_GAP}Openings proposed with that model wait for your approval, unless you put both seats on that one model yourself (Single Model on both, or a one-model set).`}
+        </p>
+      )}
+      {redSharesGreen === "explicit-pair" && (
+        <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+          {`This set holds only the Green Team's model.${SENTENCE_GAP}Because you put both seats on that one model, it reviews its own proposals.`}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -455,23 +583,24 @@ function AccountScopedStrategyPage() {
   // Prompt: local text while typing, persist on blur (see commitPrompt below).
   const [promptDraft, setPromptDraft] = useState<string | null>(null);
   const autoSavePrompt = useAutoSave();
-  // Models: sticky optimistic overlay per field — each select persists immediately on
-  // change; the custom-id text fields persist on blur. Reverted by useAutoSave's onError.
-  const [localProposerModel, setLocalProposerModel] = useState<string | null>(null);
-  const [localRedTeamModel, setLocalRedTeamModel] = useState<string | null>(null);
+  // Models: each seat's model and model set live in one client state per seat (./seat-mode.ts):
+  // the optimistic model and set written by this page, a custom model id still being typed, and
+  // the pending Single Model | Model Set switches.  Every transition is one pure call that returns
+  // the next state and the exact PUT patch (ST-4692 review, lead decision D15).  A failed save
+  // restores the state from before it.
+  const [greenSeat, setGreenSeat] = useState<SeatModeState>(INITIAL_SEAT_MODE_STATE);
+  const [redSeat, setRedSeat] = useState<SeatModeState>(INITIAL_SEAT_MODE_STATE);
+  const [seatModeErrors, setSeatModeErrors] = useState<Record<StrategySeat, string | null>>({ green: null, red: null });
   const [localFallbackModels, setLocalFallbackModels] = useState<string | null>(null);
   const [localRedTeamFallbackModels, setLocalRedTeamFallbackModels] = useState<string | null>(null);
   const autoSaveFallback = useAutoSave();
   const autoSaveRedTeamFallback = useAutoSave();
-  // Rotation Models checklists (ST-4589): optimistic local set per seat, saved on every tick.
-  const [localGreenRotationModels, setLocalGreenRotationModels] = useState<string[] | null>(null);
-  const [localRedRotationModels, setLocalRedRotationModels] = useState<string[] | null>(null);
+  // Model Set checklists (ST-4589): set-only writes (ticks) save through these.
   const autoSaveGreenRotation = useAutoSave();
   const autoSaveRedRotation = useAutoSave();
-  const [localGreenRotationMode, setLocalGreenRotationMode] = useState<ModelRotationMode | null | undefined>();
-  const [localRedRotationMode, setLocalRedRotationMode] = useState<ModelRotationMode | null | undefined>();
-  const autoSaveGreenRotationMode = useAutoSave();
-  const autoSaveRedRotationMode = useAutoSave();
+  // Model Set draw mode per seat (ST-4692): optimistic overlay, saved on change.
+  const [localGreenRotationMode, setLocalGreenRotationMode] = useState<ModelSetRotationMode | null>(null);
+  const [localRedRotationMode, setLocalRedRotationMode] = useState<ModelSetRotationMode | null>(null);
   // Per-team reasoning overlays (per-team split 2026-07-10). Proposer: plain optimistic value —
   // llmReasoningEffort always resolves (it has a "medium" default). Reviewer: "cleared" = an
   // optimistic explicit-unset (the "Same as Green Team" option) awaiting the server round-trip;
@@ -506,8 +635,15 @@ function AccountScopedStrategyPage() {
   const policy = snapshot.policy;
   const activeAccount = activeConnectedAccount(snapshot);
   const prompt = promptDraft ?? snapshot.strategyPrompt;
-  const proposerModel = localProposerModel ?? policy.llmModel ?? "";
-  const redTeamModel = localRedTeamModel ?? policy.redTeamLlmModel ?? "";
+  // Each seat as the page holds it (./seat-mode.ts).  `committedModel` is the saved seat or this
+  // page's own optimistic write, never a custom id that is still being typed, so what the page
+  // says the seat does (warnings, summary, fallback field, cost notice) follows the saved seat.
+  const greenSaved = { model: policy.llmModel ?? "", set: policy.llmRotationModels ?? [] };
+  const redSaved = { model: policy.redTeamLlmModel ?? "", set: policy.redTeamRotationModels ?? [] };
+  const greenView = seatModeView(greenSaved, greenSeat);
+  const redView = seatModeView(redSaved, redSeat);
+  const proposerModel = greenView.committedModel;
+  const redTeamModel = redView.committedModel;
   // NOTE (2026-07-10 fix): there used to be an `effectiveRedTeamModel = redTeamModel ||
   // proposerModel` here that every display below read from. That was a false assumption — the
   // server (`resolveRoleModel(policy, "red")` in src/lib/llm-provider.ts) does NOT fall back to
@@ -521,13 +657,18 @@ function AccountScopedStrategyPage() {
   // resolveReviewerReasoningEffort (src/lib/llm-request.ts) genuinely falls back to the Proposer's
   // effort when redTeamReasoningEffort is unset, but only ever matters once a Reviewer model is
   // actually configured (debateProposal returns before resolving effort when the model is blank).
-  // The rotation sentinel is neither a custom id (it only ever serves curated models, so the
-  // custom-cost-fallback warning doesn't apply) nor a model with its own reasoning capability.
+  // The rotation sentinel is neither a custom id nor a model with its own reasoning capability.  A
+  // seat on a set raises the custom-cost notice when its set holds an id no catalog row knows
+  // (ST-4692 review, ui-copy-intent-16): such a member is costed at the same conservative rate.
   const isRotate = (m: string) => m === ROTATE_ALL_MODELS_ID;
+  const greenSetCustomIds = greenView.onSet ? setCustomModelIds(greenView.set) : [];
+  const redSetCustomIds = redView.onSet ? setCustomModelIds(redView.set) : [];
   const showCustomModelWarning =
     (proposerModel && !isCuratedModel(proposerModel) && !isRotate(proposerModel)) ||
-    (redTeamModel && !isCuratedModel(redTeamModel) && !isRotate(redTeamModel));
-  const rotationSelected = isRotate(proposerModel) || isRotate(redTeamModel);
+    (redTeamModel && !isCuratedModel(redTeamModel) && !isRotate(redTeamModel)) ||
+    greenSetCustomIds.length > 0 ||
+    redSetCustomIds.length > 0;
+  const rotationSelected = greenView.onSet || redView.onSet;
   // Joint control used ONLY for the one-line provider/reasoning summary below. The actual effort
   // selects are PER SEAT (per-team split 2026-07-10): each picker gets its own control, shown only
   // when THAT seat's model exposes a reasoning knob; a rotating seat hides the manual control
@@ -540,8 +681,13 @@ function AccountScopedStrategyPage() {
   // (mirrors resolveReviewerReasoningEffort server-side).
   const storedReviewerEffort =
     localRedTeamReasoningEffort === "cleared" ? undefined : (localRedTeamReasoningEffort ?? policy.redTeamReasoningEffort);
-  const proposerRotates = isRotate(proposerModel);
-  const reviewerRotates = isRotate(redTeamModel);
+  const proposerRotates = greenView.onSet;
+  const reviewerRotates = redView.onSet;
+  // Which editor each seat shows (ST-4692, ./seat-mode.ts): a pending switch back shows the
+  // single-model select with nothing chosen while the saved seat keeps its set, and a pending
+  // switch of an unset seat shows the checklist while nothing is saved.
+  const proposerSeatMode: SeatModelMode = greenView.mode;
+  const reviewerSeatMode: SeatModelMode = redView.mode;
   const proposerReasoningControl = proposerRotates ? null : reasoningControlForModels([proposerModel]);
   // null (not just when rotating) whenever redTeamModel is blank — reasoningControlForModels
   // filters out empty strings, so an unconfigured Reviewer correctly shows NO reasoning control
@@ -578,39 +724,49 @@ function AccountScopedStrategyPage() {
     });
   };
 
-  // Persist one team's model choice (from either the select or a blurred custom-id text field).
-  // Bundles a renormalized effort FOR THAT SEAT into the SAME write whenever its model changes —
-  // see seatReasoningPatch — so a model-only save can never leave the seat's (model, effort)
-  // combo in an invalid state (including the disallowed interactive gpt-5.5+high combo, which is
-  // clamped to medium in the patch instead of bouncing off the server).
-  const commitProposerModel = (model: string, prev: string) => {
-    if (model === (policy.llmModel ?? "")) return; // unchanged from the saved value -> no write
-    const patch = {
-      llmModel: model,
-      ...seatReasoningPatch("llmReasoningEffort", model, storedProposerEffort)
-    };
-    setLocalProposerModel(model);
-    autoSaveModels.save(() => savePolicy(patch, policy.connectedAccountId).then(() => refresh()), {
-      onError: () => setLocalProposerModel(prev),
-      errorTitle: "Green Team not saved"
-    });
-  };
-  const commitRedTeamModel = (model: string, prev: string) => {
-    if (model === (policy.redTeamLlmModel ?? "")) return; // unchanged from the saved value -> no write
-    const patch = {
-      // "" (blank = same as proposer) -> null: the policy route strips nulls back to absent,
-      // which is how this optional field is actually cleared (an empty string is rejected).
-      redTeamLlmModel: model || null,
+  // One seat's model controls (Single Model | Model Set, the model select, the custom id, the set
+  // checklist): every change goes through the pure transition in ./seat-mode.ts, which returns the
+  // next state and the exact PUT patch (ST-4692 review, lead decision D15).  A write that changes
+  // the seat model bundles a renormalized effort FOR THAT SEAT into the SAME write (see
+  // seatReasoningPatch), so a model-only save can never leave the seat's (model, effort) combo in
+  // an invalid state; the sentinel gets no effort patch.  A model write is never stacked on one in
+  // flight (the selects are disabled meanwhile).  Returns a sentence when the change was refused.
+  const runSeatAction = (seat: StrategySeat, action: SeatModeAction): string | undefined => {
+    const saved = seat === "green" ? greenSaved : redSaved;
+    const prev = seat === "green" ? greenSeat : redSeat;
+    const setSeatState = seat === "green" ? setGreenSeat : setRedSeat;
+    const result = seatModeReducer(seat, saved, prev, action);
+    if (result.error) return result.error;
+    const patch = result.patch;
+    const touchesModel = Boolean(patch && ("llmModel" in patch || "redTeamLlmModel" in patch));
+    if (touchesModel && autoSaveModels.saving) return "Wait for the last model change to save, then try again.";
+    // Any change that goes through clears the seat's last refused-switch message.
+    setSeatModeErrors((errors) => (errors[seat] ? { ...errors, [seat]: null } : errors));
+    setSeatState(result.state);
+    if (!patch) return undefined;
+    const body: Record<string, unknown> = { ...patch };
+    if (patch.llmModel !== undefined) Object.assign(body, seatReasoningPatch("llmReasoningEffort", patch.llmModel, storedProposerEffort));
+    if (patch.redTeamLlmModel !== undefined) {
       // Renormalize ONLY an explicit reviewer effort against the seat's new effective model — an
       // inheriting (unset) reviewer stays unset (seatReasoningPatch no-ops on undefined effort).
-      ...seatReasoningPatch("redTeamReasoningEffort", model || proposerModel, storedReviewerEffort)
-    };
-    setLocalRedTeamModel(model);
-    autoSaveModels.save(() => savePolicy(patch, policy.connectedAccountId).then(() => refresh()), {
-      onError: () => setLocalRedTeamModel(prev),
-      errorTitle: "Red Team not saved"
+      Object.assign(body, seatReasoningPatch("redTeamReasoningEffort", patch.redTeamLlmModel || proposerModel, storedReviewerEffort));
+    }
+    const team = seat === "green" ? "Green Team" : "Red Team";
+    const saver = touchesModel ? autoSaveModels : seat === "green" ? autoSaveGreenRotation : autoSaveRedRotation;
+    saver.save(() => savePolicy(body, policy.connectedAccountId).then(() => refresh()), {
+      onError: () => setSeatState(prev),
+      errorTitle: touchesModel ? `${team} not saved` : `${team} model set not saved`
     });
+    return undefined;
   };
+  // A refused mode switch (a stored set already full, a model id a set cannot hold, a model write
+  // still saving) says why under the control instead of silently doing nothing (strategy-ui-v1).
+  const switchSeatMode = (seat: StrategySeat, to: SeatModelMode) => {
+    const refused = runSeatAction(seat, { type: "switch-mode", to }) ?? null;
+    setSeatModeErrors((errors) => ({ ...errors, [seat]: refused }));
+  };
+  const switchProposerSeatMode = (to: SeatModelMode) => switchSeatMode("green", to);
+  const switchReviewerSeatMode = (to: SeatModelMode) => switchSeatMode("red", to);
   const commitProposerReasoningEffort = (effort: LlmReasoningEffort) => {
     const prev = localReasoningEffort;
     setLocalReasoningEffort(effort);
@@ -661,45 +817,45 @@ function AccountScopedStrategyPage() {
     });
   };
 
-  // Rotation Models (ST-4589): each tick saves the seat's whole set right away, like the model
-  // selects.  Writes are queued in order by savePolicy, so the last tick wins.
-  const greenRotationModels = localGreenRotationModels ?? policy.llmRotationModels ?? [];
-  const redRotationModels = localRedRotationModels ?? policy.redTeamRotationModels ?? [];
-  const commitGreenRotationModels = (next: string[]) => {
-    const prev = greenRotationModels;
-    setLocalGreenRotationModels(next);
-    autoSaveGreenRotation.save(() => savePolicy({ llmRotationModels: next }, policy.connectedAccountId).then(() => refresh()), {
-      onError: () => setLocalGreenRotationModels(prev),
-      errorTitle: "Green Team rotation models not saved"
-    });
-  };
-  const commitRedRotationModels = (next: string[]) => {
-    const prev = redRotationModels;
-    setLocalRedRotationModels(next);
-    autoSaveRedRotation.save(() => savePolicy({ redTeamRotationModels: next }, policy.connectedAccountId).then(() => refresh()), {
-      onError: () => setLocalRedRotationModels(prev),
-      errorTitle: "Red Team rotation models not saved"
-    });
-  };
-
-  const greenRotationMode = localGreenRotationMode === null ? undefined : localGreenRotationMode ?? policy.llmRotationMode;
-  const redRotationMode = localRedRotationMode === null ? undefined : localRedRotationMode ?? policy.redTeamRotationMode;
-  const commitGreenRotationMode = (next: ModelRotationMode | undefined) => {
-    const prev = localGreenRotationMode;
+  // Model Set checklists (ST-4589): each accepted change saves the seat's whole set right away,
+  // like the model selects; writes are queued in order by savePolicy, so the last one wins.  A
+  // change that would leave no model is refused by ./seat-mode.ts (lead decision D15).
+  const changeGreenSet = (next: string[]) => runSeatAction("green", { type: "change-set", next });
+  const changeRedSet = (next: string[]) => runSeatAction("red", { type: "change-set", next });
+  const everyModelControl = (seat: StrategySeat, view: SeatModeView, state: SeatModeState) => ({
+    active: view.everyOfferedModel,
+    confirming: state.confirmEveryModel,
+    onRequest: () => void runSeatAction(seat, { type: "request-every-model" }),
+    onConfirm: () => void runSeatAction(seat, { type: "confirm-every-model" }),
+    onCancel: () => void runSeatAction(seat, { type: "cancel-every-model" })
+  });
+  // sets-runtime-1 (lead decision D1): a Red set whose every member that can run is the Green
+  // Team's model.  Read from what the page holds (saved seats plus this page's own writes).
+  const redSharesGreen = redSetSharesGreenLine({
+    llmModel: proposerModel,
+    llmRotationModels: [...greenView.set],
+    redTeamLlmModel: redTeamModel,
+    redTeamRotationModels: [...redView.set]
+  });
+  // How each seat draws from its set (ST-4692).  Unset on the server means Favor less-used models.
+  const greenRotationMode: ModelSetRotationMode = localGreenRotationMode ?? policy.llmRotationMode ?? "thin-history";
+  const redRotationMode: ModelSetRotationMode = localRedRotationMode ?? policy.redTeamRotationMode ?? "thin-history";
+  const commitGreenRotationMode = (next: ModelSetRotationMode) => {
     if (next === greenRotationMode) return;
-    setLocalGreenRotationMode(next ?? null);
-    autoSaveGreenRotationMode.save(() => savePolicy({ llmRotationMode: next ?? null }, policy.connectedAccountId).then(() => refresh()), {
+    const prev = localGreenRotationMode;
+    setLocalGreenRotationMode(next);
+    autoSaveGreenRotation.save(() => savePolicy({ llmRotationMode: next }, policy.connectedAccountId).then(() => refresh()), {
       onError: () => setLocalGreenRotationMode(prev),
-      errorTitle: "Green Team rotation mode not saved"
+      errorTitle: "Green Team set mode not saved"
     });
   };
-  const commitRedRotationMode = (next: ModelRotationMode | undefined) => {
-    const prev = localRedRotationMode;
+  const commitRedRotationMode = (next: ModelSetRotationMode) => {
     if (next === redRotationMode) return;
-    setLocalRedRotationMode(next ?? null);
-    autoSaveRedRotationMode.save(() => savePolicy({ redTeamRotationMode: next ?? null }, policy.connectedAccountId).then(() => refresh()), {
+    const prev = localRedRotationMode;
+    setLocalRedRotationMode(next);
+    autoSaveRedRotation.save(() => savePolicy({ redTeamRotationMode: next }, policy.connectedAccountId).then(() => refresh()), {
       onError: () => setLocalRedRotationMode(prev),
-      errorTitle: "Red Team rotation mode not saved"
+      errorTitle: "Red Team set mode not saved"
     });
   };
 
@@ -760,44 +916,64 @@ function AccountScopedStrategyPage() {
                 </>
               }
               hint="The proposer — writes the trade proposals each run."
-              htmlFor="llm-model"
+              htmlFor={proposerSeatMode === "single" ? "llm-model" : undefined}
             >
-              <div className="flex items-start gap-2">
-                <div className="min-w-0 flex-1">
+              <div className="flex flex-col gap-2">
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <SeatModeControl seatLabel="Green Team" value={proposerSeatMode} onChange={switchProposerSeatMode} />
+                  </div>
+                  <ModelStatsButton role="proposer" />
+                </div>
+                <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">{SEAT_MODE_HELP[proposerSeatMode]}</p>
+                {seatModeErrors.green && (
+                  <p role="status" className="text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">
+                    {seatModeErrors.green}
+                  </p>
+                )}
+                {/* A pending switch back from Model Set shows the select with nothing chosen; the
+                    sentinel itself is never an option here. */}
+                {proposerSeatMode === "single" && (
                   <ModelSelect
                     id="llm-model"
-                    value={proposerModel}
+                    value={greenView.selectValue}
                     role="proposer"
                     stats={pickerStats}
                     allowBlank
                     blankDisabled
                     blankLabel="Not set — choose a model"
                     disabled={autoSaveModels.saving}
-                    onPick={(model) => commitProposerModel(model, proposerModel)}
-                    onCustomTextChange={(text) => setLocalProposerModel(text)}
-                    onCustomTextBlur={() => {
-                      const typed = (localProposerModel ?? "").trim();
-                      if (!typed || typed === CUSTOM_MODEL_OPTION) return; // nothing concrete typed
-                      commitProposerModel(typed, policy.llmModel ?? "");
-                    }}
+                    onPick={(model) => void runSeatAction("green", { type: "pick-model", model })}
+                    onCustomTextChange={(text) => void runSeatAction("green", { type: "type-custom", text })}
+                    onCustomTextBlur={() => void runSeatAction("green", { type: "commit-custom" })}
                   />
-                </div>
-                <ModelStatsButton role="proposer" />
+                )}
+                {greenView.finishSwitchWarning && (
+                  <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">
+                    {`Choose a model to finish switching to Single Model.${SENTENCE_GAP}Until then the Green Team keeps using its model set.`}
+                  </p>
+                )}
               </div>
             </Field>
-            {proposerRotates && (
+            {proposerSeatMode === "set" && (
               <RotationModelChecklist
                 id="green-rotation-models"
                 seatLabel="Green Team"
-                value={greenRotationModels}
-                onChange={commitGreenRotationModels}
+                seat="green"
+                value={greenView.set}
+                onChange={changeGreenSet}
                 status={autoSaveGreenRotation.status}
                 mode={greenRotationMode}
                 onModeChange={commitGreenRotationMode}
-                modeStatus={autoSaveGreenRotationMode.status}
-              />
+                emptyNote={seatEmptySetNote("green", greenView)}
+                everyModel={everyModelControl("green", greenView, greenSeat)}
+              >
+                <SeatSetNotes seat="green" view={greenView} onUseStoredSet={() => void runSeatAction("green", { type: "use-stored-set" })} />
+              </RotationModelChecklist>
             )}
-            {proposerRotates && <RotationEffortNote />}
+            {proposerSeatMode === "set" && (
+              <RotationEffortNote customIds={greenSetCustomIds} effortLabel={reasoningEffortLabel(storedProposerEffort)} />
+            )}
             {proposerReasoningControl && (
               <SeatEffortSelect
                 id="proposer-effort"
@@ -822,43 +998,72 @@ function AccountScopedStrategyPage() {
                 </>
               }
               hint="The adversarial reviewer — reviews every proposal each run, and runs a deeper adversarial debate on high-conviction or dissent-flagged ideas.  Blank = not configured: it does NOT inherit the Green Team model — every risk-adding opening routes to human review until a Red Team model is set."
-              htmlFor="rt-model"
+              htmlFor={reviewerSeatMode === "single" ? "rt-model" : undefined}
             >
-              <div className="flex items-start gap-2">
-                <div className="min-w-0 flex-1">
+              <div className="flex flex-col gap-2">
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <SeatModeControl seatLabel="Red Team" value={reviewerSeatMode} onChange={switchReviewerSeatMode} />
+                  </div>
+                  <ModelStatsButton role="red-team" />
+                </div>
+                <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">{SEAT_MODE_HELP[reviewerSeatMode]}</p>
+                {seatModeErrors.red && (
+                  <p role="status" className="text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">
+                    {seatModeErrors.red}
+                  </p>
+                )}
+                {/* A pending switch back from Model Set shows a placeholder plus an explicit Not Set
+                    choice with its own value, so Not Set can be picked in one step. */}
+                {reviewerSeatMode === "single" && (
                   <ModelSelect
                     id="rt-model"
-                    value={redTeamModel}
+                    value={redView.selectValue}
                     allowBlank
-                    blankLabel="Not set"
+                    blankDisabled={redView.finishSwitchWarning}
+                    blankLabel={redView.finishSwitchWarning ? "Choose a model or Not Set" : "Not set"}
+                    notSetChoice={
+                      redView.finishSwitchWarning ? { value: RED_NOT_SET_CHOICE, label: "Not Set (openings wait for your approval)" } : undefined
+                    }
                     role="red-team"
                     stats={pickerStats}
                     disabled={autoSaveModels.saving}
-                    onPick={(model) => commitRedTeamModel(model, redTeamModel)}
-                    onCustomTextChange={(text) => setLocalRedTeamModel(text)}
-                    onCustomTextBlur={() => {
-                      const typed = (localRedTeamModel ?? "").trim();
-                      if (!typed || typed === CUSTOM_MODEL_OPTION) return; // nothing concrete typed
-                      commitRedTeamModel(typed, policy.redTeamLlmModel ?? "");
-                    }}
+                    onPick={(model) => void runSeatAction("red", { type: "pick-model", model })}
+                    onCustomTextChange={(text) => void runSeatAction("red", { type: "type-custom", text })}
+                    onCustomTextBlur={() => void runSeatAction("red", { type: "commit-custom" })}
                   />
-                </div>
-                <ModelStatsButton role="red-team" />
+                )}
+                {redView.finishSwitchWarning && (
+                  <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">
+                    {`Choose a model, or Not Set, to finish switching to Single Model.${SENTENCE_GAP}Until then the Red Team keeps using its model set.`}
+                  </p>
+                )}
               </div>
             </Field>
-            {reviewerRotates && (
+            {reviewerSeatMode === "set" && (
               <RotationModelChecklist
                 id="red-rotation-models"
                 seatLabel="Red Team"
-                value={redRotationModels}
-                onChange={commitRedRotationModels}
+                seat="red"
+                value={redView.set}
+                onChange={changeRedSet}
                 status={autoSaveRedRotation.status}
                 mode={redRotationMode}
                 onModeChange={commitRedRotationMode}
-                modeStatus={autoSaveRedRotationMode.status}
-              />
+                emptyNote={seatEmptySetNote("red", redView)}
+                everyModel={everyModelControl("red", redView, redSeat)}
+              >
+                <SeatSetNotes
+                  seat="red"
+                  view={redView}
+                  redSharesGreen={redSharesGreen}
+                  onUseStoredSet={() => void runSeatAction("red", { type: "use-stored-set" })}
+                />
+              </RotationModelChecklist>
             )}
-            {reviewerRotates && <RotationEffortNote />}
+            {reviewerSeatMode === "set" && (
+              <RotationEffortNote customIds={redSetCustomIds} effortLabel={reasoningEffortLabel(storedReviewerEffort ?? storedProposerEffort)} />
+            )}
             {reviewerReasoningControl && (
               <SeatEffortSelect
                 id="reviewer-effort"
@@ -888,7 +1093,12 @@ function AccountScopedStrategyPage() {
           </div>
         </div>
 
+        {/* ST-4692: a seat on Model Set fails over inside its set, so its named fallback field is
+            hidden (the stored list is untouched) and a note says what happens instead. */}
         <div className="mt-4 pt-4 border-t border-[color:var(--con-line)] grid gap-4 sm:grid-cols-2">
+          {!greenView.showFallbackField ? (
+            <SetFailoverNote seat="green" set={greenView.set} namedFallbacks={policy.llmFallbackModels ?? []} />
+          ) : (
           <Field
             label="Green Team Fallback Models"
             hint="Models tried in order if the primary Green Team model hits a transient error (e.g. rate limit, timeout)."
@@ -907,6 +1117,10 @@ function AccountScopedStrategyPage() {
               <SaveStatus status={autoSaveFallback.status} />
             </div>
           </Field>
+          )}
+          {!redView.showFallbackField ? (
+            <SetFailoverNote seat="red" set={redView.set} namedFallbacks={policy.redTeamFallbackModels ?? []} />
+          ) : (
           <Field
             label="Red Team Fallback Models"
             hint="Models tried in order if the primary Red Team model hits a transient error (e.g. rate limit, timeout)."
@@ -925,6 +1139,7 @@ function AccountScopedStrategyPage() {
               <SaveStatus status={autoSaveRedTeamFallback.status} />
             </div>
           </Field>
+          )}
         </div>
         {showCustomModelWarning && (
           // con-warn tokens. The warning sits on the console surface, so it uses the
@@ -944,10 +1159,7 @@ function AccountScopedStrategyPage() {
           {reasoningSummary(reasoningControl)}
           {rotationSelected && (
             <span className="block mt-2 pt-2 border-t border-[color:var(--con-line)]">
-              Rotation: each run picks a curated model whose provider key resolves, weighted toward models
-              underrepresented in this account&apos;s recent rotation history (2x pick weight vs 1x, audited).
-              Every proposal records the concrete model that wrote it, so per-model history accrues
-              automatically. Use only where model-to-model variation is acceptable for that account.
+              {`Model Set: each run picks one model of the seat's set that can run, at random or favoring the models with the least history here (every pick is audited).${SENTENCE_GAP}If it fails, the other models of the set are tried first, then any saved fallback models, with the exceptions listed under each set.${SENTENCE_GAP}Every proposal records the concrete model that wrote it, so per-model history accrues automatically.${SENTENCE_GAP}Use only where model-to-model variation is acceptable for that account.`}
             </span>
           )}
         </div>
@@ -1499,11 +1711,19 @@ function AiReviewPanel({
 
   // The rotation sentinel is not a callable model — when a rotating seat would be inherited,
   // fall through to the next concrete choice (AI review runs once, outside the per-run rotation).
-  const inheritedReviewerModel =
-    [policy.redTeamLlmModel, policy.llmModel].find((m) => m && m !== ROTATE_ALL_MODELS_ID) || "";
+  // ST-4692: when no seat holds a concrete model (both are on Model Set), the review runs on a
+  // member of a set — Red's first offered member, then Green's — exactly as
+  // policyForTuningReviewer does server-side.
+  const concreteSeatModel = [policy.redTeamLlmModel, policy.llmModel].find((m) => m && m !== ROTATE_ALL_MODELS_ID) || "";
+  const redSetMember =
+    !concreteSeatModel && policy.redTeamLlmModel === ROTATE_ALL_MODELS_ID ? representativeSeatModel(policy, "red") : undefined;
+  const greenSetMember =
+    !concreteSeatModel && !redSetMember && policy.llmModel === ROTATE_ALL_MODELS_ID ? representativeSeatModel(policy, "green") : undefined;
+  const inheritedReviewerModel = concreteSeatModel || redSetMember || greenSetMember || "";
   const inheritedReviewerLabel =
-    policy.redTeamLlmModel && policy.redTeamLlmModel !== ROTATE_ALL_MODELS_ID ? "Red Team" : "Green Team";
-  // With EVERY team seat rotating there is no concrete model to inherit; a blank pick then honestly
+    redSetMember || (policy.redTeamLlmModel && policy.redTeamLlmModel !== ROTATE_ALL_MODELS_ID) ? "Red Team" : "Green Team";
+  // With EVERY team seat drawing from the whole pool (nothing ticked, so no set member to stand in)
+  // there is no concrete model to inherit; a blank pick then honestly
   // degrades server-side to local rules (no LLM) — disclose that upfront instead of only via the
   // after-the-fact "local rules" chip (see policyForTuningReviewer in src/lib/strategy-tuning.ts).
   const rotationBlocksInheritance =

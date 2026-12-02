@@ -14,7 +14,7 @@ import { toastForApproveResult } from "./approval-honesty";
 import { fmtPct } from "./format";
 import { plainLabel } from "./labels";
 import { redTeamFailureMeta } from "./red-team";
-import { isSuccessfulApprovalResult } from "./thesis";
+import { isSuccessfulApprovalResult, redSeatReceipt } from "./thesis";
 
 export type DecisionRowData = {
   id: string;
@@ -237,7 +237,9 @@ function proposalAttributionRows(p?: TradeProposal): EvidenceRow[] {
         tone: verdict.rejected ? "neg" : "warn"
       });
     } else {
-      const failure = redTeamFailureMeta(verdict.failureKind);
+      // ST-4692 (D1, D2): the proposal's Red seat receipt labels a hold for want of an independent
+      // reviewer as such, never "not configured".
+      const failure = redTeamFailureMeta(verdict.failureKind, redSeatReceipt(p.modelSelection?.red?.unavailable));
       extra.push({
         title: "Adversarial review FAILED",
         meta: [verdict.model, failure.label].filter(Boolean).join(" · ") || failure.label,

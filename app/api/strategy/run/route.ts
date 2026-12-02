@@ -6,7 +6,7 @@ import {
   processPendingStrategyRunRequests,
   queueStrategyRunRequest
 } from "@/lib/strategy-run-requests";
-import { eligibleRotationPool, isModelRotationSentinel } from "@/lib/model-rotation";
+import { eligibleRotationPool, isModelRotationSentinel, modelSetUnservableBeforeRun, rotationSetExtraCandidates } from "@/lib/model-rotation";
 import {
   LLM_MODEL_REQUIRED_STRATEGY_MESSAGE,
   LLM_REQUIRED_STRATEGY_MESSAGE,
@@ -32,7 +32,17 @@ export async function POST(request: Request) {
     // anyway (rotation resolves the seat to ""), so 412 now with the actionable rotation message.
     // (A RED "__rotate__" needs no gate here for the same reason a blank red model doesn't — see
     // the blank-red note below.)
-    const eligible = await eligibleRotationPool(userId);
+    // ST-4692: judge the SAME candidates the run will.  The owner's Green set may hold models that
+    // are not in the default pool (an opt-in model such as an expensive one, or a custom id); a set
+    // made only of those used to 412 here although the run could serve it.
+    const eligible = await eligibleRotationPool(userId, rotationSetExtraCandidates(policy.llmRotationModels));
+    // ST-4692 review (lead decision D2): a non-empty Green set is the seat's only pool, so the run
+    // would fail closed when none of ITS members can serve, even with other keyed models around.
+    // Say so now, naming the set and why, with the same receipt the run would write.
+    const unservableSet = modelSetUnservableBeforeRun(policy.llmRotationModels, "green", eligible, userId);
+    if (unservableSet) {
+      return NextResponse.json({ status: "failed", summary: unservableSet.message, proposals: [] }, { status: 412 });
+    }
     if (eligible.pool.length === 0) {
       return NextResponse.json(
         {

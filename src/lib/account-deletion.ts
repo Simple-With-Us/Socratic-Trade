@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { getDb, reconcileStaleProviderDispatches } from "./db";
+import { getDb, reconcileStaleProviderDispatches, tableExists } from "./db";
 import { clearMcpOAuthForUser } from "./mcp-oauth";
 import {
   OPERATION_LEASE_GROUPS,
@@ -131,13 +131,35 @@ const DELETE_TABLES_BY_USER_ID = [
   // Added 2026-11-25 (ST-4678): memory_write_outbox (src/lib/db.ts, migration 105) — durable retry
   // entries for fail-open memory writes are user-scoped; a deleted account must leave no pending
   // retries that would re-index its erased decision/experience memory.
-  "memory_write_outbox"
+  "memory_write_outbox",
+  // Added 2026-11-29 (ST-4692): model_decision_ledger (src/lib/db.ts, migration 111) — the
+  // permanent per-proposal record of model, options, verdict and outcome is user-scoped, so
+  // account erasure removes it with the proposals it describes.  It is deliberately NOT in
+  // purgeConnectedAccount: the ledger outlives a disconnected broker account.
+  "model_decision_ledger"
 ] as const;
 
 type DeleteTable = (typeof DELETE_TABLES_BY_USER_ID)[number];
 
 /** Test-only read view of the deletion table list (avoids re-exporting it as public API surface). */
 export const DELETE_TABLES_BY_USER_ID_FOR_TEST: readonly string[] = DELETE_TABLES_BY_USER_ID;
+
+// ST-4692: tables that hold a user's rows under `scope = 'user:<userId>'` instead of a user_id
+// column (our permanent copy of OpenRouter's per-model usage for the user's own inference key,
+// written by openrouter-records.ts).  The generic user_id loop and the coverage test, which both
+// look for a user_id column, cannot see these, so account erasure removes them by scope.  Each
+// table is checked for existence first, so a name can be listed before its migration lands.
+// Another scope-keyed table needs only a line here.
+const DELETE_TABLES_BY_USER_SCOPE = ["openrouter_activity_daily", "openrouter_model_hourly"] as const;
+
+/** Test-only read view of the scope-keyed deletion list. */
+export const DELETE_TABLES_BY_USER_SCOPE_FOR_TEST: readonly string[] = DELETE_TABLES_BY_USER_SCOPE;
+
+/** The scope-keyed tables of DELETE_TABLES_BY_USER_SCOPE that exist in this database. */
+function userScopeTables(): string[] {
+  const db = getDb();
+  return DELETE_TABLES_BY_USER_SCOPE.filter((table) => tableExists(db, table));
+}
 
 export interface AccountDeletionConnectedAccountPreview {
   id: string;
@@ -313,6 +335,10 @@ export function getAccountDeletionBlockers(userId: string): AccountDeletionBlock
 export function getAccountDeletionCounts(userId: string): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const table of DELETE_TABLES_BY_USER_ID) counts[table] = countTable(table, userId);
+  for (const table of userScopeTables()) {
+    const row = getDb().prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE scope = 'user:' || ?`).get(userId) as { count: number };
+    counts[table] = row.count;
+  }
   counts.learned_context = countLearnedContext(userId);
   counts.settings = countUserSettingsRows(userId);
   return counts;
@@ -547,6 +573,19 @@ export async function confirmAndDeleteAccount(input: {
         for (const table of DELETE_TABLES_BY_USER_ID) {
           if (table === "vector_ingest_commits") continue;
           db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(input.userId);
+        }
+        // ST-4692: rows keyed by scope 'user:<userId>' (no user_id column).  Exact match only, so
+        // another user's rows and any non-user scope are left alone.
+        for (const table of userScopeTables()) {
+          db.prepare(`DELETE FROM ${table} WHERE scope = 'user:' || ?`).run(input.userId);
+        }
+        // ST-4692: the OpenRouter records sync keeps its progress in durable_state, keyed by the
+        // opaque account token.  Namespace duplicated from SYNC_STATE_NAMESPACE in
+        // openrouter-records.ts (not exported); the key is account_subject_token(userId), the same
+        // derivation as syncStateKey() there.
+        if (tableExists(db, "durable_state")) {
+          db.prepare("DELETE FROM durable_state WHERE namespace = 'openrouter-records-sync' AND key = account_subject_token(?)")
+            .run(input.userId);
         }
         db.prepare(`DELETE FROM vector_ingest_commits WHERE ${vectorCommitSelector.where}`)
           .run(...vectorCommitSelector.bindings);

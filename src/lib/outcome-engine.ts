@@ -53,18 +53,30 @@ import {
   writeSocraticDecisionOutcome
 } from "./db";
 import { drainMemoryWriteOutbox } from "./db-memory-outbox";
+import {
+  cleanLlmFailureText,
+  describeLlmHttpFailure,
+  describeLlmThrownFailure,
+  type LlmSideCallFailure
+} from "./db-socratic";
+import { RED_REVIEW_UNAVAILABLE_TEXT, isExitSide, redReviewFailureTexts, scrubRedReviewFailureText } from "./decision-memory-facts";
 import { fetchDailyOHLC } from "./history";
 import type { OHLCBar } from "./indicators";
 import { ingestLearned } from "./learned-context/store";
 import { isOverLlmBudget } from "./llm-budget";
 import { buildLlmRequestBody, extractLlmText, llmAuthHeaders } from "./llm-call";
 import { humanizeLlmError } from "./llm-errors";
-import { resolveLlmEndpoint } from "./llm-provider";
-import { LLM_OUTPUT_TOKEN_CAPS, llmFetch } from "./llm-request";
+import { CATALOG_DISPLAY_SLUGS, displaySlugFor, isCodeCliOnlyModel } from "./llm-model-catalog";
+import { codeCliOnlyModelServable, resolveLlmEndpoint } from "./llm-provider";
+import { LLM_OUTPUT_TOKEN_CAPS, isModelRotationSentinel, llmFetch } from "./llm-request";
 import { extractLlmUsage, providerRequestIdFromPayload, recordLlmUsage } from "./llm-usage";
 import { addTradingDays, marketDateOf } from "./market-calendar";
+import { syncModelDecisionLedger } from "./model-decision-ledger";
+import { ownModelId } from "./model-own-id";
+import { plainSetMemberIds, servableSetMemberIds } from "./model-rotation-selection";
 import { normalizeSymbol } from "./money";
 import { withLlmGeneration } from "./observability";
+import { getOpenRouterSyncStatus, syncOpenRouterRecords } from "./openrouter-records";
 import {
   buildIntradaySampleJobSpecs,
   closeAtOrAfter,
@@ -96,7 +108,8 @@ import type {
   OutcomeGradingMode,
   SocraticDecisionCase,
   SocraticEvidenceItem,
-  SocraticOutcomeHorizonRow
+  SocraticOutcomeHorizonRow,
+  TradingPolicy
 } from "./types";
 
 /** Collect string leaves under a path for advisory injection scanning (bounded). */
@@ -125,6 +138,22 @@ const DAY_MS = 86_400_000;
 const DEFAULT_CASE_LIMIT = 25;
 const DEFAULT_RECHECK_MS = 6 * 60 * 60_000;
 const DEFAULT_LESSON_BATCH_CAP = 3;
+/**
+ * How the oldest-first lesson retry queue is read when the Green seat draws from every offered
+ * model (the rotation sentinel with no stored members, ST-4692).  Only that seat can serve one
+ * decision and not another (it runs a lesson on the decision's own proposer, never on an invented
+ * default), so a decision it has no model for must not hold a retry slot; the pass reads past it
+ * instead.  It reads a page of LESSON_RETRY_PAGE owed decisions (the retry query's own ceiling,
+ * listSocraticDecisionCasesNeedingLessons) and, while the free lesson slots are not filled, the
+ * next page from the last row seen (keyset cursor, ST-4692 review ledger-engine-3), up to
+ * LESSON_RETRY_PAGE_BUDGET pages per pass.  Worst case per pass: 5 x 200 = 1000 owed decisions
+ * read and parsed; across the pages SQL evaluates each of the user's decision rows at most once,
+ * plus one primary-key probe per page for the cursor.  Beyond 1000 unservable decisions at the
+ * head of the queue a servable one behind them still waits (every pass starts from the head).  A
+ * stored set offers every decision the same members, so it needs no look-ahead and reads once.
+ */
+const LESSON_RETRY_PAGE = 200;
+const LESSON_RETRY_PAGE_BUDGET = 5;
 const LESSON_DIRECTIONS = ["repeat", "avoid", "adjust-sizing", "adjust-timing"] as const;
 type LessonDirection = (typeof LESSON_DIRECTIONS)[number];
 
@@ -147,6 +176,12 @@ export interface OutcomeEngineOptions {
   fetchOHLC?: OutcomeOHLCFetcher;
   fetchQuote?: OutcomeQuoteFetcher;
   llm?: OutcomeLessonLlm;
+  /**
+   * Start the background refresh of the permanent OpenRouter copy when this pass ends (ST-4692).
+   * On by default.  The test runtime leaves it off unless a test asks for it, so no background
+   * sync can outlive a test and touch a database that test has finished with.
+   */
+  refreshOpenRouterRecords?: boolean;
 }
 
 export interface OutcomeEngineResult {
@@ -159,6 +194,14 @@ export interface OutcomeEngineResult {
   unresolvable: number;
   lessonsWritten: number;
   lessonsSkipped: number;
+  /**
+   * Decisions owed a lesson that this pass set aside because the Model Set offers no model the
+   * lesson pass can call for them (ST-4692): the ones that closed this run plus the ones seen in
+   * the retry queue as far as this pass read it.  Under whole-pool rotation that is up to
+   * LESSON_RETRY_PAGE_BUDGET pages of 200, so it can exceed 200.  Set aside by a local lookup,
+   * never by a request, and never in the way of a later decision.  Zero for a Single Model seat.
+   */
+  lessonsNoModel: number;
   /** "N/M resolved (X%)" disclosure across decision cases + skipped counterfactuals. */
   coverageDisclosure: string;
 }
@@ -261,9 +304,22 @@ export async function matureSocraticDecisionOutcomes(
   // ── Per-decision post-mortem lessons (budget-gated, batch-capped, receipt on every skip) ──────
   let lessonsWritten = 0;
   let lessonsSkipped = 0;
-  const newlyClosedCandidates = newlyClosed.filter(
+  const newlyClosedOwed = newlyClosed.filter(
     (c) => c.outcome && c.outcome.status !== "unresolvable" && c.outcome.outcomes.some((row) => row.resolution === "ok")
   );
+  // ST-4692: under a Model Set a decision can have no model this pass may call (nothing in the
+  // stored set can be served, or the seat has no members chosen and the decision's own proposer is
+  // no longer offered, or was never a model).  Such a decision is set aside by a local lookup: it
+  // takes no lesson slot and stands in front of nobody.  It used to be reported as "no key", which
+  // ended the batch, and because the retry queue is oldest first one such decision held up every
+  // later one for good.
+  const lessonModels = lessonModelProbe(userId, options.llm);
+  // Lead decision D6: a set member whose call failed in this pass is not asked again for the next
+  // decision of the same pass (it is asked again on the next pass).
+  const lessonPass: LessonPassState = { failedEndpoints: new Set<string>(), failureByEndpoint: new Map<string, LessonCallFailure>() };
+  const newlyClosedCandidates = newlyClosedOwed.filter((c) => lessonModels.has(c));
+  const newlyClosedWithoutModel = newlyClosedOwed.filter((c) => !lessonModels.has(c));
+  let lessonsNoModel = newlyClosedWithoutModel.length;
   // Retry pass (ST-4651): terminal cases whose lessons were deferred/skipped in their closing run
   // (batch cap, over budget, no key, LLM error) are invisible to the outcome rescan above, so
   // without this their lessons are lost forever. Fill only the cap slots the newly-closed cases
@@ -271,24 +327,53 @@ export async function matureSocraticDecisionOutcomes(
   // matured outcomes themselves are never re-graded or rewritten here.
   const newlyClosedIds = new Set(newlyClosed.map((c) => c.id));
   const remainingLessonSlots = lessonBatchCap - newlyClosedCandidates.length;
-  const retryCandidates =
-    remainingLessonSlots > 0
-      ? listSocraticDecisionCasesNeedingLessons(userId, {
-          // Newly-closed cases are terminal in the DB by now and occupy rescan slots; over-fetch
-          // by their count, then dedupe, so enough genuinely-owed cases remain.
-          limit: remainingLessonSlots + newlyClosedCandidates.length,
-          connectedAccountId: options.connectedAccountId
-        })
-          .filter(
-            (c) =>
-              !newlyClosedIds.has(c.id) &&
-              c.outcome &&
-              c.outcome.status !== "unresolvable" &&
-              c.outcome.outcomes.some((row) => row.resolution === "ok")
-          )
-          .slice(0, remainingLessonSlots)
-      : [];
+  const owedForRetry = (c: SocraticDecisionCase): boolean => {
+    const outcome = c.outcome;
+    return !newlyClosedIds.has(c.id) && !!outcome && outcome.status !== "unresolvable" && outcome.outcomes.some((row) => row.resolution === "ok");
+  };
+  let retryCandidates: SocraticDecisionCase[] = [];
+  // The rest of the retry queue, for a seat that draws from every offered model, read page by page
+  // only as far as needed: a decision there takes the lesson slot of one whose every model already
+  // failed in this pass (see the loop below).
+  let nextRetryReserve: (() => SocraticDecisionCase | undefined) | undefined;
+  if (remainingLessonSlots > 0 && lessonModels.lookAhead) {
+    // The decisions this seat has no model for are counted and passed over, so they cannot fill a
+    // page and hide a later decision that can be served (ST-4692 review, ledger-engine-3).
+    nextRetryReserve = pagedLessonRetryQueue(userId, options.connectedAccountId, (c) => {
+      if (!owedForRetry(c)) return false;
+      if (lessonModels.has(c)) return true;
+      lessonsNoModel += 1;
+      return false;
+    });
+    while (retryCandidates.length < remainingLessonSlots) {
+      const next = nextRetryReserve();
+      if (!next) break;
+      retryCandidates.push(next);
+    }
+  } else if (remainingLessonSlots > 0) {
+    const owed = listSocraticDecisionCasesNeedingLessons(userId, {
+      // Newly-closed cases are terminal in the DB by now and occupy rescan slots; over-fetch
+      // by their count, then dedupe, so enough genuinely-owed cases remain.
+      limit: remainingLessonSlots + newlyClosedOwed.length,
+      connectedAccountId: options.connectedAccountId
+    }).filter(owedForRetry);
+    const servable = owed.filter((c) => lessonModels.has(c));
+    lessonsNoModel += owed.length - servable.length;
+    retryCandidates = servable.slice(0, remainingLessonSlots);
+  }
   const lessonCandidates = [...newlyClosedCandidates, ...retryCandidates];
+  // Receipt for a no-model decision in the pass that closed it: once per decision.  The ones met
+  // again in the retry queue get no row of their own (they would add one audit row per pass for
+  // as long as the set stays as it is); their count is on this pass's job receipt instead.
+  if (newlyClosedWithoutModel.length > 0) {
+    lessonsSkipped += newlyClosedWithoutModel.length;
+    audit(
+      "socratic_lessons_skipped",
+      { reason: "no_lesson_model", decisionIds: newlyClosedWithoutModel.map((c) => c.id) },
+      userId,
+      options.connectedAccountId
+    );
+  }
   // Alpha mode additionally wants alphaStatus resolved before grading a lesson — but a case whose
   // spyExcessPct could not be measured falls back to RAW grading with a receipt (never blocks
   // lesson generation; the candidate list is unchanged either way).
@@ -313,7 +398,7 @@ export async function matureSocraticDecisionOutcomes(
     }
   }
   if (lessonCandidates.length > 0 && isOverLlmBudget(userId, options.connectedAccountId)) {
-    lessonsSkipped = lessonCandidates.length;
+    lessonsSkipped += lessonCandidates.length;
     audit(
       "socratic_lessons_skipped",
       { reason: "over_llm_budget", decisionIds: lessonCandidates.map((c) => c.id) },
@@ -321,13 +406,32 @@ export async function matureSocraticDecisionOutcomes(
       options.connectedAccountId
     );
   } else if (lessonCandidates.length > 0) {
+    // The cap bounds the lesson REQUESTS of a pass.  A decision whose every model already failed in
+    // this pass makes none (D6), so it takes no slot (ST-4692 review, le-verify-1): the next
+    // candidate is tried, and under whole-pool rotation the next decision of the retry queue whose
+    // own model has not failed joins the batch (read from further pages if needed, within the
+    // pass's page budget).  Before, three decisions of one failing proposer
+    // filled every slot on every pass and the decisions behind them were never reached.
+    const queue = [...lessonCandidates];
+    let slotsUsed = 0;
     let index = 0;
-    for (; index < Math.min(lessonCandidates.length, lessonBatchCap); index += 1) {
-      const candidate = lessonCandidates[index];
-      const result = await generatePostMortemLessons(candidate, userId, options.llm, gradingMode).catch((err) => {
-        console.warn("[outcome-engine] post-mortem lesson pass failed:", err instanceof Error ? err.message : String(err));
-        return { written: false, skippedReason: "llm_error" as string | undefined };
-      });
+    for (; index < queue.length && slotsUsed < lessonBatchCap; index += 1) {
+      const candidate = queue[index]!;
+      const result: LessonPassResult = await generatePostMortemLessons(candidate, userId, options.llm, gradingMode, lessonPass).catch(
+        (err): LessonPassResult => {
+          console.warn("[outcome-engine] post-mortem lesson pass failed:", err instanceof Error ? err.message : String(err));
+          return { written: false, skippedReason: "llm_error", failure: describeLlmThrownFailure(err) };
+        }
+      );
+      if (result.exhausted) {
+        for (let next = nextRetryReserve?.(); next; next = nextRetryReserve?.()) {
+          if (!lessonModels.hasLive(next, lessonPass.failedEndpoints)) continue;
+          queue.push(next);
+          break;
+        }
+      } else {
+        slotsUsed += 1;
+      }
       if (result.written) {
         lessonsWritten += 1;
         continue;
@@ -335,13 +439,16 @@ export async function matureSocraticDecisionOutcomes(
       lessonsSkipped += 1;
       audit(
         "socratic_lessons_skipped",
-        { reason: result.skippedReason ?? "unknown", decisionIds: [candidate.id] },
+        // ST-4692 W11: a failed call keeps its HTTP status and the specific error (redacted).
+        { reason: result.skippedReason ?? "unknown", decisionIds: [candidate.id], ...lessonSkipFailureFields(result.failure) },
         userId,
         options.connectedAccountId
       );
       // No key configured -> every remaining candidate skips identically; receipt once, no retries.
+      // (`no_lesson_model` and `llm_error` are about ONE decision under a Model Set, so the loop
+      // goes on: ST-4692, lead decision D6.)
       if (result.skippedReason === "no_llm_key") {
-        const rest = lessonCandidates.slice(index + 1);
+        const rest = queue.slice(index + 1);
         if (rest.length > 0) {
           lessonsSkipped += rest.length;
           audit(
@@ -351,14 +458,14 @@ export async function matureSocraticDecisionOutcomes(
             options.connectedAccountId
           );
         }
-        index = lessonCandidates.length;
+        index = queue.length;
         break;
       }
     }
     // Batch cap containment: candidates beyond the per-run cap wait for the next cadence run —
     // receipted so the deferral is visible, not silent.
-    const deferred = lessonCandidates.slice(Math.max(index, lessonBatchCap));
-    if (index < lessonCandidates.length && deferred.length > 0) {
+    const deferred = queue.slice(index);
+    if (deferred.length > 0) {
       lessonsSkipped += deferred.length;
       audit(
         "socratic_lessons_skipped",
@@ -376,12 +483,59 @@ export async function matureSocraticDecisionOutcomes(
   // Job-level maturation receipt (the per-case receipts are emitted inside writeSocraticDecisionOutcome).
   audit(
     "socratic_outcome_job",
-    { scanned: cases.length, measured, closed, unresolvable, lessonsWritten, lessonsSkipped, coverage: coverageDisclosure },
+    {
+      scanned: cases.length,
+      measured,
+      closed,
+      unresolvable,
+      lessonsWritten,
+      lessonsSkipped,
+      // Only when there is something to say, so the receipt of an ordinary pass is unchanged.
+      ...(lessonsNoModel > 0 ? { lessonsNoModel } : {}),
+      coverage: coverageDisclosure
+    },
     userId,
     options.connectedAccountId
   );
 
-  return { scanned: cases.length, measured, closed, unresolvable, lessonsWritten, lessonsSkipped, coverageDisclosure };
+  // ST-4692: carry the outcomes just written into the permanent model decision ledger (model +
+  // options + verdict + outcome, one row per proposal).  Incremental and guarded: a ledger fault
+  // must never fail the maturation pass that feeds it.
+  try {
+    syncModelDecisionLedger(userId);
+  } catch (err) {
+    console.warn("[outcome-engine] model decision ledger sync failed:", err instanceof Error ? err.message : String(err));
+  }
+
+  // ST-4692: keep the permanent copy of OpenRouter's own records fresh without waiting for an
+  // admin to open a page.  Fire-and-forget; see refreshOpenRouterRecordsInBackground.
+  if (options.refreshOpenRouterRecords ?? !process.env.VITEST) refreshOpenRouterRecordsInBackground(userId);
+
+  return { scanned: cases.length, measured, closed, unresolvable, lessonsWritten, lessonsSkipped, lessonsNoModel, coverageDisclosure };
+}
+
+/**
+ * Start a refresh of this user's permanent OpenRouter copy (openrouter-records.ts) and return at
+ * once.  Nothing else calls that sync on a schedule, so without this hook the copy would refresh
+ * only when an admin opened the usage page.
+ *
+ * It can never throw into, delay or fail the maturation pass: the promise is not awaited and has
+ * a catch attached, and a synchronous fault is caught here.  The cheap local guard runs first:
+ * `due` is true only when BOTH keys are present (the operator's management key and this user's
+ * own OpenRouter key) AND the sync's own six-hour guard is open, so a pass without keys, or one
+ * that follows a recent sync, creates no promise and makes no request.  The sync itself stops
+ * after its time budget (60 seconds) and resumes on a later pass.
+ */
+function refreshOpenRouterRecordsInBackground(userId: string): void {
+  try {
+    if (!getOpenRouterSyncStatus(userId).due) return;
+    void syncOpenRouterRecords(userId).catch((err: unknown) => {
+      // The error's name only: a fetch or driver error message could quote request details.
+      console.warn("[outcome-engine] OpenRouter records refresh failed:", err instanceof Error ? err.name : "unknown error");
+    });
+  } catch (err) {
+    console.warn("[outcome-engine] OpenRouter records refresh could not start:", err instanceof Error ? err.name : "unknown error");
+  }
 }
 
 // ── Case measurement ──────────────────────────────────────────────────────────────────────────
@@ -554,7 +708,11 @@ async function measureCase(
       realizedLot = findRealizedLot(entryFill, ctx.userId);
       note = realizedLot
         ? "Realized from the FIFO closed lot opened by this decision's fill."
-        : "Position still open; horizon returns measured from the entry fill.";
+        : isExitSide(decisionCase.side)
+          ? // ST-4692 F7: a sell or cover closes a position and opens no lot, so "still open" was
+            // false here.  Same wording decision memory uses for an exit (socratic-memory.ts).
+            `Exit ${decisionCase.status === "filled" ? "filled" : "order sent"}; not graded; horizons are the move after the exit (positive = the exit was right).`
+          : "Position still open; horizon returns measured from the entry fill.";
     } else {
       // Placed but no usable fill row: wait for reconciliation inside the bounded window, then be
       // honest that the join is impossible rather than pending forever.
@@ -1055,6 +1213,27 @@ const defaultQuoteFetcher: OutcomeQuoteFetcher = async (symbol) => {
 interface LessonPassResult {
   written: boolean;
   skippedReason?: string;
+  /** No request went out: every model this decision could use already failed in this pass (D6),
+   *  so the decision takes no lesson slot. */
+  exhausted?: boolean;
+  /** ST-4692 W11: why the call failed (the last member tried, under a Model Set), for the skip row. */
+  failure?: LessonCallFailure;
+}
+
+/** A failed lesson call's specific error (ST-4692 W11): redacted and capped by the db-socratic
+ *  describers, with the model and provider it was sent to when known. */
+type LessonCallFailure = LlmSideCallFailure & { model?: string; provider?: string };
+
+/** The fields a `socratic_lessons_skipped` row keeps about the failed call (ST-4692 W11):
+ *  `httpStatus` and `detail` (spec), plus the model and provider it went to. */
+function lessonSkipFailureFields(failure: LessonCallFailure | undefined): Record<string, unknown> {
+  if (!failure) return {};
+  return {
+    ...(failure.httpStatus !== undefined ? { httpStatus: failure.httpStatus } : {}),
+    detail: cleanLlmFailureText(failure.detail),
+    ...(failure.model ? { model: cleanLlmFailureText(failure.model, 160) } : {}),
+    ...(failure.provider ? { provider: cleanLlmFailureText(failure.provider, 60) } : {})
+  };
 }
 
 const LESSON_SYSTEM_PROMPT = `You are the per-decision Post-Mortem Engine for a Socratic trading agent.
@@ -1063,15 +1242,86 @@ Judge the belief against what actually happened and extract 1-3 CONCRETE lessons
 Respond with STRICT JSON only (no markdown, no prose outside the JSON):
 {"lessons":[{"lesson":"<one concrete sentence>","direction":"repeat|avoid|adjust-sizing|adjust-timing"}],"verdictOnBelief":"<one sentence: was the original belief right, wrong, or right-for-the-wrong-reason?>","whichDissentMattered":"<one sentence: which recorded dissent, if any, proved material — or 'none'>"}`;
 
+/**
+ * ST-4692 F8: the scrub the lesson prompt applies to every stored text of one decision.  The
+ * decision's own Red failure texts (verdict reason when unavailable, recorded unavailable reason,
+ * failure-prefixed policy reasons) are replaced whole, then any failure-prefixed segment, both by
+ * RED_REVIEW_UNAVAILABLE_TEXT (decision-memory-facts.ts, the same rule decision memory uses).
+ */
+function lessonPromptScrubber(decisionCase: SocraticDecisionCase): (text: string | undefined | null) => string {
+  const failureTexts = redReviewFailureTexts({ verdict: decisionCase.redTeamVerdict, policyDecision: decisionCase.policyDecision });
+  return (text) => scrubRedReviewFailureText(typeof text === "string" ? text : "", failureTexts);
+}
+
+/** True when a scrubbed text says only that the Red review did not run. */
+function isOnlyRedUnavailable(text: string): boolean {
+  return text.replace(/\s+/g, " ").trim().replace(/\.$/, "") === RED_REVIEW_UNAVAILABLE_TEXT;
+}
+
+/**
+ * The dissent rows the lesson prompt shows, scrubbed (ST-4692 F8).  A row that only says the Red
+ * review did not run is not an objection (socratic-memory.ts drops it the same way); the prompt
+ * keeps ONE plain row saying so, so the post-mortem still knows no reviewer argued, without the
+ * provider's text or the reviewer slugs.
+ */
+function lessonPromptDissent(
+  decisionCase: SocraticDecisionCase,
+  scrub: (text: string | undefined | null) => string
+): Array<{ title: string; summary: string }> {
+  const rows: Array<{ title: string; summary: string }> = [];
+  let redUnavailable = decisionCase.redTeamVerdict?.available === false;
+  for (const item of decisionCase.dissent) {
+    const summary = scrub(item.summary);
+    if (isOnlyRedUnavailable(summary)) {
+      redUnavailable = true;
+      continue;
+    }
+    rows.push({ title: scrub(item.title), summary });
+  }
+  // First, so the prompt's six-row window never cuts it off.
+  if (redUnavailable) rows.unshift({ title: "Red Team review", summary: `${RED_REVIEW_UNAVAILABLE_TEXT} (no reviewer argument).` });
+  return rows;
+}
+
 async function generatePostMortemLessons(
   decisionCase: SocraticDecisionCase,
   userId: string,
   llmOverride?: OutcomeLessonLlm,
-  gradingMode: OutcomeGradingMode = "raw"
+  gradingMode: OutcomeGradingMode = "raw",
+  lessonPass: LessonPassState = { failedEndpoints: new Set<string>() }
 ): Promise<LessonPassResult> {
   const outcome = decisionCase.outcome;
   if (!outcome) return { written: false, skippedReason: "no_outcome" };
 
+  // What to call is settled BEFORE the prompt is built, so a decision with nothing to call costs
+  // one local lookup: no prompt work, no prompt-safety audit row and no request (ST-4692).
+  const lessonPolicy = llmOverride ? undefined : getPolicy(userId);
+  const lessonTargets = lessonPolicy ? resolveLessonTargets(lessonPolicy, userId, decisionCase.model) : undefined;
+  if (lessonTargets && lessonTargets.kind !== "endpoints") return { written: false, skippedReason: lessonTargets.kind };
+  // Under a Model Set, a member that already failed in this pass is not asked again (D6).  When
+  // every member has, this decision is reported like any other failed call, without a request.
+  const lessonEndpoints = lessonTargets
+    ? lessonTargets.failover
+      ? lessonTargets.endpoints.filter((endpoint) => !lessonPass.failedEndpoints.has(lessonEndpointKey(endpoint)))
+      : lessonTargets.endpoints
+    : [];
+  if (lessonTargets && lessonEndpoints.length === 0) {
+    // No request: the skip row carries the failure that took THIS decision's members out (W11).
+    return {
+      written: false,
+      skippedReason: "llm_error",
+      exhausted: true,
+      failure: exhaustedLessonFailure(lessonTargets.endpoints, lessonPass.failureByEndpoint)
+    };
+  }
+
+  // ST-4692 F8 (decision-memory-8): a Red review that could not run leaves the PROVIDER's failure
+  // text (quota and rate-limit messages, "Tried 3 reviewer models: <slugs>") in the rationale, in
+  // the policy reasons that became dissent rows, and in the evidence summary.  It is not a critic's
+  // argument, and a lesson could repeat it into the case's lessons line and its own vector.  Scrub
+  // it exactly as decision memory does (decision-memory-facts.ts), BEFORE truncating: a cut failure
+  // text no longer matches its stored original.
+  const scrubRedFailure = lessonPromptScrubber(decisionCase);
   // #838: fence untrusted persisted model text (thesis/rationale/dissent/evidence/coach notes)
   // the same way strategy-tuning and framework-review do — quarantine instruction-like spans
   // and keep advisory receipts; never block generation.
@@ -1083,10 +1333,14 @@ async function generatePostMortemLessons(
     thesisTag: decisionCase.thesisTag,
     regime: decisionCase.regime,
     confidenceScore: decisionCase.confidenceScore,
-    belief: { thesis: decisionCase.thesis, rationale: truncate(decisionCase.rationale, 900) },
-    dissent: decisionCase.dissent.slice(0, 6).map((item) => ({ title: item.title, summary: truncate(item.summary, 300) })),
-    evidence: decisionCase.evidence.slice(0, 6).map((item) => ({ kind: item.kind, title: item.title, summary: truncate(item.summary, 300) })),
-    coachNotes: decisionCase.coachNotes.slice(-5),
+    belief: { thesis: scrubRedFailure(decisionCase.thesis), rationale: truncate(scrubRedFailure(decisionCase.rationale), 900) },
+    dissent: lessonPromptDissent(decisionCase, scrubRedFailure)
+      .slice(0, 6)
+      .map((item) => ({ title: item.title, summary: truncate(item.summary, 300) })),
+    evidence: decisionCase.evidence
+      .slice(0, 6)
+      .map((item) => ({ kind: item.kind, title: scrubRedFailure(item.title), summary: truncate(scrubRedFailure(item.summary), 300) })),
+    coachNotes: decisionCase.coachNotes.slice(-5).map((note) => scrubRedFailure(note)),
     realizedOutcome: outcome,
     // Alpha mode: make the benchmark-relative grade explicit so the post-mortem judges DECISION
     // QUALITY (SPY-excess), not market beta. The raw-fallback note is honest disclosure, not a gate.
@@ -1135,13 +1389,37 @@ async function generatePostMortemLessons(
   }
   const userContent = JSON.stringify(contained.value);
 
-  const text = llmOverride
-    ? await llmOverride({ systemPrompt: LESSON_SYSTEM_PROMPT, userContent })
-    : await callLessonLlm(userId, userContent);
-  if (text === undefined) return { written: false, skippedReason: llmOverride ? "llm_empty" : "no_llm_key" };
-
-  const parsed = parseLessonResponse(text);
-  if (!parsed || parsed.lessons.length === 0) return { written: false, skippedReason: "unparseable_llm_response" };
+  let parsed: ParsedLessonResponse | undefined;
+  if (llmOverride) {
+    const text = await llmOverride({ systemPrompt: LESSON_SYSTEM_PROMPT, userContent });
+    if (text === undefined) return { written: false, skippedReason: "llm_empty" };
+    parsed = usableLessonResponse(text);
+    if (!parsed) return { written: false, skippedReason: "unparseable_llm_response" };
+  } else if (lessonPolicy && lessonTargets?.kind === "endpoints" && lessonTargets.failover) {
+    // Model Set (lead decision D6): on a failed call (an HTTP error, a thrown request, an empty or
+    // unusable reply) the next member of the set is tried.  A call that went out and failed on
+    // every member is `llm_error`, and the batch goes on to the next decision.
+    lessonPass.failureByEndpoint ??= new Map<string, LessonCallFailure>();
+    const answer = await requestLessonWithFailover(
+      lessonPolicy,
+      lessonEndpoints,
+      userId,
+      userContent,
+      lessonPass.failedEndpoints,
+      lessonPass.failureByEndpoint
+    );
+    if (!answer.lessons) return { written: false, skippedReason: "llm_error", failure: answer.failure };
+    parsed = answer.lessons;
+  } else if (lessonPolicy && lessonEndpoints[0]) {
+    // Single Model seat: today's rule.  A call that went out and brought nothing back (HTTP error,
+    // empty body) is reported as it always was and ends this pass's batch: every decision would
+    // go to the same failing provider.  (ST-4692 W11: the skip row now also says what failed.)
+    const reply = await requestLessonText(lessonPolicy, lessonEndpoints[0], userId, userContent);
+    if (reply.text === undefined) return { written: false, skippedReason: "no_llm_key", failure: reply.failure };
+    parsed = reply.lessons;
+    if (!parsed) return { written: false, skippedReason: "unparseable_llm_response", failure: reply.failure };
+  }
+  if (!parsed) return { written: false, skippedReason: "no_llm_key" };
 
   const lessonLines = parsed.lessons.map(({ lesson, direction }) => `(${direction}) ${lesson}`);
   const lessons = [
@@ -1232,7 +1510,193 @@ async function generatePostMortemLessons(
 }
 
 /**
- * Real LLM call (same plumbing as post-mortem.ts). Returns undefined when no key is configured.
+ * ST-4692 (amendment D, lead decision D6): the models the lesson pass may run on when the Green
+ * seat is a Model Set, in the order it tries them.  The stored seat value is then the rotation
+ * sentinel, which only a strategy run resolves, so this pass used to skip every lesson while a set
+ * was on.
+ *   - A stored set (at least one member) bounds it.  The decision's own proposer goes first only
+ *     when it IS a member, compared by own id (D4); then the members in stored order, read the
+ *     way a run serves them (D3: a hand-typed member as typed, an owner-directed migration
+ *     followed, an unmarked retired tick never).  A model the owner left out of the set is never
+ *     called, and a set none of whose members can be served gives no model: a non-empty stored
+ *     set never falls back to the whole pool (D2).
+ *   - No stored members (the seat draws from every offered model): the decision's own proposer
+ *     when it is an offered catalog model, and nothing else.  No default model is invented.
+ */
+function lessonModelCandidates(policy: Pick<TradingPolicy, "llmRotationModels">, decisionModel: string | undefined): string[] {
+  const proposer =
+    typeof decisionModel === "string" && decisionModel.trim() && !isModelRotationSentinel(decisionModel) ? decisionModel.trim() : undefined;
+  if (plainSetMemberIds(policy.llmRotationModels).length > 0) {
+    const members = servableSetMemberIds(policy.llmRotationModels);
+    const proposerOwnId = proposer ? ownModelId(proposer) : "";
+    const proposerMember = proposerOwnId ? members.find((member) => ownModelId(member) === proposerOwnId) : undefined;
+    return proposerMember ? [proposerMember, ...members.filter((member) => member !== proposerMember)] : members;
+  }
+  return proposer && CATALOG_DISPLAY_SLUGS.includes(displaySlugFor(proposer)) ? [proposer] : [];
+}
+
+type LessonEndpoint = ReturnType<typeof resolveLlmEndpoint>;
+
+/** Pass-scoped state of the lesson loop: the set members whose call already failed (D6). */
+interface LessonPassState {
+  failedEndpoints: Set<string>;
+  /** Each failed member's own error, by endpoint key (ST-4692 W11), so a decision that makes no
+   *  request because its every member already failed says why on its skip row with ITS members'
+   *  failure.  Keyed per endpoint, not one per pass: under whole-pool rotation two decisions can
+   *  have different single endpoints, and one's failure must never be stamped on the other's row
+   *  (ST-4692 review G-C-2). */
+  failureByEndpoint?: Map<string, LessonCallFailure>;
+}
+
+/**
+ * The failure an exhausted decision reports: the one recorded for the LAST of its own endpoints,
+ * in its own order, that has one (what a decision that did make the requests reports: its last
+ * member).  Undefined when none of its endpoints has one: never another decision's failure.
+ */
+function exhaustedLessonFailure(endpoints: LessonEndpoint[], failures: ReadonlyMap<string, LessonCallFailure> | undefined): LessonCallFailure | undefined {
+  if (!failures) return undefined;
+  for (let index = endpoints.length - 1; index >= 0; index -= 1) {
+    const failure = failures.get(lessonEndpointKey(endpoints[index]!));
+    if (failure) return failure;
+  }
+  return undefined;
+}
+
+function lessonEndpointKey(endpoint: LessonEndpoint): string {
+  return `${endpoint.provider}|${endpoint.model}`;
+}
+
+/**
+ * What the lesson pass can call for one decision (ST-4692).
+ *   - `endpoints`: models with a key, in the order to try them.  `failover` is true for a Model
+ *     Set seat: a failed call moves on to the next one (D6).  A Single Model seat has exactly one.
+ *   - `no_llm_key`: a Single Model seat with no model or no key configured.  Every decision would
+ *     get the same answer, so the pass stops asking (the batch ends, as it always did).
+ *   - `no_lesson_model`: a Model Set seat that offers THIS decision nothing to call.  It is set
+ *     aside alone and the pass goes on.  No default model is invented for it.
+ */
+type LessonTargets =
+  | { kind: "endpoints"; endpoints: LessonEndpoint[]; failover: boolean }
+  | { kind: "no_llm_key" }
+  | { kind: "no_lesson_model" };
+
+/** Resolve the lesson targets.  Local only: credential lookups, never a request. */
+function resolveLessonTargets(policy: TradingPolicy, userId: string, decisionModel: string | undefined): LessonTargets {
+  const defaultUrl = "https://api.openai.com/v1/chat/completions";
+  if (!isModelRotationSentinel(policy.llmModel)) {
+    // Single Model seat: unchanged.  The decision's own model is not used here, so the owner's
+    // configured model reviews every decision as before.
+    // No-defaults safety net: resolveLlmEndpoint maps an unconfigured model to "", so a blank
+    // model with a present key is unconfigured: skip cleanly rather than POST model:"" (which
+    // 400s on every post-mortem lesson call).  Same contract as strategy-tuning's local-rules gate.
+    const endpoint = resolveLlmEndpoint(policy, userId, defaultUrl);
+    return endpoint.key && endpoint.model ? { kind: "endpoints", endpoints: [endpoint], failover: false } : { kind: "no_llm_key" };
+  }
+  const endpoints: LessonEndpoint[] = [];
+  const seen = new Set<string>();
+  for (const candidate of lessonModelCandidates(policy, decisionModel)) {
+    // A Code CLI-only model runs nowhere else: only while this user's route for it is ready (the
+    // same check servableSeatSetMember makes for the other consumers outside a run).
+    if (isCodeCliOnlyModel(candidate) && !codeCliOnlyModelServable(candidate, userId)) continue;
+    try {
+      const endpoint = resolveLlmEndpoint({ ...policy, llmModel: candidate }, userId, defaultUrl);
+      if (!endpoint.key || !endpoint.model || seen.has(lessonEndpointKey(endpoint))) continue;
+      seen.add(lessonEndpointKey(endpoint));
+      endpoints.push(endpoint);
+    } catch {
+      // Not servable on this user's routes: the next member.
+    }
+  }
+  return endpoints.length > 0 ? { kind: "endpoints", endpoints, failover: true } : { kind: "no_lesson_model" };
+}
+
+/**
+ * Which decisions the lesson pass has a model for, asked WITHOUT calling one (ST-4692).  The
+ * maturation pass uses it to keep a decision the Model Set cannot serve out of the lesson slots
+ * and out of the way of later decisions.
+ *
+ * Cost per pass: one policy read, then local endpoint lookups: once for a stored set (it offers
+ * every decision the same members, the proposer only moves to the front), and once per DISTINCT
+ * proposing model for a seat with no stored members.  No request, no write.  A Single Model seat
+ * answers `true` for everything: there the call path itself reports a missing key, as before.
+ */
+function lessonModelProbe(
+  userId: string,
+  llmOverride: OutcomeLessonLlm | undefined
+): {
+  /** True only for a seat with no stored members: only there can one decision be served and
+   *  another not, so only there does the retry pass read further down the queue, page by page
+   *  (pagedLessonRetryQueue).  Otherwise the queue is read once, as before. */
+  lookAhead: boolean;
+  has: (decisionCase: SocraticDecisionCase) => boolean;
+  /** True when the decision has a model that has not failed in this pass (`failed` holds the
+   *  pass's failed endpoints, see LessonPassState). */
+  hasLive: (decisionCase: SocraticDecisionCase, failed: ReadonlySet<string>) => boolean;
+} {
+  const everything = { lookAhead: false, has: () => true, hasLive: () => true };
+  if (llmOverride) return everything;
+  let policy: TradingPolicy;
+  try {
+    policy = getPolicy(userId);
+  } catch {
+    // Unreadable policy: leave the decision to the call path, which reports it per decision.
+    return everything;
+  }
+  if (!isModelRotationSentinel(policy.llmModel)) return everything;
+  const lookAhead = plainSetMemberIds(policy.llmRotationModels).length === 0;
+  const byProposer = new Map<string, string[]>();
+  const endpointKeys = (decisionCase: SocraticDecisionCase): string[] => {
+    const proposer = lookAhead ? (decisionCase.model ?? "").trim().toLowerCase() : "";
+    let keys = byProposer.get(proposer);
+    if (keys === undefined) {
+      const targets = resolveLessonTargets(policy, userId, decisionCase.model);
+      keys = targets.kind === "endpoints" ? targets.endpoints.map(lessonEndpointKey) : [];
+      byProposer.set(proposer, keys);
+    }
+    return keys;
+  };
+  return {
+    lookAhead,
+    has: (decisionCase) => endpointKeys(decisionCase).length > 0,
+    hasLive: (decisionCase, failed) => endpointKeys(decisionCase).some((key) => !failed.has(key))
+  };
+}
+
+/**
+ * The lesson retry queue, read lazily, oldest first, one page of LESSON_RETRY_PAGE at a time
+ * (ST-4692 review, ledger-engine-3).  Each call returns the next decision `keep` accepts.  The next
+ * page is read, from the last row the previous page returned (keyset cursor), only once the
+ * accepted decisions already read are used up.  Reading stops at the end of the queue or after
+ * LESSON_RETRY_PAGE_BUDGET pages, whichever comes first.  `keep` sees every row read exactly once
+ * (it may count what it turns down).  The end of the queue and the cursor come from what the query
+ * returned, before `keep` filters: a page of rows this pass cannot use is not the end.
+ */
+function pagedLessonRetryQueue(
+  userId: string,
+  connectedAccountId: string | undefined,
+  keep: (decisionCase: SocraticDecisionCase) => boolean
+): () => SocraticDecisionCase | undefined {
+  const accepted: SocraticDecisionCase[] = [];
+  let after: { createdAt: string; id: string } | undefined;
+  let pagesRead = 0;
+  let ended = false;
+  return () => {
+    while (accepted.length === 0 && !ended && pagesRead < LESSON_RETRY_PAGE_BUDGET) {
+      const page = listSocraticDecisionCasesNeedingLessons(userId, { limit: LESSON_RETRY_PAGE, connectedAccountId, ...(after ? { after } : {}) });
+      pagesRead += 1;
+      if (page.length < LESSON_RETRY_PAGE) ended = true;
+      const last = page[page.length - 1];
+      if (last) after = { createdAt: last.createdAt, id: last.id };
+      for (const decisionCase of page) if (keep(decisionCase)) accepted.push(decisionCase);
+    }
+    return accepted.shift();
+  };
+}
+
+/**
+ * Real LLM call (same plumbing as post-mortem.ts). Returns undefined when there is nothing to
+ * call for this decision (no key, or a Model Set that offers it no model) or the call failed.
+ * Under a Model Set it tries the members in order until one answers with usable lessons (D6).
  *
  * INTENTIONALLY EXEMPT from strategy.ts's run-scoped usage-budget model downgrade: this job runs
  * fire-and-forget, detached from any single `runStrategyOnce` call's lifetime (it matures cases
@@ -1240,18 +1704,79 @@ async function generatePostMortemLessons(
  * single well-defined "this run's downgrade" to hand it. It always re-reads the owner's persisted
  * (undowngraded) policy — same behavior as before the usage-budget downgrade existed.
  */
-export async function callLessonLlm(userId: string, userContent: string): Promise<string | undefined> {
+export async function callLessonLlm(
+  userId: string,
+  userContent: string,
+  options: { /** The model that proposed the decision being reviewed (SocraticDecisionCase.model). */ decisionModel?: string } = {}
+): Promise<string | undefined> {
   const policy = getPolicy(userId);
-  const { url, key, model, provider, keySource, keyRef, transport } = resolveLlmEndpoint(
-    policy,
-    userId,
-    "https://api.openai.com/v1/chat/completions"
-  );
-  // No-defaults / rotation-sentinel safety net: resolveLlmEndpoint maps an unconfigured OR "__rotate__"
-  // model to "" outside a strategy run (rotation is resolved only inside runStrategyOnce), so a blank
-  // model with a present key must be treated as unconfigured — skip cleanly rather than POST model:""
-  // (which 400s on every post-mortem lesson call). Same contract as strategy-tuning's local-rules gate.
-  if (!key || !model) return undefined;
+  const targets = resolveLessonTargets(policy, userId, options.decisionModel);
+  if (targets.kind !== "endpoints") return undefined;
+  if (targets.failover) {
+    const answer = await requestLessonWithFailover(policy, targets.endpoints, userId, userContent, new Set<string>());
+    return answer.lessons ? answer.text : undefined;
+  }
+  const [endpoint] = targets.endpoints;
+  return endpoint ? (await requestLessonText(policy, endpoint, userId, userContent)).text : undefined;
+}
+
+/**
+ * Model Set failover for one decision (lead decision D6): call the members in order and stop at
+ * the first answer with usable lessons.  A member whose call failed (HTTP error, thrown request,
+ * empty or unusable reply) is noted in `failed` so the rest of the pass does not ask it again.
+ * When every member failed, `lessons` is absent and `failure` is the LAST member's specific error
+ * (ST-4692 W11), with the model and provider it went to.
+ */
+async function requestLessonWithFailover(
+  policy: TradingPolicy,
+  endpoints: readonly LessonEndpoint[],
+  userId: string,
+  userContent: string,
+  failed: Set<string>,
+  /** The pass's failure per endpoint (LessonPassState.failureByEndpoint); optional. */
+  failures?: Map<string, LessonCallFailure>
+): Promise<{ text?: string; lessons?: ParsedLessonResponse; failure?: LessonCallFailure }> {
+  let failure: LessonCallFailure | undefined;
+  for (const endpoint of endpoints) {
+    let memberFailure: LessonCallFailure | undefined;
+    try {
+      const reply = await requestLessonText(policy, endpoint, userId, userContent);
+      if (reply.text !== undefined && reply.lessons) return { text: reply.text, lessons: reply.lessons };
+      memberFailure = reply.failure;
+    } catch (err) {
+      console.warn("[outcome-engine] post-mortem LLM call failed:", err instanceof Error ? err.message : String(err));
+      memberFailure = { ...describeLlmThrownFailure(err), model: endpoint.model, provider: endpoint.provider };
+    }
+    failure = memberFailure;
+    const key = lessonEndpointKey(endpoint);
+    failed.add(key);
+    if (memberFailure) failures?.set(key, memberFailure);
+  }
+  return failure ? { failure } : {};
+}
+
+/** The lessons in a reply, or undefined when it holds none the pass can write. */
+function usableLessonResponse(text: string): ParsedLessonResponse | undefined {
+  const parsed = parseLessonResponse(text);
+  return parsed && parsed.lessons.length > 0 ? parsed : undefined;
+}
+
+/**
+ * POST the post-mortem prompt to an endpoint that is already resolved.  `text` is undefined when
+ * the call brought nothing back (an HTTP error, no text); `lessons` is set only when the reply
+ * holds lessons the pass can write.  The usage row of an answered call says which (lead decision
+ * D8): `success` for a usable reply, `error` for one with no usable content; its cost stays.
+ * `failure` (ST-4692 W11) says what went wrong when there are no lessons: the HTTP status and the
+ * provider's own detail, or an empty or unusable reply (its length only, never its text).  A
+ * thrown request is left to the caller.
+ */
+async function requestLessonText(
+  policy: TradingPolicy,
+  endpoint: LessonEndpoint,
+  userId: string,
+  userContent: string
+): Promise<{ text?: string; lessons?: ParsedLessonResponse; failure?: LessonCallFailure }> {
+  const { url, key, model, provider, keySource, keyRef, transport } = endpoint;
 
   const body = buildLlmRequestBody(
     { provider, transport },
@@ -1278,26 +1803,47 @@ export async function callLessonLlm(userId: string, userContent: string): Promis
       tags: ["outcome-engine", "post-mortem"],
       output: (result: { text?: string }) => summarizeOpenAiResponseText(result.text)
     },
-    async () => {
+    async (): Promise<{ text?: string; lessons?: ParsedLessonResponse; failure?: LessonCallFailure }> => {
+      // Lead decision D8: the caller owns the timer, from just before the request to after the
+      // body has been read, whatever the observability wrapper does.
+      const startedAt = Date.now();
       const response = await llmFetch(url, {
         method: "POST",
         headers: llmAuthHeaders({ provider, key }),
         body: JSON.stringify(body)
       });
       if (!response.ok) {
-        console.warn(
-          "[outcome-engine] post-mortem LLM call failed:",
-          humanizeLlmError(await response.text().catch(() => ""), { provider, status: response.status })
-        );
-        return { text: undefined };
+        const errorBody = await response.text().catch(() => "");
+        console.warn("[outcome-engine] post-mortem LLM call failed:", humanizeLlmError(errorBody, { provider, status: response.status }));
+        return { text: undefined, failure: { ...describeLlmHttpFailure(errorBody, { status: response.status, model }), model, provider } };
       }
       const payload = await response.json();
-      recordLlmUsage({ userId, provider, model, context: "outcome-postmortem", keySource, keyRef, connectedAccountId: policy.connectedAccountId, providerRequestId: providerRequestIdFromPayload(provider, payload), ...extractLlmUsage(payload) });
-      const text = extractLlmText(payload);
-      return { text: typeof text === "string" ? text : undefined };
+      const latencyMs = Date.now() - startedAt;
+      const raw = extractLlmText(payload);
+      const text = typeof raw === "string" ? raw : undefined;
+      const lessons = text === undefined ? undefined : usableLessonResponse(text);
+      const failure: LessonCallFailure | undefined = lessons
+        ? undefined
+        : text === undefined
+          ? { kind: "empty", detail: "The post-mortem reply held no text.", model, provider }
+          : { kind: "parse", detail: `The post-mortem reply (${text.length} characters) held no usable lessons.`, model, provider };
+      recordLlmUsage({
+        userId,
+        provider,
+        model,
+        context: "outcome-postmortem",
+        keySource,
+        keyRef,
+        connectedAccountId: policy.connectedAccountId,
+        providerRequestId: providerRequestIdFromPayload(provider, payload),
+        status: lessons ? "success" : "error",
+        latencyMs,
+        ...extractLlmUsage(payload)
+      });
+      return { text, lessons, failure };
     }
   );
-  return traced.text;
+  return { text: traced.text, lessons: traced.lessons, failure: traced.failure };
 }
 
 interface ParsedLessonResponse {

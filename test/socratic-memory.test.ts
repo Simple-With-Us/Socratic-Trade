@@ -94,5 +94,42 @@ describe("Socratic institutional memory documents", () => {
     expect(document.text).toContain("policy_outcome: blocked: Daily notional limit exceeded.");
     expect(document.text).toContain("rag_contribution: memory-rag score=0.820");
     expect(document.text).toContain("coach_notes: Prefer a basket");
+
+    // ST-4692 layout: the Red verdict and the outcome sit ahead of every long free-text field,
+    // so the store's head-keeping trim can never cut them (test/decision-memory-outcome.test.ts
+    // covers the long-document cases). This legacy verdict carries only `rejected`.
+    const labels = document.text.split("\n").map((line) => line.split(":")[0]);
+    expect(labels).toEqual([
+      "Socratic institutional memory case",
+      "ticker",
+      "timestamp",
+      "final_action",
+      "side",
+      "authority",
+      "thesis_tag",
+      "entry_market_regime",
+      "red_verdict",
+      "outcome",
+      "broker_argument",
+      "critic_counter_argument",
+      "lessons",
+      "policy_outcome",
+      "autonomy_override",
+      "evidence",
+      "rag_contribution",
+      "coach_notes"
+    ]);
+    expect(document.text).toContain("red_verdict: reject");
+    expect(document.text).toContain("outcome: pending");
+    expect(document.metadata).toMatchObject({
+      red_verdict: "reject",
+      red_model: "critic-model",
+      red_model_class: "unclassified:critic-model",
+      executed: false
+    });
+    // No proposer was recorded on this case, and no outcome has been measured yet.
+    expect(document.metadata).not.toHaveProperty("green_model");
+    expect(document.metadata).not.toHaveProperty("outcome_status");
+    expect(document.metadata).not.toHaveProperty("return_pct");
   });
 });

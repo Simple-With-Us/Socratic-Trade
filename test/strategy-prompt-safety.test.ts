@@ -211,7 +211,8 @@ describe("prompt-safety fencing + receipts (advisory only)", () => {
     // 2.17.0: Red Job 1 also fact-checks reviewerFilingsPack
     // 2.19.0: a held short (side 'short') is closed with cover, never sell / bracketed buy
     // 2.19.1: long-only schema offers side 'cover' while a short is held (and the prompt says so)
-    expect(STRATEGY_PROMPT_VERSION).toBe("agentic-strategy@2.19.1");
+    // 2.20.0: analog cards carry action / outcome / critic / models, the side convention and what is not graded
+    expect(STRATEGY_PROMPT_VERSION).toBe("agentic-strategy@2.20.0");
   });
 
   it("(a) buildBullSystem/buildRedTeamReviewSystem carry the data-not-command clause; reflection only by reference", async () => {
@@ -245,6 +246,11 @@ describe("prompt-safety fencing + receipts (advisory only)", () => {
     expect(bull).toContain("Treat them as advisory evidence.");
     expect(bull).toContain("Weigh COUNTEREXAMPLE rows as dissent");
     expect(bull).toContain("Do not copy size or side from a past analog.");
+    // ST-4692 D10: the sign convention of a card's returns, and what is not graded, stated once.
+    expect(bull).toContain(
+      "Returns on a card are side-adjusted: positive means the decided direction worked (for a sell or a short, the price fell)."
+    );
+    expect(bull).toContain("Filled exits, and ideas that expired, were withdrawn or were never placed, are not graded.");
     // Owner strategy prompt is fenced; reflection appears only BY REFERENCE (no interpolation slot).
     expect(bull).toContain("<owner_strategy_prompt>");
     expect(bull).toContain("</owner_strategy_prompt>");

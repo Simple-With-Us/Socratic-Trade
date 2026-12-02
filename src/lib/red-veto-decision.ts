@@ -53,6 +53,13 @@ export function recordRedVetoDecisionRow(input: {
   proposal: TradeProposal;
   /** The Red reviewer's rejection rationale (without the red_team_veto prefix).  */
   reason: string;
+  /**
+   * When the veto happened, for a case written after the fact (ST-4692 D11:
+   * scripts/ops/backfill-veto-decision-cases.ts).  Dates a NEW row only; an existing row keeps
+   * its createdAt.  A value that does not parse as a time is ignored (the row is dated now), so
+   * the backfill's own instant check refuses it.  Live callers omit it: the row is dated now.
+   */
+  decidedAt?: string;
 }): string | undefined {
   const id = redVetoDecisionId(input.runId, input.proposal.symbol, proposalFingerprint(input.proposal));
   const decision: PolicyDecision = { approved: false, reasons: [`red_team_veto: ${input.reason}`] };
@@ -69,6 +76,8 @@ export function recordRedVetoDecisionRow(input: {
     decision
   });
   const now = new Date().toISOString();
+  const decidedMs = input.decidedAt === undefined ? Number.NaN : Date.parse(input.decidedAt);
+  const decidedAt = Number.isFinite(decidedMs) ? new Date(decidedMs).toISOString() : now;
   const existing = getSocraticDecisionCase(id, input.userId);
   // Re-record keeps the matured outcome/lessons/coach notes and the original createdAt;
   // proposal_id moves to the newest veto's trade_proposals row so the ledger link is current.
@@ -86,9 +95,10 @@ export function recordRedVetoDecisionRow(input: {
       }
     : {
         ...base,
-        createdAt: now,
+        createdAt: decidedAt,
         updatedAt: now
       };
+  // createdAt reaches created_at on INSERT only, so an existing row's date never moves.
   upsertSocraticDecisionCase({ ...caseFile, userId: input.userId });
   return id;
 }

@@ -39,7 +39,16 @@ import { deriveReality, estimatedClosingPnl, isClosingOrder, positionMarkPrice, 
 import { cx, fmtMoney, fmtNum, fmtPct, fmtQty, fmtSignedMoney, timeUntil, EM_DASH } from "../lib/format";
 import { plainLabel, thesisTagLabel } from "../lib/labels";
 import { modelDisplayName } from "../lib/models";
-import { redTeamCardState, redTeamFailureMeta, redTeamFailureModel, redTeamVerdictLabel } from "../lib/red-team";
+import {
+  redTeamCardState,
+  redTeamFailureMeta,
+  redTeamFailureModel,
+  redTeamHoldReasonsForDisplay,
+  redTeamHoldTextForDisplay,
+  redTeamRetryOffered,
+  redTeamVerdictLabel,
+  type RedTeamSeatUnavailable
+} from "../lib/red-team";
 import { EXIT_ONLY_OWNER_APPROVE_NOTE } from "@/lib/proposal-actions";
 import { HOLD_REASON_LABELS } from "@/lib/hold-reason";
 import { ProposalScorecardBlock } from "./proposal-scorecard";
@@ -119,23 +128,24 @@ function failoverCause(fallback: NonNullable<TradeProposal["greenServedByFallbac
 export function modelProvenance(p: TradeProposal, policy: TradingPolicy | undefined): string {
   const configured = policy?.llmModel?.trim();
   const served = p.proposedByModel?.trim();
-  // A rotating policy EXPECTS a different served model each run — say so plainly instead of
-  // leaking the raw "__rotate__" sentinel and framing the rotation pick as an anomaly.
+  // A seat on Model Set EXPECTS a different served model each run — say so plainly instead of
+  // leaking the raw "__rotate__" sentinel and framing the model drawn as an anomaly.  (ST-4692
+  // review, ui-copy-intent-14: the screens say Model Set, not rotation.)
   const rotating = isModelRotationSentinel(configured);
   // A persisted failover receipt outranks both branches below: it is the only source that knows
   // the served model was NOT the model the run intended, and it must not be dressed up as a pick.
   if (served && p.greenServedByFallback) {
     const cause = failoverCause(p.greenServedByFallback);
     return rotating
-      ? `configured to rotate; rotation pick ${cause}; served by fallback ${served}`
+      ? `Model Set; drawn model ${cause}; served by fallback ${served}`
       : `${cause}; served by fallback ${served}`;
   }
-  if (served && rotating) return `configured to rotate; served ${served} (this run's rotation pick)`;
+  if (served && rotating) return `Model Set; served ${served} (the model drawn for this run)`;
   const normConfigured = normalizeModelId(configured);
   const normServed = normalizeModelId(served);
   if (served && configured && normServed !== normConfigured) return `served ${served}; configured primary was ${configured}`;
   if (served) return `served ${served}`;
-  if (rotating) return "policy rotates models each run; the concrete pick was not persisted on this legacy proposal";
+  if (rotating) return "Model Set; the model drawn was not recorded on this legacy proposal";
   if (configured) return `configured primary ${configured}; served model not persisted on this legacy proposal`;
   return "served model not exposed on this proposal";
 }
@@ -144,9 +154,10 @@ export function fallbackProvenance(p: TradeProposal, policy: TradingPolicy | und
   const fallbackModels = policy?.llmFallbackModels?.filter(Boolean) ?? [];
   const normServed = normalizeModelId(p.proposedByModel);
   const normFallbackModels = fallbackModels.map(normalizeModelId);
-  // The proposal's OWN receipt wins over every inference below.  The run appends implicit pool
-  // fallbacks when the Green seat rotates and the owner listed none, so "rotating, therefore not a
-  // failover" was never a safe deduction — it just happened to be unfalsifiable from this file.
+  // The proposal's OWN receipt wins over every inference below.  A seat on Model Set fails over to
+  // other models (inside its set, or across every offered model when no set is stored), so "on a
+  // set, therefore not a failover" was never a safe deduction — it just happened to be
+  // unfalsifiable from this file.
   if (p.proposedByModel && p.greenServedByFallback) {
     const fallback = p.greenServedByFallback;
     const position = fallback.attempt && fallback.attempts ? ` (attempt ${fallback.attempt} of ${fallback.attempts})` : "";
@@ -154,7 +165,7 @@ export function fallbackProvenance(p: TradeProposal, policy: TradingPolicy | und
   }
   if (p.proposedByModel && normFallbackModels.includes(normServed)) return `served by configured fallback ${p.proposedByModel}`;
   if (p.proposedByModel && isModelRotationSentinel(policy?.llmModel)) {
-    return "policy rotates models — this run's rotation pick served; no failover was recorded";
+    return "Model Set — the model drawn for this run served; no failover was recorded";
   }
   const normConfigured = normalizeModelId(policy?.llmModel);
   if (p.proposedByModel && policy?.llmModel && normServed !== normConfigured) return "served model differs from configured primary";
@@ -189,18 +200,23 @@ export function redTeamCollapsedChip(
   redCard: ReturnType<typeof redTeamCardState>,
   verdict: TradeProposal["redTeamVerdict"] | undefined,
   overrideApplied?: boolean,
-  configuredRedTeamModel?: string | null
+  configuredRedTeamModel?: string | null,
+  redSeatUnavailable?: RedTeamSeatUnavailable
 ): RedTeamSummaryChip {
   // Alias used by tests / call sites that prefer the program name.
-  return redTeamSummaryChip(redCard, verdict, overrideApplied, configuredRedTeamModel);
+  return redTeamSummaryChip(redCard, verdict, overrideApplied, configuredRedTeamModel, redSeatUnavailable);
 }
 
-/** Program name for the collapsed-card AI-critic chip (PR-A2). */
+/** Program name for the collapsed-card AI-critic chip (PR-A2).  `redSeatUnavailable` is the
+ *  proposal's `modelSelection.red.unavailable` receipt (ST-4692 review, lead decisions D1 and D2):
+ *  the review was held because no reviewer independent of the proposer could run, although one is
+ *  configured, so the chip says that instead of "not configured". */
 export function redTeamSummaryChip(
   redCard: ReturnType<typeof redTeamCardState>,
   verdict: TradeProposal["redTeamVerdict"] | undefined,
   overrideApplied?: boolean,
-  configuredRedTeamModel?: string | null
+  configuredRedTeamModel?: string | null,
+  redSeatUnavailable?: RedTeamSeatUnavailable
 ): RedTeamSummaryChip {
   if (redCard === "verdict-panel" && verdict) {
     if (!verdict.available) {
@@ -208,7 +224,10 @@ export function redTeamSummaryChip(
       // "Red team FAILED (malformed response) — DeepSeek" and the console hid it. A
       // not-configured "failure" is a different situation (nothing tried to run) and gets a
       // muted, distinctly-labeled chip instead of the warn failure treatment.
-      const failureMeta = redTeamFailureMeta(verdict.failureKind);
+      const failureMeta = redTeamFailureMeta(verdict.failureKind, redSeatUnavailable);
+      if (redSeatUnavailable) {
+        return { tone: "warn", label: "AI critic: no independent reviewer", title: failureMeta.title };
+      }
       if (verdict.failureKind === "not_configured") {
         return { tone: "muted", label: "AI critic: not configured", title: failureMeta.title };
       }
@@ -363,21 +382,29 @@ export const ApprovalCard = memo(function ApprovalCard({
   // predate per-proposal model stamping on a policy whose Red model was since cleared (or rotates).
   const redConfigured = isModelRotationSentinel(snapshot?.policy.redTeamLlmModel) ? null : (snapshot?.policy.redTeamLlmModel?.trim() || null);
   const redModel = p.redTeamVerdict?.model?.trim() || redConfigured || "unknown";
-  // FAILED review: attribute honestly — never blame a fallback model that provably never ran.
-  const redFailure = redTeamFailureMeta(p.redTeamVerdict?.failureKind);
+  // FAILED review: attribute honestly — never blame a fallback model that provably never ran.  A
+  // review held because no reviewer independent of the proposer could run (ST-4692 review, D1/D2)
+  // carries the seat's receipt; it drives the label, the hover text and Retry.
+  const redSeatUnavailable =
+    p.redTeamVerdict && !p.redTeamVerdict.available ? p.modelSelection?.red?.unavailable : undefined;
+  const redFailure = redTeamFailureMeta(p.redTeamVerdict?.failureKind, redSeatUnavailable);
+  const redRetryOffered = redTeamRetryOffered(p.redTeamVerdict, redSeatUnavailable);
   const redFailureModel =
     p.redTeamVerdict && !p.redTeamVerdict.available ? redTeamFailureModel(p.redTeamVerdict, snapshot?.policy.redTeamLlmModel) : null;
   // Exactly one Red Team section renders — the verdict panel (success OR failure), the legacy
   // "unavailable" callout, or the "no review triggered" note. A total function keeps them mutually
   // exclusive so a failed review can never render as both the panel and the callout (dedup).
   const redCard = redTeamCardState(Boolean(p.redTeamVerdict), pending.decision.adversaryUnavailable === true);
-  const humanReviewReasons = proposalHumanReviewReasons(p);
+  // The run stored a D1/D2 hold as "(not configured)"; with the receipt the block (and the Policy
+  // gate list below) says "no independent reviewer", like the chip (strategy-ui-v2).  Display only.
+  const humanReviewReasons = redTeamHoldReasonsForDisplay(proposalHumanReviewReasons(p), redSeatUnavailable);
   const greenRationale = proposalGreenRationale(p);
   const redCollapsed = redTeamCollapsedChip(
     redCard,
     p.redTeamVerdict,
     pending.decision.socraticOverride?.applied,
-    snapshot?.policy.redTeamLlmModel
+    snapshot?.policy.redTeamLlmModel,
+    redSeatUnavailable
   );
   const sizeText =
     typeof p.dollarAmount === "number"
@@ -570,7 +597,7 @@ export const ApprovalCard = memo(function ApprovalCard({
                 {delayedFallbackStampTitle()}
               </p>
             )}
-            {p.redTeamVerdict && !p.redTeamVerdict.available && p.redTeamVerdict.failureKind !== "not_configured" && (
+            {redRetryOffered && (
               <div className="flex flex-wrap items-center gap-2">
                 <Btn variant="outline" size="sm" disabled={busy !== null} onClick={() => void retryCritic()}>
                   {busy === "retry" ? "Retrying Red Team…" : "Retry Red Team"}
@@ -656,11 +683,11 @@ export const ApprovalCard = memo(function ApprovalCard({
                     className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]"
                     title={
                       greenPolicyRotates
-                        ? "The policy rotates models each run; this legacy proposal predates per-proposal model stamping, so the concrete rotation pick was not recorded."
+                        ? "The Green Team is on Model Set; this legacy proposal predates per-proposal model stamping, so the model drawn was not recorded."
                         : "This legacy proposal has no served-model stamp and no model is currently configured.  The app has no hidden Green Team default."
                     }
                   >
-                    ({greenPolicyRotates ? "policy rotates models" : "model not recorded"})
+                    ({greenPolicyRotates ? "Model Set" : "model not recorded"})
                   </span>
                 )}
               </div>
@@ -715,7 +742,7 @@ export const ApprovalCard = memo(function ApprovalCard({
                 <ModelBadge modelId={redFailureModel} title="The adversarial reviewer model that failed to produce a verdict" />
               ) : (
                 <span className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]" title={redFailure.title}>
-                  no reviewer model configured
+                  {redSeatUnavailable ? "no independent reviewer" : "no reviewer model configured"}
                 </span>
               )}
             </div>
@@ -738,7 +765,7 @@ export const ApprovalCard = memo(function ApprovalCard({
                   trigger: {redTrigger.label}
                 </Chip>
               )}
-              {!p.redTeamVerdict.available && p.redTeamVerdict.failureKind !== "not_configured" && (
+              {redRetryOffered && (
                 <Btn variant="outline" size="sm" disabled={busy !== null} onClick={() => void retryCritic()}>
                   {busy === "retry" ? "Retrying Red Team…" : "Retry Red Team"}
                 </Btn>
@@ -950,7 +977,7 @@ export const ApprovalCard = memo(function ApprovalCard({
           {pending.decision.reasons.length > 0 ? (
             <ul className="list-disc pl-4 text-[color:var(--con-muted)]">
               {pending.decision.reasons.map((r, i) => (
-                <li key={i}>{r}</li>
+                <li key={i}>{redTeamHoldTextForDisplay(r, redSeatUnavailable)}</li>
               ))}
             </ul>
           ) : (

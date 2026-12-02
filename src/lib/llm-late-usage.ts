@@ -14,8 +14,25 @@
 //
 // The ledger rows this writes carry a distinct `context` suffix (`-late`) precisely so the Usage
 // page can show them as their own line: they are real spend for an answer the run did not use.
+//
+// The row of a late NON-OK reply (ST-4692 W6) is written with status "error", because that is how
+// every statistics reader counts a failed attempt (D8).  Which replies get a row is unchanged (the
+// body must parse as JSON).
+//   - llm-stats.ts (the admin LLM stats) counts a NULL status as a SUCCESSFUL call and "error" as a
+//     failed one (failedCalls / errorCalls).  A token-less NULL row for a late HTTP 400 read there
+//     as a success (seen in production on 2026-09-10).
+//   - the ops run inspector (ops-runs.ts) counts it in the run's failedAttempts.
+//   - model-stats.ts and model-class-stats.ts route every `-late` row to lateCalls / lateCostUsd
+//     before they read the status, so they count it exactly as before; the latency samples read
+//     only the live contexts, so the row never becomes a response-time sample either.
+//   - getLlmUsageByStrategyRun drops a zero-cost error row, so a refused late call no longer counts
+//     as a run that model served.
+// Writing no row at all was the alternative; it would hide a call the provider may still have
+// billed (an error envelope can carry a usage block) and break this module's rule that a late call
+// is never invisible.  A late reply that was OK keeps its NULL status, as before.
 import { audit } from "./db";
 import { extractLlmText } from "./llm-call";
+import { boundedProviderErrorDetail, providerRequestIdFromErrorBody } from "./llm-errors";
 import type { LlmCallOutcome } from "./llm-request";
 import { extractLlmUsage, providerRequestIdFromPayload, recordLlmUsage } from "./llm-usage";
 import type { LlmKeySource } from "./db-api-keys";
@@ -38,6 +55,9 @@ export interface LateLlmCallContext {
    * the `-late` suffix: it is what distinguishes abandoned spend from spend the run consumed.
    */
   usageContext: string;
+  /** ST-4692: which team paid for the call, written on the LATE ledger row beside `runId` so
+   *  abandoned spend joins to its run and seat like the fast-path rows do. */
+  seat?: "green" | "red";
 }
 
 /** Max characters of the late reply kept on the audit — enough to see what was paid for. */
@@ -67,7 +87,14 @@ export function recordLlmCallOutcome(outcome: LlmCallOutcome, ctx: LateLlmCallCo
       late: outcome.late,
       ok: outcome.ok,
       status: outcome.status,
-      error: outcome.error
+      // Already redacted and capped by llmFetchCapturing (describeThrownLlmError), cause included.
+      error: outcome.error,
+      // W5: only present when the call said so (header-only facts of a failed response, the name
+      // of a thrown error, the hard cap firing), so an ordinary row is unchanged.
+      ...(outcome.errorName ? { errorName: outcome.errorName } : {}),
+      ...(outcome.timedOut ? { timedOut: outcome.timedOut } : {}),
+      ...(outcome.retryAfter ? { retryAfter: outcome.retryAfter } : {}),
+      ...(outcome.providerRequestId ? { providerRequestId: outcome.providerRequestId } : {})
     },
     ctx.userId,
     ctx.connectedAccountId
@@ -77,8 +104,26 @@ export function recordLlmCallOutcome(outcome: LlmCallOutcome, ctx: LateLlmCallCo
     try {
       let textSnippet: string | undefined;
       let usage: ReturnType<typeof extractLlmUsage> | undefined;
+      let metered = false;
+      let providerDetail: string | undefined;
+      let providerRequestId = outcome.providerRequestId;
       if (outcome.response) {
-        const payload = await outcome.response.json().catch(() => undefined);
+        // Read ONCE, as text, so a non-JSON error body (an HTML gateway page) is still described.
+        const bodyText = await outcome.response.text().catch(() => "");
+        let payload: unknown;
+        try {
+          payload = bodyText ? JSON.parse(bodyText) : undefined;
+        } catch {
+          payload = undefined;
+        }
+        if (!outcome.ok) {
+          // W6: the provider's own words for a late failure, redacted and capped at 500
+          // (boundedProviderErrorDetail), and the request id its envelope carried when the headers
+          // had none.
+          providerDetail = boundedProviderErrorDetail(bodyText, { status: outcome.status, model: ctx.model }) || undefined;
+          providerRequestId ??= providerRequestIdFromErrorBody(bodyText);
+        }
+        // A row is written when the body parsed, as before (a non-JSON body never got one).
         if (payload) {
           const text = extractLlmText(payload);
           textSnippet = typeof text === "string" && text ? text.slice(0, LATE_TEXT_SNIPPET_CHARS) : undefined;
@@ -95,11 +140,18 @@ export function recordLlmCallOutcome(outcome: LlmCallOutcome, ctx: LateLlmCallCo
             keyRef: ctx.keyRef,
             connectedAccountId: ctx.connectedAccountId,
             // The run that made the call, so its cost per run is charged to that run even when
-            // the reply lands after the next run started (ST-4693).
+            // the reply lands after the next run started (ST-4693), and so the late row joins to
+            // its run and seat like the fast-path rows do (ST-4692 decision join).
             runId: ctx.runId,
             providerRequestId: providerRequestIdFromPayload(ctx.provider, payload),
+            // No latency here on purpose (ST-4692): this reply was not used by the run, and its
+            // true duration is on the `llm_call_latency` audit above.  An OK reply keeps a NULL
+            // status; a NON-OK reply is a failed attempt, status "error" (W6, see the header).
+            ...(outcome.ok ? {} : { status: "error" as const }),
+            seat: ctx.seat,
             ...usage
           });
+          metered = true;
         }
       }
       audit(
@@ -114,9 +166,14 @@ export function recordLlmCallOutcome(outcome: LlmCallOutcome, ctx: LateLlmCallCo
           ok: outcome.ok,
           status: outcome.status,
           error: outcome.error,
+          ...(outcome.errorName ? { errorName: outcome.errorName } : {}),
+          ...(outcome.timedOut ? { timedOut: outcome.timedOut } : {}),
+          ...(providerDetail ? { providerDetail } : {}),
+          ...(outcome.retryAfter ? { retryAfter: outcome.retryAfter } : {}),
+          ...(providerRequestId ? { providerRequestId } : {}),
           textSnippet,
           usage,
-          metered: usage !== undefined
+          metered
         },
         ctx.userId,
         ctx.connectedAccountId

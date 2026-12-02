@@ -1,13 +1,24 @@
-import type { OrderSide } from "./types";
+import type { OrderSide, SeatModelSelection } from "./types";
 import type { RedTeamDebateResult } from "./red-team";
+
+/** Why a Red seat had no reviewer it may use (`proposal.modelSelection.red.unavailable`, or the
+ *  debate result's `selection.unavailable`).  Only its presence matters for the label. */
+export type RedSeatUnavailable = SeatModelSelection["unavailable"] | null | undefined;
 
 /**
  * Human-readable label for a RedTeamDebateResult.failureKind, used in rationale notes and audit
  * payloads so a reader (human approver or the outcome/audit UI) doesn't need to decode the enum.
  * Falls back to a generic label when failureKind is absent (older/legacy verdicts, or the in-flow
  * Bear's own reason string which doesn't carry a failureKind at all).
+ *
+ * ST-4692 review (lead decisions D1 and D2): a review held because Red has no model it may use
+ * other than the proposer's, or because no member of the Red set can run, keeps failureKind
+ * "not_configured" so every caller still routes it to a human.  When the seat's `unavailable`
+ * receipt is passed, the label says what really happened: a reviewer IS configured, but none is
+ * independent of the proposer right now.
  */
-export function describeRedTeamFailureKind(failureKind: RedTeamDebateResult["failureKind"]): string {
+export function describeRedTeamFailureKind(failureKind: RedTeamDebateResult["failureKind"], unavailable?: RedSeatUnavailable): string {
+  if (unavailable) return "no independent reviewer";
   switch (failureKind) {
     case "not_configured":
       return "not configured";
@@ -22,6 +33,18 @@ export function describeRedTeamFailureKind(failureKind: RedTeamDebateResult["fai
     default:
       return "unavailable";
   }
+}
+
+/**
+ * The owner-approval reason stored when the FINAL broker-adjusted size could not be re-reviewed by
+ * Red (ST-4692 final pass, F1).  The result's own seat receipt labels the failure, so a review held
+ * for want of an independent reviewer says so instead of "not configured".  One text for both
+ * callers: the strategy run (strategy.ts) and approval-time execution (strategy-execution.ts).
+ */
+export function finalSizeRedUnavailableReason(
+  finalRed: Pick<RedTeamDebateResult, "failureKind" | "reason"> & { selection?: { unavailable?: RedSeatUnavailable } }
+): string {
+  return `The final broker-adjusted size could not be re-reviewed by Red (${describeRedTeamFailureKind(finalRed.failureKind, finalRed.selection?.unavailable)}): ${finalRed.reason}`;
 }
 
 export interface AdversaryUnavailableRouting {
@@ -69,10 +92,14 @@ export function routeOnAdversaryUnavailable(
   // pending-approval card regardless of holdForHuman). Only affects the wording of the opt-in
   // de-risk-exit note so the rationale never claims an order is "proceeding" when propose authority
   // is still surfacing it for approval. Defaults true (decide-authority semantics).
-  autoExecutes: boolean = true
+  autoExecutes: boolean = true,
+  // ST-4692 review: the debate result's `selection.unavailable`, so the hold note says "no
+  // independent reviewer" instead of "not configured" when a reviewer is configured but none may
+  // review this trade (lead decisions D1 and D2).  Absent: the label is the failure kind's.
+  selectionUnavailable?: RedSeatUnavailable
 ): AdversaryUnavailableRouting {
   const isOpening = side === "buy" || side === "short";
-  const kindLabel = describeRedTeamFailureKind(failureKind);
+  const kindLabel = describeRedTeamFailureKind(failureKind, selectionUnavailable);
 
   if (isOpening) {
     return {

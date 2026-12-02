@@ -452,7 +452,10 @@ Feeding dozens of raw rationales, P&L lines, and redundant daily news into the t
   along `llmFallbackModels` (2026-07-31).  A malformed HTTP-200 JSON body now
   fails over the same way (`strategy_llm_failover` reason `malformed_response`).
   A rotating Green seat with no owner fallbacks appends two other eligible pool
-  models so a single glitching pick cannot kill the run.  When the cached
+  models so a single glitching pick cannot kill the run.  Since ST-4692 that
+  applies only when the seat has no Model Set or no member of its set is
+  eligible: a seat drawing from its own set fails over only to other members of
+  the set and ignores the named fallbacks.  When the cached
   OpenRouter credits check is below threshold, the strategy `run_failed`
   notification (and run summary) adds a distinct "credits look exhausted" hint
   — empty responses are the observed symptom of a near-zero prepaid balance.

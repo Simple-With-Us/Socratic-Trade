@@ -3,14 +3,14 @@
  * and/or Reviewer (red) model through the eligible curated models, one per strategy run, so
  * comparative live history accrues across models (proposals stamp `proposedByModel`).
  *
- * Covers: the pure representation-weighting rule (below-median and zero-usage models carry weight
- * 2, at/above-median weight 1 — an underrepresented model is twice as likely to be picked, an
- * overrepresented one still can be), proportional sampling with an injectable RNG (deterministic
- * picks + ~2:1 distribution sanity), the curated-pool exclusions, the credential-missing skip
- * (rotation never picks a model whose provider key doesn't resolve), commit-late pick auditing
- * (the audit IS the representation ledger — aborted runs never skew the weights), the same-model
- * guarantee across seats, per-account/per-seat representation scoping, the resolveOpenAiModel
- * safety net, and that the sentinel passes /api/policy validation.
+ * Covers: the pure weighting rule (ST-4692 thin-history tiers: no history or under a quarter of the
+ * median carries weight 4, under the median weight 2, the rest weight 1; random mode is uniform),
+ * proportional sampling with an injectable RNG (deterministic picks + distribution sanity), the
+ * curated-pool exclusions, the credential-missing skip (rotation never picks a model whose
+ * provider key doesn't resolve), commit-late pick auditing (an aborted run writes no pick audit),
+ * the history basis (the seat's own `llm_usage` rows, all accounts, all time — pick audits no
+ * longer move the weights), the same-model guarantee across seats, the resolveOpenAiModel safety
+ * net, and that the sentinel passes /api/policy validation.
  */
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -49,7 +49,7 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-describe("rotationRepresentationWeights (2x underrepresented rule)", () => {
+describe("rotationRepresentationWeights (ST-4692 thin-history tiers and random mode)", () => {
   const pool = ["m0", "m1", "m2"];
 
   it("assigns weight 2 below the median and weight 1 at or above it", async () => {
@@ -59,10 +59,39 @@ describe("rotationRepresentationWeights (2x underrepresented rule)", () => {
       ["m1", 2],
       ["m2", 3]
     ]);
+    // m0 = 1 is below the median (2) but not under a quarter of it (0.5): weight 2, not 4.
     expect(rotationRepresentationWeights(pool, counts)).toEqual([2, 1, 1]);
   });
 
-  it("treats zero-usage models as maximally underrepresented (weight 2) even when the median is 0", async () => {
+  it("assigns weight 4 to a model with under a quarter of the median history", async () => {
+    const { rotationRepresentationWeights } = await import("../src/lib/model-rotation");
+    const four = ["m0", "m1", "m2", "m3"];
+    // Median of [2, 9, 10, 12] is 9.5: 2 < 2.375 (thin), 9 < 9.5 (below median), the rest 1.
+    expect(
+      rotationRepresentationWeights(
+        four,
+        new Map([
+          ["m0", 2],
+          ["m1", 9],
+          ["m2", 10],
+          ["m3", 12]
+        ])
+      )
+    ).toEqual([4, 2, 1, 1]);
+    // Exactly a quarter of the median is NOT thin (strictly under): 3 of median 12 stays weight 2.
+    expect(
+      rotationRepresentationWeights(
+        pool,
+        new Map([
+          ["m0", 3],
+          ["m1", 12],
+          ["m2", 40]
+        ])
+      )
+    ).toEqual([2, 1, 1]);
+  });
+
+  it("treats zero-history models as thin (weight 4) even when the median is 0", async () => {
     const { rotationRepresentationWeights } = await import("../src/lib/model-rotation");
     // Median of [0, 0, 5] is 0 — the two unserved models are NOT below it, yet they must still be
     // favored. A model absent from the counts map is zero-usage too.
@@ -70,12 +99,12 @@ describe("rotationRepresentationWeights (2x underrepresented rule)", () => {
       ["m0", 0],
       ["m2", 5]
     ]);
-    expect(rotationRepresentationWeights(pool, counts)).toEqual([2, 2, 1]);
+    expect(rotationRepresentationWeights(pool, counts)).toEqual([4, 4, 1]);
   });
 
-  it("degrades to uniform on empty stats (all weight 2) and on equal representation (all weight 1)", async () => {
+  it("degrades to uniform on empty stats (all weight 4) and on equal history (all weight 1)", async () => {
     const { rotationRepresentationWeights } = await import("../src/lib/model-rotation");
-    expect(rotationRepresentationWeights(pool, new Map())).toEqual([2, 2, 2]);
+    expect(rotationRepresentationWeights(pool, new Map())).toEqual([4, 4, 4]);
     const equal = new Map([
       ["m0", 4],
       ["m1", 4],
@@ -92,7 +121,19 @@ describe("rotationRepresentationWeights (2x underrepresented rule)", () => {
       ["m1", Number.NaN],
       ["m2", 2]
     ]);
-    expect(rotationRepresentationWeights(pool, counts)).toEqual([2, 2, 1]);
+    expect(rotationRepresentationWeights(pool, counts)).toEqual([4, 4, 1]);
+  });
+
+  it("random mode gives every candidate weight 1 whatever its history", async () => {
+    const { rotationRepresentationWeights } = await import("../src/lib/model-rotation");
+    const counts = new Map([
+      ["m0", 0],
+      ["m1", 3],
+      ["m2", 900]
+    ]);
+    expect(rotationRepresentationWeights(pool, counts, "random")).toEqual([1, 1, 1]);
+    expect(rotationRepresentationWeights(pool, new Map(), "random")).toEqual([1, 1, 1]);
+    expect(rotationRepresentationWeights([], new Map(), "random")).toEqual([]);
   });
 });
 
@@ -102,9 +143,9 @@ describe("weightedRotationPick (proportional sampling)", () => {
   it("returns undefined on an empty pool and is deterministic for a fixed rng", async () => {
     const { weightedRotationPick } = await import("../src/lib/model-rotation");
     expect(weightedRotationPick({ pool: [], counts: new Map(), random: () => 0 })).toBeUndefined();
-    // All-zero counts -> uniform weight 2 each; r = 0 lands in the first slice, r near 1 in the last.
+    // All-zero counts -> uniform weight 4 each; r = 0 lands in the first slice, r near 1 in the last.
     const first = weightedRotationPick({ pool, counts: new Map(), random: () => 0 });
-    expect(first).toMatchObject({ model: "m0", weight: 2, representation: 0 });
+    expect(first).toMatchObject({ model: "m0", weight: 4, representation: 0 });
     const last = weightedRotationPick({ pool, counts: new Map(), random: () => 0.999999 });
     expect(last!.model).toBe("m3");
   });
@@ -116,10 +157,10 @@ describe("weightedRotationPick (proportional sampling)", () => {
     expect(weightedRotationPick({ pool, counts: new Map(), random: () => -1 })!.model).toBe("m0");
   });
 
-  it("samples underrepresented models ~twice as often as overrepresented ones (seeded rng)", async () => {
+  it("samples thin-history models ~four times as often as well-covered ones (seeded rng)", async () => {
     const { weightedRotationPick } = await import("../src/lib/model-rotation");
-    // m0/m1 unserved (weight 2), m2/m3 well-represented (weight 1) -> expected pick shares
-    // 1/3, 1/3, 1/6, 1/6.
+    // m0/m1 unserved (weight 4), m2/m3 well-covered (weight 1) -> expected pick shares
+    // 4/10, 4/10, 1/10, 1/10.
     const counts = new Map([
       ["m2", 9],
       ["m3", 9]
@@ -134,16 +175,72 @@ describe("weightedRotationPick (proportional sampling)", () => {
     const under = (tally.get("m0") ?? 0) + (tally.get("m1") ?? 0);
     const over = (tally.get("m2") ?? 0) + (tally.get("m3") ?? 0);
     expect(under + over).toBe(draws);
-    // Underrepresented share ~2/3 (deterministic for the seed; loose bounds for clarity).
-    expect(under / draws).toBeGreaterThan(0.62);
-    expect(under / draws).toBeLessThan(0.71);
-    // Per-model ratio between one underrepresented and one overrepresented model ~2:1.
+    // Thin-history share ~8/10 (deterministic for the seed; loose bounds for clarity).
+    expect(under / draws).toBeGreaterThan(0.76);
+    expect(under / draws).toBeLessThan(0.84);
+    // Per-model ratio between one thin-history and one well-covered model ~4:1.
     const ratio = (tally.get("m0") ?? 0) / (tally.get("m2") ?? 1);
-    expect(ratio).toBeGreaterThan(1.7);
-    expect(ratio).toBeLessThan(2.3);
-    // Overrepresented never means excluded — weight 1, not 0.
+    expect(ratio).toBeGreaterThan(3.2);
+    expect(ratio).toBeLessThan(4.8);
+    // Well-covered never means excluded — weight 1, not 0.
     expect(tally.get("m2")!).toBeGreaterThan(0);
     expect(tally.get("m3")!).toBeGreaterThan(0);
+  });
+
+  it("random mode samples uniformly whatever the history (seeded rng)", async () => {
+    const { weightedRotationPick } = await import("../src/lib/model-rotation");
+    const counts = new Map([
+      ["m2", 9],
+      ["m3", 900]
+    ]);
+    const random = mulberry32(0xbeef);
+    const tally = new Map<string, number>();
+    const draws = 8000;
+    for (let i = 0; i < draws; i++) {
+      const pick = weightedRotationPick({ pool, counts, random, mode: "random" })!;
+      expect(pick.weight).toBe(1);
+      tally.set(pick.model, (tally.get(pick.model) ?? 0) + 1);
+    }
+    for (const model of pool) {
+      const share = (tally.get(model) ?? 0) / draws;
+      expect(share, model).toBeGreaterThan(0.22);
+      expect(share, model).toBeLessThan(0.28);
+    }
+    // The receipt still reports the model's history, so the audit can say how thin the pick was.
+    expect(weightedRotationPick({ pool, counts, random: () => 0.999999, mode: "random" })).toMatchObject({
+      model: "m3",
+      weight: 1,
+      representation: 900
+    });
+  });
+
+  it("weightedRotationOrder is a draw without replacement over the whole pool, in the seat's mode", async () => {
+    const { weightedRotationOrder } = await import("../src/lib/model-rotation");
+    const counts = new Map([
+      ["m2", 9],
+      ["m3", 9]
+    ]);
+    const order = weightedRotationOrder({ pool, counts, random: mulberry32(3) });
+    expect([...order].sort()).toEqual([...pool].sort());
+    expect(new Set(order).size).toBe(pool.length);
+    expect(weightedRotationOrder({ pool: [], counts, random: () => 0 })).toEqual([]);
+    // Thin-history members lead the order far more often than well-covered ones.
+    const random = mulberry32(0x5e7);
+    let thinFirst = 0;
+    const draws = 3000;
+    for (let i = 0; i < draws; i++) {
+      const first = weightedRotationOrder({ pool, counts, random })[0];
+      if (first === "m0" || first === "m1") thinFirst += 1;
+    }
+    expect(thinFirst / draws).toBeGreaterThan(0.74);
+    // ...and in random mode the lead is uniform.
+    let randomThinFirst = 0;
+    for (let i = 0; i < draws; i++) {
+      const first = weightedRotationOrder({ pool, counts, random, mode: "random" })[0];
+      if (first === "m0" || first === "m1") randomThinFirst += 1;
+    }
+    expect(randomThinFirst / draws).toBeGreaterThan(0.45);
+    expect(randomThinFirst / draws).toBeLessThan(0.55);
   });
 });
 
@@ -405,56 +502,111 @@ describe("resolveModelRotationForRun", () => {
       // recommended effort on the run-scoped override.
       expect(out.llmReasoningEffort).toBeTruthy();
       expect(out.greenRotationPool).toEqual(pool);
-      out.commit(); // commit-late: the representation ledger only grows once the run serves the LLM
+      out.commit(); // commit-late: the pick audit is only written once the run serves the LLM
     }
   });
 
-  it("weights the pick by committed history: an overrepresented model becomes half as likely, but can still be picked", async () => {
+  // CHANGED (ST-4692): the weights used to read the trailing 30 days of committed pick audits for
+  // one (user, account, seat).  They now read the seat's own `llm_usage` rows for the user, on any
+  // account, all time — so a commit no longer moves anything, and a real call does.
+  it("weights the pick by the seat's history in the app: a model that has served is a quarter as likely, but can still be picked", async () => {
     noEnvKeys();
     const userId = `rot-weight-${randomUUID()}`;
     const accountId = "acct-weight";
     const { upsertUserApiKey } = await import("../src/lib/db");
-    const { resolveModelRotationForRun, eligibleRotationPool, greenFirstPickPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { resolveModelRotationForRun, eligibleRotationPool, greenFirstPickPool, modelSetHistoryCounts, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { recordLlmUsage } = await import("../src/lib/llm-usage");
+    const { openRouterSlugFor } = await import("../src/lib/llm-model-catalog");
     upsertUserApiKey(userId, "openai", "sk-test", "test");
     const { pool } = await eligibleRotationPool(userId);
     const firstPick = greenFirstPickPool(pool);
     const n = firstPick.length;
     expect(n).toBeGreaterThanOrEqual(3);
     expect(firstPick[0]).not.toBe("gpt-6.1-sol");
-    // An r on the uniform/weighted boundary: with all-zero stats (uniform weight 2, total 2n) it
-    // lands in firstPick[0]'s slice (r * 2n < 2 for n >= 3); once firstPick[0] carries the only
-    // committed pick (weight 1, total 2n - 1) the same r clears that halved slice
-    // (r * (2n-1) = 1.5 >= 1) and lands in firstPick[1]'s.
-    const r = 1.5 / (2 * n - 1);
-    const baseline = await resolveModelRotationForRun({
-      userId,
-      accountId,
-      runId: randomUUID(),
-      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL },
-      random: () => r
-    });
+    // An r on the uniform/weighted boundary: with no history (uniform weight 4, total 4n) it lands
+    // in firstPick[0]'s slice (r * 4n < 4 for n >= 3); once firstPick[0] has the only history
+    // (weight 1, total 4n - 3) the same r clears that quartered slice (r * (4n-3) = 2.5 >= 1) and
+    // lands in firstPick[1]'s.
+    const r = 2.5 / (4 * n - 3);
+    const resolveAt = async (random: () => number, account: string = accountId) =>
+      resolveModelRotationForRun({
+        userId,
+        accountId: account,
+        runId: randomUUID(),
+        policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL },
+        random
+      });
+    const baseline = await resolveAt(() => r);
     expect(baseline.llmModel).toBe(firstPick[0]);
-    baseline.commit(); // firstPick[0] is now the only represented model -> weight 1, everything else 2
-    const shifted = await resolveModelRotationForRun({
-      userId,
-      accountId,
-      runId: randomUUID(),
-      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL },
-      random: () => r
-    });
-    expect(shifted.llmModel).toBe(firstPick[1]);
-    // Overrepresented is NOT excluded: r = 0 still lands in firstPick[0]'s (weight-1) slice.
-    const still = await resolveModelRotationForRun({
-      userId,
-      accountId,
-      runId: randomUUID(),
-      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL },
-      random: () => 0
-    });
-    expect(still.llmModel).toBe(firstPick[0]);
+    // A committed pick audit is no longer history: the same r still resolves the same model.
+    baseline.commit();
+    expect((await resolveAt(() => r)).llmModel).toBe(firstPick[0]);
+    // A real Green call IS history — recorded under the WIRE spelling, as the run does, and on a
+    // DIFFERENT account, to prove the count folds spellings and spans the user's accounts.
+    recordLlmUsage({ userId, provider: "openrouter", model: openRouterSlugFor(firstPick[0]!), context: "strategy", keySource: "user", connectedAccountId: "acct-elsewhere" });
+    expect(modelSetHistoryCounts(userId, "green").get(firstPick[0]!)).toBe(1);
+    expect((await resolveAt(() => r)).llmModel).toBe(firstPick[1]);
+    // Well covered is NOT excluded: r = 0 still lands in firstPick[0]'s (weight-1) slice.
+    expect((await resolveAt(() => 0)).llmModel).toBe(firstPick[0]);
+    // Red's history never moves Green's weights (and the reverse): a Red review by firstPick[1]
+    // leaves the Green pick where it was.
+    recordLlmUsage({ userId, provider: "openrouter", model: openRouterSlugFor(firstPick[1]!), context: "red-team", keySource: "user", connectedAccountId: accountId });
+    expect(modelSetHistoryCounts(userId, "green").get(firstPick[1]!)).toBeUndefined();
+    expect(modelSetHistoryCounts(userId, "red").get(firstPick[1]!)).toBe(1);
+    expect((await resolveAt(() => r)).llmModel).toBe(firstPick[1]);
+    // Late spend is not a decision: a strategy-late row adds no history.
+    recordLlmUsage({ userId, provider: "openrouter", model: openRouterSlugFor(firstPick[1]!), context: "strategy-late", keySource: "user" });
+    expect(modelSetHistoryCounts(userId, "green").get(firstPick[1]!)).toBeUndefined();
+    // Another user's history is never read.
+    expect(modelSetHistoryCounts(`someone-else-${randomUUID()}`, "green").size).toBe(0);
   });
 
-  it("rotates both seats independently, audits every pick with its weighting receipts, and scopes representation per account", async () => {
+  it("random mode ignores history for the pick but still records it on the audit", async () => {
+    noEnvKeys();
+    const userId = `rot-random-${randomUUID()}`;
+    const { upsertUserApiKey, getDb } = await import("../src/lib/db");
+    const { resolveModelRotationForRun, eligibleRotationPool, greenFirstPickPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { recordLlmUsage } = await import("../src/lib/llm-usage");
+    upsertUserApiKey(userId, "openai", "sk-test", "test");
+    const { pool } = await eligibleRotationPool(userId);
+    const firstPick = greenFirstPickPool(pool);
+    const n = firstPick.length;
+    expect(n).toBeGreaterThanOrEqual(3);
+    for (let i = 0; i < 3; i++) recordLlmUsage({ userId, provider: "openai", model: firstPick[0]!, context: "strategy", keySource: "user" });
+    // The same boundary r as the thin-history test: under thin-history it would skip firstPick[0]
+    // (weight 1 of 4n - 3); under random every slice is 1/n and r < 1/n keeps firstPick[0].
+    const r = 2.5 / (4 * n - 3);
+    expect(r).toBeLessThan(1 / n);
+    const runId = randomUUID();
+    const out = await resolveModelRotationForRun({
+      userId,
+      accountId: "acct-random",
+      runId,
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationMode: "random" },
+      random: () => r
+    });
+    expect(out.llmModel).toBe(firstPick[0]);
+    expect(out.greenSeat).toMatchObject({ selectionMode: "set-random", ownerSet: false, set: firstPick });
+    expect(out.greenSeat?.failoverOrder).toBeUndefined();
+    out.commit();
+    const audits = (getDb().prepare("SELECT payload FROM audit_events WHERE kind = 'model_rotation_pick' AND user_id = ?").all(userId) as Array<{ payload: string }>)
+      .map((row) => JSON.parse(row.payload) as { runId: string; mode?: string; historyCount?: number; weight?: number })
+      .filter((row) => row.runId === runId);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({ mode: "random", historyCount: 3, weight: 1 });
+    // The default (unset) mode is thin-history, and the receipt says so.
+    const thin = await resolveModelRotationForRun({
+      userId,
+      accountId: "acct-random",
+      runId: randomUUID(),
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL },
+      random: () => r
+    });
+    expect(thin.llmModel).toBe(firstPick[1]);
+    expect(thin.greenSeat?.selectionMode).toBe("set-thin-history");
+  });
+
+  it("rotates both seats independently and audits every pick with its weighting receipts; pick audits move no one's weights", async () => {
     noEnvKeys();
     const userId = `rot-both-${randomUUID()}`;
     const { upsertUserApiKey, getDb } = await import("../src/lib/db");
@@ -492,25 +644,32 @@ describe("resolveModelRotationForRun", () => {
           weight: number;
           representation: number;
           reasoningEffort?: string;
+          mode?: string;
+          historyCount?: number;
         }
     );
     expect(parsed.filter((p) => p.runId === runId).map((p) => p.seat).sort()).toEqual(["green", "red"]);
     for (const pick of parsed) {
-      // The weighting receipts are part of the pick's audit trail.
-      expect([1, 2]).toContain(pick.weight);
-      expect(pick.representation).toBe(0); // first-ever picks: no prior representation
+      // The weighting receipts are part of the pick's audit trail.  First-ever picks have no
+      // history, so every candidate is thin (weight 4) — CHANGED (ST-4692) from the old 2 / 1.
+      expect(pick.weight).toBe(4);
+      expect(pick.representation).toBe(0);
+      // ST-4692: the audit names the mode the seat drew in and the picked model's history count.
+      expect(pick.mode).toBe("thin-history");
+      expect(pick.historyCount).toBe(0);
       expect(pick.model).not.toBe(LLM_MODEL_ROTATION_SENTINEL);
       // The served effort is part of the pick's audit trail.
       expect(pick.reasoningEffort).toBe(
         recommendedReasoningEffortForModel(pick.model, pick.seat === "red" ? "red" : "green")
       );
     }
-    // A different account starts from its OWN (empty) representation, independent of acct-A's
-    // committed picks: on the uniform/weighted boundary r (see the weighting test above), acct-B
-    // still resolves firstPick[0] — leaked acct-A history (or leaked red-seat history) would shift it.
+    // CHANGED (ST-4692): committed PICKS are no longer anyone's history — only the seat's real
+    // calls are (`llm_usage`).  So acct-A's two committed picks shift nothing, on any account: on
+    // the uniform/weighted boundary r (see the weighting test above) acct-B still resolves
+    // firstPick[0], exactly as a fresh user would.
     const { greenFirstPickPool } = await import("../src/lib/model-rotation");
     const firstPick = greenFirstPickPool(pool);
-    const r = 1.5 / (2 * firstPick.length - 1);
+    const r = 2.5 / (4 * firstPick.length - 3);
     const other = await resolveModelRotationForRun({
       userId,
       accountId: "acct-B",
@@ -538,7 +697,7 @@ describe("resolveModelRotationForRun", () => {
     expect(() => commit()).not.toThrow(); // no-op — no pointer to advance on an empty pool
   });
 
-  it("defers the pick audit — the representation ledger — until commit() is called (commit-late)", async () => {
+  it("defers the pick audit until commit() is called (commit-late)", async () => {
     noEnvKeys();
     const userId = `rot-commit-${randomUUID()}`;
     const accountId = "acct-commit";
@@ -563,19 +722,23 @@ describe("resolveModelRotationForRun", () => {
     expect(auditCount()).toBe(1);
   });
 
-  it("holds representation when a run aborts before commit — an aborted run never skews the weights (Finding 3)", async () => {
+  // CHANGED (ST-4692): this test used to prove that an aborted run never skewed the weights
+  // because the pick audit was the ledger.  The audit is no longer the ledger, so neither an
+  // aborted run NOR a committed one moves the weights; only a call the seat really made does.
+  it("an aborted run writes no pick audit, and neither it nor a committed pick skews the weights (Finding 3)", async () => {
     noEnvKeys();
     const userId = `rot-abort-${randomUUID()}`;
     const accountId = "acct-abort";
     const { upsertUserApiKey, getDb } = await import("../src/lib/db");
     const { resolveModelRotationForRun, eligibleRotationPool, greenFirstPickPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { recordLlmUsage } = await import("../src/lib/llm-usage");
     upsertUserApiKey(userId, "openai", "sk-test", "test");
     const { pool } = await eligibleRotationPool(userId);
     const firstPick = greenFirstPickPool(pool);
     expect(firstPick.length).toBeGreaterThanOrEqual(3);
-    // Uniform/weighted boundary r (see the weighting test): uniform stats -> firstPick[0]; after ONE
-    // committed firstPick[0] pick -> firstPick[1].
-    const r = 1.5 / (2 * firstPick.length - 1);
+    // Uniform/weighted boundary r (see the weighting test): no history -> firstPick[0]; after ONE
+    // real firstPick[0] call -> firstPick[1].
+    const r = 2.5 / (4 * firstPick.length - 3);
     const random = () => r;
     // Run 1 resolves a pick but ABORTS before commit (e.g. account unavailable / over budget).
     const first = await resolveModelRotationForRun({ userId, accountId, runId: randomUUID(), policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL }, random });
@@ -587,13 +750,17 @@ describe("resolveModelRotationForRun", () => {
       (getDb()
         .prepare("SELECT COUNT(*) AS n FROM audit_events WHERE kind = 'model_rotation_pick' AND user_id = ?")
         .get(userId) as { n: number }).n;
-    expect(auditCount()).toBe(0); // no representation recorded by the aborted runs
-    // Run 2 now actually serves the LLM and commits -> firstPick[0] is represented (weight halved), so
-    // the same rng shifts run 3 to the next underrepresented model.
+    expect(auditCount()).toBe(0); // nothing audited by the aborted runs
+    // Run 2 commits (the run reached the LLM): one pick audit, and still no shift — a pick that
+    // produced no call is not history.
     second.commit();
+    expect(auditCount()).toBe(1);
     const third = await resolveModelRotationForRun({ userId, accountId, runId: randomUUID(), policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL }, random });
-    expect(third.llmModel).toBe(firstPick[1]);
-    expect(third.llmModel).not.toBe(first.llmModel);
+    expect(third.llmModel).toBe(first.llmModel);
+    // The call itself is what counts: once firstPick[0] has really served, the same rng moves on.
+    recordLlmUsage({ userId, provider: "openai", model: firstPick[0]!, context: "strategy", keySource: "user", connectedAccountId: accountId });
+    const fourth = await resolveModelRotationForRun({ userId, accountId, runId: randomUUID(), policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL }, random });
+    expect(fourth.llmModel).toBe(firstPick[1]);
   });
 });
 
@@ -888,10 +1055,47 @@ describe("rotation review round: cross-seat exclusion, per-user 403 cooldown, re
       expect(applyRotationAvailabilityFailOpen(["mistralai/mistral-medium-3.5", "c"], Date.now(), "user-b")).toEqual(["mistralai/mistral-medium-3.5", "c"]);
       expect(applyRotationAvailabilityFailOpen(["mistralai/mistral-medium-3.5", "c"], Date.now(), "user-a")).toEqual(["c"]);
 
-      // 404 = unknown slug for everyone: catalog-wide.
+      // 404 = unknown slug for everyone: catalog-wide for whole-pool rotation.
       expect(recordOpenRouterModelNotFound("anthropic/claude-opus-4-8", { status: 404, userId: "user-a" })).toBe(true);
       expect(isOpenRouterModelCoolingDown("anthropic/claude-opus-4-8", Date.now(), "user-b")).toBe(true);
       expect(isOpenRouterModelCoolingDown("anthropic/claude-opus-4-8")).toBe(true);
+    } finally {
+      clearOpenRouterModelCooldowns();
+    }
+  });
+
+  // ST-4692 review, second pass (verify-sets-3): OpenRouter can answer 404 for one account's routing
+  // miss (a data-policy setting of one key), so the owner's model sets read only the user's OWN
+  // cooldowns.  User A's 404 must not empty user B's in-set failover chain for six hours.
+  it("a 404 another user got does not narrow this user's model-set chain; this user's own 404 does", async () => {
+    const { clearOpenRouterModelCooldowns, isOpenRouterModelCoolingDown, isOpenRouterModelCoolingDownForUser, planRotationImplicitFallbacks, recordOpenRouterModelNotFound } =
+      await import("../src/lib/model-rotation");
+    clearOpenRouterModelCooldowns();
+    try {
+      expect(recordOpenRouterModelNotFound("gemini-4-hydrogen", { status: 404, userId: "user-a" })).toBe(true);
+      expect(isOpenRouterModelCoolingDownForUser("gemini-4-hydrogen", Date.now(), "user-a")).toBe(true);
+      expect(isOpenRouterModelCoolingDownForUser("gemini-4-hydrogen", Date.now(), "user-b")).toBe(false);
+      expect(isOpenRouterModelCoolingDownForUser("gemini-4-hydrogen", Date.now())).toBe(false);
+      // Whole-pool rotation still treats the 404 as catalog-wide (unchanged).
+      expect(isOpenRouterModelCoolingDown("gemini-4-hydrogen", Date.now(), "user-b")).toBe(true);
+      // User B's Red set {mistral-small-latest, gemini-4-hydrogen}: Red drew mistral, so hydrogen is
+      // B's whole in-set chain.  Before this fix the chain was [] and B's opening could be held.
+      const plan = (userId: string) =>
+        planRotationImplicitFallbacks({
+          userId,
+          redRotationPool: ["mistral-small-latest", "gemini-4-hydrogen"],
+          redSetFailoverOrder: ["gemini-4-hydrogen"],
+          redPick: "mistral-small-latest",
+          redPrimary: "mistral-small-latest",
+          greenPrimary: "gpt-6-luna"
+        });
+      expect(plan("user-b")).toEqual({ green: [], red: ["gemini-4-hydrogen"], redInSet: true });
+      expect(plan("user-a")).toEqual({ green: [], red: [], redInSet: true });
+      // A 404 with no user (the historical call shape) cools only the catalog-wide key.
+      clearOpenRouterModelCooldowns();
+      recordOpenRouterModelNotFound("gemini-4-hydrogen");
+      expect(isOpenRouterModelCoolingDown("gemini-4-hydrogen")).toBe(true);
+      expect(plan("user-a").red).toEqual(["gemini-4-hydrogen"]);
     } finally {
       clearOpenRouterModelCooldowns();
     }
@@ -916,6 +1120,80 @@ describe("rotation review round: cross-seat exclusion, per-user 403 cooldown, re
     } finally {
       clearOpenRouterModelCooldowns();
     }
+  });
+});
+
+// Second review pass (d1-named-failover, lead decision D1): Green's NAMED fallback list is tried
+// with the one line Red can review with last, so a Green failover keeps a reviewer when it can.
+describe("orderGreenNamedFallbacksForRed", () => {
+  it("moves entries on Red's only line behind the others, keeping both groups in stored order", async () => {
+    const { orderGreenNamedFallbacksForRed } = await import("../src/lib/model-rotation");
+    expect(
+      orderGreenNamedFallbacksForRed({
+        fallbacks: ["gpt-6-luna", "gemini-4-hydrogen", "openai/gpt-6-luna", "mistral-small-latest"],
+        redPrimary: "gpt-6-luna",
+        redChain: []
+      })
+    ).toEqual(["gemini-4-hydrogen", "mistral-small-latest", "gpt-6-luna", "openai/gpt-6-luna"]);
+    // Red's chain all on its primary's line (another spelling) still leaves one line.
+    expect(
+      orderGreenNamedFallbacksForRed({ fallbacks: ["gpt-6-luna", "gemini-4-hydrogen"], redPrimary: "gpt-6-luna", redChain: ["openai/gpt-6-luna", "__rotate__", 7] })
+    ).toEqual(["gemini-4-hydrogen", "gpt-6-luna"]);
+    // Nothing else to try: kept (the opening is then held, never reviewed by its proposer).
+    expect(orderGreenNamedFallbacksForRed({ fallbacks: ["gpt-6-luna"], redPrimary: "gpt-6-luna", redChain: [] })).toEqual(["gpt-6-luna"]);
+  });
+
+  it("leaves the list alone when Red has two lines, has no model, or the owner paired the seats", async () => {
+    const { orderGreenNamedFallbacksForRed } = await import("../src/lib/model-rotation");
+    const fallbacks = ["gpt-6-luna", "gemini-4-hydrogen"];
+    expect(orderGreenNamedFallbacksForRed({ fallbacks, redPrimary: "gpt-6-luna", redChain: ["mistral-small-latest"] })).toEqual(fallbacks);
+    expect(orderGreenNamedFallbacksForRed({ fallbacks, redPrimary: "", redChain: [] })).toEqual(fallbacks);
+    expect(orderGreenNamedFallbacksForRed({ fallbacks, redPrimary: "__rotate__", redChain: [] })).toEqual(fallbacks);
+    expect(orderGreenNamedFallbacksForRed({ fallbacks, redPrimary: "gpt-6-luna", redChain: [], ownerExplicitPair: true })).toEqual(fallbacks);
+    expect(orderGreenNamedFallbacksForRed({ fallbacks: [], redPrimary: "gpt-6-luna", redChain: [] })).toEqual([]);
+  });
+});
+
+// Owner ruling 7 (Dec 2, 2026): "can still have named fallbacks optionally though should fallback
+// to other options within the list before the fallback options that are optionally listed."
+describe("namedFallbacksAfterSet (owner ruling 7: chosen models first, then the named list)", () => {
+  it("keeps the named list in the owner's order, minus chosen models, the start model, repeats and non-models", async () => {
+    const { namedFallbacksAfterSet } = await import("../src/lib/model-rotation");
+    expect(
+      namedFallbacksAfterSet({
+        named: ["deepseek-flash-latest", "gemini-4-hydrogen", "  ", "__rotate__", 7, "claude-haiku-latest", "deepseek-flash-latest", "my-lab/x"],
+        storedSet: ["gemini-4-hydrogen", "custom:my-lab/x", "mistral-small-latest"],
+        pick: "claude-haiku-latest"
+      })
+    ).toEqual(["deepseek-flash-latest"]);
+    // Nothing named: no tail (nothing outside the set is ever added).
+    expect(namedFallbacksAfterSet({ named: undefined, storedSet: ["gemini-4-hydrogen"], pick: "gemini-4-hydrogen" })).toEqual([]);
+    // A one-model set: its named fallbacks follow it, as for a single model.
+    expect(namedFallbacksAfterSet({ named: ["gpt-6-luna", "deepseek-flash-latest"], storedSet: ["gemini-4-hydrogen"], pick: "gemini-4-hydrogen" })).toEqual([
+      "gpt-6-luna",
+      "deepseek-flash-latest"
+    ]);
+  });
+
+  it("puts the named list after the set's other members for a Red review outside a run", async () => {
+    noEnvKeys();
+    const userId = `rot-ruling7-red-${randomUUID()}`;
+    const { upsertUserApiKey } = await import("../src/lib/db");
+    upsertUserApiKey(userId, "openrouter", "sk-test-openrouter", "test");
+    const { resolveRotatingRedSeatOutsideRun, eligibleRotationPool } = await import("../src/lib/model-rotation");
+    const { pool } = await eligibleRotationPool(userId);
+    const set = [pool[0]!, pool[1]!];
+    const named = pool[2]!;
+    const out = await resolveRotatingRedSeatOutsideRun({
+      userId,
+      policy: { redTeamLlmModel: "__rotate__", redTeamRotationModels: set, redTeamFallbackModels: [named, set[0]!], redTeamRotationMode: "random" },
+      random: () => 0
+    });
+    expect(set).toContain(out?.model);
+    const other = set.find((model) => model !== out?.model)!;
+    expect(out?.fallbacks).toEqual([other, named]);
+    // The receipt's failover order is the chosen part only.
+    expect(out?.seat.failoverOrder).toEqual([other]);
   });
 });
 
@@ -965,7 +1243,10 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
       });
       expect(selection).toContain(out.llmModel);
       expect(out.greenRotationPool).toEqual(selection);
-      expect(out.greenRotationBackupPool).toEqual(pool);
+      // CHANGED (ST-4692): there is no backup pool any more.  The seat's receipt says it drew
+      // from the owner's own set, and the failover order is the OTHER member of that set only.
+      expect(out.greenSeat).toMatchObject({ selectionMode: "set-thin-history", ownerSet: true, set: selection });
+      expect(out.greenSeat?.failoverOrder).toEqual(selection.filter((model) => model !== out.llmModel));
       out.commit();
       const [audit] = await pickAudits(userId, runId);
       expect(audit).toMatchObject({ seat: "green", selection, selectionPoolSize: 2, selectionFallback: false });
@@ -977,9 +1258,10 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     const { resolveModelRotationForRun, eligibleRotationPool, greenFirstPickPool, LLM_MODEL_ROTATION_SENTINEL } =
       await import("../src/lib/model-rotation");
     const { isSameModelLine } = await import("../src/lib/model-identity");
-    const { catalogRotationSelection } = await import("../src/lib/model-rotation-selection");
+    // (main's catalogRotationSelection(...).models is this branch's rotationSetSelection(...).catalog.)
+    const { rotationSetSelection } = await import("../src/lib/model-rotation-selection");
     const { pool } = await eligibleRotationPool(userId);
-    const candidates = greenFirstPickPool(catalogRotationSelection(pool).models);
+    const candidates = greenFirstPickPool(rotationSetSelection(pool).catalog);
     const shared = candidates[0]!;
     const other = candidates.find((id) => !isSameModelLine(id, shared))!;
     expect(shared).toBeTruthy();
@@ -999,13 +1281,25 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     expect(out.redTeamLlmModel).toBe(shared);
     expect(out.emptyReason).toBeUndefined();
 
+    // CHANGED EXPECTATION (ST-4692 merge, lead decision D1; needs the lead's acceptance because it
+    // reverses live #5525 behaviour): was Red "" with emptyReason "empty_pool".  Both teams'
+    // stored sets hold only `shared`, so the owner explicitly put one model on both teams.  The
+    // owner revision of 2026-07-07 (docs/single-adversary-consolidation.md, "OWNER REVISION
+    // 2026-07-07 — supersedes the independence design below") says: "Same model for both is
+    // ALLOWED if the user picks it. ... Independence is the user's choice, optionally *nudged* by
+    // a non-blocking Settings hint — never enforced."  main's own src/lib/red-team.ts (the
+    // fallback self-review skip) agrees: "picking one model for both seats is the owner's call
+    // (and a one-model rotation pool degenerates to it by design)".  The owner's ruling 7 of
+    // Dec 2, 2026 keeps D1 for Red.  So Red reviews with `shared`.  main's PR #5525 strict-pool
+    // path held Red here instead.  Not an identity-rule (R6) change.
     const impossible = await resolveModelRotationForRun({
       userId, accountId: "acct-overlap", runId: randomUUID(),
       policy: { ...policy, llmRotationModels: [shared] }, random: () => 0
     });
     expect(impossible.llmModel).toBe(shared);
-    expect(impossible.redTeamLlmModel).toBe("");
-    expect(impossible.emptyReason).toBe("empty_pool");
+    expect(impossible.redTeamLlmModel).toBe(shared);
+    expect(impossible.emptyReason).toBeUndefined();
+    expect(impossible.redSeat).toMatchObject({ ownerExplicitSameModel: true });
 
     const pinned = await resolveModelRotationForRun({
       userId, accountId: "acct-overlap", runId: randomUUID(),
@@ -1016,7 +1310,64 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     expect(pinned.redTeamLlmModel).toBe("");
   });
 
-  it("keeps a model a pin weighted to 0 out of the backup failover pool too (not just the seat pool)", async () => {
+  // ST-4692 merge repair (verifier V3): only a live pin that FORCES Green onto Red's only line
+  // turns Green's avoidance of that line off.  Every other pin shape behaves exactly like no pin:
+  // Green draws off Red's line and Red keeps its reviewer.
+  it("keeps Green off Red's only line under every pin that does not force Green onto it", async () => {
+    const userId = await openRouterUser("rot-pin-scope");
+    const { resolveModelRotationForRun, eligibleRotationPool, greenFirstPickPool, LLM_MODEL_ROTATION_SENTINEL } =
+      await import("../src/lib/model-rotation");
+    const { isSameModelLine } = await import("../src/lib/model-identity");
+    const { rotationSetSelection } = await import("../src/lib/model-rotation-selection");
+    const { pool } = await eligibleRotationPool(userId);
+    const candidates = greenFirstPickPool(rotationSetSelection(pool).catalog);
+    const shared = candidates[0]!;
+    const other = candidates.find((id) => !isSameModelLine(id, shared))!;
+    const base = {
+      llmModel: LLM_MODEL_ROTATION_SENTINEL,
+      redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL,
+      llmRotationModels: [shared, other],
+      redTeamRotationModels: [shared],
+      llmRotationMode: "random" as const,
+      redTeamRotationMode: "random" as const
+    };
+    const shapes: Array<[string, unknown]> = [
+      ["no pin", undefined],
+      ["a Red-only pin", { red: shared, label: "red experiment" }],
+      ["a weights-only pin", { weights: { [other]: 1 }, label: "weights" }],
+      ["an expired Green pin", { green: shared, label: "old", expiresAt: "2020-01-01T00:00:00.000Z" }],
+      ["a live Green pin on another line", { green: other, label: "live elsewhere" }]
+    ];
+    for (const [name, pin] of shapes) {
+      const out = await resolveModelRotationForRun({
+        userId,
+        accountId: "acct-pin-scope",
+        runId: randomUUID(),
+        policy: pin === undefined ? base : { ...base, rotationPin: pin as never },
+        random: () => 0
+      });
+      expect(out.llmModel, name).toBe(other);
+      expect(out.redTeamLlmModel, name).toBe(shared);
+      expect(out.redUnavailable, name).toBeUndefined();
+    }
+    // The one shape that does turn it off (JET's case above): Green serves the pinned line and
+    // Red, with nothing else in its set, is held.
+    const forced = await resolveModelRotationForRun({
+      userId,
+      accountId: "acct-pin-scope",
+      runId: randomUUID(),
+      policy: { ...base, rotationPin: { green: shared, label: "live on Red's line" } },
+      random: () => 0
+    });
+    expect(forced.llmModel).toBe(shared);
+    expect(forced.redTeamLlmModel).toBe("");
+    expect(forced.redUnavailable?.reason).toBe("only_proposer");
+  });
+
+
+  // CHANGED (ST-4692): was "keeps a model a pin weighted to 0 out of the backup failover pool
+  // too".  The backup pool is gone; the same guarantee now holds for the in-set failover order.
+  it("keeps a model a pin weighted to 0 out of the in-set failover chain too (not just the seat pool)", async () => {
     const userId = await openRouterUser("rot-sel-pin-zero");
     const { resolveModelRotationForRun, eligibleRotationPool, planRotationImplicitFallbacks, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
     const { pool } = await eligibleRotationPool(userId);
@@ -1030,16 +1381,19 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
       random: () => 0
     });
     expect(out.greenRotationPool).not.toContain(zeroed);
-    expect(out.greenRotationBackupPool).toBeDefined();
-    expect(out.greenRotationBackupPool).not.toContain(zeroed);
+    expect(out.greenSeat?.ownerSet).toBe(true);
+    expect(out.greenSeat?.failoverOrder).toBeDefined();
+    expect(out.greenSeat?.failoverOrder).not.toContain(zeroed);
     const chain = planRotationImplicitFallbacks({
       userId,
       greenRotationPool: out.greenRotationPool,
-      greenRotationBackupPool: out.greenRotationBackupPool,
+      greenSetFailoverOrder: out.greenSeat?.failoverOrder,
       greenPick: out.llmModel,
       greenPrimary: out.llmModel
     });
+    expect(chain.greenInSet).toBe(true);
     expect(chain.green).not.toContain(zeroed);
+    expect(chain.green).toEqual(selection.filter((model) => model !== zeroed && model !== out.llmModel));
   });
 
   it("canonicalises stored spellings and honours a ticked model that is excluded from the default pool", async () => {
@@ -1058,11 +1412,19 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
       random: () => 0
     });
     expect(out.llmModel).toBe(excluded);
-    // The exclusion still holds for everyone who did not tick it: the backup chain pool is the default pool.
-    expect(out.greenRotationBackupPool).not.toContain(excluded);
+    // CHANGED (ST-4692): a one-model set has no failover at all.  It used to continue into the
+    // default pool; the exclusion still holds for everyone who did not tick the model, because
+    // the default pool is never offered to this seat while a member of its set is eligible.
+    expect(out.greenRotationPool).toEqual([excluded]);
+    expect(out.greenSeat).toMatchObject({ ownerSet: true, set: [excluded], failoverOrder: [] });
   });
 
-  it("an all-ineligible or all-custom selection falls back to the whole pool with selectionFallback on the audit", async () => {
+  // CHANGED (ST-4692 review, lead decision D2; findings sets-runtime-3 and ui-copy-intent-2): was
+  // "a selection with no eligible member falls back to the whole pool with selectionFallback on the
+  // audit".  A non-empty stored set is now the seat's ONLY pool: with nothing in it servable the
+  // seat has no model, the run fails closed naming the set and why, and no model the owner left out
+  // is ever drawn.
+  it("a non-empty set with no servable member leaves the seat with no model and says why, never the whole pool", async () => {
     noEnvKeys();
     const userId = `rot-sel-fallback-${randomUUID()}`;
     const { upsertUserApiKey } = await import("../src/lib/db");
@@ -1073,7 +1435,14 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     expect(pool.length).toBeGreaterThan(0);
     const unkeyed = LLM_MODEL_CATALOG.map((row) => row.displaySlug).filter((slug) => !pool.includes(slug) && /^(claude|gemini|mistral|deepseek)/.test(slug));
     expect(unkeyed.length).toBeGreaterThan(0);
-    for (const selection of [unkeyed.slice(0, 2), ["my-custom/model-id"]]) {
+    // An unkeyed catalog pair; a custom id whose provider (Anthropic) holds no key here; and an
+    // unmarked retired catalog row, which is never served.
+    const cases: Array<{ selection: string[]; detail: string[] }> = [
+      { selection: unkeyed.slice(0, 2), detail: unkeyed.slice(0, 2).map((slug) => `${slug} (no API key)`) },
+      { selection: ["claude-custom-experimental"], detail: ["claude-custom-experimental (could not be resolved)"] },
+      { selection: ["gemini-4-argon"], detail: ["gemini-4-argon (no longer offered)"] }
+    ];
+    for (const { selection, detail } of cases) {
       const runId = randomUUID();
       const out = await resolveModelRotationForRun({
         userId,
@@ -1082,24 +1451,148 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
         policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: selection },
         random: () => 0
       });
-      expect(pool).toContain(out.llmModel);
-      expect(out.greenRotationPool).toEqual(pool);
-      expect(out.greenRotationBackupPool).toBeUndefined();
-      out.commit();
-      const [audit] = await pickAudits(userId, runId);
-      expect(audit).toMatchObject({ seat: "green", selectionPoolSize: 0, selectionFallback: true });
+      expect(out.llmModel).toBe("");
+      expect(out.emptyReason).toBe("model_set_unservable");
+      expect(out.greenRotationPool).toBeUndefined();
+      expect(out.greenSeat).toBeUndefined();
+      expect(out.greenUnavailable?.reason).toBe("no_servable_member");
+      for (const part of detail) expect(out.greenUnavailable?.message).toContain(part);
+      expect(out.greenUnavailable?.message).toContain("No model in the Green Team model set can run");
+      // The receipt is written at once: the run fails before it would commit.
+      const audits = await pickAudits(userId, runId);
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({ outcome: "model_set_unservable", greenSelection: selection.filter((s) => s !== "gemini-4-argon") });
+    }
+  });
+
+  // Second review pass (green-seat-unavailable-audit-dropped): when Red's set CAN serve, the early
+  // return above is not taken, and Green's seat_unavailable row used to wait for commit(), which a
+  // run failing closed on Green never calls.  It is now written at once; Red's pick still waits.
+  it("writes Green's seat_unavailable row at once when Green's set cannot serve but Red's can", async () => {
+    noEnvKeys();
+    const userId = `rot-sel-mixed-${randomUUID()}`;
+    const { upsertUserApiKey } = await import("../src/lib/db");
+    const { resolveModelRotationForRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { LLM_MODEL_CATALOG } = await import("../src/lib/llm-model-catalog");
+    upsertUserApiKey(userId, "openai", "sk-test", "test");
+    const { pool } = await eligibleRotationPool(userId);
+    const keyed = pool.filter((slug) => slug.startsWith("gpt-"));
+    expect(keyed.length).toBeGreaterThan(0);
+    const unkeyed = LLM_MODEL_CATALOG.map((row) => row.displaySlug).filter((slug) => !pool.includes(slug) && /^(claude|gemini|mistral|deepseek)/.test(slug));
+    expect(unkeyed.length).toBeGreaterThan(1);
+    const runId = randomUUID();
+    const out = await resolveModelRotationForRun({
+      userId,
+      accountId: "acct-sel-mixed",
+      runId,
+      policy: {
+        llmModel: LLM_MODEL_ROTATION_SENTINEL,
+        llmRotationModels: unkeyed.slice(0, 2),
+        redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL,
+        redTeamRotationModels: [keyed[0]!]
+      },
+      random: () => 0
+    });
+    expect(out.llmModel).toBe("");
+    expect(out.redTeamLlmModel).toBe(keyed[0]);
+    expect(out.greenUnavailable?.reason).toBe("no_servable_member");
+    // Before commit(): Green's row is already there, Red's pick is not.
+    const before = await pickAudits(userId, runId);
+    expect(before).toHaveLength(1);
+    expect(before[0]).toMatchObject({ seat: "green", model: "", outcome: "seat_unavailable", reason: "no_servable_member", ownerSet: true });
+    out.commit();
+    const after = await pickAudits(userId, runId);
+    expect(after.filter((row) => row.seat === "green")).toHaveLength(1);
+    expect(after.filter((row) => row.seat === "red" && row.model === keyed[0])).toHaveLength(1);
+  });
+
+  it("a set whose keyed members are all cooling down still draws inside the set (fail open inside the set, D2)", async () => {
+    const userId = await openRouterUser("rot-sel-cooling");
+    const { resolveModelRotationForRun, eligibleRotationPool, recordOpenRouterModelNotFound, clearOpenRouterModelCooldowns, LLM_MODEL_ROTATION_SENTINEL } =
+      await import("../src/lib/model-rotation");
+    clearOpenRouterModelCooldowns();
+    const { pool } = await eligibleRotationPool(userId);
+    const selection = [pool[1]!, pool[3]!];
+    try {
+      // Run 1 exhausted the set with 403s: both members now cool for this user for six hours.
+      for (const model of selection) recordOpenRouterModelNotFound(model, { status: 403, userId });
+      for (const seed of [1, 2, 3, 4, 5]) {
+        const out = await resolveModelRotationForRun({
+          userId,
+          accountId: "acct-sel-cool",
+          runId: randomUUID(),
+          policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: selection, redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: selection },
+          random: mulberry32(seed)
+        });
+        // Run 2 draws inside the set for both seats, never a model from the whole pool.
+        expect(selection).toContain(out.llmModel);
+        expect(selection).toContain(out.redTeamLlmModel);
+        expect(out.redTeamLlmModel).not.toBe(out.llmModel);
+        expect(out.greenSeat).toMatchObject({ ownerSet: true });
+        expect(out.redSeat).toMatchObject({ ownerSet: true });
+      }
+      // With ONE member cooling the draw skips it while the other can serve.
+      clearOpenRouterModelCooldowns();
+      recordOpenRouterModelNotFound(selection[0]!, { status: 403, userId });
+      for (const seed of [1, 2, 3, 4, 5]) {
+        const out = await resolveModelRotationForRun({
+          userId,
+          accountId: "acct-sel-cool",
+          runId: randomUUID(),
+          policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: selection },
+          random: mulberry32(seed)
+        });
+        expect(out.llmModel).toBe(selection[1]);
+      }
+    } finally {
+      clearOpenRouterModelCooldowns();
     }
   });
 
   it("does not silently leave an unavailable opt-in model pool", async () => {
+    // ST-4692 merge (fixture only, lead decision D3): main's fixture was an OpenRouter user with the
+    // set ["my-custom/not-available"].  Here a custom id in a set is served exactly as typed when a
+    // key for its route resolves, and an OpenRouter key resolves any id, so that set CAN run (from
+    // inside the set) and is not unavailable.  An OpenAI-only user with a set of models it has no
+    // key for is unavailable, and the expectations below are main's, unchanged in meaning.
+    noEnvKeys();
+    const userId = `rot-strict-unavailable-${randomUUID()}`;
+    const { upsertUserApiKey } = await import("../src/lib/db");
+    upsertUserApiKey(userId, "openai", "sk-test", "test");
+    const { resolveModelRotationForRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { LLM_MODEL_CATALOG } = await import("../src/lib/llm-model-catalog");
+    const { pool } = await eligibleRotationPool(userId);
+    const unkeyed = LLM_MODEL_CATALOG.map((row) => row.displaySlug).filter((slug) => !pool.includes(slug) && /^(claude|gemini)/.test(slug));
+    expect(unkeyed.length).toBeGreaterThan(0);
+    const out = await resolveModelRotationForRun({
+      userId, accountId: "acct-strict", runId: randomUUID(),
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: [unkeyed[0]!], llmRotationMode: "random" }
+    });
+    expect(out.llmModel).toBe("");
+    expect(out.greenUnavailable?.reason).toBe("no_servable_member");
+    // ST-4692 merge (R5): this branch has no backup pool field at all (lead decision D2: a stored
+    // set is the seat's only pool), so main's `toBeUndefined()` on it is asserted as an absent key.
+    expect(out).not.toHaveProperty("greenRotationBackupPool");
+    expect(out.greenRotationPool).toBeUndefined();
+  });
+
+  // CHANGED EXPECTATION (ST-4692 merge repair, lead decision D3; needs the lead's acceptance
+  // because it reverses live #5525 behaviour): main's original fixture, kept so the difference is
+  // visible rather than hidden by the fixture swap above.  main expected llmModel "" (the seat
+  // left with no model).  Under D3 a hand-typed id in a set is served exactly as typed when its
+  // route's key resolves, and an OpenRouter key resolves any id, so the set runs from inside
+  // itself: llmModel is the typed id, the seat is not unavailable, and there is still no backup
+  // pool (R5).  If OpenRouter then refuses the id, that call fails with the provider's error.
+  it("serves a hand-typed id as typed for an OpenRouter user (main's unavailable-pool fixture, D3)", async () => {
     const userId = await openRouterUser("rot-strict-unavailable");
     const { resolveModelRotationForRun, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
     const out = await resolveModelRotationForRun({
       userId, accountId: "acct-strict", runId: randomUUID(),
       policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: ["my-custom/not-available"], llmRotationMode: "random" }
     });
-    expect(out.llmModel).toBe("");
-    expect(out.greenRotationBackupPool).toBeUndefined();
+    expect(out.llmModel).toBe("my-custom/not-available");
+    expect(out.greenUnavailable).toBeUndefined();
+    expect(out).not.toHaveProperty("greenRotationBackupPool");
   });
 
   it("keeps opt-in in-pool retry candidates and omits the legacy backup pool", async () => {
@@ -1115,10 +1608,13 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     });
     expect(selection).toContain(out.llmModel);
     expect(out.greenRotationPool?.every((model) => selection.includes(model))).toBe(true);
-    expect(out.greenRotationBackupPool).toBeUndefined();
+    // ST-4692 merge (R5): no backup pool field exists here (lead decision D2); the in-set retry
+    // order is the other member of the set only.
+    expect(out).not.toHaveProperty("greenRotationBackupPool");
+    expect(out.greenSeat?.failoverOrder).toEqual(selection.filter((model) => model !== out.llmModel));
   });
 
-  it("an empty selection is byte-identical to no selection (no receipts on the audit)", async () => {
+  it("an empty selection is the same as no selection (no selection receipts on the audit)", async () => {
     const userId = await openRouterUser("rot-sel-empty");
     const { resolveModelRotationForRun, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
     const runId = randomUUID();
@@ -1129,7 +1625,8 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
       policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: [] },
       random: () => 0
     });
-    expect(out.greenRotationBackupPool).toBeUndefined();
+    expect(out.greenSeat?.ownerSet).toBe(false);
+    expect(out.greenSeat?.failoverOrder).toBeUndefined();
     out.commit();
     const [audit] = await pickAudits(userId, runId);
     expect(audit).not.toHaveProperty("selection");
@@ -1162,15 +1659,21 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     }
   });
 
-  it("mirrors the 1-model edge: a Red selection holding only Green's pick serves that model rather than failing", async () => {
+  // CHANGED (ST-4692 review, lead decision D1): was "mirrors the 1-model edge: a Red selection
+  // holding only Green's pick serves that model rather than failing", true for ANY Red set that
+  // held only Green's model.  It is now true only because THIS policy is the owner's explicit
+  // pairing: both seats' stored sets are the same single model, so the owner chose one model for
+  // both seats, and Red's receipt says so.
+  it("the owner's explicit pairing (both stored sets are the same single model) lets Red serve that model, and says so", async () => {
     const userId = await openRouterUser("rot-sel-edge");
     const { resolveModelRotationForRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
     const { pool } = await eligibleRotationPool(userId);
     const only = pool[0]!;
+    const runId = randomUUID();
     const out = await resolveModelRotationForRun({
       userId,
       accountId: "acct-sel-edge",
-      runId: randomUUID(),
+      runId,
       policy: {
         llmModel: LLM_MODEL_ROTATION_SENTINEL,
         redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL,
@@ -1181,40 +1684,356 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
     });
     expect(out.llmModel).toBe(only);
     expect(out.redTeamLlmModel).toBe(only);
+    expect(out.redSeat?.ownerExplicitSameModel).toBe(true);
+    out.commit();
+    const audits = await pickAudits(userId, runId);
+    expect(audits.find((row) => row.seat === "red")).toMatchObject({ model: only, ownerExplicitSameModel: true });
+    // The same with a Single Model Green seat on that model and a one-model Red set.
+    const fixedGreen = await resolveModelRotationForRun({
+      userId,
+      accountId: "acct-sel-edge",
+      runId: randomUUID(),
+      policy: { llmModel: only, redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [only] },
+      random: () => 0
+    });
+    expect(fixedGreen.redTeamLlmModel).toBe(only);
   });
 
-  it("planRotationImplicitFallbacks tries the selected models first, then the default chain, within the cap", async () => {
-    const { planRotationImplicitFallbacks, MODEL_ROTATION_POOL, ROTATION_IMPLICIT_GREEN_FAILOVERS, clearOpenRouterModelCooldowns } =
+  it("a Red set left with only the proposer's model line has NO reviewer (held), with a reason — never the proposer (D1)", async () => {
+    const userId = await openRouterUser("rot-sel-only-proposer");
+    const { resolveModelRotationForRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { pool } = await eligibleRotationPool(userId);
+    const a = pool[0]!;
+    // Green's stored set {a, a retired tick}: two model lines, so not an explicit pairing, but
+    // Green can only serve a.  Red's set holds only a.
+    const runId = randomUUID();
+    const out = await resolveModelRotationForRun({
+      userId,
+      accountId: "acct-only-proposer",
+      runId,
+      policy: {
+        llmModel: LLM_MODEL_ROTATION_SENTINEL,
+        llmRotationModels: [a, "gpt-5.6-luna"],
+        redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL,
+        redTeamRotationModels: [a]
+      },
+      random: () => 0
+    });
+    expect(out.llmModel).toBe(a);
+    expect(out.redTeamLlmModel).toBe("");
+    expect(out.redSeat).toBeUndefined();
+    expect(out.redUnavailable?.reason).toBe("only_proposer");
+    expect(out.redUnavailable?.message).toContain("holds no model other than the one that proposed this trade");
+    out.commit();
+    const audits = await pickAudits(userId, runId);
+    expect(audits.find((row) => row.seat === "red")).toMatchObject({ model: "", outcome: "seat_unavailable", reason: "only_proposer", proposerModel: a });
+    // A Single Model Green seat on a with a Red set {a, b} where b has no key: Red's other line
+    // cannot be served, so Red is held with that reason instead of reviewing a's own trade.
+    noEnvKeys();
+    const nativeUser = `rot-sel-others-unservable-${randomUUID()}`;
+    const { upsertUserApiKey } = await import("../src/lib/db");
+    upsertUserApiKey(nativeUser, "openai", "sk-test", "test");
+    const { pool: openAiPool } = await eligibleRotationPool(nativeUser);
+    const green = openAiPool[0]!;
+    const held = await resolveModelRotationForRun({
+      userId: nativeUser,
+      accountId: "acct-others-unservable",
+      runId: randomUUID(),
+      policy: { llmModel: green, redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [green, "gemini-4-hydrogen"] },
+      random: () => 0
+    });
+    expect(held.redTeamLlmModel).toBe("");
+    expect(held.redUnavailable?.reason).toBe("others_unservable");
+    expect(held.redUnavailable?.message).toContain("gemini-4-hydrogen (no API key)");
+  });
+
+  it("a cooled-down Red member is never replaced by Green's model: Red serves the other line, or is held (sets-runtime-2)", async () => {
+    const userId = await openRouterUser("rot-sel-red-cooling");
+    const { resolveModelRotationForRun, eligibleRotationPool, recordOpenRouterModelNotFound, clearOpenRouterModelCooldowns, LLM_MODEL_ROTATION_SENTINEL } =
+      await import("../src/lib/model-rotation");
+    clearOpenRouterModelCooldowns();
+    const { pool } = await eligibleRotationPool(userId);
+    const [green, other] = [pool[0]!, pool[2]!];
+    try {
+      recordOpenRouterModelNotFound(other, { status: 403, userId });
+      for (const seed of [1, 2, 3]) {
+        const out = await resolveModelRotationForRun({
+          userId,
+          accountId: "acct-red-cooling",
+          runId: randomUUID(),
+          policy: { llmModel: green, redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [green, other] },
+          random: mulberry32(seed)
+        });
+        // The proposer is removed first, then the cooldown fails open inside what is left: Red
+        // tries the cooling member rather than reviewing Green's own trade.
+        expect(out.redTeamLlmModel).toBe(other);
+        expect(out.redTeamLlmModel).not.toBe(green);
+      }
+    } finally {
+      clearOpenRouterModelCooldowns();
+    }
+  });
+
+  it("Green's draw stays off a model line that would leave Red with no reviewer (sets-runtime-4a, verify-sets-1)", async () => {
+    const userId = await openRouterUser("rot-sel-avoid-red");
+    const { resolveModelRotationForRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { pool } = await eligibleRotationPool(userId);
+    const [a, b] = [pool[0]!, pool[1]!];
+    for (const seed of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+      // (a) Red is a Single Model seat on a: a Green set {a, b} never draws a.
+      const fixedRed = await resolveModelRotationForRun({
+        userId,
+        accountId: "acct-avoid",
+        runId: randomUUID(),
+        policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: [a, b], redTeamLlmModel: a },
+        random: mulberry32(seed)
+      });
+      expect(fixedRed.llmModel).toBe(b);
+      // (b) Red's set is only a: Green {a, b} draws b, so Red reviews with a every time.
+      const redSet = await resolveModelRotationForRun({
+        userId,
+        accountId: "acct-avoid",
+        runId: randomUUID(),
+        policy: {
+          llmModel: LLM_MODEL_ROTATION_SENTINEL,
+          llmRotationModels: [a, b],
+          redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL,
+          redTeamRotationModels: [a]
+        },
+        random: mulberry32(seed)
+      });
+      expect(redSet.llmModel).toBe(b);
+      expect(redSet.redTeamLlmModel).toBe(a);
+    }
+    // When Green has nothing else, it keeps its only member (D1: avoid only when another exists).
+    const onlyA = await resolveModelRotationForRun({
+      userId,
+      accountId: "acct-avoid",
+      runId: randomUUID(),
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: [a], redTeamLlmModel: a },
+      random: () => 0
+    });
+    expect(onlyA.llmModel).toBe(a);
+  });
+
+  // CHANGED (ST-4692): was "tries the selected models first, then the default chain, within the
+  // cap" with "owner-configured fallbacks still win".  A seat that draws from the owner's own set
+  // gets an in-set chain here.  Owner ruling 7 (Dec 2, 2026) puts the named list AFTER that
+  // chain; the strategy loop appends it (`namedFallbacksAfterSet`, covered above and in
+  // test/strategy-model-set-failover.test.ts), so this planner still returns the set part only.
+  // Title changed for ruling 7 (was "... and ignores named fallbacks"); expectations unchanged.
+  it("planRotationImplicitFallbacks keeps a set's chain inside the set, in the drawn order, and leaves the named tail to the caller", async () => {
+    const { planRotationImplicitFallbacks, MODEL_ROTATION_POOL, ROTATION_IMPLICIT_GREEN_FAILOVERS, clearOpenRouterModelCooldowns, recordOpenRouterModelNotFound } =
       await import("../src/lib/model-rotation");
     clearOpenRouterModelCooldowns();
     const pool = [...MODEL_ROTATION_POOL];
-    expect(pool.length).toBeGreaterThanOrEqual(5);
-    // Selected models deliberately taken from the END of the pool so "selected first" cannot be
-    // an accident of the default ordering.
-    const selected = pool.slice(-3);
+    expect(pool.length).toBeGreaterThanOrEqual(6);
+    // Set members deliberately taken from the END of the pool, and handed over in an order that is
+    // NOT the catalog or preferred-seat order, so "kept as drawn" cannot be an accident.
+    const selected = pool.slice(-4);
+    const order = [selected[3]!, selected[1]!, selected[2]!];
     const planned = planRotationImplicitFallbacks({
       userId: "local",
       greenRotationPool: selected,
-      greenRotationBackupPool: pool,
+      greenSetFailoverOrder: order,
       greenPick: selected[0],
       greenPrimary: selected[0],
-      redPrimary: pool[0]
+      redPrimary: pool[0],
+      // A named list that would have won before ST-4692: not part of the in-set chain (the
+      // strategy loop appends it after the set, owner ruling 7).
+      explicitGreenFallbacks: [pool[1]!, "some-named/fallback"]
     });
-    expect(planned.green.slice(0, 2).sort()).toEqual(selected.slice(1).sort());
-    expect(planned.green).not.toContain(selected[0]);
-    expect(planned.green).not.toContain(pool[0]);
-    expect(new Set(planned.green).size).toBe(planned.green.length);
+    expect(planned.greenInSet).toBe(true);
+    expect(planned.green).toEqual(order);
+    for (const model of planned.green) expect(selected).toContain(model);
+    expect(planned.green).not.toContain(pool[1]);
+    expect(planned.green).not.toContain("some-named/fallback");
     expect(planned.green.length).toBeLessThanOrEqual(ROTATION_IMPLICIT_GREEN_FAILOVERS);
-    expect(planned.green.length).toBe(Math.min(ROTATION_IMPLICIT_GREEN_FAILOVERS, pool.length - 2));
-    // Owner-configured fallbacks still win unchanged.
+    // The other seat's model is never in the chain, even when it is a member of the set...
+    const withRedInSet = planRotationImplicitFallbacks({
+      userId: "local",
+      greenRotationPool: selected,
+      greenSetFailoverOrder: order,
+      greenPick: selected[0],
+      greenPrimary: selected[0],
+      redPrimary: selected[1]
+    });
+    expect(withRedInSet.green).toEqual([selected[3], selected[2]]);
+    // ...nor is the pick itself, nor a member that just 404'd for this user.  (Second review pass,
+    // verify-sets-3: the 404 is recorded for the user, as both production call sites do; a 404
+    // recorded with no user is catalog-wide only and no longer narrows an owner's set.)
+    recordOpenRouterModelNotFound(selected[2]!, { status: 404, userId: "local" });
+    try {
+      const cooled = planRotationImplicitFallbacks({
+        userId: "local",
+        greenRotationPool: selected,
+        greenSetFailoverOrder: [selected[0]!, ...order],
+        greenPick: selected[0],
+        greenPrimary: selected[0]
+      });
+      expect(cooled.green).toEqual([selected[3], selected[1]]);
+    } finally {
+      clearOpenRouterModelCooldowns();
+    }
+    // A one-model set: an EMPTY in-set chain that still replaces the named list (greenInSet).
+    const single = planRotationImplicitFallbacks({
+      userId: "local",
+      greenRotationPool: [selected[0]!],
+      greenSetFailoverOrder: [],
+      greenPick: selected[0],
+      greenPrimary: selected[0],
+      explicitGreenFallbacks: ["x"]
+    });
+    expect(single).toEqual({ green: [], red: [], greenInSet: true });
+    // The same rule for Red, which additionally never holds Green's model.
+    const red = planRotationImplicitFallbacks({
+      userId: "local",
+      redRotationPool: selected,
+      redSetFailoverOrder: order,
+      redPick: selected[0],
+      redPrimary: selected[0],
+      greenPrimary: selected[3],
+      explicitRedFallbacks: ["x"]
+    });
+    expect(red.redInSet).toBe(true);
+    expect(red.red).toEqual([selected[1], selected[2]]);
+    // WITHOUT a set (whole pool) nothing changed: the named list still wins and no chain is planned.
     const explicit = planRotationImplicitFallbacks({
       userId: "local",
       greenRotationPool: selected,
-      greenRotationBackupPool: pool,
       greenPick: selected[0],
       explicitGreenFallbacks: ["x"]
     });
-    expect(explicit.green).toEqual([]);
+    expect(explicit).toEqual({ green: [], red: [] });
+  });
+});
+
+describe("resolveRotatingRedSeatOutsideRun (manual retry, approval-time re-review): same rules as a run", () => {
+  async function openRouterUser(prefix: string): Promise<string> {
+    noEnvKeys();
+    const userId = `${prefix}-${randomUUID()}`;
+    const { upsertUserApiKey } = await import("../src/lib/db");
+    upsertUserApiKey(userId, "openrouter", "sk-test-openrouter", "test");
+    return userId;
+  }
+
+  it("never reviews with the proposer's line unless the owner explicitly paired one model on both seats (D1)", async () => {
+    const userId = await openRouterUser("outside-d1");
+    const { resolveRotatingRedSeatOutsideRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { pool } = await eligibleRotationPool(userId);
+    const a = pool[0]!;
+    // Explicit: Green is a Single Model on a, Red's set is only a.  Same answer as in a run.
+    const explicit = await resolveRotatingRedSeatOutsideRun({
+      userId,
+      policy: { llmModel: a, redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [a] },
+      proposerModel: a,
+      random: () => 0
+    });
+    expect(explicit?.model).toBe(a);
+    expect(explicit?.seat.ownerExplicitSameModel).toBe(true);
+    // Not explicit (Green's stored set also holds a retired tick): held, with the reason.
+    const reasons: string[] = [];
+    const held = await resolveRotatingRedSeatOutsideRun({
+      userId,
+      policy: { llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: [a, "gpt-5.6-luna"], redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [a] },
+      proposerModel: a,
+      random: () => 0,
+      onUnavailable: (why) => reasons.push(why.reason)
+    });
+    expect(held).toBeUndefined();
+    expect(reasons).toEqual(["only_proposer"]);
+    // Under the explicit pair, a proposal served by a Green FAILOVER onto another model is
+    // reviewed by the paired model as usual, and the receipt does not claim a same-model pairing.
+    const failover = await resolveRotatingRedSeatOutsideRun({
+      userId,
+      policy: { llmModel: a, redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [a] },
+      proposerModel: pool[1],
+      random: () => 0
+    });
+    expect(failover?.model).toBe(a);
+    expect(failover?.seat.ownerExplicitSameModel).toBeUndefined();
+  });
+
+  it("a non-empty Red set never falls back to the whole pool (D2)", async () => {
+    noEnvKeys();
+    const userId = `outside-d2-${randomUUID()}`;
+    const { upsertUserApiKey } = await import("../src/lib/db");
+    upsertUserApiKey(userId, "openai", "sk-test", "test");
+    const { resolveRotatingRedSeatOutsideRun, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const reasons: string[] = [];
+    const out = await resolveRotatingRedSeatOutsideRun({
+      userId,
+      policy: { llmModel: "gpt-6-luna", redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: ["gemini-4-hydrogen", "mistral-small-latest"] },
+      proposerModel: "gpt-6-luna",
+      random: () => 0,
+      onUnavailable: (why) => reasons.push(why.reason)
+    });
+    expect(out).toBeUndefined();
+    expect(reasons).toEqual(["no_servable_member"]);
+    // An EMPTY stored list still draws from every offered model.
+    const whole = await resolveRotatingRedSeatOutsideRun({
+      userId,
+      policy: { llmModel: "gpt-6-luna", redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [] },
+      proposerModel: "gpt-6-luna",
+      random: () => 0
+    });
+    expect(whole?.model).toMatch(/^gpt-/);
+    expect(whole?.model).not.toBe("gpt-6-luna");
+    expect(whole?.seat.ownerSet).toBe(false);
+  });
+
+  it("honours the rotation pin when it draws (sets-runtime-8)", async () => {
+    const userId = await openRouterUser("outside-pin");
+    const { resolveRotatingRedSeatOutsideRun, eligibleRotationPool, LLM_MODEL_ROTATION_SENTINEL } = await import("../src/lib/model-rotation");
+    const { pool } = await eligibleRotationPool(userId);
+    const [x, y, z] = [pool[1]!, pool[2]!, pool[3]!];
+    for (const seed of [1, 2, 3, 4, 5, 6]) {
+      const out = await resolveRotatingRedSeatOutsideRun({
+        userId,
+        policy: { llmModel: pool[0], redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [x, y, z], rotationPin: { weights: { [x]: 0 } } },
+        proposerModel: pool[0],
+        random: mulberry32(seed)
+      });
+      expect(out?.model).not.toBe(x);
+      expect(out?.fallbacks ?? []).not.toContain(x);
+    }
+    const forced = await resolveRotatingRedSeatOutsideRun({
+      userId,
+      policy: { llmModel: pool[0], redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [x, y, z], rotationPin: { red: z } },
+      proposerModel: pool[0],
+      random: () => 0
+    });
+    expect(forced?.model).toBe(z);
+    // The earlier reviewer is still preferred when it can serve (a re-review keeps its reviewer).
+    const preferred = await resolveRotatingRedSeatOutsideRun({
+      userId,
+      policy: { llmModel: pool[0], redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [x, y, z], rotationPin: { red: z } },
+      proposerModel: pool[0],
+      preferredModel: y,
+      random: () => 0
+    });
+    expect(preferred?.model).toBe(y);
+  });
+
+  it("removes the proposer before the cooldown: a cooling other member serves rather than a hold or a self-review", async () => {
+    const userId = await openRouterUser("outside-cooling");
+    const { resolveRotatingRedSeatOutsideRun, eligibleRotationPool, recordOpenRouterModelNotFound, clearOpenRouterModelCooldowns, LLM_MODEL_ROTATION_SENTINEL } =
+      await import("../src/lib/model-rotation");
+    clearOpenRouterModelCooldowns();
+    const { pool } = await eligibleRotationPool(userId);
+    const [a, b] = [pool[0]!, pool[2]!];
+    try {
+      recordOpenRouterModelNotFound(b, { status: 403, userId });
+      const out = await resolveRotatingRedSeatOutsideRun({
+        userId,
+        policy: { llmModel: a, redTeamLlmModel: LLM_MODEL_ROTATION_SENTINEL, redTeamRotationModels: [a, b] },
+        proposerModel: a,
+        random: () => 0
+      });
+      expect(out?.model).toBe(b);
+    } finally {
+      clearOpenRouterModelCooldowns();
+    }
   });
 });
 
@@ -1246,10 +2065,19 @@ describe("sentinel handling at the edges", () => {
 });
 
 describe("owner-selected rotation methods", () => {
-  it("counts served aliases and late replies in their canonical role, but not unrelated calls", async () => {
+  // ST-4692 merge (R2), was "counts served aliases and late replies in their canonical role, but
+  // not unrelated calls" against main's rotationServedCounts (this account, last 30 days, late
+  // replies included).  The owner, Dec 2, 2026: "want all of ST's history".  So Favor less-used
+  // models reads this user's history for the team over ALL time and ALL accounts
+  // (modelSetHistoryCounts): the 2020 row and the other-account row now count.  Still only this
+  // user, only successful calls, and the wire and display spellings of one model count together.
+  // A late reply ("-late") is an answer the run did not use, so it is not history of a decision
+  // (this branch's basis, kept by R2): Green 2 -> 3, Red 2 -> 1.
+  it("counts a model's wire and display spellings together in their team, over all accounts and all time, but not late replies or unrelated calls", async () => {
     const { getDb } = await import("../src/lib/db");
     const { openRouterSlugFor } = await import("../src/lib/llm-model-catalog");
-    const { rotationServedCounts } = await import("../src/lib/model-rotation");
+    const { modelSetHistoryCounts } = await import("../src/lib/model-rotation");
+    const { ownModelId } = await import("../src/lib/model-own-id");
     const userId = randomUUID();
     const accountId = "rotation-usage-test";
     const model = "claude-sonnet-latest";
@@ -1272,8 +2100,9 @@ describe("owner-selected rotation methods", () => {
     write(wire, "strategy", "success", "another-account");
     write(wire, "strategy", "success", accountId, randomUUID());
     write(wire, "strategy", "success", accountId, userId, "2020-01-01T00:00:00.000Z");
-    expect(rotationServedCounts(userId, accountId, "green", [model]).get(model)).toBe(2);
-    expect(rotationServedCounts(userId, accountId, "red", [model]).get(model)).toBe(2);
+    expect(ownModelId(wire!)).toBe(ownModelId(model));
+    expect(modelSetHistoryCounts(userId, "green").get(ownModelId(model))).toBe(3);
+    expect(modelSetHistoryCounts(userId, "red").get(ownModelId(model))).toBe(1);
   });
 
   it("makes random picks uniform even when coverage counts differ", async () => {

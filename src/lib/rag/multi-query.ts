@@ -23,8 +23,9 @@ import { llmFetch } from "../llm-request";
 import { audit } from "../db";
 import { buildLlmRequestBody, extractLlmText, llmAuthHeaders, type LlmJsonSchema } from "../llm-call";
 import { isOverLlmBudget } from "../llm-budget";
+import { boundedProviderErrorDetail, describeThrownLlmError, providerRequestIdFromErrorBody } from "../llm-errors";
 import { resolveLlmEndpoint } from "../llm-provider";
-import { LLM_TIMEOUT_MS } from "../llm-request";
+import { failedResponseHeaderFacts, LLM_TIMEOUT_MS } from "../llm-request";
 import { recordLlmUsage, extractLlmUsage, providerRequestIdFromPayload } from "../llm-usage";
 import { getPolicy } from "../db";
 import { resolveSourceBool } from "../source-settings";
@@ -161,14 +162,105 @@ interface RawHydeResponse {
   passages?: unknown;
 }
 
+/** Thrown when the reply had no text, so the failure audit can call it a parse failure. */
+class HydeEmptyResponseError extends Error {
+  constructor() {
+    super("empty LLM response text");
+    this.name = "HydeEmptyResponseError";
+  }
+}
+
 function parsePassages(text: string | undefined): string[] {
-  if (!text) throw new Error("empty LLM response text");
+  if (!text) throw new HydeEmptyResponseError();
   const parsed = JSON.parse(text) as RawHydeResponse;
   if (!Array.isArray(parsed.passages)) return [];
   return parsed.passages
     .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
     .map((p) => p.trim())
     .slice(0, 3);
+}
+
+// ── Failure and skip audits (ST-4692 W9, W10) ────────────────────────────────────────────────
+
+/** Why HyDE skipped its call without making it. */
+export type HydeSkipReason = "no_key" | "over_budget";
+
+/** How long a skip audit stays deduplicated: one run (keyed by runId), or a short window per user
+ *  and reason when the caller did not name the run. */
+const HYDE_SKIP_RUN_TTL_MS = 6 * 60 * 60 * 1000;
+const HYDE_SKIP_NO_RUN_TTL_MS = 30 * 60 * 1000;
+/** Bound on the dedupe map; expired keys are dropped first, then the oldest. */
+const HYDE_SKIP_MAX_KEYS = 500;
+const hydeSkipAudited = new Map<string, number>();
+
+/**
+ * Audit `rag_hyde_skipped` { runId?, reason, provider?, model? } ONCE per run and reason (W9).
+ * HyDE is called once per deep symbol, so an unkeyed or over-budget user would otherwise write the
+ * same row several times per run.  Best-effort: never throws.
+ */
+function auditHydeSkippedOnce(
+  userId: string,
+  input: { runId?: string; reason: HydeSkipReason; provider?: string; model?: string },
+  now: number = Date.now()
+): void {
+  const key = `${userId}\u0000${input.runId ?? ""}\u0000${input.reason}`;
+  const until = hydeSkipAudited.get(key);
+  if (until !== undefined && until > now) return;
+  for (const [k, exp] of hydeSkipAudited) if (exp <= now) hydeSkipAudited.delete(k);
+  while (hydeSkipAudited.size >= HYDE_SKIP_MAX_KEYS) {
+    const oldest = hydeSkipAudited.keys().next().value;
+    if (oldest === undefined) break;
+    hydeSkipAudited.delete(oldest);
+  }
+  hydeSkipAudited.set(key, now + (input.runId ? HYDE_SKIP_RUN_TTL_MS : HYDE_SKIP_NO_RUN_TTL_MS));
+  try {
+    audit(
+      "rag_hyde_skipped",
+      {
+        ...(input.runId ? { runId: input.runId } : {}),
+        reason: input.reason,
+        ...(input.provider ? { provider: input.provider } : {}),
+        ...(input.model ? { model: input.model } : {})
+      },
+      userId
+    );
+  } catch {
+    // best-effort telemetry only
+  }
+}
+
+/** Test-only: forget which skips were already audited. */
+export function resetHydeSkipAuditsForTests(): void {
+  hydeSkipAudited.clear();
+}
+
+/** The failure kind on `rag_hyde_failed` (W10): an HTTP error reply, our timeout, a reply that did
+ *  not parse, a network failure, or anything else.  "network" and "other" extend the spec's
+ *  http / timeout / parse so a connection failure is never filed as a parse failure. */
+export type HydeFailureKind = "http" | "timeout" | "parse" | "network" | "other";
+
+function hydeFailureKind(err: unknown): HydeFailureKind {
+  const name = (err as { name?: unknown } | null)?.name;
+  const message = err instanceof Error ? err.message : String(err);
+  // A parse failure first: V8's JSON.parse message QUOTES the start of the reply ("Unexpected token
+  // 'i', \"timeout whi\"... is not valid JSON"), so a reply that merely starts with "timeout" must
+  // not be filed as our timeout by the wording test below.
+  if (err instanceof HydeEmptyResponseError || err instanceof SyntaxError || name === "SyntaxError") return "parse";
+  if (name === "TimeoutError" || name === "AbortError" || /\b(?:timeout|timed out|aborted)\b/i.test(message)) return "timeout";
+  if (/fetch failed|network|socket|\bECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|terminated/i.test(message)) return "network";
+  return "other";
+}
+
+/** A failed response's body as text, read once.  Tolerates a response stub without `text()`. */
+async function readErrorBodyText(response: Response): Promise<string> {
+  const r = response as unknown as { text?: () => Promise<string>; json?: () => Promise<unknown> };
+  try {
+    if (typeof r.text === "function") return await r.text();
+    if (typeof r.json === "function") return JSON.stringify(await r.json());
+  } catch {
+    // an unreadable body is described as empty
+  }
+  return "";
 }
 
 /**
@@ -187,12 +279,22 @@ function parsePassages(text: string | undefined): string[] {
  */
 export async function generateHydePassages(
   queries: string[],
-  opts: { userId?: string; connectedAccountId?: string } = {}
+  /** `runId` (when the caller has one) is stamped on the failure and skip audits, and keys the
+   *  once-per-run skip audit. */
+  opts: { userId?: string; connectedAccountId?: string; runId?: string } = {}
 ): Promise<string[]> {
   const userId = opts.userId ?? "local";
+  const runId = opts.runId?.trim() || undefined;
   if (queries.length === 0) return [];
-  if (isOverLlmBudget(userId, opts.connectedAccountId)) return [];
+  if (isOverLlmBudget(userId, opts.connectedAccountId)) {
+    // W9: was silent.  The endpoint is not resolved on this path, so only the model is known.
+    auditHydeSkippedOnce(userId, { runId, reason: "over_budget", model: hydeModel() });
+    return [];
+  }
 
+  // Known to the failure audit even when the call throws (W10).
+  let auditProvider: string | undefined;
+  let auditModel: string = hydeModel();
   try {
     // Resolve the endpoint FOR the model HyDE actually sends, not the policy's general `llmModel`
     // (2026-07-05 review fix). `resolveLlmEndpoint(policy, ...)` picks provider/URL/key from
@@ -213,7 +315,13 @@ export async function generateHydePassages(
       "https://api.openai.com/v1/chat/completions",
       "green"
     );
-    if (!endpoint.key) return [];
+    auditProvider = endpoint.provider;
+    auditModel = endpoint.model || model;
+    if (!endpoint.key) {
+      // W9: was silent.
+      auditHydeSkippedOnce(userId, { runId, reason: "no_key", provider: endpoint.provider, model: auditModel });
+      return [];
+    }
 
     const userContent = `Sub-topics to draft hypothetical filing passages for:\n${queries.map((q, i) => `${i + 1}. ${q}`).join("\n")}`;
 
@@ -239,8 +347,28 @@ export async function generateHydePassages(
       signal: AbortSignal.timeout(LLM_TIMEOUT_MS)
     });
     if (!response.ok) {
+      // W10: the provider's own words (the body used to be dropped, leaving "HTTP <status>" only),
+      // plus the request id and Retry-After when the reply carried them.  All redacted and capped.
+      const bodyText = await readErrorBodyText(response);
+      const providerDetail = boundedProviderErrorDetail(bodyText, { status: response.status, model: endpoint.model }) || undefined;
+      const headerFacts = failedResponseHeaderFacts(response);
+      const providerRequestId = headerFacts.providerRequestId ?? providerRequestIdFromErrorBody(bodyText);
       try {
-        audit("rag_hyde_failed", { reason: `HTTP ${response.status}`, provider: endpoint.provider, model: endpoint.model }, userId);
+        audit(
+          "rag_hyde_failed",
+          {
+            reason: `HTTP ${response.status}`,
+            provider: endpoint.provider,
+            model: endpoint.model,
+            kind: "http" satisfies HydeFailureKind,
+            httpStatus: response.status,
+            ...(runId ? { runId } : {}),
+            ...(providerDetail ? { providerDetail } : {}),
+            ...(headerFacts.retryAfter ? { retryAfter: headerFacts.retryAfter } : {}),
+            ...(providerRequestId ? { providerRequestId } : {})
+          },
+          userId
+        );
       } catch {
         // best-effort telemetry only
       }
@@ -269,9 +397,22 @@ export async function generateHydePassages(
 
     return passages;
   } catch (err) {
-    console.warn("[rag/multi-query] HyDE generation failed; continuing without HyDE passages:", err instanceof Error ? err.message : String(err));
+    // W10: the stored reason is the redacted, capped description (name, message and cause), with
+    // provider and model when the endpoint had resolved, and the failure kind.
+    const reason = describeThrownLlmError(err);
+    console.warn("[rag/multi-query] HyDE generation failed; continuing without HyDE passages:", reason);
     try {
-      audit("rag_hyde_failed", { reason: err instanceof Error ? err.message : String(err) }, userId);
+      audit(
+        "rag_hyde_failed",
+        {
+          reason,
+          kind: hydeFailureKind(err),
+          ...(auditProvider ? { provider: auditProvider } : {}),
+          model: auditModel,
+          ...(runId ? { runId } : {})
+        },
+        userId
+      );
     } catch {
       // best-effort telemetry only
     }

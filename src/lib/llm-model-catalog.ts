@@ -33,8 +33,11 @@ export interface LlmCatalogEntry {
   tier: CatalogTier;
   /** Older persisted / OpenRouter / native ids that must resolve to this row. */
   aliases: readonly string[];
-  /** Model CLASS identifier (e.g. "openai-sol", "anthropic-sonnet", "google-hydrogen"). Stats only ever
-   *  roll forward between models of the SAME class; terra, sol, luna and astra are four classes. */
+  /** Model CLASS identifier (e.g. "openai-sol", "anthropic-sonnet", "google-flash"). Stats only ever
+   *  roll forward between models of the SAME class; terra, sol, luna and astra are four classes.
+   *  ST-4692: the id names the stable FAMILY, never the current model's codename, so a class can
+   *  be renamed or gain a successor without its id (and stored history keyed on it) changing.
+   *  Labels live in MODEL_CLASS_LABELS below; the registry is src/lib/model-classes.ts. */
   lineage?: string;
   /** Same-class predecessor model slugs whose stats may be shown as an ESTIMATE for this model
    *  (never added into its own counts). Must not cross classes. */
@@ -242,8 +245,26 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
       "google/gemini-3.7-flash",
       "google/gemini-3.6-flash"
     ],
-    lineage: "google-hydrogen",
+    // ST-4692: the class id is the stable family ("google-flash"), not the current codename
+    // (was "google-hydrogen").
+    lineage: "google-flash",
     predecessors: ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-2.5-flash"]
+  },
+  {
+    // ST-4692 (owner, 2026-11-29): Gemini 4 Carbon is a second current Pro-class model beside
+    // Neon ("Pro evolved to Argon and now Carbon and Neon").  Verified on OpenRouter's public
+    // model list as google/gemini-4-carbon, $2 / $10 per 1M.  It claims only its own ids: every
+    // older Pro spelling stays an alias of Neon below, so per-model history is unchanged and the
+    // two meet only at the class level (google-pro).  Listed before Neon: ascending price.
+    displaySlug: "gemini-4-carbon",
+    openRouterSlug: "google/gemini-4-carbon",
+    nativeSlug: "gemini-4-carbon",
+    provider: "gemini",
+    label: "gemini-4-carbon — Gemini 4 Pro-class, lower-cost sibling of Neon",
+    tier: "$$$",
+    aliases: ["google/gemini-4-carbon"],
+    lineage: "google-pro",
+    predecessors: ["gemini-4-argon"]
   },
   {
     // Gemini class remap (owner, 2026-11-21): Pro is replaced by Gemini 4 Neon — the Pro class
@@ -263,8 +284,10 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
       "gemini-2.5-pro",
       "gemini-pro"
     ],
-    lineage: "google-neon",
-    predecessors: ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-pro"]
+    // ST-4692: stable family id (was "google-neon").  Argon was the Pro class's previous
+    // generation, so it is a same-class predecessor (labelled estimate only, never summed in).
+    lineage: "google-pro",
+    predecessors: ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-pro", "gemini-4-argon"]
   },
   {
     displaySlug: "mistral-small-latest",
@@ -466,7 +489,9 @@ export const RETIRED_LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
       "gemini-4-argon",
       "google/gemini-4-argon"
     ],
-    lineage: "google-argon",
+    // ST-4692: Argon was a Pro-class generation, so its history joins the Pro class
+    // (was its own "google-argon" class that fed nothing).  Its own row stays own-numbers-only.
+    lineage: "google-pro",
     predecessors: [],
     retired: true,
     migrateSelectionsTo: "gemini-4-neon"
@@ -692,11 +717,51 @@ export function modelClassFor(model: string | null | undefined): string | undefi
   return catalogEntryFor(model)?.lineage;
 }
 
-/** Short human label for a model class: drop the provider prefix and Title Case the rest
- *  ("openai-astra" -> "Astra", "google-flash-lite" -> "Flash Lite"). Falls back to the raw string. */
+/**
+ * Display label per model class id (ST-4692).  A class is a stable family that outlives any one
+ * model: the id never changes when the current model is renamed or replaced (Flash -> Hydrogen,
+ * Pro -> Argon -> Carbon + Neon), only the catalog rows that carry it do.  Kept in this leaf
+ * module (not src/lib/model-classes.ts, which re-exports it) so `modelClassLabel` can prefer it
+ * without an import cycle.  A class missing here still gets the derived Title Case label.
+ */
+export const MODEL_CLASS_LABELS: Readonly<Record<string, string>> = {
+  "openai-astra": "GPT Astra",
+  "openai-sol": "GPT Sol",
+  "openai-terra": "GPT Terra",
+  "openai-luna": "GPT Luna",
+  "anthropic-haiku": "Claude Haiku",
+  "anthropic-sonnet": "Claude Sonnet",
+  "anthropic-opus": "Claude Opus",
+  "anthropic-fable": "Claude Fable",
+  "xai-grok": "Grok",
+  "google-flash-lite": "Gemini Flash Lite",
+  "google-flash": "Gemini Flash",
+  "google-pro": "Gemini Pro",
+  "mistral-small": "Mistral Small",
+  "mistral-medium": "Mistral Medium",
+  "mistral-large": "Mistral Large",
+  "moonshot-kimi": "Kimi",
+  "deepseek-flash": "DeepSeek Flash",
+  "deepseek-pro": "DeepSeek Pro",
+  "minimax-flash": "MiniMax Flash",
+  // M3 and M2.7 were the full-size MiniMax models; M3.1 Flash is a different (flash) class.
+  minimax: "MiniMax M-Series",
+  "meta-spark": "Muse Spark",
+  "meta-wonder": "Muse Wonder",
+  "meta-wonder-full": "Muse Wonder Full",
+  "meta-glimmer": "Muse Glimmer",
+  // Retired class: no Llama model is offered (ST-4589), but historical calls keep a home.
+  "meta-llama": "Llama"
+};
+
+/** Human label for a model class.  Prefers MODEL_CLASS_LABELS ("openai-astra" -> "GPT Astra",
+ *  "google-pro" -> "Gemini Pro"); an id not in the map drops the provider prefix and Title Cases
+ *  the rest ("acme-big-one" -> "Big One").  Falls back to the raw string. */
 export function modelClassLabel(modelClass: string | null | undefined): string {
   const raw = (modelClass ?? "").trim();
   if (!raw) return "";
+  const mapped = MODEL_CLASS_LABELS[raw];
+  if (mapped) return mapped;
   const parts = raw.split("-").filter(Boolean);
   const rest = parts.length > 1 ? parts.slice(1) : parts;
   if (rest.length === 0) return raw;

@@ -642,17 +642,19 @@ export function deriveRunBlock(snapshot: DashboardSnapshot): RunBlock | null {
 
 /** Map a refusal from POST /api/strategy/run (412 LLM gate, 400 failed run)
  *  onto a reason + the screen that fixes it. Matching is on the server's own
- *  summary strings (src/lib/strategy.ts / llm-required.ts). */
-function classifyRunFailure(message: string, status?: number): RunBlock {
+ *  summary strings (src/lib/strategy.ts / llm-required.ts).  Exported for tests. */
+export function classifyRunFailure(message: string, status?: number): RunBlock {
   const m = message.toLowerCase();
   // A 412 fires for two DIFFERENT reasons the sheet must not conflate: the team-model CHOICE is
   // missing (LLM_MODEL_REQUIRED_STRATEGY_MESSAGE — fix under the model pickers), or a provider KEY
   // is missing (everything else — fix under API keys). Titling a model-choice refusal "No LLM key
   // is configured" sent the owner hunting through API keys that were fine — match the choice
   // message FIRST, on the server's own string.
+  // ST-4692 review (ui-copy-intent-14): a seat holding the sentinel is on Model Set; the titles
+  // say so instead of the retired word "Rotation".
   if (m.includes(LLM_ROTATION_AVAILABILITY_UNAVAILABLE_STRATEGY_MESSAGE.toLowerCase())) {
     return {
-      title: "Rotation Couldn't Check Models",
+      title: "Model Set Couldn't Check Models",
       detail: message,
       fixHref: "/console/strategy#models",
       fixLabel: "Open Strategy → Models"
@@ -660,7 +662,7 @@ function classifyRunFailure(message: string, status?: number): RunBlock {
   }
   if (m.includes(LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE.toLowerCase())) {
     return {
-      title: "Rotation has no keyed model to serve",
+      title: "Model Set Has No Model With a Key",
       detail: message,
       fixHref: "/console/connections#api-keys",
       fixLabel: "Open Connections → API keys"

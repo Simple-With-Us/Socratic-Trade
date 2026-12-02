@@ -16,6 +16,7 @@ import { recordLlmUsage, extractLlmUsage, providerRequestIdFromPayload } from ".
 import { deriveExecutionState, fillSourceForExecutionMode, llmExecutionMode, llmFillSource, llmModeClarification, type ExecutionState } from "./execution-mode";
 import { policyUniverseSymbolCount } from "./index-universes";
 import { LLM_OUTPUT_TOKEN_CAPS, interactiveLlmTimeoutMs, llmFetch, isModelRotationSentinel, resolveReviewerReasoningEffort } from "./llm-request";
+import { servableSeatSetMember } from "./model-rotation";
 import { buildLlmRequestBody, llmAuthHeaders, extractLlmText, extractJsonPayload } from "./llm-call";
 import { resolveLlmEndpoint } from "./llm-provider";
 import { humanizeLlmError } from "./llm-errors";
@@ -354,7 +355,7 @@ function currentRegimeFromLots(accountNumber: string, source: "paper" | "live", 
   return undefined;
 }
 
-function policyForTuningReviewer(policy: TradingPolicy, modelOverride?: string): TradingPolicy {
+function policyForTuningReviewer(policy: TradingPolicy, userId: string, modelOverride?: string): TradingPolicy {
   // Sentinel-aware model inheritance (mirrors the UI panel's inheritedReviewerModel, which SKIPS the
   // "__rotate__" sentinel when it promises a Green-model review). "__rotate__" is a run-scoped rotation
   // marker resolved only inside runStrategyOnce; the tuning reviewer runs OUTSIDE a strategy run, so
@@ -364,15 +365,28 @@ function policyForTuningReviewer(policy: TradingPolicy, modelOverride?: string):
   // rules (same no-defaults contract as elsewhere).
   const explicitModel = modelOverride?.trim();
   if (explicitModel && !isModelRotationSentinel(explicitModel)) return { ...policy, llmModel: explicitModel };
-  const teamModel = [policy.redTeamLlmModel, policy.llmModel]
+  const concreteModel = [policy.redTeamLlmModel, policy.llmModel]
     .map((m) => m?.trim())
     .find((m) => m && !isModelRotationSentinel(m));
+  // ST-4692: when no seat holds a concrete model (both draw from a model set), run on a member of
+  // a set (Red's first, then Green's) instead of silently dropping to local rules.  A seat that
+  // rotates over the whole pool has no set member, so the honest local-rules path still applies.
+  // ST-4692 review (verify-sets-2): the member must be one this user can actually call (key, route,
+  // Code CLI), so an unservable first member no longer throws out of resolveLlmEndpoint or skips a
+  // set whose later member could serve.
+  const redSetMember =
+    concreteModel || !isModelRotationSentinel(policy.redTeamLlmModel) ? undefined : servableSeatSetMember(policy, "red", userId);
+  const greenSetMember =
+    concreteModel || redSetMember || !isModelRotationSentinel(policy.llmModel)
+      ? undefined
+      : servableSeatSetMember(policy, "green", userId);
+  const teamModel = concreteModel ?? redSetMember ?? greenSetMember;
   if (!teamModel) return policy;
   // Per-team reasoning (2026-07-10): when the inherited model is the RED seat's, carry the
   // reviewer's effort along with it (redTeamReasoningEffort, falling back to the proposer's —
   // resolveReviewerReasoningEffort owns that fallback) so the tuning review runs at the effort
   // the owner configured for that model. Downstream reads policyForResolution.llmReasoningEffort.
-  const inheritedFromRed = teamModel === policy.redTeamLlmModel?.trim();
+  const inheritedFromRed = redSetMember !== undefined || teamModel === policy.redTeamLlmModel?.trim();
   return {
     ...policy,
     llmModel: teamModel,
@@ -665,7 +679,7 @@ export async function proposeStrategyTuning(
     macro
   };
 
-  const policyForResolution = policyForTuningReviewer(policy, modelOverride);
+  const policyForResolution = policyForTuningReviewer(policy, userId, modelOverride);
   const { key: llmKey, model: llmModel } = resolveLlmEndpoint(policyForResolution, userId);
   // No-defaults contract (owner 2026-07-07; llm-request.ts `resolveOpenAiModel`): a blank model is
   // "unconfigured" EXACTLY like a missing key — callers MUST fail closed rather than send `model:""`.
@@ -903,7 +917,7 @@ async function requestLlmTuning(
   assertOwned?: () => void
 ): Promise<LlmTuningPayload> {
   const policy = getPolicy(userId, connectedAccountId);
-  const policyForResolution = policyForTuningReviewer(policy, modelOverride);
+  const policyForResolution = policyForTuningReviewer(policy, userId, modelOverride);
   const { url, key: openaiKey, model, provider, keySource, keyRef, transport } = resolveLlmEndpoint(policyForResolution, userId);
   const schema = tuningSchema();
   const systemPrompt = [

@@ -3680,31 +3680,6 @@ const MIGRATIONS: Migration[] = [
     }
   },
   {
-    // ST-4667 (item 4): the index the audit chain tip lookup depends on.
-    //
-    // `audit()` finds the previous chain hash by reading the newest CHAINED row of the user,
-    // ordered by rowid. That is one index seek only when an index leads with `user_id` and
-    // carries rowid as its implicit trailing key: `idx_audit_events_user` (user_id). The
-    // production database has that index, left behind by the 2026 chain-hash security fix
-    // (v67), but no migration creates it, so a fresh or restored database instead used
-    // `idx_audit_events_user_chain` (user_id, created_at DESC, id DESC) and sorted the user's
-    // rows in a temporary B-tree: the backwards walk the item was filed about.
-    //
-    // `IF NOT EXISTS` makes this a no-op in production, where the index is already there, and
-    // creates it everywhere else. The plan it produces is pinned by
-    // test/audit-chain-plan.test.ts.
-    version: 109,
-    name: "audit_events_user_index",
-    up: (database) => {
-      // A database that never ran the baseline has no audit_events table, and every comparable
-      // migration guards the same way (v103, v106, v108).
-      if (!tableExists(database, "audit_events")) return;
-      database.exec(
-        "CREATE INDEX IF NOT EXISTS idx_audit_events_user ON audit_events (user_id)"
-      );
-    }
-  },
-  {
     // ST-4693: the run that issued an LLM call, stamped on late replies ("strategy-late" /
     // "red-team-late").  A late reply can land after the next strategy run on the account has
     // started, so its timestamp alone cannot say which run paid for it;  the Strategy page's
@@ -3718,6 +3693,217 @@ const MIGRATIONS: Migration[] = [
       if (!columnExists(database, "llm_usage", "run_id")) {
         database.exec("ALTER TABLE llm_usage ADD COLUMN run_id TEXT");
       }
+    }
+  },
+  {
+    // ST-4667 (item 4): the index the audit chain tip lookup depends on.
+    //
+    // `audit()` finds the previous chain hash by reading the newest CHAINED row of the user,
+    // ordered by rowid. That is one index seek only when an index leads with `user_id` and
+    // carries rowid as its implicit trailing key: `idx_audit_events_user` (user_id). The
+    // production database has that index, left behind by the 2026 chain-hash security fix
+    // (v67), but no migration creates it, so a fresh or restored database instead used
+    // `idx_audit_events_user_chain` (user_id, created_at DESC, id DESC) and sorted the user's
+    // rows in a temporary B-tree: the backwards walk the item was filed about.
+    //
+    // `IF NOT EXISTS` makes this a no-op in production, where the index is already there, and
+    // creates it everywhere else. The plan it produces is pinned by
+    // test/audit-chain-plan.test.ts.
+    //
+    // (ST-4692 merge: declared after 108 here, not before it as on main, so the migration list
+    // reads in strictly increasing order; runMigrations sorts by version, so nothing runs
+    // differently.)
+    version: 109,
+    name: "audit_events_user_index",
+    up: (database) => {
+      // A database that never ran the baseline has no audit_events table, and every comparable
+      // migration guards the same way (v103, v106, v108).
+      if (!tableExists(database, "audit_events")) return;
+      database.exec(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_user ON audit_events (user_id)"
+      );
+    }
+  },
+  {
+    // ST-4692: a ledger row could not be joined to the run, the seat, the attempt or the
+    // provider's own record of the call (only by user + model + approximate time), and the
+    // reasoning effort a call ran at was stored nowhere.  These columns pair the call with the
+    // decision it produced ("model + options + decision") and with OpenRouter's generation id.
+    //   run_id / seat / attempt_index / selection_mode: which run, which team (green | red),
+    //     which attempt served, and whether the seat was a single model or a model set;
+    //   reasoning_effort: the option the call actually ran at;
+    //   provider_request_id: accepted by recordLlmUsage since ST-4543 but never persisted;
+    //   generation_time_ms / provider_checked_at: filled later from the provider's record.
+    // All nullable and additive: every existing row stays valid, nothing is backfilled here.
+    // `run_id` is normally already there:  migration 108 (ST-4693, llm_usage_run_id) adds it and
+    // production ran 108 before this migration existed, so every column below is added only when
+    // missing (this migration was numbered 108 on the ST-4692 branch, renumbered to 109 when
+    // main's 108 landed first, and to 110 when main's 109 "audit_events_user_index" landed).
+    // Like v99, these live ONLY in this migration (never in the baseline CREATE TABLE, which
+    // runs first and is a no-op on an existing table).  The two indexes are partial so the
+    // history written before this migration (all NULL) costs nothing.
+    version: 110,
+    name: "llm_usage_decision_join",
+    up: (database) => {
+      if (!tableExists(database, "llm_usage")) return;
+      const columns: Array<[string, string]> = [
+        ["run_id", "TEXT"],
+        ["seat", "TEXT"],
+        ["reasoning_effort", "TEXT"],
+        ["attempt_index", "INTEGER"],
+        ["selection_mode", "TEXT"],
+        ["provider_request_id", "TEXT"],
+        ["generation_time_ms", "INTEGER"],
+        ["provider_checked_at", "TEXT"]
+      ];
+      for (const [name, type] of columns) {
+        if (!columnExists(database, "llm_usage", name)) {
+          database.exec(`ALTER TABLE llm_usage ADD COLUMN ${name} ${type}`);
+        }
+      }
+      database.exec("CREATE INDEX IF NOT EXISTS idx_llm_usage_run ON llm_usage (run_id) WHERE run_id IS NOT NULL");
+      database.exec(
+        "CREATE INDEX IF NOT EXISTS idx_llm_usage_provider_request ON llm_usage (provider_request_id) WHERE provider_request_id IS NOT NULL"
+      );
+    }
+  },
+  {
+    // ST-4692: permanent per-decision record of model + options + recommendation + eventual
+    // market outcome, one row per proposal (id = the proposal id), covering executed trades AND
+    // ideas the Red Team vetoed or halved.  It is a derived, rebuildable projection of
+    // trade_proposals / socratic_decisions / skipped_candidate_counterfactuals, kept as its own
+    // table so a class statistic does not rescan and re-parse proposal JSON on every request and
+    // so the record survives a purged source row.  CRUD and the sync live in
+    // model-decision-ledger.ts; column names are the snake_case of ModelDecisionLedgerRow.
+    // User-scoped: listed in DELETE_TABLES_BY_USER_ID (account erasure removes it).  It is NOT
+    // removed by purgeConnectedAccount on purpose: the ledger outlives a disconnected broker
+    // account.  No CHECK constraints: verdict / status vocabularies come from the source rows and
+    // a new value there must never make the ledger write fail.
+    version: 111,
+    name: "model_decision_ledger",
+    up: (database) => {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS model_decision_ledger (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          connected_account_id TEXT,
+          account_environment TEXT,
+          run_id TEXT,
+          decided_at TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          side TEXT NOT NULL,
+          instrument TEXT NOT NULL DEFAULT 'equity',
+          order_type TEXT,
+          thesis_tag TEXT,
+          proposed_thesis_tag TEXT,
+          regime TEXT,
+          confidence REAL,
+          notional REAL,
+          prompt_version TEXT,
+          green_model TEXT,
+          green_model_canonical TEXT,
+          green_class TEXT,
+          green_effort TEXT,
+          green_selection TEXT,
+          red_model TEXT,
+          red_model_canonical TEXT,
+          red_class TEXT,
+          red_effort TEXT,
+          red_selection TEXT,
+          red_verdict TEXT NOT NULL DEFAULT 'not-reviewed',
+          red_trigger TEXT,
+          human_override INTEGER NOT NULL DEFAULT 0,
+          proposal_status TEXT NOT NULL,
+          executed INTEGER NOT NULL DEFAULT 0,
+          outcome_basis TEXT,
+          outcome_status TEXT,
+          return_pct REAL,
+          alpha_pct REAL,
+          pnl_usd REAL,
+          ret_15m REAL,
+          ret_1h REAL,
+          ret_1d REAL,
+          ret_1w REAL,
+          excess_1d REAL,
+          excess_1w REAL,
+          cf_return_5d REAL,
+          cf_status TEXT,
+          outcome_measured_at TEXT,
+          attribution TEXT NOT NULL DEFAULT 'unknown',
+          first_recorded_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_decision_ledger_user_decided
+          ON model_decision_ledger (user_id, decided_at);
+        CREATE INDEX IF NOT EXISTS idx_model_decision_ledger_user_green_class
+          ON model_decision_ledger (user_id, green_class, decided_at);
+        CREATE INDEX IF NOT EXISTS idx_model_decision_ledger_user_red_class
+          ON model_decision_ledger (user_id, red_class, decided_at);
+      `);
+    }
+  },
+  {
+    // ST-4692: our own permanent copy of OpenRouter's per-day, per-model usage for this app's
+    // traffic (written by openrouter-records.ts; their retention is undocumented).  One row per
+    // (scope, day, model permaslug, endpoint); re-syncing a day upserts it.  `scope` is
+    // `user:<userId>` for a user's own inference key.  There is no user_id column, so the
+    // generic DELETE_TABLES_BY_USER_ID loop does not cover it: account erasure removes a user's
+    // rows with an explicit `DELETE FROM openrouter_activity_daily WHERE scope = 'user:' || ?`
+    // step in account-deletion.ts (DELETE_TABLES_BY_USER_SCOPE).
+    version: 112,
+    name: "openrouter_activity_daily",
+    up: (database) => {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS openrouter_activity_daily (
+          scope TEXT NOT NULL,
+          date TEXT NOT NULL,
+          model TEXT NOT NULL,
+          model_permaslug TEXT NOT NULL,
+          endpoint_id TEXT NOT NULL,
+          provider_name TEXT,
+          usage_usd REAL,
+          byok_usage_usd REAL,
+          requests INTEGER,
+          prompt_tokens INTEGER,
+          completion_tokens INTEGER,
+          reasoning_tokens INTEGER,
+          cached_tokens INTEGER,
+          fetched_at TEXT NOT NULL,
+          PRIMARY KEY (scope, date, model_permaslug, endpoint_id)
+        );
+      `);
+    }
+  },
+  {
+    // ST-4692: our own permanent copy of OpenRouter's per-hour, per-model timing for this app's
+    // traffic (written by openrouter-records.ts).  It is the only timing record for the Red calls
+    // made before our own latency audit existed, and OpenRouter's "generation time" is the full
+    // generation where our early audit durations were time to first byte.  One row per
+    // (scope, UTC hour "YYYY-MM-DD HH:00:00", dated model permaslug); re-syncing an hour upserts it.
+    // Like openrouter_activity_daily there is no user_id column: `scope` is `user:<userId>` and
+    // account erasure removes the rows through DELETE_TABLES_BY_USER_SCOPE in account-deletion.ts.
+    // Every figure is nullable because OpenRouter serves them from separate queries with separate
+    // history limits (hourly cost reaches back about a month, latency much further).
+    version: 113,
+    name: "openrouter_model_hourly",
+    up: (database) => {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS openrouter_model_hourly (
+          scope TEXT NOT NULL,
+          hour TEXT NOT NULL,
+          model_permaslug TEXT NOT NULL,
+          request_count INTEGER,
+          p50_latency_ms REAL,
+          p90_latency_ms REAL,
+          p50_generation_ms REAL,
+          p90_generation_ms REAL,
+          avg_generation_ms REAL,
+          total_request_count INTEGER,
+          usage_usd REAL,
+          fetched_at TEXT NOT NULL,
+          PRIMARY KEY (scope, hour, model_permaslug)
+        );
+      `);
     }
   }
 ];
@@ -3856,6 +4042,13 @@ export function applyVersionedMigrations(database: Database.Database): number {
     }).immediate();
   }
   return version;
+}
+
+/** Version and name of every migration in MIGRATIONS, in declaration order.  For the regression
+ *  test that pins versions as unique and strictly increasing: a reused number is skipped forever
+ *  on any database that already ran the first migration with that number. */
+export function listMigrationVersions(): Array<{ version: number; name: string }> {
+  return MIGRATIONS.map((m) => ({ version: m.version, name: m.name }));
 }
 
 /**

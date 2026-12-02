@@ -1,4 +1,4 @@
-import { authorizeOpsRequest } from "@/lib/ops-auth";
+import { authorizeOpsReadRequest } from "@/lib/ops-auth";
 import {
   getOrBuildOpsPerformanceSnapshot,
   OPS_PERFORMANCE_DEFAULT_DAYS,
@@ -37,9 +37,10 @@ export const dynamic = "force-dynamic";
  * inside a production web process whose event loop is already known to stall under load.
  */
 export async function GET(request: Request) {
-  if (!authorizeOpsRequest(request)) {
+  // Read-only route: the read token (OPS_READ_TOKEN) or the diagnostic token (ST-4692).
+  if (!authorizeOpsReadRequest(request)) {
     return NextResponse.json(
-      { ok: false, error: "Unauthorized. Set OPS_DIAGNOSTIC_TOKEN and pass x-ops-token or Authorization: Bearer." },
+      { ok: false, error: "Unauthorized. Pass OPS_READ_TOKEN or OPS_DIAGNOSTIC_TOKEN as x-ops-token or Authorization: Bearer." },
       { status: 401 }
     );
   }

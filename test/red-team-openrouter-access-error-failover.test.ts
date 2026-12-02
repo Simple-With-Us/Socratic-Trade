@@ -104,6 +104,47 @@ describe("debateProposal — OpenRouter access-error (403) failover", () => {
     expect(isOpenRouterModelCoolingDown("mistralai/mistral-medium-3.5", Date.now(), "someone-else")).toBe(false);
     // The reviewer that actually served the verdict is recorded, not the primary that 403'd.
     expect(result.model).toContain("claude");
+    // ST-4692: the hop leaves a durable audit (Red hops used to be console warnings only), with
+    // the same shape as Green's strategy_llm_failover, and the result says which attempt served.
+    const { listAudit } = await import("../src/lib/db");
+    const hops = listAudit(500).filter((event) => event.kind === "red_team_llm_failover");
+    expect(hops).toHaveLength(1);
+    expect(hops[0]!.payload).toEqual({
+      step: "red",
+      fromModel: calledModels[0],
+      fromProvider: "openrouter",
+      httpStatus: 403,
+      // ST-4692 addendum W1: the hop carries the provider's own text, as Green's does.
+      providerDetail: expect.stringContaining("doesn't have access to this model or region"),
+      toModel: calledModels[1],
+      toProvider: "openrouter"
+    });
+    // A fixed seat with a named fallback list is a single-model seat, served on its second attempt.
+    expect(result.selection).toMatchObject({ mode: "single", attempt: 2 });
+    expect(result.selection?.set).toBeUndefined();
+    expect(result.selection?.failoverFrom).toBeTruthy();
+  });
+
+  it("stamps the review's run id on the slug cooldown audit, as on the adjacent provider cooldown (GB-2)", async () => {
+    const { debateProposal } = await import("../src/lib/red-team");
+    const { listAuditByKind } = await import("../src/lib/db");
+    await setupWithFallback("RT_403_RUN_ID");
+    vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      if ((body.model ?? "").includes("claude")) return jsonResponse({ choices: [{ message: { content: APPROVE_VERDICT } }] }, 200);
+      return jsonResponse({ error: { message: "Your OpenRouter key doesn't have access to this model or region." } }, 403);
+    });
+    const slugRows = () => listAuditByKind("openrouter_slug_cooldown_set", 2000, "local");
+    const before = new Set(slugRows().map((row) => row.id));
+
+    const result = await debateProposal(buyProposal(), undefined, "local", undefined, { runId: "run-red-403-cooldown" });
+
+    expect(result.available).toBe(true);
+    const added = slugRows().filter((row) => !before.has(row.id));
+    expect(added).toHaveLength(1);
+    expect(added[0]!.payload).toMatchObject({ model: expect.stringContaining("mistral"), status: 403, scope: "user", runId: "run-red-403-cooldown" });
+    // The routing is unchanged: the 403'd slug cooled, and the fallback served.
+    expect(result.model).toContain("claude");
   });
 
   it("does NOT cool the slug on a 429 rate limit, but still fails over to the fallback for this run", async () => {
@@ -235,7 +276,12 @@ describe("debateProposal: a fallback reviewer never reviews its own proposal", (
     expect(result.model).toContain("claude");
   });
 
-  it("leaves the owner-chosen PRIMARY reviewer alone even when it matches the proposer", async () => {
+  // ST-4692 lead decision D1 changed this case.  It used to pin "the owner-chosen PRIMARY reviewer
+  // is left alone even when it matches the proposer", which let a Green failover onto Red's primary
+  // review its own opening.  The stored seats here are different models (gpt-4.1-mini and Mistral
+  // Medium), so the proposer reached Red's primary by failover: the primary is skipped and the
+  // fallback on another line reviews.
+  it("skips a PRIMARY reviewer on the proposer's line and serves from the fallback (D1)", async () => {
     const { debateProposal } = await import("../src/lib/red-team");
     await setupWithFallback("RT_SELF_REVIEW_PRIMARY");
     const calledModels: string[] = [];
@@ -249,6 +295,35 @@ describe("debateProposal: a fallback reviewer never reviews its own proposal", (
 
     expect(result.available).toBe(true);
     expect(calledModels.length).toBe(1);
+    expect(calledModels[0]).toContain("claude");
+    expect(calledModels.some((model) => model.includes("mistral"))).toBe(false);
+    expect(result.selection?.ownerExplicitSameModel).toBeUndefined();
+  });
+
+  it("keeps a PRIMARY reviewer on the proposer's line when the owner put both seats on that model (D1)", async () => {
+    const { debateProposal } = await import("../src/lib/red-team");
+    const { setPolicy } = await import("../src/lib/db");
+    await setupWithFallback("RT_SELF_REVIEW_PAIRED");
+    // The owner's own pick: both seats on Mistral Medium (any spelling of the model).
+    setPolicy({
+      ...DEFAULT_POLICY,
+      accountNumber: "RT_SELF_REVIEW_PAIRED",
+      llmModel: "mistral-medium-latest",
+      redTeamLlmModel: "mistralai/mistral-medium-3.5",
+      redTeamFallbackModels: ["anthropic/claude-opus-4-8"]
+    });
+    const calledModels: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      calledModels.push(body.model ?? "");
+      return jsonResponse({ choices: [{ message: { content: APPROVE_VERDICT } }] }, 200);
+    });
+
+    const result = await debateProposal({ ...buyProposal(), proposedByModel: "mistral-medium-latest" }, undefined);
+
+    expect(result.available).toBe(true);
+    expect(calledModels.length).toBe(1);
     expect(calledModels[0]).toContain("mistral");
+    expect(result.selection?.ownerExplicitSameModel).toBe(true);
   });
 });

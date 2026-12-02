@@ -104,6 +104,7 @@ export const MODEL_REASONING_RECOMMENDATIONS: Record<string, ModelReasoningRecom
   // Gemini
   "gemini-flash-lite-latest": { effort: "medium" },
   "gemini-4-hydrogen": { effort: "medium" },
+  "gemini-4-carbon": { effort: "medium" }, // ST-4692: same Gemini 4 ladder as Neon (low/medium/high)
   "gemini-4-neon": { effort: "medium" },
   "gemini-4-argon": { effort: "medium" },
   // DeepSeek

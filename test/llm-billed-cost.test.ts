@@ -66,6 +66,79 @@ describe("extractLlmUsage — OpenRouter billed cost", () => {
   });
 });
 
+// ST-4692: a call OpenRouter routes through the owner's OWN provider key (BYOK) reports only
+// OpenRouter's fee in `usage.cost`; the provider's real charge is
+// `usage.cost_details.upstream_inference_cost`.  The ledger stored the fee alone, so those calls
+// were recorded at or near $0 (production: thousands of $0 rows while OpenRouter showed real spend).
+describe("extractLlmUsage — OpenRouter BYOK cost", () => {
+  it("adds the upstream provider charge to OpenRouter's fee for a BYOK call", () => {
+    const usage = extractLlmUsage({
+      usage: {
+        prompt_tokens: 12_000,
+        completion_tokens: 3_000,
+        cost: 0.0004,
+        is_byok: true,
+        cost_details: { upstream_inference_cost: 0.0196 }
+      }
+    });
+    expect(usage.billedCostUsd).toBeCloseTo(0.02, 10);
+  });
+
+  it("records the upstream charge when the BYOK fee itself is zero", () => {
+    const usage = extractLlmUsage({
+      usage: { prompt_tokens: 900, completion_tokens: 60, cost: 0, is_byok: true, cost_details: { upstream_inference_cost: 0.00031 } }
+    });
+    expect(usage.billedCostUsd).toBeCloseTo(0.00031, 10);
+  });
+
+  it("leaves usage.cost alone when the call is not BYOK (the upstream figure is already inside it)", () => {
+    const notByok = extractLlmUsage({
+      usage: { prompt_tokens: 100, completion_tokens: 10, cost: 0.5, is_byok: false, cost_details: { upstream_inference_cost: 0.45 } }
+    });
+    expect(notByok.billedCostUsd).toBe(0.5);
+    const flagAbsent = extractLlmUsage({
+      usage: { prompt_tokens: 100, completion_tokens: 10, cost: 0.5, cost_details: { upstream_inference_cost: 0.45 } }
+    });
+    expect(flagAbsent.billedCostUsd).toBe(0.5);
+  });
+
+  it("only trusts a literal true flag and a finite, non-negative upstream figure", () => {
+    const base = { prompt_tokens: 100, completion_tokens: 10, cost: 0.01 };
+    expect(extractLlmUsage({ usage: { ...base, is_byok: "true", cost_details: { upstream_inference_cost: 0.2 } } }).billedCostUsd).toBe(0.01);
+    expect(extractLlmUsage({ usage: { ...base, is_byok: true, cost_details: { upstream_inference_cost: -0.2 } } }).billedCostUsd).toBe(0.01);
+    expect(extractLlmUsage({ usage: { ...base, is_byok: true, cost_details: { upstream_inference_cost: "0.2" } } }).billedCostUsd).toBe(0.01);
+    expect(extractLlmUsage({ usage: { ...base, is_byok: true, cost_details: null } }).billedCostUsd).toBe(0.01);
+    expect(extractLlmUsage({ usage: { ...base, is_byok: true } }).billedCostUsd).toBe(0.01);
+  });
+
+  it("still reports the upstream charge when a BYOK response carries no usable fee", () => {
+    const missingFee = extractLlmUsage({
+      usage: { prompt_tokens: 100, completion_tokens: 10, is_byok: true, cost_details: { upstream_inference_cost: 0.07 } }
+    });
+    expect(missingFee.billedCostUsd).toBeCloseTo(0.07, 10);
+    const negativeFee = extractLlmUsage({
+      usage: { prompt_tokens: 100, completion_tokens: 10, cost: -1, is_byok: true, cost_details: { upstream_inference_cost: 0.07 } }
+    });
+    expect(negativeFee.billedCostUsd).toBeCloseTo(0.07, 10);
+  });
+
+  it("stores the summed BYOK charge in the ledger as a billed amount", () => {
+    recordLlmUsage({
+      userId: "local",
+      provider: "openrouter",
+      model: "google/gemini-flash-lite-latest",
+      context: "test-byok",
+      keySource: "user",
+      ...extractLlmUsage({
+        usage: { prompt_tokens: 2_000, completion_tokens: 300, cost: 0.00002, is_byok: true, cost_details: { upstream_inference_cost: 0.00148 } }
+      })
+    });
+    const row = rawRow("test-byok");
+    expect(row?.cost_source).toBe("billed");
+    expect(row?.cost_usd).toBeCloseTo(0.0015, 10);
+  });
+});
+
 describe("recordLlmUsage — billed cost beats the price table", () => {
   beforeAll(() => {
     // A model the price table prices generously, so an estimate and the billed figure cannot be

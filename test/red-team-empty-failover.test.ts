@@ -98,7 +98,11 @@ describe("debateProposal — malformed-content failover (prod 2026-07-28..30 'Re
     const rows = getDb().prepare(
       "SELECT status, cost_usd FROM llm_usage WHERE context = 'red-team' ORDER BY cost_usd"
     ).all();
-    expect(rows).toEqual([{ status: null, cost_usd: 0.002 }, { status: null, cost_usd: 0.015 }]);
+    // ST-4692 merge (lead decision D8), was both rows status null.  Both metered calls are still
+    // recorded with their own cost, but the empty primary reply is written as "error" (a failed
+    // attempt, not a call: it gave no usable verdict) and the fallback that served the verdict as
+    // "success", so a run receipt counts one Red call and the failed attempt separately.
+    expect(rows).toEqual([{ status: "error", cost_usd: 0.002 }, { status: "success", cost_usd: 0.015 }]);
   });
 
   it("multiple conflicting verdict blocks from the primary fail over instead of declaring unavailable", async () => {

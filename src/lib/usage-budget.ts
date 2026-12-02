@@ -32,6 +32,8 @@ import type { TradingPolicy } from "./types";
 import { resolveOpenAiModel } from "./llm-request";
 import { modelCredentialService } from "./llm-provider";
 import { catalogEntryFor } from "./llm-model-catalog";
+import { isSameModelLine } from "./model-identity";
+import { isModelRotationSentinel } from "./llm-reasoning";
 import { usageMonitorBaseUrl, usageMonitorToken, usageMonitorEnabled } from "./usage-monitor-push";
 import { alertUsageLimitHit } from "./usage-limit-alerts";
 import {
@@ -414,6 +416,8 @@ export const CHEAPER_MODEL: Record<string, string> = {
   // Argon's $2/$10 introductory list prices it below Neon until 2026-12-01). The retired
   // flash/pro slugs keep entries so a stored selection still downgrades onto the successor row.
   "gemini-4-argon": "gemini-4-hydrogen",
+  // ST-4692: Carbon is the second offered Pro-class row ($2/$10); it steps down to Hydrogen like Argon.
+  "gemini-4-carbon": "gemini-4-hydrogen",
   "gemini-4-neon": "gemini-4-hydrogen",
   "gemini-4-hydrogen": "gemini-flash-lite-latest",
   "gemini-pro-latest": "gemini-4-hydrogen",
@@ -481,6 +485,58 @@ export interface BudgetRunDecision {
   llmModel?: string;
   redTeamLlmModel?: string;
   reason?: string;
+  /** ST-4692 review (lead decision D16): set when the plain one-step downgrade would have put both
+   *  seats on one model line, so Red would review with the model that proposed.  Says which seat
+   *  was moved further down its own cheaper chain onto another line, or left undowngraded, instead.
+   *  Recorded on the existing `usage_budget_enforced` audit. */
+  sameModelLineException?: BudgetSameLineException;
+}
+
+/** How a budget downgrade was kept off the proposer's model line (lead decision D16). */
+export interface BudgetSameLineException {
+  /** The seat whose downgrade target was changed. */
+  seat: "green" | "red";
+  /** The model the plain one-step downgrade would have used. */
+  wouldHaveUsed: string;
+  /** What the seat runs instead: a cheaper model on another line, or its own model (no downgrade). */
+  uses: string;
+  /** `moved_to_other_line`: a cheaper model on another line was found.  `not_downgraded`: none
+   *  exists, so this seat keeps its model for this run.  `red_reviews_from_fallbacks` (Green only):
+   *  Green takes its plain downgrade onto Red's line because Red has another reviewer on another
+   *  line; the review skips Red's primary and uses that reviewer (lead decision D1). */
+  outcome: "moved_to_other_line" | "not_downgraded" | "red_reviews_from_fallbacks";
+  /** The model line the other seat runs on, which this seat had to stay off. */
+  otherSeatModel: string;
+}
+
+/** The decision's view of the run: the two seat models, and Red's other reviewers this run (its
+ *  named fallback list, or for a rotating Red the other set or pool members it can fall back to). */
+type BudgetPolicyView = {
+  llmModel?: string | null;
+  redTeamLlmModel?: string | null;
+  redTeamFallbackModels?: readonly unknown[] | null;
+};
+
+/** True when one of Red's other reviewers is on a line other than `line`, so a proposal on `line`
+ *  still gets a review after the primary is skipped (lead decision D1). */
+function redHasReviewerOffLine(redFallbacks: BudgetPolicyView["redTeamFallbackModels"], line: string): boolean {
+  if (!Array.isArray(redFallbacks)) return false;
+  return redFallbacks.some(
+    (entry) => typeof entry === "string" && entry.trim() !== "" && !isModelRotationSentinel(entry) && !isSameModelLine(entry, line)
+  );
+}
+
+/** Every strictly cheaper step down `model`'s own downgrade chain, cheapest last (bounded). */
+function cheaperModelChain(model: string): string[] {
+  const chain: string[] = [];
+  let current = model;
+  for (let step = 0; step < 8; step++) {
+    const next = cheaperModel(current);
+    if (!next || next === current || chain.includes(next) || next === model) break;
+    chain.push(next);
+    current = next;
+  }
+  return chain;
 }
 
 const NO_DECISION: BudgetRunDecision = { skip: false, downgraded: false };
@@ -499,7 +555,7 @@ const NO_DECISION: BudgetRunDecision = { skip: false, downgraded: false };
  */
 export async function evaluateBudgetForRun(
   userId: string,
-  policy: { llmModel?: string | null; redTeamLlmModel?: string | null },
+  policy: BudgetPolicyView,
   deps: { status?: BudgetStatus | null; fetchImpl?: typeof fetch } = {}
 ): Promise<BudgetRunDecision> {
   try {
@@ -521,7 +577,7 @@ export async function evaluateBudgetForRun(
  * `evaluateBudgetForRun` (flag-gated, fail-open) is unchanged.
  */
 function computeBudgetDecision(
-  policy: { llmModel?: string | null; redTeamLlmModel?: string | null },
+  policy: BudgetPolicyView,
   status: BudgetStatus,
   primaryProvider: string
 ): BudgetRunDecision {
@@ -541,21 +597,76 @@ function computeBudgetDecision(
 
   if (primaryStatus !== "exceeded" && primaryStatus !== "warning") return NO_DECISION;
 
-  const cheaperGreen = cheaperModel(greenModel);
+  let cheaperGreen = cheaperModel(greenModel);
+  let cheaperRed = redModel ? cheaperModel(redModel) : undefined;
+
+  // ST-4692 review, lead decision D16: a downgrade must never make Red review with the model line
+  // that proposed, and budget enforcement must never hold every opening.  This only applies when the
+  // plain one-step downgrades would land both seats on ONE line and the seats were on two lines
+  // before (an owner who put both seats on one line chose that).
+  // - Red's downgrade made the collision: Red moves to the cheapest model further down ITS OWN
+  //   chain that is on another line; with none, Red is not downgraded.
+  // - Green's downgrade landed on the line Red stays on: when Red has another reviewer on another
+  //   line (its named fallbacks, or the other members a rotating Red can fall back to), Green takes
+  //   its plain downgrade as before and the review skips Red's primary (D1).  Otherwise Green is not
+  //   downgraded.  Never a skipped cycle: at 79d9194b this path was a downgrade, not the "already
+  //   the cheapest tier" hard stop, and a downgrade here would hold every opening.
+  let sameModelLineException: BudgetSameLineException | undefined;
+  const finalGreen = () => cheaperGreen ?? greenModel;
+  const finalRed = () => cheaperRed ?? redModel;
+  if (redModel && !isSameModelLine(greenModel, redModel) && isSameModelLine(finalGreen(), finalRed())) {
+    const redOther = cheaperModelChain(redModel).filter((model) => !isSameModelLine(model, finalGreen()));
+    const redAlt = redOther[redOther.length - 1];
+    if (redAlt) {
+      sameModelLineException = { seat: "red", wouldHaveUsed: finalRed(), uses: redAlt, outcome: "moved_to_other_line", otherSeatModel: finalGreen() };
+      cheaperRed = redAlt;
+    } else if (!isSameModelLine(redModel, finalGreen())) {
+      // Red's own downgrade made the collision and Red has nowhere else to go: no Red downgrade.
+      sameModelLineException = { seat: "red", wouldHaveUsed: finalRed(), uses: redModel, outcome: "not_downgraded", otherSeatModel: finalGreen() };
+      cheaperRed = undefined;
+    } else if (redHasReviewerOffLine(policy.redTeamFallbackModels, finalGreen())) {
+      // Green's downgrade landed on Red's line, and Red has another reviewer on another line.
+      sameModelLineException = {
+        seat: "green",
+        wouldHaveUsed: finalGreen(),
+        uses: finalGreen(),
+        outcome: "red_reviews_from_fallbacks",
+        otherSeatModel: finalRed()
+      };
+    } else {
+      // Green's downgrade landed on Red's line and Red has no reviewer anywhere else: Green keeps its
+      // model.  (Green's chain cannot step past Red's line here: below Red's model the downgrade
+      // chain is Red's own, which this branch already found to have nothing on another line.)
+      sameModelLineException = {
+        seat: "green",
+        wouldHaveUsed: finalGreen(),
+        uses: greenModel,
+        outcome: "not_downgraded",
+        otherSeatModel: finalRed()
+      };
+      cheaperGreen = undefined;
+    }
+  }
+  const exception = sameModelLineException ? { sameModelLineException } : {};
   const greenChanged = !!cheaperGreen && cheaperGreen !== greenModel;
+  // D16: Green kept its model only to leave Red a reviewer.  Not the hard stop below.
+  const greenWithheldForRed = sameModelLineException?.seat === "green" && sameModelLineException.outcome === "not_downgraded";
 
   // Skip the cycle only when the GREEN (primary) provider is fully over budget AND its model has no
   // cheaper tier — the green call is the dominant cost and can't be reduced. Red having a cheaper
   // tier does NOT rescue an over-budget green (that was the earlier bug: it kept running green).
-  if (primaryStatus === "exceeded" && !greenChanged) {
+  if (primaryStatus === "exceeded" && !greenChanged && !greenWithheldForRed) {
     return {
       skip: true,
       downgraded: false,
       reason: `LLM provider "${primaryProvider}" over budget and "${greenModel}" is already the cheapest tier.`,
+      ...exception
     };
   }
+  const withheldNote = greenWithheldForRed
+    ? `  "${greenModel}" was not downgraded: every cheaper tier is the Red Team's model line (${redModel}) and the Red Team has no other reviewer.`
+    : "";
 
-  const cheaperRed = redModel ? cheaperModel(redModel) : undefined;
   const redChanged = !!cheaperRed && cheaperRed !== redModel;
   if (greenChanged || redChanged) {
     return {
@@ -563,11 +674,19 @@ function computeBudgetDecision(
       downgraded: true,
       llmModel: greenChanged ? cheaperGreen : undefined,
       redTeamLlmModel: redChanged ? cheaperRed : undefined,
-      reason: `LLM provider "${primaryProvider}" is ${primaryStatus}; downgraded to a cheaper model tier.`,
+      reason: `LLM provider "${primaryProvider}" is ${primaryStatus}; downgraded to a cheaper model tier.${withheldNote}`,
+      ...exception
     };
   }
 
-  return NO_DECISION;
+  if (!sameModelLineException) return NO_DECISION;
+  return {
+    ...NO_DECISION,
+    reason: greenWithheldForRed
+      ? `LLM provider "${primaryProvider}" is ${primaryStatus}; no model was downgraded.${withheldNote}`
+      : `LLM provider "${primaryProvider}" is ${primaryStatus}; the Red Team was not downgraded: its cheaper tier is the model line that proposes this run (${finalGreen()}).`,
+    ...exception
+  };
 }
 
 /**
@@ -579,7 +698,7 @@ function computeBudgetDecision(
  */
 export async function previewBudgetDecision(
   userId: string,
-  policy: { llmModel?: string | null; redTeamLlmModel?: string | null },
+  policy: BudgetPolicyView,
   deps: { status?: BudgetStatus | null; fetchImpl?: typeof fetch } = {}
 ): Promise<BudgetRunDecision> {
   try {

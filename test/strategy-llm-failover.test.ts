@@ -94,12 +94,16 @@ async function setup(withFallback: boolean): Promise<void> {
     includedIndices: [],
     additionalSymbols: ["AAPL"],
     strategyAuthority: "decide",
-    // With fallback: the Bull fails over to gemini, and the Bear also uses gemini so it isn't hit by
-    // the primary's 429. Without fallback: single primary endpoint (default behavior).
+    // With fallback: the Bull fails over to gemini.  CHANGED (ST-4692 review, lead decisions D1 and
+    // D17): Red used to review with that same gemini model, so after the failover the proposer
+    // reviewed its own trade.  Red now reviews with a model on ANOTHER line (Mistral Small), so these
+    // tests keep testing the Green failover; the old fixture (Green failing over onto Red's own
+    // line with nothing else in Red's chain) is now held for a human, and that newly held case is
+    // pinned in test/strategy-production-shape.test.ts.  Without fallback: single primary endpoint.
     ...(withFallback
       ? {
           llmFallbackModels: ["openrouter/google/gemini-2.5-flash"],
-          redTeamLlmModel: "openrouter/google/gemini-2.5-flash"
+          redTeamLlmModel: "openrouter/mistralai/mistral-small-2603"
         }
       : {})
   });
@@ -112,6 +116,8 @@ describe("cross-provider Bull failover (Chat A item 4)", () => {
     vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
       const href = String(url);
       if ((href.includes("openrouter.ai") || href.includes("api.openai.com"))) {
+        // The review answers with a verdict (it used to be handed the proposal JSON).
+        if (String(init?.body ?? "").includes("red_team_verdict")) return geminiRedOk();
         if (requestedModel(init).includes("gpt-")) return new Response("rate limited", { status: 429 });
         return geminiOk();
       }
@@ -140,6 +146,37 @@ describe("cross-provider Bull failover (Chat A item 4)", () => {
     expect(result.proposals.length).toBeGreaterThan(0);
     for (const p of result.proposals) {
       expect(p.proposal.proposedByModel).toBe("openrouter/google/gemini-2.5-flash");
+    }
+    // ST-4692 records.  The Green call that served writes ONE ledger row that joins to the run and
+    // the seat: a fixed seat is "single", the fallback was the second endpoint called, and the
+    // wall clock of the call is on the row (it used to be NULL on every Green and Red row).
+    const { getDb } = await import("../src/lib/db");
+    const usage = getDb()
+      .prepare("SELECT context, seat, selection_mode, attempt_index, latency_ms, status FROM llm_usage WHERE run_id = ? ORDER BY rowid ASC")
+      .all(result.runId) as Array<{ context: string; seat: string | null; selection_mode: string | null; attempt_index: number | null; latency_ms: number | null; status: string | null }>;
+    const greenRows = usage.filter((row) => row.context === "strategy");
+    expect(greenRows).toHaveLength(1);
+    expect(greenRows[0]).toMatchObject({ seat: "green", selection_mode: "single", attempt_index: 2, status: "success" });
+    expect(greenRows[0]!.latency_ms).toBeGreaterThanOrEqual(0);
+    const redRows = usage.filter((row) => row.context === "red-team");
+    expect(redRows.length).toBeGreaterThan(0);
+    for (const row of redRows) {
+      expect(row).toMatchObject({ seat: "red", selection_mode: "single", attempt_index: 1, status: "success" });
+      expect(row.latency_ms).toBeGreaterThanOrEqual(0);
+    }
+    // Red's latency audit carries the run id too (it used to carry none).
+    const redLatency = listAudit(2000).filter((e) => e.kind === "llm_call_latency" && (e.payload as { step?: string }).step === "red");
+    expect(redLatency.length).toBeGreaterThan(0);
+    for (const row of redLatency) expect((row.payload as { runId?: string }).runId).toBe(result.runId);
+    // Every proposal says how each seat's model was chosen, which attempt served, and what
+    // handed off before it (policy namespace, like proposedByModel).
+    for (const p of result.proposals) {
+      expect(p.proposal.modelSelection?.green).toMatchObject({ mode: "single", attempt: 2, failoverFrom: "openrouter/openai/gpt-4.1-mini" });
+      expect(p.proposal.modelSelection?.green?.set).toBeUndefined();
+      if (p.proposal.redTeamVerdict?.available) {
+        expect(p.proposal.modelSelection?.red).toMatchObject({ mode: "single", attempt: 1 });
+        expect(p.proposal.modelSelection?.red?.failoverFrom).toBeUndefined();
+      }
     }
   }, 30_000);
 
@@ -188,6 +225,18 @@ describe("cross-provider Bull failover (Chat A item 4)", () => {
     expect((bullFailover?.payload as { toModel?: string })?.toModel).toBe("google/gemini-4-hydrogen");
     const bullStep = result.llmSteps?.find((s) => s.step === "bull");
     expect(bullStep?.provider).toBe("gemini");
+    // ST-4692 review (lead decision D8, finding class-stats-x1): the empty HTTP-200 is a billed
+    // call that handed off, so its row says "error"; only the attempt that served says "success".
+    const { getDb } = await import("../src/lib/db");
+    const greenRows = getDb()
+      .prepare("SELECT model, status, attempt_index, latency_ms FROM llm_usage WHERE run_id = ? AND context = 'strategy' ORDER BY rowid ASC")
+      .all(result.runId) as Array<{ model: string; status: string; attempt_index: number; latency_ms: number | null }>;
+    expect(greenRows.map((row) => [row.status, row.attempt_index])).toEqual([
+      ["error", 1],
+      ["success", 2]
+    ]);
+    expect(greenRows[0]!.model).toContain("claude");
+    for (const row of greenRows) expect(row.latency_ms).toBeGreaterThanOrEqual(0);
   }, 30_000);
 
   it("flag ON: a malformed HTTP-200 JSON body from the primary fails over (same class as empty content)", async () => {
@@ -224,6 +273,116 @@ describe("cross-provider Bull failover (Chat A item 4)", () => {
     expect((bullFailover?.payload as { toModel?: string })?.toModel).toBe("google/gemini-4-hydrogen");
     const bullStep = result.llmSteps?.find((s) => s.step === "bull");
     expect(bullStep?.provider).toBe("gemini");
+    // D8: the unreadable 200 is a failed attempt with its own row (no usage block, so no tokens).
+    const { getDb } = await import("../src/lib/db");
+    const greenRows = getDb()
+      .prepare("SELECT status, attempt_index, prompt_tokens FROM llm_usage WHERE run_id = ? AND context = 'strategy' ORDER BY rowid ASC")
+      .all(result.runId) as Array<{ status: string; attempt_index: number; prompt_tokens: number | null }>;
+    expect(greenRows.map((row) => [row.status, row.attempt_index])).toEqual([
+      ["error", 1],
+      ["success", 2]
+    ]);
+    expect(greenRows[0]!.prompt_tokens).toBeNull();
+  }, 30_000);
+
+  it("a stored rotation sentinel in the Green fallback list is skipped, never sent as an empty model (sets-runtime-11)", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-openai-key");
+    const greenModels: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.includes("openrouter.ai") || href.includes("api.openai.com")) {
+        if (String(init?.body ?? "").includes("red_team_verdict")) return geminiRedOk();
+        const model = requestedModel(init);
+        greenModels.push(model);
+        if (model.includes("gpt-")) return new Response("rate limited", { status: 429 });
+        return geminiOk();
+      }
+      if (href.includes("nasdaq.com")) return nasdaqRow();
+      return new Response("not found", { status: 404 });
+    });
+    await setup(false);
+    const { setPolicy, getPolicy } = await import("../src/lib/db");
+    // Written straight to storage: PUT /api/policy refuses this list now.
+    setPolicy({
+      ...getPolicy("local"),
+      llmModel: "openrouter/openai/gpt-4.1-mini",
+      llmFallbackModels: ["__rotate__", "openrouter/google/gemini-2.5-flash"],
+      redTeamLlmModel: "openrouter/mistralai/mistral-small-2603"
+    });
+    const { runStrategyOnce } = await import("../src/lib/strategy");
+
+    const result = await runStrategyOnce();
+
+    expect(result.status).toBe("completed");
+    expect(greenModels).not.toContain("");
+    expect(greenModels.filter((model) => !model.includes("gpt-"))).toEqual(["google/gemini-4-hydrogen"]);
+    for (const p of result.proposals) expect(p.proposal.proposedByModel).toBe("openrouter/google/gemini-2.5-flash");
+  }, 30_000);
+
+  it("a 200 whose text cannot be parsed into proposals is written as an error row (D8)", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-openai-key");
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.includes("openrouter.ai") || href.includes("api.openai.com")) {
+        if (String(init?.body ?? "").includes("red_team_verdict")) return geminiRedOk();
+        return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "no JSON here, only prose" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      if (href.includes("nasdaq.com")) return nasdaqRow();
+      return new Response("not found", { status: 404 });
+    });
+    await setup(false);
+    const { setPolicy, getPolicy, getDb } = await import("../src/lib/db");
+    setPolicy({ ...getPolicy("local"), llmModel: "openrouter/mistralai/mistral-medium-3-5", redTeamLlmModel: "openrouter/google/gemini-2.5-flash" });
+    const { runStrategyOnce } = await import("../src/lib/strategy");
+
+    const result = await runStrategyOnce();
+
+    expect(result.proposals).toHaveLength(0);
+    const rows = getDb()
+      .prepare("SELECT status, prompt_tokens FROM llm_usage WHERE run_id = ? AND context = 'strategy'")
+      .all(result.runId) as Array<{ status: string; prompt_tokens: number | null }>;
+    // The billed call keeps its tokens, but it was no usable answer.
+    expect(rows).toEqual([{ status: "error", prompt_tokens: 10 }]);
+  }, 30_000);
+
+  it("latency_ms on a Green usage row covers reading the body, with no observability wrapper involved (class-stats-4)", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-openai-key");
+    vi.stubEnv("SENTRY_DSN", "");
+    const BODY_DELAY_MS = 250;
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.includes("openrouter.ai") || href.includes("api.openai.com")) {
+        if (String(init?.body ?? "").includes("red_team_verdict")) return geminiRedOk();
+        // Headers at once, the body a quarter of a second later: time to first byte is ~0.
+        const payload = JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: PROPOSALS_JSON } }] });
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            setTimeout(() => {
+              controller.enqueue(new TextEncoder().encode(payload));
+              controller.close();
+            }, BODY_DELAY_MS);
+          }
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (href.includes("nasdaq.com")) return nasdaqRow();
+      return new Response("not found", { status: 404 });
+    });
+    await setup(false);
+    const { setPolicy, getPolicy, getDb } = await import("../src/lib/db");
+    setPolicy({ ...getPolicy("local"), llmModel: "openrouter/mistralai/mistral-medium-3-5", redTeamLlmModel: "openrouter/google/gemini-2.5-flash" });
+    const { runStrategyOnce } = await import("../src/lib/strategy");
+
+    const result = await runStrategyOnce();
+
+    const row = getDb().prepare("SELECT latency_ms, status FROM llm_usage WHERE run_id = ? AND context = 'strategy'").get(result.runId) as
+      | { latency_ms: number | null; status: string }
+      | undefined;
+    expect(row?.status).toBe("success");
+    expect(row?.latency_ms ?? 0).toBeGreaterThanOrEqual(BODY_DELAY_MS - 20);
   }, 30_000);
 
   it("run_failed names OpenRouter credits exhausted when the cached check is below threshold", async () => {

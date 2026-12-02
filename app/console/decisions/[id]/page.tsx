@@ -10,15 +10,34 @@ import { fmtExact, fmtMoney, fmtPct, timeAgo, EM_DASH } from "../../lib/format";
 import { authorityLabel, decisionStatusLabel, evidenceKindLabel, feedStatusLabel, frameworkStatusLabel, thesisTagLabel } from "../../lib/labels";
 import { dissentItemsForDisplay } from "../../lib/dissent";
 import { CONSOLE_PAGE_WIDTH } from "../../lib/page-width";
-import { redTeamFailureMeta, redTeamVerdictLabel } from "../../lib/red-team";
+import { redTeamFailureMeta, redTeamHoldTextForDisplay, redTeamVerdictLabel, type RedTeamSeatUnavailable } from "../../lib/red-team";
+import { redSeatReceipt } from "../../lib/thesis";
 import { Btn, Card, Chip, SignedText, TextArea } from "../../ui/primitives";
 import { ModelBadge } from "../../ui/provider-logo";
 import { SymbolButton } from "../../ui/symbol-drilldown";
 
+type SeatReceipt = NonNullable<RedTeamSeatUnavailable>;
+
+/**
+ * The trace payload, plus the linked proposal's Red seat receipt (`proposal.modelSelection.red
+ * .unavailable`) when the trace route sends it as `redSeatUnavailable`.  ST-4692 review (lead
+ * decisions D1 and D2): a decision case stores no receipt, so without it this page cannot tell a
+ * review held for want of an independent reviewer from a Red seat that really is not configured,
+ * and says "not configured".  Absent, every label stays as stored.
+ */
+type DecisionTracePayload = SocraticDecisionTrace & { redSeatUnavailable?: SeatReceipt | null };
+
 type LoadState =
   | { status: "loading" }
   | { status: "error"; message: string }
-  | { status: "ready"; decision: SocraticDecisionCase; framework: SocraticFrameworkProposal[]; run?: StrategyRunRow; scorecard?: ProposalScorecard };
+  | {
+      status: "ready";
+      decision: SocraticDecisionCase;
+      framework: SocraticFrameworkProposal[];
+      run?: StrategyRunRow;
+      scorecard?: ProposalScorecard;
+      redSeatUnavailable?: SeatReceipt;
+    };
 
 const SIDE_LABEL: Record<string, string> = { buy: "BUY", sell: "SELL", short: "SHORT", cover: "COVER" };
 
@@ -40,15 +59,17 @@ export default function DecisionTracePage() {
           fetch("/api/socratic/framework?limit=100", { cache: "no-store" })
         ]);
         if (!decisionRes.ok) throw new Error(await decisionRes.text());
-        const payload = (await decisionRes.json()) as SocraticDecisionTrace;
+        const payload = (await decisionRes.json()) as DecisionTracePayload;
         const decision = payload.decision;
         const framework = frameworkRes.ok ? ((await frameworkRes.json()) as SocraticFrameworkProposal[]) : [];
+        const redSeatUnavailable = redSeatReceipt(payload.redSeatUnavailable);
         setState({
           status: "ready",
           decision,
           framework: framework.filter((proposal) => proposal.decisionId === decision.id),
           ...(payload.run ? { run: payload.run } : {}),
-          ...(payload.scorecard ? { scorecard: payload.scorecard } : {})
+          ...(payload.scorecard ? { scorecard: payload.scorecard } : {}),
+          ...(redSeatUnavailable ? { redSeatUnavailable } : {})
         });
       } catch (error) {
         setState({ status: "error", message: error instanceof Error ? error.message : "Could not load decision trace." });
@@ -148,7 +169,7 @@ export default function DecisionTracePage() {
     );
   }
 
-  const { decision, framework, run, scorecard } = state;
+  const { decision, framework, run, scorecard, redSeatUnavailable } = state;
   const outcome = decision.outcome;
   const visibleDissent = dissentItemsForDisplay(decision);
 
@@ -189,7 +210,7 @@ export default function DecisionTracePage() {
             <Brain size={13} /> Decision trace
           </div>
           <h1>{decision.thesis || `${decision.symbol ?? "Portfolio"} decision`}</h1>
-          <p>{decision.rationale || "No rationale is attached to this case."}</p>
+          <p>{decision.rationale ? redTeamHoldTextForDisplay(decision.rationale, redSeatUnavailable) : "No rationale is attached to this case."}</p>
           <div className="mt-4 flex flex-wrap gap-2">
             {decision.symbol && (
               <Chip tone="accent">
@@ -284,13 +305,13 @@ export default function DecisionTracePage() {
                       title="The adversarial reviewer model that failed to produce a verdict"
                     />
                   </strong>
-                  <span title={redTeamFailureMeta(decision.redTeamVerdict.failureKind).title}>
+                  <span title={redTeamFailureMeta(decision.redTeamVerdict.failureKind, redSeatUnavailable).title}>
                     {redTeamVerdictLabel(
                       decision.redTeamVerdict,
                       decision.policyDecision?.socraticOverride?.applied,
                       decision.status
                     )}{" "}
-                    ({redTeamFailureMeta(decision.redTeamVerdict.failureKind).label})
+                    ({redTeamFailureMeta(decision.redTeamVerdict.failureKind, redSeatUnavailable).label})
                   </span>
                 </div>
                 <p>{decision.redTeamVerdict.reason}</p>

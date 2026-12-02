@@ -44,15 +44,18 @@ describe("approval card model provenance — rotation pick vs implicit fallback"
     // The exact sentence that was false.
     expect(claim).not.toContain("not a failover");
 
+    // CHANGED (ST-4692 review, ui-copy-intent-14 item 8): the screens say Model Set, not rotation.
     const provenance = modelProvenance(p, rotatingPolicy);
-    expect(provenance).toContain("rotation pick");
-    expect(provenance).toContain("served by fallback gemini-flash-latest");
-    expect(provenance).not.toContain("(this run's rotation pick)");
+    expect(provenance).toBe("Model Set; drawn model gpt-5.6-terra failed (HTTP 400); served by fallback gemini-flash-latest");
+    expect(provenance).not.toContain("rotat");
+    expect(provenance).not.toContain("(the model drawn for this run)");
   });
 
-  it("still reads as a plain rotation pick when no failover was recorded", () => {
+  it("still reads as a plain draw from the set when no failover was recorded", () => {
     const p = proposal({ proposedByModel: "gemini-flash-latest" });
-    expect(modelProvenance(p, rotatingPolicy)).toBe("configured to rotate; served gemini-flash-latest (this run's rotation pick)");
+    expect(modelProvenance(p, rotatingPolicy)).toBe("Model Set; served gemini-flash-latest (the model drawn for this run)");
+    expect(fallbackProvenance(p, rotatingPolicy)).toBe("Model Set — the model drawn for this run served; no failover was recorded");
+    expect(modelProvenance(proposal(), rotatingPolicy)).toBe("Model Set; the model drawn was not recorded on this legacy proposal");
     expect(fallbackProvenance(p, rotatingPolicy)).not.toContain("failed");
     // It may still say a pick served — but only as a claim about the RECORD, never a denial that
     // a failover is possible under rotation.

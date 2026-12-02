@@ -48,7 +48,7 @@ export async function PUT(request: Request) {
       return jsonError(409, "stale_model_settings", "These model settings changed. Reload before saving again.");
     }
     const next = { ...current, ...patch } as TradingPolicy;
-    const poolError = normalizeStrategyModelPools(patch, next);
+    const poolError = normalizeStrategyModelPools(patch, next, current);
     if (poolError) return jsonError(400, "invalid_model_pool", poolError);
     // Only clean nulls among explicitly patched fields; don't mutate nested references in the current policy.
     const patchRecord = Object.fromEntries(Object.keys(patch).map((key) => [key, next[key as keyof TradingPolicy]]));

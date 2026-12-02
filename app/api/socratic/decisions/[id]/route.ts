@@ -13,11 +13,16 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   if (!decision) return NextResponse.json({ error: "decision not found" }, { status: 404 });
   // Join the linked proposal's persisted scorecard for the trace's read-only render — the case
   // itself stores no duplicate copy. Absent for legacy/portfolio cases; never fabricated.
-  const scorecard = getProposal(decision.proposalId ?? decision.id, userId)?.proposal.scorecard;
+  const linkedProposal = getProposal(decision.proposalId ?? decision.id, userId)?.proposal;
+  const scorecard = linkedProposal?.scorecard;
+  // ST-4692 (D1, D2): the Red seat receipt the run stamped on the proposal, so the trace labels a
+  // hold for want of an independent reviewer as such.  Read-only, like the scorecard.
+  const redSeatUnavailable = linkedProposal?.modelSelection?.red?.unavailable;
   const payload: SocraticDecisionTrace = {
     decision,
     ...(decision.runId ? { run: getStrategyRunById(decision.runId, userId) } : {}),
-    ...(scorecard ? { scorecard } : {})
+    ...(scorecard ? { scorecard } : {}),
+    ...(redSeatUnavailable ? { redSeatUnavailable } : {})
   };
   return NextResponse.json(payload);
 }

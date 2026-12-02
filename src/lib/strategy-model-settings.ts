@@ -2,15 +2,55 @@ import "server-only";
 import { resolveLlmCredential } from "./db";
 import { codeCliOnlyModelServable, modelCredentialService } from "./llm-provider";
 import { ALL_LLM_REASONING_EFFORTS, isDisallowedInteractiveStrategyReasoningConfig, isModelRotationSentinel, resolveReviewerReasoningEffort } from "./llm-request";
-import { normalizeRotationModelSelection } from "./model-rotation-selection";
+import {
+  fallbackModelEntryError,
+  normalizeRotationMode,
+  normalizeRotationModelSelection,
+  withoutStoredLegacyModelEntries
+} from "./model-rotation-selection";
 import type { TradingPolicy } from "./types";
 
-export function normalizeStrategyModelPools(body: Record<string, unknown>, policy: TradingPolicy): string | undefined {
-  // ST-4589 rotation sets: validate + canonicalise only what THIS request sends (a `null` clears
-  // via stripNullsDeep below, exactly like the fallback lists).
+/**
+ * Validate and canonicalise the model-set fields one request sends.  Shared by the website's
+ * policy route and the iOS strategy-models route (ST-4704), so both clients get the same rules.
+ * Only fields present in `body` are checked; a `null` clears (the caller strips nulls after).
+ * `current` is the stored policy: a legacy entry already stored (from before the ST-4692 review's
+ * sentinel and character rules) is dropped on this save rather than refused, so the list stays
+ * editable.  Returns an error message for a 400, or undefined.
+ */
+export function normalizeStrategyModelPools(
+  body: Record<string, unknown>,
+  policy: TradingPolicy,
+  current?: Partial<TradingPolicy>
+): string | undefined {
+  // ST-4589 rotation sets: validate + canonicalise only what THIS request sends.
   for (const field of ["llmRotationModels", "redTeamRotationModels"] as const) {
     if (!Object.prototype.hasOwnProperty.call(body, field) || body[field] === null) continue;
-    const normalized = normalizeRotationModelSelection(field, body[field]);
+    const normalized = normalizeRotationModelSelection(field, withoutStoredLegacyModelEntries(body[field], current?.[field]));
+    if (!normalized.ok) return normalized.error;
+    policy[field] = normalized.value;
+  }
+  // ST-4692 review (sets-runtime-11): the named fallback lists get the same per-entry check as a
+  // set member (no rotation sentinel, model-id characters only, at most 64 characters), scoped the
+  // same way, so a stale stored entry never blocks an unrelated save.  A non-array value falls
+  // through to validateStrategyModelSettings' shape error.
+  for (const field of ["llmFallbackModels", "redTeamFallbackModels"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(body, field) || body[field] === null) continue;
+    const sent: unknown = body[field];
+    if (!Array.isArray(sent)) continue;
+    const kept = withoutStoredLegacyModelEntries(sent, current?.[field]) as unknown[];
+    for (const entry of kept) {
+      if (typeof entry !== "string") continue;
+      const error = fallbackModelEntryError(field, entry);
+      if (error) return error;
+    }
+    if (kept.length !== sent.length) policy[field] = kept as string[];
+  }
+  // ST-4692 set methods: same scoping; `null` clears back to the default ("Favor less-used
+  // models").  A stored value is tolerated at run time (resolveModelSetRotationMode).
+  for (const field of ["llmRotationMode", "redTeamRotationMode"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(body, field) || body[field] === null) continue;
+    const normalized = normalizeRotationMode(field, body[field]);
     if (!normalized.ok) return normalized.error;
     policy[field] = normalized.value;
   }

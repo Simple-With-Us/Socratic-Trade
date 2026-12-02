@@ -3,6 +3,7 @@ import { lowerModel, normalizeReasoningEffortForModel, reasoningCapabilityForMod
 import { CODE_CLI_PREFIX, fetchCodeCli } from "./code-cli";
 import { withGenAiSpan } from "./sentry-gen-ai";
 import { withDatadogLlmObs } from "./datadog-llmobs";
+import { describeThrownLlmError, safeProviderRequestId, safeRetryAfter } from "./llm-errors";
 import type { LlmReasoningEffort } from "./types";
 
 /**
@@ -211,10 +212,52 @@ export interface LlmCallOutcome {
   late: boolean;
   ok: boolean;
   status?: number;
+  /** A thrown request: "Name: message (cause: CODE ...)", redacted and capped
+   *  (describeThrownLlmError), so a bare "fetch failed" keeps undici's reason (W5). */
   error?: string;
+  /** The thrown error's own name (TimeoutError, AbortError, TypeError...). */
+  errorName?: string;
+  /** "hard" when the request was cut by this function's own hard-cap signal (never set when the
+   *  caller passed its own signal, whose cause cannot be known here). */
+  timedOut?: "hard";
+  /** A failed response's Retry-After header (delta-seconds or HTTP-date), when it had one. */
+  retryAfter?: string;
+  /** A failed response's provider request id header (x-request-id / request-id), when it had one. */
+  providerRequestId?: string;
   /** The eventual Response. On the LATE path the caller (which bailed at the soft timeout and never
    *  read the body) may read this to capture the reply for debugging. Absent when the request errored. */
   response?: Response;
+}
+
+/** What a FAILED response says about itself in its headers: Retry-After and the provider's request
+ *  id.  Header-only (the body is never touched, so the caller still owns it), exact header names
+ *  only, and each value is shape-checked and redaction-checked (`safeRetryAfter`,
+ *  `safeProviderRequestId`) before it may be stored.  No other header value is ever read. */
+export interface FailedResponseHeaderFacts {
+  retryAfter?: string;
+  providerRequestId?: string;
+}
+
+/** Response header names read for a request id, in order (OpenAI-style, then Anthropic-style). */
+const REQUEST_ID_HEADERS = ["x-request-id", "request-id"] as const;
+
+export function failedResponseHeaderFacts(response: { headers?: unknown } | null | undefined): FailedResponseHeaderFacts {
+  const headers = response?.headers as { get?: (name: string) => string | null } | undefined;
+  if (!headers || typeof headers.get !== "function") return {};
+  const read = (name: string): string | undefined => {
+    try {
+      return headers.get!(name) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const retryAfter = safeRetryAfter(read("retry-after"));
+  let providerRequestId: string | undefined;
+  for (const name of REQUEST_ID_HEADERS) {
+    providerRequestId = safeProviderRequestId(read(name));
+    if (providerRequestId) break;
+  }
+  return { ...(retryAfter ? { retryAfter } : {}), ...(providerRequestId ? { providerRequestId } : {}) };
 }
 
 /**
@@ -249,11 +292,25 @@ export async function llmFetchCapturing(
     fetchPromise.then(
       (response) => {
         const durationMs = Date.now() - started;
-        emit({ durationMs, late: durationMs > softMs, ok: response.ok, status: response.status, response });
+        // W5: a failed response's Retry-After and request id, from its HEADERS only.  The body
+        // belongs to the caller on the fast path and is never read here.
+        const facts = response.ok ? {} : failedResponseHeaderFacts(response);
+        emit({ durationMs, late: durationMs > softMs, ok: response.ok, status: response.status, ...facts, response });
       },
       (error) => {
         const durationMs = Date.now() - started;
-        emit({ durationMs, late: durationMs > softMs, ok: false, error: error instanceof Error ? error.message : String(error) });
+        // W5: keep the cause (undici's "fetch failed" says nothing on its own), redacted and capped.
+        const errorName = (error as { name?: unknown } | null)?.name;
+        const name = typeof errorName === "string" && errorName ? errorName : undefined;
+        const hardCut = !init.signal && (name === "TimeoutError" || name === "AbortError");
+        emit({
+          durationMs,
+          late: durationMs > softMs,
+          ok: false,
+          error: describeThrownLlmError(error),
+          ...(name ? { errorName: name } : {}),
+          ...(hardCut ? { timedOut: "hard" as const } : {})
+        });
       }
     );
   }

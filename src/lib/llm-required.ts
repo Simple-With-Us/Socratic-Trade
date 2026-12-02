@@ -21,18 +21,21 @@ export const LLM_MODEL_REQUIRED_STRATEGY_MESSAGE =
   "Choose both the Green Team (strategist) and Red Team (reviewer) models under Strategy → Models to run a strategy session.";
 
 /**
- * Shown when the Strategist model is the rotation sentinel ("__rotate__") but no provider
- * credential resolves for ANY catalog model, so rotation has nothing concrete to serve
- * (eligibleRotationPool is empty). Distinct from LLM_MODEL_REQUIRED_STRATEGY_MESSAGE: the model
- * CHOICE is made (rotate); it's the provider KEYS that are missing.
+ * Shown when the Green Team seat is on Model Set (it holds the sentinel "__rotate__") but no
+ * provider credential resolves for any model it may draw from, so it has nothing concrete to
+ * serve (eligibleRotationPool is empty).  A non-empty stored set with nothing servable is refused
+ * earlier with the set's own receipt (modelSetUnservableBeforeRun), so this is mostly the seat
+ * that draws from every offered model.  Distinct from LLM_MODEL_REQUIRED_STRATEGY_MESSAGE: the
+ * model CHOICE is made; it's the provider KEYS that are missing.  ST-4692 review (ui-copy-intent-14):
+ * the screens say Model Set, not rotation.  `\u00A0 ` is the owner's sentence gap.
  */
 export const LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE =
-  "Rotation is selected, but no provider key resolves for any catalog model, so rotation has nothing to serve.  Add a provider key under Connections → API keys (or choose a specific model) to run a strategy session.";
+  "The Green Team is on Model Set, but no provider key resolves for any model it can draw from, so it has no model to run.\u00A0 Add a provider key under Connections → API keys, or switch the Green Team to Single Model under Strategy → Models, to run a strategy session.";
 
-/** Shown only when rotation still has nothing to serve after fail-open — a /models/user
+/** Shown only when a Model Set seat still has nothing to serve after fail-open — a /models/user
  *  timeout, empty list, or alias miss must not claim models are missing from the account. */
 export const LLM_ROTATION_AVAILABILITY_UNAVAILABLE_STRATEGY_MESSAGE =
-  "Rotation couldn't check which models are ready.  Try again shortly or choose a specific model under Strategy → Models.";
+  "The Green Team is on Model Set, and the check of which models are ready did not finish.\u00A0 Try again shortly, or switch the Green Team to Single Model under Strategy → Models.";
 
 /**
  * Thrown deep in the strategy path (the old silent no-key fallback site) so the no-LLM-credential

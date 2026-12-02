@@ -9,11 +9,18 @@
  *  request); demux back to proposal ids is by explicit id in the model's array output. */
 
 import { audit, getPolicy, listSocraticFrameworkProposals, setSocraticFrameworkProposalAiReview } from "./db";
+import {
+  describeLlmHttpFailure,
+  describeLlmThrownFailure,
+  recordLlmSideCallFailure,
+  type LlmSideCallFailure
+} from "./db-socratic";
 import { isOverLlmBudget } from "./llm-budget";
 import { buildLlmRequestBody, extractLlmText, llmAuthHeaders } from "./llm-call";
 import { humanizeLlmError } from "./llm-errors";
 import { resolveLlmEndpoint } from "./llm-provider";
 import { isModelRotationSentinel, llmFetch, resolveReviewerReasoningEffort } from "./llm-request";
+import { servableSeatSetMember } from "./model-rotation";
 import { extractLlmUsage, providerRequestIdFromPayload, recordLlmUsage } from "./llm-usage";
 import { withLlmGeneration } from "./observability";
 import { summarizeOpenAiRequest, summarizeOpenAiResponseText } from "./telemetry-sanitize";
@@ -125,7 +132,18 @@ export async function reviewPendingFrameworkProposals(
   // and does NOT fall back to the primary/Green model (owner directive: no model is ever a default).
   // An unchosen reviewer seat therefore resolves to model = "" — the same role resolution the rest
   // of AI Review relies on, and the same fail-closed contract (see red-team.ts).
-  const policy = getPolicy(userId);
+  const storedPolicy = getPolicy(userId);
+  // ST-4692: a Red seat that draws from a model set stores the rotation sentinel, which only a
+  // strategy RUN turns into a concrete model.  This standalone reviewer used to skip for as long
+  // as a set was on; it now runs on the first member of the Red set this user can actually call
+  // (key, route and Code CLI checked; ST-4692 review verify-sets-2: the first member in stored
+  // order used to be taken blind, so a Code CLI-only first member threw out of resolveLlmEndpoint
+  // below and an unkeyed one skipped although a later member could serve).  With no set, or no
+  // servable member, there is nothing to stand in, so it still skips below.
+  const setMember = isModelRotationSentinel(storedPolicy.redTeamLlmModel)
+    ? servableSeatSetMember(storedPolicy, "red", userId)
+    : undefined;
+  const policy = setMember ? { ...storedPolicy, redTeamLlmModel: setMember } : storedPolicy;
   const { url, key, model, provider, keySource, keyRef, transport } = resolveLlmEndpoint(
     policy,
     userId,
@@ -238,6 +256,12 @@ export async function reviewPendingFrameworkProposals(
   // Fail-open on any upstream/transport failure (timeout, DNS/network, aborted fetch, or a
   // 200 with invalid JSON): return a skip result instead of letting the exception escape and
   // turn the advisory reviewer into a 500 that strands the proposal queue.
+  // ST-4692 W11: every failure also writes one llm_side_call_failed audit with the specific error
+  // (it used to reach the console only).  The returned skip reasons are unchanged.
+  const recordFailure = (failure: LlmSideCallFailure) =>
+    recordLlmSideCallFailure({ job: "framework-review", context: "framework-review", userId, model, provider, failure });
+  // Set inside the traced call (a holder, so the read after it is not narrowed away).
+  const callFailure: { http?: LlmSideCallFailure } = {};
   let traced: { text?: string };
   try {
     traced = await withLlmGeneration(
@@ -257,10 +281,9 @@ export async function reviewPendingFrameworkProposals(
           body: JSON.stringify(body)
         });
         if (!response.ok) {
-          console.warn(
-            "[framework-review] LLM call failed:",
-            humanizeLlmError(await response.text().catch(() => ""), { provider, status: response.status })
-          );
+          const errorBody = await response.text().catch(() => "");
+          callFailure.http = describeLlmHttpFailure(errorBody, { status: response.status, model });
+          console.warn("[framework-review] LLM call failed:", humanizeLlmError(errorBody, { provider, status: response.status }));
           return { text: undefined };
         }
         const payload = await response.json();
@@ -271,12 +294,22 @@ export async function reviewPendingFrameworkProposals(
     );
   } catch (error) {
     console.warn("[framework-review] LLM request threw:", error instanceof Error ? error.message : String(error));
+    recordFailure(describeLlmThrownFailure(error));
     return { reviewed: 0, skippedReason: "llm_error", model };
   }
 
-  if (!traced.text) return { reviewed: 0, skippedReason: "llm_empty", model };
+  if (!traced.text) {
+    // An HTTP error comes back as no text too (and keeps its llm_empty skip reason); its audit
+    // carries the status and the provider's detail.
+    recordFailure(callFailure.http ?? { kind: "empty", detail: "The reviewer replied with no text." });
+    return { reviewed: 0, skippedReason: "llm_empty", model };
+  }
   const parsed = parseReviewResponse(traced.text);
-  if (!parsed || parsed.length === 0) return { reviewed: 0, skippedReason: "unparseable_llm_response", model };
+  if (!parsed || parsed.length === 0) {
+    // The reply itself is never recorded (it can echo the proposals it was sent): its length only.
+    recordFailure({ kind: "parse", detail: `The reviewer's reply (${traced.text.length} characters) held no usable review JSON.` });
+    return { reviewed: 0, skippedReason: "unparseable_llm_response", model };
+  }
 
   const byId = new Map(pending.map((p) => [p.id, p]));
   const reviewedAt = new Date().toISOString();

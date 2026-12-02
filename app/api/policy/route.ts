@@ -170,7 +170,10 @@ export async function PUT(request: Request) {
   if (body.learningReviewModel === null) {
     return new NextResponse("learningReviewModel must be a non-empty model id.", { status: 400 });
   }
-  const rotationError = normalizeStrategyModelPools(body, policy);
+  // ST-4692 + ST-4704: the set, named-fallback and method checks live in one shared helper so
+  // the website and the iOS settings route validate exactly the same way.  `current` lets a
+  // legacy entry that is already stored be dropped on this save instead of refused.
+  const rotationError = normalizeStrategyModelPools(body, policy, current);
   if (rotationError) return new NextResponse(rotationError, { status: 400 });
   stripNullsDeep(policy as unknown as Record<string, unknown>);
   const capFields = ["maxOrderNotional", "maxOrderPctOfNav", "maxDailyNotional", "maxDailyPctOfNav"] as const;

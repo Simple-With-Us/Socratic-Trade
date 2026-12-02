@@ -121,9 +121,13 @@ These principles are enforced in code, not just documented:
   closed with an actionable error — never a silent fallback, and never the
   proposer's model quietly grading its own homework.
 - **Everything leaves a receipt.** Every proposal decision persists a Socratic
-  decision case (evidence, verdicts, overrides, safety receipts); every LLM
-  call writes a usage-ledger row; every learning mutation lands in an
-  append-only ledger with a single revert path.
+  decision case (evidence, verdicts, overrides, safety receipts); every
+  proposal gets a permanent row in the model decision ledger (Green and Red
+  model, class, options, verdict, final status, outcome and counterfactual),
+  which survives a broker-account disconnect; every LLM call writes a
+  usage-ledger row (Green and Red rows also carry run, seat, effort, attempt
+  and timing); every
+  learning mutation lands in an append-only ledger with a single revert path.
 
 ---
 
@@ -196,7 +200,12 @@ Each run assembles a structured evidence bundle for the decision core:
   influence entirely), SEC Form 4 insider sentiment, FINRA short pressure
 - **Episodic memory**: nearest historical decision analogs retrieved by
   situation similarity — as-of stamped (no lookahead), with opposite-outcome
-  analogs surfaced as labeled **counterexamples** rather than filtered out
+  analogs surfaced as labeled **counterexamples** rather than filtered out.
+  Each card says what happened to the idea (executed, half size, vetoed by
+  Red, blocked), how it turned out (realized, or the counterfactual for an
+  untraded idea, with the horizon ladder), Red's one-line argument and the
+  model classes; these facts are read from SQLite at retrieval time, so older
+  memories show them without re-embedding
 - **The account's own record**: realized thesis/regime/sector/factor
   scorecards, confidence calibration, skipped-candidate counterfactuals, tax
   context with priced wash-sale rebuy costs
@@ -224,17 +233,22 @@ capability-gated), order type, size intent, rationale, a thesis tag from the
 fixed 10-tag **thesis playbook** (so thesis×outcome learning accumulates
 consistent samples), a 1–100 confidence score, bracket/stop plans, and an
 optional `autonomyOverride` thesis. The proposer runs at temperature 0 with an
-owner-configured cross-provider failover chain for transient failures. A
+owner-configured cross-provider failover chain for transient failures (or,
+for a Model Set, the other members of the set). A
 truncated or malformed reply degrades to zero proposals with a distinct audit
 — and zero proposals is prompted as a *correct* outcome, not a failure.
 
-A **rotation sentinel** (`__rotate__`, `src/lib/model-rotation.ts`) can serve a
-different curated model each run — sampled representation-weighted, so models
-underrepresented in the account's recent rotation history are twice as likely
-to be picked as overrepresented ones (which can still be picked), and a run
-never serves the same model to both seats — accruing live comparative model
-history evenly, since every proposal is stamped with the model that actually
-served it.
+Either seat can be a **Model Set** instead of a single model (stored as the
+rotation sentinel `__rotate__` plus the owner's set, `src/lib/model-rotation.ts`):
+each run serves one eligible member of the set, picked either at random or, by
+default, weighted toward models with little history in this app (weight 4, 2
+or 1 against the set's median all-time call count for that seat), and the Red
+seat does not draw the model Green drew when the set offers another. A failed
+pick fails over only to other members of the set, never to named fallbacks;
+the whole eligible pool is used only when no member of the set can be served.
+Every proposal is stamped with the model that actually served it and a
+selection receipt (mode, set, effort, failover, attempt), so comparative model
+history accrues by model and by model class (`src/lib/model-classes.ts`).
 
 ### Deterministic sizing
 
@@ -406,10 +420,12 @@ surfaces:
    renamed) stay in denominators with a survivorship disclosure. This also
    scores the Red Team itself — a negative post-veto return means the veto
    avoided a loser.
-3. **Episodic memory.** Closed lots are embedded (entry situation + realized
-   outcome) and recalled at decision time as advisory analogs, with
-   counterexamples labeled, no lookahead, and failure degrading to "no
-   analogs."
+3. **Episodic memory.** Closed lots (entry situation + realized outcome) and
+   decision cases (verdict and outcome ahead of the rationale, re-embedded
+   when the outcome matures) are embedded and recalled at decision time as
+   advisory analogs, with counterexamples labeled, no lookahead, and failure
+   degrading to "no analogs." Model identity rides as metadata only, so
+   analogs match on situation rather than on model.
 4. **Crossover safety.** Learned "lessons" pass a fail-closed risk classifier
    plus an additive LLM semantic gate: facts flow as advisory context;
    anything touching risk or strategy needs human confirmation; chat can

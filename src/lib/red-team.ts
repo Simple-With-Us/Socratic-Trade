@@ -18,23 +18,49 @@
 //   chain the strategy loop appends when the Red seat itself is rotating (mirrors the Green
 //   proposer's issue #2577 fix; see `planRotationImplicitFallbacks` in model-rotation.ts, called
 //   from strategy.ts). Both chains are the reviewer's OWN resolved choice, never a silent
-//   substitution of an unrelated model for an unconfigured seat — R11's actual concern. A
-//   fallback reviewer is never the model that proposed the trade (review round 2026-09-25): the
-//   implicit chain excludes Green's model, and the attempt loop below skips any fallback that
-//   matches `proposal.proposedByModel`.
+//   substitution of an unrelated model for an unconfigured seat — R11's actual concern. No
+//   reviewer is the model that proposed the trade (review round 2026-09-25 for fallbacks; ST-4692
+//   lead decision D1 for the primary): every reviewer is compared with `proposal.proposedByModel`
+//   by model line and skipped when it matches, unless the owner put both seats on that one model
+//   (`isOwnerExplicitSameModelPair` on the STORED policy).  Nothing left means unavailable, which
+//   the callers hold for a human.
+// - MODEL SETS (ST-4692): a Red seat that draws from the owner's own set fails over first inside
+//   that set, then to its optional named fallback list (owner ruling 7, Dec 2, 2026), and to
+//   nothing else; a named reviewer on the proposer's line is skipped as above, with a recorded
+//   reason.  The seat's stored value is then the
+//   "__rotate__" sentinel; a strategy run resolves it before calling here, and a review OUTSIDE a
+//   run (manual retry, approval-time final-size re-review) resolves it at the top of
+//   `debateProposal`, so the literal sentinel is never sent to a provider as a model id.
 
 import { z } from "zod";
-import { getPolicy } from "./db";
+import { audit, getPolicy } from "./db";
 import { compareGreenRedParity, type EvidencePack, type EvidenceParityReceipt } from "./evidence-pack";
+import { ANALOG_BLOCK_MAX_CHARS } from "./experience-memory";
+import { priorReviewerForFinalSizeReview, priorUnavailableReviewerForFinalSizeReview } from "./finalized-sizing-review";
 import { getRedTeamEfficacy } from "./performance";
 import { deriveExecutionState, llmExecutionMode, llmModeClarification } from "./execution-mode";
 import { resolveRunAccountScope } from "./run-account-scope";
 import { recordLlmUsage, extractLlmUsage, providerRequestIdFromPayload, remapOpenRouterTelemetry } from "./llm-usage";
 import { recordLlmCallOutcome } from "./llm-late-usage";
+import { displaySlugFor } from "./llm-model-catalog";
 import { isSameModelLine } from "./model-identity";
-import { recordOpenRouterModelNotFound } from "./model-rotation";
+import { ownModelId } from "./model-own-id";
+import { recommendedReasoningEffortForModel } from "./model-reasoning-recommendations";
+import { recordOpenRouterModelNotFound, resolveRotatingRedSeatOutsideRun } from "./model-rotation";
+import { noteRotationMemberAnswer, noteRotationMemberFailure } from "./model-rotation-failure-streak";
+import {
+  isConfiguredModelSet,
+  isOwnerExplicitSameModelPair,
+  modelSelectionModeFor,
+  setMemberModelId,
+  storedSeatModelLines,
+  type SeatSelectionReceipt,
+  type StoredSeatModelPolicy
+} from "./model-rotation-selection";
+import { cheaperModel } from "./usage-budget";
 import {
   interactiveStrategyReasoningEffort,
+  isModelRotationSentinel,
   LLM_OUTPUT_TOKEN_CAPS,
   LLM_REQUEST_DEFAULTS,
   llmFetchCapturing,
@@ -45,13 +71,21 @@ import {
 } from "./llm-request";
 import { isUnavailableModelResolutionError, resolveLlmEndpoint } from "./llm-provider";
 import { buildLlmRequestBody, llmAuthHeaders, extractLlmText, extractJsonPayload } from "./llm-call";
-import { humanizeLlmError } from "./llm-errors";
-import { planLlmProviderAttempts, recordLlmProviderFailure } from "./llm-provider-cooldown";
+import {
+  boundedProviderErrorDetail,
+  describeThrownLlmError as describeThrownLlmErrorLine,
+  humanizeLlmError,
+  providerRequestIdFromErrorBody,
+  redactedOneLine,
+  safeProviderRequestId,
+  safeRetryAfter
+} from "./llm-errors";
+import { classifyLlmRateOrQuotaFailure, planLlmProviderAttempts, recordLlmProviderFailure } from "./llm-provider-cooldown";
 import { withLlmGeneration } from "./observability";
 import { buildRedTeamReviewSystem } from "./strategy-prompts";
 import { STRATEGY_PROMPT_VERSION } from "./strategy-prompt-version";
 import { summarizeOpenAiRequest, summarizeOpenAiResponseText } from "./telemetry-sanitize";
-import type { MarketQuoteSummary, TradeProposal, TradingPolicy } from "./types";
+import type { MarketQuoteSummary, ModelSeatUnavailableReason, SeatModelSelection, TradeProposal, TradingPolicy } from "./types";
 import { deriveVenueContract } from "./venue-contract";
 
 /** The three-way, down-only verdict set (§3.3). Anything else fails closed (§4.4). */
@@ -82,6 +116,113 @@ export interface RedTeamDebateResult {
    *    JSON (even after fence-stripping), or was parseable JSON outside the three-verdict shape.
    */
   failureKind?: "not_configured" | "timeout" | "provider_error" | "rate_limited" | "malformed_response";
+  /**
+   * ST-4692: how the reviewer was chosen (single model, or a draw from the Red set), the effort
+   * the last attempt ran at, which attempt it was and which model handed off before it.  Present
+   * once an endpoint was resolved; `stampRedTeamResult` writes it to `proposal.modelSelection.red`.
+   */
+  selection?: RedSeatModelSelection;
+  /**
+   * ST-4692 addendum W2: what an unavailable review knows about its last failure, written on the
+   * `strategy_red_team_unavailable` audit.  Recording only: nothing routes on it, and it is never
+   * stored on the proposal (`stampRedTeamResult` copies named fields).  Absent when the review
+   * served, or when it ended before any reviewer was called.
+   */
+  diagnostics?: RedTeamFailureDiagnostics;
+}
+
+/**
+ * The facts of a Red review's last failed attempt (W2).  Every string is redacted and capped.
+ *  - `triedModels`: every reviewer model the review called, in order; `model` / `provider`: the last.
+ *  - `httpStatus`, `providerDetail`, `providerRequestId`, `retryAfter`: the last HTTP failure.
+ *  - `billing`: that failure was an out-of-credits or payment signal (HTTP 402 or billing words in
+ *    the provider's body, as the cooldown classifies it).  failureKind and routing do not change.
+ *  - `errorName`, `errorMessage`, `timedOut`, `timeoutMs`: a thrown failure, and which timeout
+ *    (soft wall or hard cap) fired, with its bound.
+ *  - `cause`: one line saying why, for a reader who reads only this field.
+ */
+export interface RedTeamFailureDiagnostics {
+  triedModels?: string[];
+  model?: string;
+  provider?: string;
+  httpStatus?: number;
+  providerDetail?: string;
+  providerRequestId?: string;
+  retryAfter?: string;
+  billing?: true;
+  errorName?: string;
+  errorMessage?: string;
+  timedOut?: "soft" | "hard";
+  timeoutMs?: number;
+  cause?: string;
+  /** Only when `debateProposal` itself threw (a contract break): file names and line numbers. */
+  stackHead?: string;
+}
+
+/**
+ * The Red seat's selection receipt.  `ownerExplicitSameModel` is set only when the review that
+ * served ran on the proposer's own model line because the owner put both seats on that one model
+ * (ST-4692 lead decision D1), so the proposal and the approval card can say so; `unavailable` says
+ * why no reviewer could be used when the opening was held for that reason.
+ */
+export type RedSeatModelSelection = SeatModelSelection & { ownerExplicitSameModel?: true };
+
+/** Optional facts the caller hands `debateProposal` beside the proposal itself. */
+export interface RedTeamReviewOptions {
+  /** R7 evidence context from the strategy loop. */
+  context?: RedTeamReviewContext;
+  /** §3.4 finalized-size facts. */
+  sizing?: RedTeamFinalizedSizing;
+  /** ST-4692: the strategy run this review belongs to, written on the usage row, the latency
+   *  audit and the failover audits so Red's records join to the run.  Optional: a caller that has
+   *  none (the approval-time re-review) simply leaves those rows unjoined. */
+  runId?: string;
+  /** ST-4692: how the run chose the Red model.  Absent = single, unless the stored Red seat is
+   *  the rotation sentinel, in which case `debateProposal` resolves it and fills this in. */
+  selection?: SeatSelectionReceipt;
+  /**
+   * ST-4692 lead decision D1: the owner's STORED seat choices, read only to answer "did the owner
+   * put both seats on one model" (`isOwnerExplicitSameModelPair`), the one case in which Red may
+   * review with the proposer's model line.  A strategy run passes its stored policy here: the
+   * run-scoped policy it hands over carries the drawn and budget-downgraded models in place of the
+   * stored ones, and a pairing that came from a draw would look like the owner's pick.  Absent,
+   * a call that carries `selection` (a run) reads the stored policy itself, and any other call
+   * (the manual retry and the approval-time re-review, which hand over the stored policy) uses
+   * the policy it was handed.
+   */
+  storedSeatPolicy?: StoredSeatModelPolicy;
+  /**
+   * ST-4692 lead decision D16: the Red model this run would have served before the usage-budget
+   * downgrade replaced it.  Set only when the downgrade changed Red's model.  When the downgraded
+   * model is on the line that proposed the trade, Red reviews with the cheapest model on another
+   * line of the same downgrade chain instead, or with this model when there is none, and a
+   * `usage_budget_enforced` audit records the exception.  Absent, such a reviewer is skipped like
+   * any other reviewer on the proposer's line.
+   */
+  redModelBeforeBudgetDowngrade?: string;
+  /**
+   * ST-4692 (merge verifier V1): this review is the owner's manual Red retry from the proposal
+   * page.  It still carries the proposal's `runId`, so its on-time usage row and audits join to the
+   * run that made the proposal (the run's finish rule keeps that row out of the run's cost).  A
+   * reply that lands AFTER the soft timeout is metered with no run id under
+   * `RED_TEAM_RETRY_LATE_USAGE_CONTEXT`, which is not a strategy-run context, so it is never charged
+   * to the proposal's run (a stamped `red-team-late` row is) nor, by time, to whichever run is
+   * newest on the account (an unstamped one is).
+   */
+  manualRetry?: boolean;
+}
+
+/** `llm_usage.context` of a late reviewer reply to a manual Red retry (V1).  Deliberately NOT in
+ *  `STRATEGY_RUN_USAGE_CONTEXTS`: a manual retry is spend outside any strategy run. */
+export const RED_TEAM_RETRY_LATE_USAGE_CONTEXT = "red-team-retry-late";
+
+/** The run id and usage context for a review's late-reply capture (V1).  PURE. */
+export function redLateReplyAttribution(review: Pick<RedTeamReviewOptions, "runId" | "manualRetry"> | undefined): {
+  runId?: string;
+  usageContext: string;
+} {
+  if (review?.manualRetry) return { usageContext: RED_TEAM_RETRY_LATE_USAGE_CONTEXT };
+  return { ...(review?.runId ? { runId: review.runId } : {}), usageContext: "red-team-late" };
 }
 
 /**
@@ -214,6 +355,54 @@ export const RED_TEAM_REVIEW_CONTEXT_KEYS = [
 const COMPACT_ADVERSARY_STRING_CAP = 3_000;
 const COMPACT_ADVERSARY_ARRAY_CAP = 8;
 const COMPACT_ADVERSARY_MAX_DEPTH = 6;
+/**
+ * ST-4692 (finding decision-memory-4): the analog block has its own cap on the persisted context.
+ * Under the generic 3,000-character clamp a later re-review (approval-time final size, manual
+ * retry) saw about two of the eight analog cards, the third cut mid-card, and never the reserved
+ * COUNTEREXAMPLE card, which always takes the last slot.  The cap is the block's own size
+ * (`ANALOG_BLOCK_MAX_CHARS`) plus room for a card that runs over its usual size and for the
+ * prompt-containment markers that can replace a quarantined span, so a block built today
+ * survives whole.  A longer block is cut between cards, never inside one.
+ */
+export const PERSISTED_ANALOG_BLOCK_MAX_CHARS = ANALOG_BLOCK_MAX_CHARS + 600;
+/** Room kept for the "(N more analogs not kept for re-review)" line when cards are dropped. */
+const DROPPED_ANALOGS_NOTE_RESERVE = 64;
+
+/**
+ * Bound the analog block for persistence without cutting inside a card.  The block is the header
+ * followed by cards, separated by blank lines (cards join their own lines with a single newline,
+ * and a COUNTEREXAMPLE label is the first line of its card).  Whole cards are kept in order while
+ * they fit; a dropped COUNTEREXAMPLE card replaces the last kept cards when that is what it takes
+ * to keep the block's one dissenting example; one closing line says how many cards were left out.
+ */
+export function compactAnalogBlockForPersistence(
+  block: string,
+  maxChars: number = PERSISTED_ANALOG_BLOCK_MAX_CHARS
+): string {
+  if (block.length <= maxChars) return block;
+  const [header = "", ...cards] = block.split("\n\n");
+  // A header with no room for any card cannot be split on a card boundary: bound it plainly.
+  if (header.length >= maxChars) return header.slice(0, maxChars);
+  const budget = maxChars - DROPPED_ANALOGS_NOTE_RESERVE;
+  const isCounterexample = (card: string): boolean => card.trimStart().startsWith("[COUNTEREXAMPLE");
+  const sizeOf = (kept: string[]): number => [header, ...kept].join("\n\n").length;
+  const kept: string[] = [];
+  for (const card of cards) {
+    if (sizeOf([...kept, card]) > budget) break;
+    kept.push(card);
+  }
+  const droppedCounterexample = cards.find((card) => isCounterexample(card) && !kept.includes(card));
+  if (droppedCounterexample && !kept.some(isCounterexample)) {
+    const withCounter = [...kept];
+    while (withCounter.length > 0 && sizeOf([...withCounter, droppedCounterexample]) > budget) withCounter.pop();
+    if (sizeOf([...withCounter, droppedCounterexample]) <= budget) {
+      kept.splice(0, kept.length, ...withCounter, droppedCounterexample);
+    }
+  }
+  const dropped = cards.length - kept.length;
+  if (dropped === 0) return [header, ...kept].join("\n\n");
+  return [header, ...kept, `(${dropped} more ${dropped === 1 ? "analog" : "analogs"} not kept for re-review)`].join("\n\n");
+}
 
 const PersistedAdversaryContextSchema = z
   .object({
@@ -313,7 +502,9 @@ export function compactAdversaryContextForPersistence(
   const raw: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(context)) {
     if (value === undefined) continue;
-    if (typeof value === "string") {
+    if (key === "closestHistoricalAnalogs" && typeof value === "string") {
+      raw[key] = value ? compactAnalogBlockForPersistence(value) : undefined;
+    } else if (typeof value === "string") {
       raw[key] = clampStr(value, key === "reviewerFilingsPack" ? 4_000 : COMPACT_ADVERSARY_STRING_CAP);
     } else {
       raw[key] = clampDeep(value);
@@ -464,6 +655,212 @@ function isAbortTimeoutError(error: unknown): boolean {
   return error.name === "AbortError" || error.name === "TimeoutError" || /abort|timed?\s*out/i.test(error.message);
 }
 
+// ── Recorded error text (ST-4692 addendum, Part W) ──────────────────────────────────────────────
+// The Green and Red loops record WHY an attempt failed, not only that it did.  Everything below is
+// PURE and only shapes what is recorded: no caller reads it to route, hold, fail over or choose a
+// model.  Every string that came from a provider, an exception or a reply passes
+// `redactProviderText`, is one line with HTML tags stripped, and is capped.  A request body, a
+// prompt, a request header, a key or a key hash is never recorded.  The line, thrown-error,
+// request-id and retry-after shapes are llm-errors.ts's (`redactedOneLine`, `describeThrownLlmError`,
+// `safeProviderRequestId`, `safeRetryAfter`), so a Green or Red hop records them exactly as the
+// transport's latency audit does.
+
+/** Cap for a recorded error description (spec: 500 characters for an error detail). */
+export const RECORDED_ERROR_DETAIL_MAX = 500;
+/** Cap for a recorded reply or body snippet (spec: 300 characters). */
+export const RECORDED_SNIPPET_MAX = 300;
+
+/** One redacted line: HTML tags stripped, credentials redacted, whitespace collapsed, capped. */
+export function recordedErrorText(text: unknown, max: number = RECORDED_ERROR_DETAIL_MAX): string {
+  const raw = typeof text === "string" ? text : text === undefined || text === null ? "" : String(text);
+  return redactedOneLine(raw, max);
+}
+
+/**
+ * A thrown LLM error as one redacted line: `Name: message (cause: CODE CauseName: cause message)`.
+ * The cause is what turns "fetch failed" into "fetch failed (cause: UND_ERR_CONNECT_TIMEOUT ...)".
+ * Never empty: an error with nothing to say is "unknown error".
+ */
+export function describeThrownLlmError(error: unknown): string {
+  return describeThrownLlmErrorLine(error, RECORDED_ERROR_DETAIL_MAX) || "unknown error";
+}
+
+/** The name of a thrown error, for the `errorName` field.  Letters, digits, `_`, `.` and `-` only. */
+export function thrownErrorName(error: unknown): string | undefined {
+  const name = error && typeof error === "object" ? (error as { name?: unknown }).name : undefined;
+  if (typeof name !== "string") return undefined;
+  const clean = name.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 60);
+  return clean || undefined;
+}
+
+/**
+ * Which timeout ended an attempt, and its bound in ms.  `llmFetchCapturing` rejects at the SOFT
+ * wall with "Strategy LLM soft timeout after <ms>ms"; any other TimeoutError or AbortError is the
+ * HARD cap on the request itself, max(soft, 2 x soft, 300 s), which can fire while the body is read.
+ * Undefined when the error is not a timeout.
+ */
+export function llmTimeoutFacts(error: unknown, softTimeoutMs?: number): { timedOut: "soft" | "hard"; timeoutMs?: number } | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const e = error as { name?: unknown; message?: unknown };
+  const message = typeof e.message === "string" ? e.message : "";
+  const soft = /soft timeout after (\d+)\s*ms/i.exec(message);
+  if (soft) return { timedOut: "soft", timeoutMs: Number(soft[1]) };
+  if (e.name === "TimeoutError" || e.name === "AbortError") {
+    const hard = typeof softTimeoutMs === "number" && softTimeoutMs > 0 ? Math.max(softTimeoutMs, softTimeoutMs * 2, 300_000) : undefined;
+    return { timedOut: "hard", ...(hard !== undefined ? { timeoutMs: hard } : {}) };
+  }
+  return undefined;
+}
+
+/**
+ * The provider request id and `retry-after` a FAILED response carried, for correlating the call
+ * with the provider's own logs.  Read from the response headers (`x-request-id`, `request-id`) and
+ * else the error envelope's own id (`providerRequestIdFromErrorBody`).  Both are kept only in their
+ * plain shapes (`safeProviderRequestId`, `safeRetryAfter`): an id that redaction would touch, or a
+ * retry-after that is neither seconds nor an HTTP date, is dropped.  Never throws: a response
+ * without headers (a test double, an odd transport) simply yields nothing.
+ */
+export function llmFailedResponseFacts(response: unknown, rawBody?: string): { providerRequestId?: string; retryAfter?: string } {
+  const headers = response && typeof response === "object" ? (response as { headers?: unknown }).headers : undefined;
+  const header = (name: string): string | undefined => {
+    try {
+      const getter = headers && typeof headers === "object" ? (headers as { get?: unknown }).get : undefined;
+      if (typeof getter !== "function") return undefined;
+      const value = (getter as (key: string) => unknown).call(headers, name);
+      return typeof value === "string" && value.trim() ? value.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  let providerRequestId: string | undefined;
+  let retryAfter: string | undefined;
+  try {
+    providerRequestId =
+      safeProviderRequestId(header("x-request-id")) ?? safeProviderRequestId(header("request-id")) ?? providerRequestIdFromErrorBody(rawBody);
+    retryAfter = safeRetryAfter(header("retry-after"));
+  } catch {
+    // Recording only: a fault here leaves the record without these two facts.
+    providerRequestId = undefined;
+    retryAfter = undefined;
+  }
+  return {
+    ...(providerRequestId ? { providerRequestId } : {}),
+    ...(retryAfter ? { retryAfter } : {})
+  };
+}
+
+/**
+ * What a failed HTTP response says about itself (W1, W2, W3): its status, the provider's own text
+ * (`boundedProviderErrorDetail` on the raw body: redacted, at most 500 characters), the request id
+ * and retry-after it sent, and `billing` when the cooldown classifier reads it as an out-of-credits
+ * or payment signal.  `cause` is the same in one line.  Recording only: routing reads none of it.
+ */
+export function llmHttpFailureFacts(
+  response: unknown,
+  rawBody: string | undefined,
+  model: string | undefined
+): {
+  httpStatus: number;
+  providerDetail?: string;
+  providerRequestId?: string;
+  retryAfter?: string;
+  billing?: true;
+  cause: string;
+} {
+  const rawStatus = response && typeof response === "object" ? (response as { status?: unknown }).status : undefined;
+  const httpStatus = typeof rawStatus === "number" ? rawStatus : 0;
+  // The same bounded block every other new providerDetail field records: redacted, closed with
+  // `...]` when cut, and at most 500 characters including the marker.
+  const providerDetail = boundedProviderErrorDetail(rawBody ?? "", { status: httpStatus, ...(model ? { model } : {}) }) || undefined;
+  const billing = classifyLlmRateOrQuotaFailure(httpStatus, rawBody ?? "") === "billing";
+  return {
+    httpStatus,
+    ...(providerDetail ? { providerDetail } : {}),
+    ...llmFailedResponseFacts(response, rawBody),
+    ...(billing ? { billing: true as const } : {}),
+    cause: providerDetail ?? `HTTP ${httpStatus}`
+  };
+}
+
+/**
+ * The first `frames` stack frames as `file:line`, file NAMES only (no directories, no function
+ * names, no message text), e.g. "strategy.ts:7596 < strategy.ts:5431".  Undefined without a stack.
+ */
+export function stackHeadOf(error: unknown, frames = 3): string | undefined {
+  const stack = error && typeof error === "object" ? (error as { stack?: unknown }).stack : undefined;
+  if (typeof stack !== "string") return undefined;
+  const out: string[] = [];
+  for (const line of stack.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("at ")) continue;
+    const match = /([^\s()/\\:]+):(\d+)(?::\d+)?\)?$/.exec(trimmed);
+    if (!match) continue;
+    const file = match[1].replace(/[^A-Za-z0-9._-]/g, "").slice(0, 80);
+    // A frame line can be forged by a multi-line error message ("...\n at <key>:1"): a "file"
+    // the redaction would touch is not a file name, so it is dropped, never recorded.
+    if (!file || redactedOneLine(file, 80) !== file) continue;
+    out.push(`${file}:${match[2]}`);
+    if (out.length >= frames) break;
+  }
+  return out.length > 0 ? out.join(" < ") : undefined;
+}
+
+/** Runs whose skipped fallbacks were already recorded: run id -> "seat model" keys.  Bounded, so a
+ *  long-lived process never grows it without limit (oldest run dropped first). */
+const fallbackSkipsRecorded = new Map<string, Set<string>>();
+const FALLBACK_SKIP_RUNS_KEPT = 200;
+
+/**
+ * W9: record a fallback the chain dropped WITHOUT calling it (no key resolves for its provider, or
+ * its route is not ready), once per run per seat and model.  The Green chain is built once per run
+ * but the Red chain once per review (every opening, plus the final-size re-review), so the run key
+ * is what keeps this to one row.  A review outside a run (`runId` absent, or a manual retry, which
+ * names the run that made the proposal) records each time.  Never throws and never changes the chain.
+ */
+export function recordLlmFallbackSkipped(input: {
+  runId?: string;
+  seat: "green" | "red";
+  model: string;
+  reason: "no_key" | "route_unavailable";
+  step: "bull" | "red";
+  userId: string;
+  connectedAccountId?: string;
+  oncePerRun?: boolean;
+}): void {
+  try {
+    if (input.runId && input.oncePerRun !== false) {
+      const key = `${input.seat} ${input.model}`;
+      let seen = fallbackSkipsRecorded.get(input.runId);
+      if (seen?.has(key)) return;
+      if (!seen) {
+        seen = new Set<string>();
+        fallbackSkipsRecorded.set(input.runId, seen);
+        while (fallbackSkipsRecorded.size > FALLBACK_SKIP_RUNS_KEPT) {
+          const oldest = fallbackSkipsRecorded.keys().next().value;
+          if (oldest === undefined) break;
+          fallbackSkipsRecorded.delete(oldest);
+        }
+      }
+      seen.add(key);
+    }
+    audit(
+      "llm_fallback_skipped",
+      {
+        ...(input.runId ? { runId: input.runId } : {}),
+        seat: input.seat,
+        model: recordedErrorText(input.model, 160),
+        reason: input.reason,
+        step: input.step
+      },
+      input.userId,
+      input.connectedAccountId
+    );
+  } catch (error) {
+    // A receipt that cannot be written must not decide the chain.
+    console.warn("[LLM] could not record the skipped fallback:", error);
+  }
+}
+
 /**
  * Validate a parsed Red Team verdict body has the required three-way shape (§4.4). A
  * parseable-but-schema-violating response — missing verdict, non-string verdict, or ANY value
@@ -509,6 +906,95 @@ function unavailable(
   return { rejected: false, available: false, reason, ...(model ? { model } : {}), failureKind };
 }
 
+const RED_REVIEW_ENDPOINT_FALLBACK_URL = "https://api.openai.com/v1/chat/completions";
+
+/**
+ * Why a stored Red set gave no reviewer outside a run (ST-4692 lead decision D1), in words the
+ * owner can act on: the set holds only the proposer's model, or every other member is cooling down
+ * or has no key.  The hold summary on the approval card quotes it.
+ */
+function noRedSetReviewerReason(policy: StoredSeatModelPolicy, proposerModel: string): string {
+  if (noRedSetReviewerKind(policy, proposerModel) === "only_proposer") {
+    return `The Red Team model set holds only ${proposerModel}, the model that proposed this trade, and a proposer never reviews its own trade.  Add another model to the Red set under Strategy → Models.`;
+  }
+  return `No Red Team model is available from the model set: every member${proposerModel ? " other than the proposer" : ""} is cooling down after a provider error or has no API key.  Check the keys under Connections → API keys or widen the set under Strategy → Models.`;
+}
+
+function noRedSetReviewerKind(policy: StoredSeatModelPolicy, proposerModel: string): ModelSeatUnavailableReason {
+  const lines = storedSeatModelLines(policy, "red");
+  if (proposerModel && lines.length > 0 && lines.every((line) => isSameModelLine(line, proposerModel))) return "only_proposer";
+  return lines.length === 0 ? "no_eligible_model" : "others_unservable";
+}
+
+/** Why a review made no reviewer call at all: every reviewer it could use is on the proposer's line. */
+function selfReviewRefusedReason(primary: string, proposerModel: string, skippedFallbacks: readonly string[]): string {
+  const fallbacks =
+    skippedFallbacks.length > 0
+      ? `The fallback reviewer${skippedFallbacks.length > 1 ? "s" : ""} ${skippedFallbacks.join(", ")} ${skippedFallbacks.length > 1 ? "are" : "is"} on that line too, and no`
+      : "No";
+  return `The Red Team reviewer ${primary} is on the model line that proposed this trade (${proposerModel}), and a proposer never reviews its own trade.  ${fallbacks} other reviewer model is available, so this opening needs your review.`;
+}
+
+/**
+ * Finding sets-runtime-9: put the reviewer whose earlier review of this proposal could not run at
+ * the END of the chain when another reviewer is there, so a manual retry or an approval-time
+ * re-review does not wait out the same failure first.  Compared by the member's own id (lead
+ * decision D4: inside one seat's set a custom sibling is its own member), so only the reviewer
+ * that failed moves.  Unchanged when there is no failed reviewer, no chain, or nothing else.
+ */
+function reviewerLastAfterFailure(
+  model: string,
+  fallbacks: string[] | undefined,
+  failedReviewer: string | undefined
+): { model: string; fallbacks?: string[] } {
+  const unchanged = { model, ...(fallbacks ? { fallbacks } : {}) };
+  const failedOwnId = failedReviewer ? ownModelId(setMemberModelId(failedReviewer)) : "";
+  const isFailed = (candidate: string): boolean => failedOwnId !== "" && ownModelId(setMemberModelId(candidate)) === failedOwnId;
+  if (!failedOwnId || !fallbacks || fallbacks.length === 0 || !isFailed(model)) return unchanged;
+  const chain = [model, ...fallbacks];
+  const reordered = [...chain.filter((candidate) => !isFailed(candidate)), ...chain.filter(isFailed)];
+  const first = reordered[0];
+  if (!first || first === model) return unchanged;
+  return { model: first, fallbacks: reordered.slice(1) };
+}
+
+/** True when `model` resolves to an endpoint with a key for the Red seat (a probe, never a call). */
+function reviewerResolvesWithKey(policy: TradingPolicy, userId: string, model: string): boolean {
+  try {
+    return Boolean(resolveLlmEndpoint({ ...policy, redTeamLlmModel: model }, userId, RED_REVIEW_ENDPOINT_FALLBACK_URL, "red").key);
+  } catch {
+    // An unavailable or unresolvable model is simply not a target.
+    return false;
+  }
+}
+
+/**
+ * ST-4692 lead decision D16.  The budget downgrade put Red on the proposer's line; the reviewer to
+ * use instead: the cheapest model on another line of the downgrade chain that starts at `before`
+ * (the model Red would have served without the budget), or `before` itself when no cheaper one
+ * qualifies.  Undefined when `before` is on the proposer's line too; then no budget exception
+ * applies and the D1 skip decides.  The chain stays inside `cheaperModel`'s own family map, so the
+ * provider whose budget triggered the downgrade is the one that serves.
+ */
+function budgetDowngradeExceptionTarget(
+  before: string,
+  proposerModel: string,
+  hasKey: (model: string) => boolean
+): { model: string; outcome: "retargeted" | "not_downgraded" } | undefined {
+  const chain = [before];
+  for (let step = 0; step < 12; step++) {
+    const current = chain[chain.length - 1]!;
+    const next = cheaperModel(current);
+    if (!next || chain.some((seen) => isSameModelLine(seen, next))) break;
+    chain.push(next);
+  }
+  const cheaper = chain.slice(1).filter((candidate) => !isSameModelLine(candidate, proposerModel) && hasKey(candidate));
+  const cheapest = cheaper[cheaper.length - 1];
+  if (cheapest) return { model: cheapest, outcome: "retargeted" };
+  if (!isSameModelLine(before, proposerModel)) return { model: before, outcome: "not_downgraded" };
+  return undefined;
+}
+
 /**
  * Run the single Red Team review on ONE finalized, risk-adding opening proposal.
  *
@@ -527,15 +1013,15 @@ export async function debateProposal(
    * the getPolicy fallback exists for tests/ad-hoc callers only.
    */
   policyOverride?: TradingPolicy,
-  /** R7 evidence context + §3.4 finalized-size facts from the strategy loop. */
-  review?: {
-    context?: RedTeamReviewContext;
-    sizing?: RedTeamFinalizedSizing;
-    /** The strategy run this review belongs to, stamped on a late reviewer reply's ledger row. */
-    runId?: string;
-  }
+  /** R7 evidence context + §3.4 finalized-size facts from the strategy loop, plus the run id
+   *  (ST-4693: stamped on a late reviewer reply's ledger row; ST-4692: on every Red usage row and
+   *  audit) and the ST-4692 selection receipt. */
+  review?: RedTeamReviewOptions
 ): Promise<RedTeamDebateResult> {
-  const policy = policyOverride ?? getPolicy(userId);
+  let policy = policyOverride ?? getPolicy(userId);
+  // The policy exactly as handed over, before the sentinel or a budget exception is resolved below.
+  // Outside a run it IS the owner's stored policy, which the D1 pairing check reads.
+  const handedPolicy = policy;
   // The account under review is the one THIS policy trades (`policy.connectedAccountId`), never
   // whichever account the console happens to have selected. Resolved once, so the venue contract,
   // the execution state and the strategy prompt below are all read off the SAME account — with two
@@ -555,6 +1041,193 @@ export async function debateProposal(
   }
   const executionState = deriveExecutionState(policy, reviewAccount);
   const basePrompt = accountScope.strategyPrompt;
+
+  // ST-4692 lead decision D1.  The model that ACTUALLY proposed this trade (after any Green failover
+  // or budget downgrade).  No reviewer on its model line reviews it, primary or fallback, in a run
+  // or outside one, unless the owner put both seats on that one model.  A proposal with no proposer
+  // stamp (rows older than the stamp) is not compared.
+  const proposerModel = typeof proposal.proposedByModel === "string" ? proposal.proposedByModel.trim() : "";
+  const isProposerLine = (candidate: string | null | undefined): boolean =>
+    proposerModel !== "" && typeof candidate === "string" && isSameModelLine(candidate, proposerModel);
+  // Read lazily: only Red's primary on the proposer's line (or a budget downgrade that put it there)
+  // needs it, so a review whose primary is on another line (today's production shape when nothing
+  // fails, also with a Red fallback list that names Green's model) does no extra work.
+  let pairingPolicy: StoredSeatModelPolicy | undefined;
+  let pairingPolicyRead = false;
+  const storedPairingPolicy = (): StoredSeatModelPolicy | undefined => {
+    if (pairingPolicyRead) return pairingPolicy;
+    pairingPolicyRead = true;
+    if (review?.storedSeatPolicy) {
+      pairingPolicy = review.storedSeatPolicy;
+    } else if (review?.selection) {
+      // A run handed over its run-scoped policy, where a drawn or downgraded pair would look like
+      // the owner's pick: read the stored one.  Unreadable counts as "not the owner's pick", so
+      // the opening is held for a human rather than reviewed by its proposer.
+      try {
+        pairingPolicy = getPolicy(userId, handedPolicy.connectedAccountId);
+      } catch (error) {
+        console.warn("[RedTeam] could not read the stored policy for the same-model check:", error);
+        pairingPolicy = undefined;
+      }
+    } else {
+      pairingPolicy = handedPolicy;
+    }
+    return pairingPolicy;
+  };
+  /**
+   * True when the owner put both seats on one model line and the review runs on that pairing (D1's
+   * one exception).  Two shapes qualify: the stored pair's own line is the proposer's; or a run
+   * moved the pair down TOGETHER (the usage-budget downgrade leaves an owner's pair as a pair, so
+   * both run-scoped seats land on one cheaper line) and the proposer is on that run line.  A Green
+   * failover never qualifies through the second shape: the run-scoped Green model is the seat's
+   * primary, not the failover model that proposed.
+   */
+  const ownerPairedOnProposerLine = (): boolean => {
+    if (!proposerModel) return false;
+    const stored = storedPairingPolicy();
+    if (!isOwnerExplicitSameModelPair(stored)) return false;
+    const [redLine] = storedSeatModelLines(stored, "red");
+    if (redLine && isSameModelLine(redLine, proposerModel)) return true;
+    const runGreen = typeof handedPolicy.llmModel === "string" ? handedPolicy.llmModel.trim() : "";
+    const runRed = typeof handedPolicy.redTeamLlmModel === "string" ? handedPolicy.redTeamLlmModel.trim() : "";
+    return (
+      runGreen !== "" &&
+      runRed !== "" &&
+      !isModelRotationSentinel(runGreen) &&
+      !isModelRotationSentinel(runRed) &&
+      isSameModelLine(runGreen, runRed) &&
+      isSameModelLine(runRed, proposerModel)
+    );
+  };
+
+  // ST-4692 Red sentinel guard.  A strategy run resolves "__rotate__" to a concrete model before it
+  // calls here.  Every OTHER caller (manual Red retry, the approval-time final-size re-review) hands
+  // over the STORED policy, and the literal sentinel used to be sent to the provider as a model id,
+  // so the review always came back unavailable.  Resolve it here instead: the reviewer already on
+  // the proposal when its review ran, else a draw from the Red set that is never the proposer
+  // (unless the owner paired the seats on its model), with the failover chain kept inside the
+  // owner's set.  Nothing eligible fails CLOSED (held for a human); Red never borrows Green's model.
+  let seatSelection: SeatSelectionReceipt = review?.selection ?? { mode: "single" };
+  if (isModelRotationSentinel(policy.redTeamLlmModel)) {
+    // Finding sets-runtime-9: a reviewer whose review of this proposal could NOT run is not
+    // preferred again (a manual retry used to wait out the same timeout first); it goes last.
+    const priorReviewAvailable = proposal.redTeamVerdict?.available !== false;
+    const priorReviewer = proposal.reviewedByModel?.trim() || undefined;
+    const preferredModel = (priorReviewAvailable ? priorReviewer : undefined) ?? priorReviewerForFinalSizeReview(proposal);
+    const failedReviewer = (priorReviewAvailable ? undefined : priorReviewer) ?? priorUnavailableReviewerForFinalSizeReview(proposal);
+    // The resolver's own receipt for why no member can review, when it gives one.
+    const unservable: { receipt?: NonNullable<SeatModelSelection["unavailable"]> } = {};
+    let resolved: Awaited<ReturnType<typeof resolveRotatingRedSeatOutsideRun>>;
+    try {
+      resolved = await resolveRotatingRedSeatOutsideRun({
+        userId,
+        policy,
+        proposerModel: proposerModel && !ownerPairedOnProposerLine() ? proposerModel : undefined,
+        preferredModel,
+        onUnavailable: (receipt) => {
+          unservable.receipt = { reason: receipt.reason, message: receipt.message };
+        }
+      });
+    } catch (error) {
+      console.error("[RedTeam] could not resolve the Red Team model set:", error);
+      return unavailable("Red Team review unavailable — the Red Team model set could not be resolved.", "provider_error");
+    }
+    if (!resolved) {
+      const reason = unservable.receipt?.message.trim() || noRedSetReviewerReason(policy, proposerModel);
+      const setMode = modelSelectionModeFor(true, policy.redTeamRotationMode === "random" ? "random" : "thin-history");
+      return {
+        ...unavailable(reason, "not_configured"),
+        // D1/D2: the proposal's Red receipt says why the opening was held.
+        selection: {
+          mode: setMode,
+          ownerSet: isConfiguredModelSet(policy.redTeamRotationModels),
+          unavailable: unservable.receipt ?? { reason: noRedSetReviewerKind(policy, proposerModel), message: reason }
+        }
+      };
+    }
+    const ordered = reviewerLastAfterFailure(resolved.model, resolved.fallbacks, failedReviewer);
+    // The curated effort belongs to the model it was computed for; a reordered primary takes its
+    // own (a custom id runs at the stored effort, as in the draw).
+    const reasoningEffort =
+      ordered.model === resolved.model
+        ? resolved.reasoningEffort
+        : displaySlugFor(ordered.model)
+          ? recommendedReasoningEffortForModel(ordered.model, "red")
+          : undefined;
+    policy = {
+      ...policy,
+      redTeamLlmModel: ordered.model,
+      ...(ordered.fallbacks ? { redTeamFallbackModels: ordered.fallbacks } : {}),
+      ...(reasoningEffort ? { redTeamReasoningEffort: reasoningEffort } : {})
+    };
+    seatSelection = {
+      mode: resolved.seat.selectionMode,
+      set: resolved.seat.set,
+      ownerSet: resolved.seat.ownerSet,
+      ...(resolved.seat.demotedForFailures && resolved.seat.demotedForFailures.length > 0
+        ? { demotedForFailures: [...resolved.seat.demotedForFailures] }
+        : {})
+    };
+  }
+  /** The seat part of the Red receipt: how the reviewer was chosen.  `ownerExplicitSameModel` is
+   *  NOT copied from the seat: it is stamped only on the attempt that actually reviewed on the
+   *  proposer's line under the owner's pairing (D1), which a seat-level draw cannot know. */
+  const seatReceipt = (): RedSeatModelSelection => ({
+    mode: seatSelection.mode,
+    ...(seatSelection.set && seatSelection.set.length > 0 ? { set: [...seatSelection.set] } : {}),
+    ...(typeof seatSelection.ownerSet === "boolean" ? { ownerSet: seatSelection.ownerSet } : {}),
+    ...(seatSelection.demotedForFailures && seatSelection.demotedForFailures.length > 0
+      ? { demotedForFailures: [...seatSelection.demotedForFailures] }
+      : {})
+  });
+  // ST-4692 lead decision D16: a usage-budget downgrade never makes Red review the line that
+  // proposed.  When it would, Red reviews with the cheapest model on another line of the same
+  // downgrade chain, or is not downgraded for this review when there is none, and a
+  // usage_budget_enforced row records the exception.  Needs the caller to say what Red was before
+  // the downgrade; without it such a reviewer is skipped below like any other on the proposer's line.
+  const redBeforeDowngrade = review?.redModelBeforeBudgetDowngrade?.trim();
+  const downgradedRed = typeof policy.redTeamLlmModel === "string" ? policy.redTeamLlmModel.trim() : "";
+  if (
+    redBeforeDowngrade &&
+    downgradedRed &&
+    !isSameModelLine(redBeforeDowngrade, downgradedRed) &&
+    isProposerLine(downgradedRed) &&
+    !ownerPairedOnProposerLine()
+  ) {
+    const policyForProbe = policy;
+    const target = budgetDowngradeExceptionTarget(redBeforeDowngrade, proposerModel, (candidate) =>
+      reviewerResolvesWithKey(policyForProbe, userId, candidate)
+    );
+    if (target) {
+      try {
+        audit(
+          "usage_budget_enforced",
+          {
+            runId: review?.runId,
+            userId,
+            action: "red_downgrade_exception",
+            outcome: target.outcome,
+            reason:
+              target.outcome === "retargeted"
+                ? `The budget downgrade put the Red Team on ${downgradedRed}, the model line that proposed this trade.  Red reviews with ${target.model}, the cheapest model on another line.`
+                : `The budget downgrade put the Red Team on ${downgradedRed}, the model line that proposed this trade, and no cheaper model on another line is available.  Red is not downgraded for this review.`,
+            symbol: proposal.symbol,
+            proposerModel,
+            before: { redTeamLlmModel: redBeforeDowngrade },
+            downgraded: { redTeamLlmModel: downgradedRed },
+            after: { redTeamLlmModel: target.model }
+          },
+          userId,
+          policy.connectedAccountId
+        );
+      } catch (error) {
+        // The receipt must not decide the review: Red still reviews on another line.
+        console.warn("[RedTeam] could not record the budget-downgrade exception:", error);
+      }
+      policy = { ...policy, redTeamLlmModel: target.model };
+    }
+  }
+
   const { url, key: llmKey, model, provider, keySource, keyRef, transport } = resolveLlmEndpoint(
     policy,
     userId,
@@ -564,12 +1237,31 @@ export async function debateProposal(
 
   // NO MODEL DEFAULTS: an unchosen Red model resolves to "" — fail closed, never guess a model.
   if (!model) {
+    // A run whose Red set had no reviewer for this run hands over "" with the reason (D1/D2: only
+    // the proposer's model, or no member can be served).  Hold with that sentence, not "not chosen".
+    const seatUnavailable = review?.selection?.unavailable;
+    if (seatUnavailable?.message?.trim()) {
+      return {
+        ...unavailable(seatUnavailable.message.trim(), "not_configured"),
+        selection: { ...seatReceipt(), unavailable: { reason: seatUnavailable.reason, message: seatUnavailable.message.trim() } }
+      };
+    }
     return unavailable(
       "Red Team reviewer model is not chosen — select it under Strategy → Models.",
       "not_configured"
     );
   }
-  if (!llmKey) {
+  // D1: the primary reviewer is compared with the proposer on every path.  The 2026-09-25 round
+  // left an owner-chosen primary alone; that let a Green failover, a Green draw or a budget
+  // downgrade land the proposer on Red's primary and review its own opening.  A skipped primary
+  // hands the review to the chain; its missing key does not matter then.
+  const primaryOnProposerLine = isProposerLine(model);
+  const primaryOwnerPaired = primaryOnProposerLine && ownerPairedOnProposerLine();
+  const skipPrimary = primaryOnProposerLine && !primaryOwnerPaired;
+  if (skipPrimary) {
+    console.warn(`[RedTeam] skipping primary reviewer ${model}: it is on the model line that proposed this trade (${proposerModel}).`);
+  }
+  if (!skipPrimary && !llmKey) {
     return unavailable(
       `No API key resolves for the Red Team reviewer's provider (${provider}) — add one under Connections → API keys.`,
       "not_configured",
@@ -582,7 +1274,7 @@ export async function debateProposal(
     return unavailable(
       `Red Team review refused: ${proposal.side} is not a risk-adding opening (exits are exempt by design).`,
       "not_configured",
-      model
+      skipPrimary ? undefined : model
     );
   }
 
@@ -615,6 +1307,9 @@ export async function debateProposal(
   // as `context`, so leave it out of the proposal copy instead of serializing it twice.
   const proposalForPrompt: TradeProposal = { ...proposal };
   delete proposalForPrompt.adversaryContext;
+  // ST-4692: the selection receipt (mode, the set's slugs, attempt) is bookkeeping, not evidence.
+  // Left in, it would add up to 40 model ids to every review prompt and change what Red reads.
+  delete proposalForPrompt.modelSelection;
   const userContent = JSON.stringify({
     // The FINALIZED proposal — deterministic sizing and opening enrichment already ran (§3.2).
     proposal: proposalForPrompt,
@@ -634,6 +1329,9 @@ export async function debateProposal(
     strategyPrompt: basePrompt
   });
 
+  // The effort each attempt's request is built with, kept on the attempt so the usage row and the
+  // proposal stamp record what actually ran (ST-4692).
+  const primaryReasoningEffort = interactiveStrategyReasoningEffort(model, resolveReviewerReasoningEffort(policy));
   const body = buildLlmRequestBody(
     { provider, transport },
     {
@@ -651,7 +1349,7 @@ export async function debateProposal(
       // stored gpt-5.5/high config can't send high reasoning on the review call and hit the
       // run-lock timeout. Under rotation the run-scoped policy already carries the rotated
       // model's recommended effort (src/lib/model-rotation.ts).
-      reasoningEffort: interactiveStrategyReasoningEffort(model, resolveReviewerReasoningEffort(policy)),
+      reasoningEffort: primaryReasoningEffort,
       // Per-role sampling: non-zero adversary temperature so a re-run can surface a different
       // objection rather than always the identical (or absent) one. Ignored by reasoning models.
       temperature: LLM_REQUEST_DEFAULTS.adversaryTemperature,
@@ -662,21 +1360,55 @@ export async function debateProposal(
     }
   );
 
-  const redAttempts = [
-    { url, provider, model, transport, key: llmKey, keySource, keyRef, body }
-  ];
-  // A FALLBACK reviewer must never be the model that proposed this trade (review round
+  const primaryAttempt = {
+    url,
+    provider,
+    model,
+    transport,
+    key: llmKey,
+    keySource,
+    keyRef,
+    body,
+    reasoningEffort: primaryReasoningEffort,
+    // D1 receipt: this reviewer is on the proposer's line because the owner paired the seats there.
+    ownerExplicitSameModel: primaryOwnerPaired ? (true as const) : undefined
+  };
+  const redAttempts: Array<typeof primaryAttempt> = skipPrimary ? [] : [primaryAttempt];
+  // A FALLBACK reviewer is never the model that proposed this trade either (review round
   // 2026-09-25, P1 follow-up to #3761).  The strategy loop already keeps Green's model out of
   // Red's implicit rotation chain (planRotationImplicitFallbacks); this call-time check also covers
   // a Green FAILOVER that landed on a model in Red's chain, and an explicit chain that happens to
-  // name the proposer.  Compared by model line, so any spelling matches.  The owner-chosen PRIMARY
-  // reviewer is left alone: picking one model for both seats is the owner's call (and a one-model
-  // rotation pool degenerates to it by design) — only a silent failover onto the proposer is refused.
-  const proposerModel = typeof proposal.proposedByModel === "string" ? proposal.proposedByModel.trim() : "";
+  // name the proposer.  Compared by model line, so any spelling matches.  Same D1 exception as
+  // the primary, read off the primary's answer: the owner's pairing puts Red's primary on the
+  // paired line (the budget exception above is off for a pair), so a fallback on the proposer's
+  // line is owner-paired only when the primary is.  That keeps today's production shape (a Red
+  // fallback list that names Green's model while Red's primary is on another line) free of the
+  // stored-policy read.  The one shape it reads more strictly than the stored pair would: a run
+  // that moved Red off the paired line while Green failed over ONTO it; that fallback is skipped.
   const skippedSelfReviewers: string[] = [];
+  // Fallbacks on another line that could not be used (no key, route not ready): the receipt says
+  // "others unservable" rather than "only the proposer" when the review is held.
+  let unservableFallbacks = 0;
+  // W9: such a fallback used to be dropped with no record.  One `llm_fallback_skipped` row per run
+  // per model (a manual retry, which names the proposal's run, records each time).
+  const recordRedFallbackSkipped = (fallbackModel: string, reason: "no_key" | "route_unavailable"): void =>
+    recordLlmFallbackSkipped({
+      ...(review?.runId ? { runId: review.runId } : {}),
+      seat: "red",
+      model: fallbackModel,
+      reason,
+      step: "red",
+      userId,
+      connectedAccountId: policy.connectedAccountId,
+      oncePerRun: !review?.manualRetry
+    });
   const fallbackModelList = !url.startsWith("code-cli://") && Array.isArray(policy.redTeamFallbackModels) ? policy.redTeamFallbackModels : [];
   for (const fallbackModel of fallbackModelList.filter((m): m is string => typeof m === "string").map((m) => m.trim()).filter(Boolean)) {
-    if (proposerModel && isSameModelLine(fallbackModel, proposerModel)) {
+    // The sentinel is a seat value, never a model: a stray entry must not reach a provider.
+    if (isModelRotationSentinel(fallbackModel)) continue;
+    const fallbackOnProposerLine = isProposerLine(fallbackModel);
+    const fallbackOwnerPaired = fallbackOnProposerLine && primaryOwnerPaired;
+    if (fallbackOnProposerLine && !fallbackOwnerPaired) {
       skippedSelfReviewers.push(fallbackModel);
       console.warn(`[RedTeam] skipping fallback reviewer ${fallbackModel}: it proposed this trade (${proposerModel}).`);
       continue;
@@ -689,9 +1421,17 @@ export async function debateProposal(
       // is skipped like a model with no credential.  Any other error still propagates.
       if (!isUnavailableModelResolutionError(error)) throw error;
       console.warn(`[RedTeam] skipping unavailable fallback reviewer ${fallbackModel}`);
+      unservableFallbacks += 1;
+      recordRedFallbackSkipped(fallbackModel, "route_unavailable");
       continue;
     }
-    if (!ep.key) continue; // No credential for this provider's model — skip it rather than fail.
+    if (!ep.key) {
+      // No credential for this provider's model — skip it rather than fail.
+      unservableFallbacks += 1;
+      recordRedFallbackSkipped(fallbackModel, "no_key");
+      continue;
+    }
+    const fallbackReasoningEffort = interactiveStrategyReasoningEffort(ep.model, resolveReviewerReasoningEffort(policy));
     redAttempts.push({
       url: ep.url,
       provider: ep.provider,
@@ -700,6 +1440,7 @@ export async function debateProposal(
       key: ep.key,
       keySource: ep.keySource,
       keyRef: ep.keyRef,
+      reasoningEffort: fallbackReasoningEffort,
       body: buildLlmRequestBody(
         { provider: ep.provider, transport: ep.transport },
         {
@@ -708,15 +1449,64 @@ export async function debateProposal(
           userContent,
           schema: { name: "red_team_verdict", schema: RED_TEAM_VERDICT_SCHEMA, description: "The Red Team's three-way verdict on the finalized trade." },
           maxOutputTokens: LLM_OUTPUT_TOKEN_CAPS.adversaryReview,
-          reasoningEffort: interactiveStrategyReasoningEffort(ep.model, resolveReviewerReasoningEffort(policy)),
+          reasoningEffort: fallbackReasoningEffort,
           temperature: LLM_REQUEST_DEFAULTS.adversaryTemperature,
           userId,
           keyRef: ep.keyRef,
           service: "strategy",
           feature: "red-team"
         }
-      )
+      ),
+      ownerExplicitSameModel: fallbackOwnerPaired ? (true as const) : undefined
     });
+  }
+
+  const redRunId = review?.runId;
+  const lateReplyAttribution = redLateReplyAttribution(review);
+  const reviewAccountId = policy.connectedAccountId;
+  /**
+   * A durable receipt that a reviewer was passed over as the proposer (D1).  Written once, at the
+   * end of the review, and only when the skip mattered: the primary was skipped, or the review got
+   * past its primary (another reviewer served it, or it ended unavailable).  A skipped FALLBACK of
+   * a review its primary answered changed nothing (red-review-v4: today's production shape with a
+   * Red fallback list that names Green's model), so it stays a console warning, as before.
+   */
+  let selfReviewSkipsRecorded = false;
+  const recordSelfReviewSkips = (movedPastPrimary: boolean): void => {
+    if (selfReviewSkipsRecorded) return;
+    selfReviewSkipsRecorded = true;
+    if (!skipPrimary && !(movedPastPrimary && skippedSelfReviewers.length > 0)) return;
+    try {
+      audit(
+        "red_team_self_review_skipped",
+        {
+          runId: redRunId,
+          step: "red",
+          symbol: proposal.symbol,
+          side: proposal.side,
+          proposerModel,
+          primarySkipped: skipPrimary,
+          skipped: [...(skipPrimary ? [model] : []), ...skippedSelfReviewers]
+        },
+        userId,
+        reviewAccountId
+      );
+    } catch (error) {
+      console.warn("[RedTeam] could not record the skipped self-review:", error);
+    }
+  };
+  if (redAttempts.length === 0) {
+    recordSelfReviewSkips(true);
+    // D1: the only reviewers this review could use are on the proposer's line (or have no key).
+    // Unavailable, so every caller holds the opening for a human; no reviewer call is made.
+    const reason = selfReviewRefusedReason(model, proposerModel, skippedSelfReviewers);
+    return {
+      ...unavailable(reason, "not_configured"),
+      selection: {
+        ...seatReceipt(),
+        unavailable: { reason: unservableFallbacks > 0 ? "others_unservable" : "only_proposer", message: reason }
+      }
+    };
   }
 
   // Cross-run cooldown planning (handoff 6b.4): rate/quota-cooled lanes are skipped (audited);
@@ -725,27 +1515,112 @@ export async function debateProposal(
   // cooldown only avoids pointless retries. Kill switch: LLM_PROVIDER_COOLDOWN_DISABLED=1.
   const plannedRedAttempts = planLlmProviderAttempts(redAttempts, {
     step: "red",
+    ...(redRunId ? { runId: redRunId } : {}),
     userId,
     connectedAccountId: policy.connectedAccountId
   });
+  // The trace names the first reviewer actually called (the primary may have been skipped by D1).
+  const firstAttempt = plannedRedAttempts[0] ?? redAttempts[0]!;
 
-  const { model: canonicalModel } = remapOpenRouterTelemetry(provider, model);
+  const { model: canonicalModel } = remapOpenRouterTelemetry(firstAttempt.provider, firstAttempt.model);
   let finalModel = canonicalModel;
   // Every reviewer model this review actually called, in order — named in the fail-closed reason
   // when more than one was tried (and any fallback skipped as the proposer), so an operator can see
   // the failover ran instead of reading only the last error (review round 2026-09-25).
   const triedModels: string[] = [];
-  const withAttemptReceipt = (debate: RedTeamDebateResult): RedTeamDebateResult => {
+  // ST-4692 selection receipt of the LAST attempt made (the one that served, or the last one that
+  // failed): how the reviewer was chosen, its effort, its place in the chain and what handed off
+  // to it.  Returned on every result from here on and stamped on the proposal.
+  let attemptSelection: RedSeatModelSelection | undefined;
+  // W2: the attempt that ended the review and what is known about its failure.  Reset at the start
+  // of every attempt, so it always describes the LAST attempt; the catch-all below reads it after
+  // the per-attempt locals are gone.  Recording only.
+  let lastAttemptModel: string | undefined;
+  let lastAttemptProvider: string | undefined;
+  let lastAttemptSoftTimeoutMs: number | undefined;
+  let lastFailure: Omit<RedTeamFailureDiagnostics, "triedModels" | "model" | "provider"> = {};
+  const withAttemptReceipt = (result: RedTeamDebateResult): RedTeamDebateResult => {
+    const debate: RedTeamDebateResult = attemptSelection ? { ...result, selection: attemptSelection } : result;
+    // Past the primary: the review ended unavailable, or a reviewer other than the configured
+    // primary answered (a failover, or a primary passed over for its cooldown).
+    recordSelfReviewSkips(!debate.available || triedModels.length > 1 || triedModels[0] !== primaryAttempt.model);
     if (debate.available) return debate;
+    const diagnostics: RedTeamFailureDiagnostics = {
+      ...(triedModels.length > 0 ? { triedModels: triedModels.map((tried) => recordedErrorText(tried, 160)) } : {}),
+      ...(lastAttemptModel ? { model: recordedErrorText(lastAttemptModel, 160) } : {}),
+      ...(lastAttemptProvider ? { provider: recordedErrorText(lastAttemptProvider, 60) } : {}),
+      ...lastFailure,
+      ...(debate.diagnostics ?? {})
+    };
+    if (!diagnostics.cause) diagnostics.cause = recordedErrorText(debate.reason);
+    debate.diagnostics = diagnostics;
     const notes: string[] = [];
     if (triedModels.length > 1) notes.push(`Tried ${triedModels.length} reviewer models: ${triedModels.join(", ")}.`);
+    if (skipPrimary) notes.push(`Skipped the primary reviewer ${model} because it proposed this trade.`);
     if (skippedSelfReviewers.length > 0) {
       notes.push(`Skipped fallback reviewer ${skippedSelfReviewers.join(", ")} because it proposed this trade.`);
     }
     if (notes.length === 0) return debate;
     const base = debate.reason.trimEnd();
-    const separator = /[.!?]$/.test(base) ? "  " : ".  ";
-    return { ...debate, reason: `${base}${separator}${notes.join("  ")}` };
+    const separator = /[.!?]$/.test(base) ? "  " : ".  ";
+    return { ...debate, reason: `${base}${separator}${notes.join("  ")}` };
+  };
+  /** One ledger row per billed reply (ST-4692 lead decision D8): written once the reply has been
+   *  judged, "success" only for a usable verdict, "error" for a 200 with no usable content.  The
+   *  provider billed either one, so the cost stays on the row. */
+  const recordRedUsage = (
+    attempt: (typeof redAttempts)[number],
+    payload: unknown,
+    attemptIndex: number,
+    latencyMs: number,
+    status: "success" | "error"
+  ): void => {
+    recordLlmUsage({
+      userId,
+      provider: attempt.provider,
+      model: attempt.model,
+      context: "red-team",
+      keySource: attempt.keySource,
+      keyRef: attempt.keyRef,
+      // Per-account usage attribution (PR #1030 coordination): the resolved run policy is
+      // account-scoped, so the review's spend lands on the account it reviewed for.
+      connectedAccountId: reviewAccountId,
+      ...(payload !== undefined ? { providerRequestId: providerRequestIdFromPayload(attempt.provider, payload) } : {}),
+      // ST-4692 decision join: the run, the seat, how the reviewer was chosen, the effort it ran
+      // at, which attempt of the chain this was, and how long the call took.
+      runId: redRunId,
+      seat: "red",
+      selectionMode: seatSelection.mode,
+      reasoningEffort: attempt.reasoningEffort,
+      attemptIndex,
+      latencyMs,
+      status,
+      ...(payload !== undefined ? extractLlmUsage(payload) : {})
+    });
+  };
+  // One durable row per Red hop (ST-4692), mirroring Green's `strategy_llm_failover`.  Red hops
+  // used to be console warnings only, so a served-by-fallback review left no record.
+  // W1: an HTTP hop also carries the provider's own text (`providerDetail`, as Green's does), the
+  // request id and retry-after it sent, and `billing`; a thrown hop carries `errorMessage` and
+  // which timeout fired.  All redacted and capped.
+  const auditRedFailover = (
+    from: { model: string; provider: string },
+    to: { model: string; provider: string },
+    why:
+      | ({ httpStatus: number } & Pick<RedTeamFailureDiagnostics, "providerDetail" | "providerRequestId" | "retryAfter" | "billing">)
+      | ({ reason: string } & Pick<RedTeamFailureDiagnostics, "errorMessage" | "timedOut">)
+  ): void => {
+    try {
+      audit(
+        "red_team_llm_failover",
+        { runId: redRunId, step: "red", fromModel: from.model, fromProvider: from.provider, ...why, toModel: to.model, toProvider: to.provider },
+        userId,
+        reviewAccountId
+      );
+    } catch (error) {
+      // A receipt that cannot be written must not decide the review: the hop still happens.
+      console.warn("[RedTeam] could not record the failover audit:", error);
+    }
   };
 
   try {
@@ -755,10 +1630,10 @@ export async function debateProposal(
         model: canonicalModel,
         userId,
         connectedAccountId: policy.connectedAccountId,
-        input: summarizeOpenAiRequest(body),
+        input: summarizeOpenAiRequest(firstAttempt.body),
         metadata: {
-          endpoint: url,
-          transport,
+          endpoint: firstAttempt.url,
+          transport: firstAttempt.transport,
           symbol: proposal.symbol,
           side: proposal.side,
           executionMode,
@@ -781,11 +1656,41 @@ export async function debateProposal(
           const { model: attemptCanonicalModel } = remapOpenRouterTelemetry(attempt.provider, attempt.model);
           finalModel = attemptCanonicalModel;
           triedModels.push(attempt.model);
+          lastAttemptModel = attempt.model;
+          lastAttemptProvider = attempt.provider;
+          lastAttemptSoftTimeoutMs = undefined;
+          lastFailure = {};
+          const previous = i > 0 ? plannedRedAttempts[i - 1] : undefined;
+          const failoverFrom = previous ? remapOpenRouterTelemetry(previous.provider, previous.model).model : undefined;
+          attemptSelection = {
+            ...seatReceipt(),
+            ...(attempt.reasoningEffort ? { effort: attempt.reasoningEffort } : {}),
+            ...(failoverFrom && failoverFrom !== attemptCanonicalModel ? { failoverFrom } : {}),
+            attempt: triedModels.length,
+            ...(attempt.ownerExplicitSameModel ? { ownerExplicitSameModel: true as const } : {})
+          };
+          const attemptIndex = triedModels.length;
+          // ST-4692 lead decision D5: one failed attempt is one step of this member's failure
+          // streak, whichever exit it takes; a usable verdict clears the streak.
+          let attemptFailureNoted = false;
+          const noteAttemptFailure = (): void => {
+            if (attemptFailureNoted) return;
+            attemptFailureNoted = true;
+            noteRotationMemberFailure({ userId, seat: "red", model: attempt.model });
+          };
+          // D8: the usage row of a billed reply, written once at whichever exit judges the reply.
+          let writeAttemptUsage: ((status: "success" | "error") => void) | undefined;
 
+          // D8 (finding class-stats-4): this attempt's latency comes from a timer the review owns,
+          // from just before the request to after the body has been read.  llmFetchCapturing's
+          // own duration ends at the response headers unless an observability wrapper happens to
+          // read the body first, so it is left to the latency audit.
+          const attemptStartedAtMs = Date.now();
           try {
             // Fast fallback to secondary models (§4.3): 1 attempt total per provider model, fresh
             // per-attempt timeout signal so a hung provider can't wedge the per-user run lock.
             const redSoftTimeoutMs = strategyLlmTimeoutMs(attempt.model, resolveReviewerReasoningEffort(policy));
+            lastAttemptSoftTimeoutMs = redSoftTimeoutMs;
             const response = await llmFetchCapturing(
               attempt.url,
               {
@@ -800,19 +1705,23 @@ export async function debateProposal(
                 // reasoning completion that no surface in the app could see.  Reviewer seats are
                 // frequently the frontier (expensive) models, so this was the costliest blind
                 // spot of the class.  See src/lib/llm-late-usage.ts.
-                onOutcome: (o) =>
+                onOutcome: (o) => {
                   void recordLlmCallOutcome(o, {
-                    runId: review?.runId,
+                    // Red latency audits and late rows carry the run (ST-4693: a late reply is
+                    // charged to the run that made the call) and the seat (ST-4692).  A manual
+                    // retry's late reply is spend outside any run (V1): no run id, own context.
+                    ...lateReplyAttribution,
+                    seat: "red",
                     userId,
                     step: "red",
                     provider: attempt.provider,
                     model: attempt.model,
                     softTimeoutMs: redSoftTimeoutMs,
-                    connectedAccountId: policy.connectedAccountId,
+                    connectedAccountId: reviewAccountId,
                     keySource: attempt.keySource,
-                    keyRef: attempt.keyRef,
-                    usageContext: "red-team-late"
-                  })
+                    keyRef: attempt.keyRef
+                  });
+                }
               }
             );
 
@@ -827,6 +1736,7 @@ export async function debateProposal(
                 detail: rawDetail,
                 model: attempt.model,
                 step: "red",
+                ...(redRunId ? { runId: redRunId } : {}),
                 userId,
                 connectedAccountId: policy.connectedAccountId
               });
@@ -837,12 +1747,30 @@ export async function debateProposal(
               // Scope (review round 2026-09-25): a 404 cools catalog-wide; a 403 cools for THIS
               // user only and never on a moderation refusal (one flagged prompt, not the model).
               if (attempt.provider === "openrouter" && (response.status === 404 || response.status === 403)) {
-                recordOpenRouterModelNotFound(attempt.model, { status: response.status, userId, detail: rawDetail });
+                // The run id rides on the cooldown audit exactly as on the adjacent provider cooldown
+                // (recording only; it never changes which keys are set).
+                recordOpenRouterModelNotFound(attempt.model, {
+                  status: response.status,
+                  userId,
+                  detail: rawDetail,
+                  ...(redRunId ? { runId: redRunId } : {})
+                });
               }
               const why = humanizeLlmError(rawDetail, { provider: attempt.provider, status: response.status, model: attempt.model });
+              noteAttemptFailure();
+              // W1/W2: the provider's own text and ids for this failure (recording only).
+              const httpFailure = llmHttpFailureFacts(response, rawDetail, attempt.model);
+              lastFailure = httpFailure;
               if (!isLast && isFailoverLlmStatus(response.status)) {
                 lastError = new Error(why);
                 console.warn(`[RedTeam] ${attempt.model}/${attempt.provider} failed (HTTP ${response.status}); failing over to ${next.model}/${next.provider}.`);
+                auditRedFailover(attempt, next, {
+                  httpStatus: response.status,
+                  ...(httpFailure.providerDetail ? { providerDetail: httpFailure.providerDetail } : {}),
+                  ...(httpFailure.providerRequestId ? { providerRequestId: httpFailure.providerRequestId } : {}),
+                  ...(httpFailure.retryAfter ? { retryAfter: httpFailure.retryAfter } : {}),
+                  ...(httpFailure.billing ? { billing: true as const } : {})
+                });
                 continue;
               }
               console.warn("Red Team LLM call failed:", why);
@@ -857,9 +1785,14 @@ export async function debateProposal(
               const name = err && typeof err === "object" ? (err as { name?: string }).name : "";
               if (name === "AbortError" || name === "TimeoutError") throw err;
               if (err instanceof TypeError) throw err;
+              // D8: a billed HTTP-200 whose body is not JSON still gets its ledger row, as a
+              // failed call (no usage block to read, so no tokens or cost).
+              recordRedUsage(attempt, undefined, attemptIndex, Date.now() - attemptStartedAtMs, "error");
+              noteAttemptFailure();
               if (!isLast) {
                 lastError = new Error("Malformed response returned from LLM API.");
                 console.warn(`[RedTeam] ${attempt.model}/${attempt.provider} returned a malformed HTTP-200 body; failing over to ${next.model}/${next.provider}.`);
+                auditRedFailover(attempt, next, { reason: "malformed_response" });
                 continue;
               }
               return {
@@ -867,19 +1800,18 @@ export async function debateProposal(
                 debate: unavailable("Malformed response returned from LLM API.", "malformed_response", attemptCanonicalModel)
               };
             }
-            recordLlmUsage({
-              userId,
-              provider: attempt.provider,
-              model: attempt.model,
-              context: "red-team",
-              keySource: attempt.keySource,
-              keyRef: attempt.keyRef,
-              // Per-account usage attribution (PR #1030 coordination): the resolved run policy is
-              // account-scoped, so the review's spend lands on the account it reviewed for.
-              connectedAccountId: policy.connectedAccountId,
-              providerRequestId: providerRequestIdFromPayload(attempt.provider, payload),
-              ...extractLlmUsage(payload)
-            });
+            const attemptLatencyMs = Date.now() - attemptStartedAtMs;
+            let usageWritten = false;
+            writeAttemptUsage = (status) => {
+              if (usageWritten) return;
+              usageWritten = true;
+              recordRedUsage(attempt, payload, attemptIndex, attemptLatencyMs, status);
+            };
+            // A 200 with no usable verdict: its row says "error" and the member's streak grows.
+            const rejectReply = (): void => {
+              writeAttemptUsage?.("error");
+              noteAttemptFailure();
+            };
             const text = extractLlmText(payload);
             finalModel = attemptCanonicalModel;
 
@@ -888,9 +1820,11 @@ export async function debateProposal(
               // model), not a verdict: fail over to the next planned reviewer when one remains
               // instead of declaring the whole review unavailable. Fail-closed semantics are
               // unchanged — if the chain is exhausted the review is still unavailable.
+              rejectReply();
               if (!isLast) {
                 lastError = new Error("Red Team review returned no response.");
                 console.warn(`[RedTeam] ${attempt.model}/${attempt.provider} returned an empty response; failing over to ${next.model}/${next.provider}.`);
+                auditRedFailover(attempt, next, { reason: "empty_response" });
                 continue;
               }
               return {
@@ -923,9 +1857,11 @@ export async function debateProposal(
               // but a second conflicting block is one model's output quirk — a fallback reviewer
               // usually won't emit it, so fail over when the chain has another attempt. If the
               // chain is exhausted the review is unavailable exactly as before.
+              rejectReply();
               if (!isLast) {
                 lastError = new Error("Red Team returned multiple conflicting verdict blocks.");
                 console.warn(`[RedTeam] ${attempt.model}/${attempt.provider} returned an ambiguous response; failing over to ${next.model}/${next.provider}.`);
+                auditRedFailover(attempt, next, { reason: "ambiguous_verdict" });
                 continue;
               }
               return {
@@ -951,9 +1887,11 @@ export async function debateProposal(
               const looksLikeRefusal = /^(i can'?t|i cannot|i'?m not able|i am not able|as an ai)/i.test(text.trim());
               // Unparseable output is model-specific garbage, not a verdict: fail over to the
               // next planned reviewer when one remains (fail-closed if the chain is exhausted).
+              rejectReply();
               if (!isLast) {
                 lastError = new Error("Red Team returned an unparseable response (not valid JSON).");
                 console.warn(`[RedTeam] ${attempt.model}/${attempt.provider} returned an unparseable response; failing over to ${next.model}/${next.provider}.`);
+                auditRedFailover(attempt, next, { reason: "unparseable_response" });
                 continue;
               }
               return {
@@ -979,9 +1917,11 @@ export async function debateProposal(
               console.warn(`Red Team returned a malformed verdict; first 200 chars: ${text.slice(0, 200)}`);
               // Shape failure is this model's output problem: fail over when a fallback reviewer
               // remains; fail closed only once the whole chain has failed.
+              rejectReply();
               if (!isLast) {
                 lastError = new Error("Red Team returned a malformed verdict (missing/unknown 'verdict').");
                 console.warn(`[RedTeam] ${attempt.model}/${attempt.provider} returned a malformed verdict; failing over to ${next.model}/${next.provider}.`);
+                auditRedFailover(attempt, next, { reason: "malformed_verdict" });
                 continue;
               }
               return {
@@ -993,6 +1933,8 @@ export async function debateProposal(
                 )
               };
             }
+            writeAttemptUsage("success");
+            noteRotationMemberAnswer({ userId, seat: "red", model: attempt.model });
             return {
               text,
               debate: {
@@ -1004,9 +1946,19 @@ export async function debateProposal(
               }
             };
           } catch (err) {
+            // A throw after the reply was read still leaves exactly one row for the billed call.
+            writeAttemptUsage?.("error");
+            noteAttemptFailure();
+            // W1/W2: what was thrown, and which timeout fired (recording only).
+            lastFailure = thrownFailureFacts(err, lastAttemptSoftTimeoutMs);
             if (!isLast && (isRetryableLlmError(err) || err instanceof SyntaxError)) {
               lastError = err;
               console.warn(`[RedTeam] ${attempt.model}/${attempt.provider} errored (${(err as { message?: string })?.message ?? String(err)}); failing over to ${next.model}/${next.provider}.`);
+              auditRedFailover(attempt, next, {
+                reason: "transport_or_timeout",
+                ...(lastFailure.errorMessage ? { errorMessage: lastFailure.errorMessage } : {}),
+                ...(lastFailure.timedOut ? { timedOut: lastFailure.timedOut } : {})
+              });
               continue;
             }
             throw err;
@@ -1018,12 +1970,36 @@ export async function debateProposal(
     return withAttemptReceipt(traced.debate);
   } catch (error) {
     console.error("Failed to run Red Team review:", error);
-    return withAttemptReceipt(
-      unavailable(
-        "Red Team review errored out.",
+    // W2: the catch-all keeps the thrown cause (redacted): name, message, cause code, and which
+    // timeout fired after how long.  failureKind is decided exactly as before.
+    const thrown = thrownFailureFacts(error, lastAttemptSoftTimeoutMs);
+    return withAttemptReceipt({
+      ...unavailable(
+        `Red Team review errored out${thrown.timedOut ? ` (${thrown.timedOut} timeout${thrown.timeoutMs ? ` after ${thrown.timeoutMs} ms` : ""})` : ""}: ${sentenceEnd(thrown.errorMessage ?? "unknown error")}`,
         isAbortTimeoutError(error) ? "timeout" : "provider_error",
         finalModel
-      )
-    );
+      ),
+      diagnostics: thrown
+    });
   }
+}
+
+/** End a recorded line with a full stop unless it already ends a sentence. */
+function sentenceEnd(text: string): string {
+  const trimmed = text.trimEnd();
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+/** The recorded facts of a thrown attempt failure: name, description, timeout and cause (W1, W2). */
+function thrownFailureFacts(error: unknown, softTimeoutMs: number | undefined): Omit<RedTeamFailureDiagnostics, "triedModels" | "model" | "provider"> {
+  const errorName = thrownErrorName(error);
+  const errorMessage = describeThrownLlmError(error);
+  const timeout = llmTimeoutFacts(error, softTimeoutMs);
+  return {
+    ...(errorName ? { errorName } : {}),
+    errorMessage,
+    ...(timeout ? { timedOut: timeout.timedOut } : {}),
+    ...(timeout?.timeoutMs !== undefined ? { timeoutMs: timeout.timeoutMs } : {}),
+    cause: timeout ? `${timeout.timedOut} timeout${timeout.timeoutMs !== undefined ? ` after ${timeout.timeoutMs} ms` : ""}: ${errorMessage}` : errorMessage
+  };
 }
