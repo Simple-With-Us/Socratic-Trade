@@ -1,3 +1,4 @@
+import { bearRiskEventTitle } from "./bear-risk-event-display";
 import type { EquityOrder, EquityPosition, FillEvent, NotificationEvent, PendingProposal, TradeProposal } from "./types";
 import { formatQuantity } from "./money";
 import { humanizeFailureText } from "./strategy-run-failure";
@@ -144,8 +145,8 @@ function formatAuditEvent(
 
   if (kind === "deterministic_bear_veto") {
     return {
-      title: `Vetoed by Bear Risk: ${context.symbol ?? "Trade"}`,
-      detail: stringValue(payload.reason) ?? "Market regime blocked proposal"
+      title: `${bearRiskEventTitle(payload.reason)}: ${context.symbol ?? "Trade"}`,
+      detail: stringValue(payload.reason) ?? "The rule result did not include a reason."
     };
   }
 

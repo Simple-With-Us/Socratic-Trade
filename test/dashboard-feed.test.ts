@@ -6,6 +6,24 @@ import { enrichPositionsForDisplay, formatNotificationDisplay, formatShareQuanti
 import type { EquityPosition, MarketQuote, NotificationEvent } from "../src/lib/types";
 
 describe("dashboard feed helpers", () => {
+  it("does not imply advisory or legacy Bear check rows are final vetoes", () => {
+    const event = {
+      id: "bear", createdAt: "2026-12-01T00:00:00.000Z", kind: "deterministic_bear_veto"
+    };
+    const rows = buildAuditFeed({ audit: [
+      { ...event, payload: { symbol: "ABC", reason: "Fundamentals veto: FCF yield below floor" } },
+      { ...event, payload: { symbol: "DEF", reason: "No existing long position to sell" } },
+      { ...event, payload: { symbol: "XYZ" } }
+    ] });
+    expect(rows.map((row) => row.title)).toEqual([
+      "Rule-based Bear Risk Check: ABC",
+      "Dropped by Bear Risk Check: DEF",
+      "Rule-based Bear Risk Check: XYZ"
+    ]);
+    expect(rows[0]?.detail).toBe("Fundamentals veto: FCF yield below floor");
+    expect(rows[2]?.detail).toBe("The rule result did not include a reason.");
+  });
+
   it("keeps stored average cost for position display math", () => {
     const rows = enrichPositionsForDisplay(
       [{ symbol: "AAPL", quantity: 2, averageCost: 150, marketValue: 500 }],
