@@ -231,19 +231,25 @@ describe("qdrantDeleteByIds / qdrantDeleteByFilter", () => {
     process.env.QDRANT_API_KEY = "test-key";
   });
 
-  it("deletes by ns + pc_id filter, not by wrapping Pinecone health", async () => {
+  it("deletes by deterministic point id, not by pc_id payload filter (ST-4698)", async () => {
     const { calls } = stubFetch({ json: { result: { status: "ok" } } });
-    await qdrantDeleteByIds({ namespace: "socratic-abc", ids: ["occ:v3:abc", "occ:v3:def"] });
+    const result = await qdrantDeleteByIds({
+      namespace: "socratic-abc",
+      ids: ["occ:v3:abc", "occ:v3:def"]
+    });
+    expect(result.deleted).toBe(2);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("/points/delete?wait=true");
     expect(calls[0].init.method).toBe("POST");
     const body = JSON.parse(String(calls[0].init.body));
-    expect(body.filter).toEqual({
-      must: [
-        { key: "ns", match: { value: "socratic-abc" } },
-        { key: "pc_id", match: { any: ["occ:v3:abc", "occ:v3:def"] } }
-      ]
-    });
+    // pc_id has no payload index on the production collection, so a filter on it scans
+    // the namespace and times out; the point ids below are the same identity the upsert
+    // path wrote (qdrantPointId of namespace + pc_id).
+    expect(body.filter).toBeUndefined();
+    expect(body.points).toEqual([
+      qdrantPointId("socratic-abc", "occ:v3:abc"),
+      qdrantPointId("socratic-abc", "occ:v3:def")
+    ]);
   });
 
   it("translates a Pinecone metadata filter for namespace delete", async () => {
