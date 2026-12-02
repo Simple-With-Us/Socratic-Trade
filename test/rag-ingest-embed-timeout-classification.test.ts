@@ -296,3 +296,54 @@ describe("ingest embed provider timeout (ST-4607)", () => {
     }
   });
 });
+
+describe("query embed provider timeout (SOCRATIC-TRADE-1X)", () => {
+  async function retrieveWithFetch(fetchImpl: () => Promise<Response>) {
+    const env = process.env as { NODE_ENV?: string };
+    const previousNodeEnv = env.NODE_ENV;
+    env.NODE_ENV = "development";
+    delete process.env.SILICONFLOW_API_KEY;
+    vi.stubGlobal("fetch", fetchImpl);
+    try {
+      const { upsertUserApiKey } = await import("../src/lib/db");
+      upsertUserApiKey("local", "openrouter", "sk-or-test-not-mock", "test fixture");
+      upsertUserApiKey("local", "pinecone", "pinecone-test", "test fixture");
+      const notifications = await import("../src/lib/notifications");
+      vi.spyOn(notifications, "sendNotification").mockResolvedValue({} as never);
+      const { retrieveContextDetailed } = await import("../src/lib/vector-db");
+      return await retrieveContextDetailed(`query embed ${randomUUID()}`, "AAPL", 3, "local");
+    } finally {
+      env.NODE_ENV = previousNodeEnv;
+    }
+  }
+
+  it("files an OpenRouter per-attempt query-embed timeout as a timeout, not a hard connection failure", async () => {
+    const chunks = await retrieveWithFetch(async () => {
+      throw providerTimeout();
+    });
+    expect(chunks).toEqual([]);
+    await vi.waitFor(() => {
+      expect(messages()).toContain("RAG embed timed out");
+    });
+    expect(messages().some((message) => /connection failed/i.test(message))).toBe(false);
+    expect(mocks.tags.some((tag) => tag["health.failure_class"] === "timeout")).toBe(true);
+    expect(mocks.tags.some((tag) => tag["health.failure_class"] === "hard")).toBe(false);
+
+    const { getDb } = await import("../src/lib/db");
+    const { isSoftHealthFailure } = await import("../src/lib/db-health");
+    const row = getDb().prepare(
+      `SELECT error_text FROM api_health_log WHERE service = 'rag-embed' AND ok = 0 ORDER BY rowid DESC LIMIT 1`
+    ).get() as { error_text: string } | undefined;
+    expect(row?.error_text).toContain("embed query");
+    expect(isSoftHealthFailure(row?.error_text)).toBe(true);
+  });
+
+  it("still pages a real OpenRouter query-embed HTTP 502 as a hard connection failure", async () => {
+    await retrieveWithFetch(async () => new Response("bad gateway", { status: 502 }));
+    await vi.waitFor(() => {
+      expect(messages()).toContain("OpenRouter embed connection failed");
+    });
+    expect(mocks.tags.some((tag) => tag["health.failure_class"] === "hard")).toBe(true);
+    expect(messages()).not.toContain("RAG embed timed out");
+  });
+});

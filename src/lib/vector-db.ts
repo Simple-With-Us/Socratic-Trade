@@ -1722,6 +1722,18 @@ const RAG_PROVIDER_DISPLAY_NAMES: Record<string, string> = {
 const RAG_EMBED_TIMEOUT_FINGERPRINT = ["rag", "embed-timeout"];
 
 /**
+ * Provider-side embed slowness (per-attempt "embed provider timed out" timer or undici connect
+ * timeout) on EITHER embed lane. Query embeds hit the same 8s per-attempt timer as document embeds;
+ * gating this on "embed documents" alone paged OpenRouter query-embed slowness as a hard
+ * "OpenRouter embed connection failed" outage (SOCRATIC-TRADE-1X). The strategy-run deadline is
+ * excluded by isRagEmbedProviderTimeout(Text) and stays on reportStrategyRagRetrievalTimeout.
+ */
+function isRagEmbedProviderTimeoutForOperation(operation: string, error: unknown, message: string): boolean {
+  if (operation !== "embed documents" && operation !== "embed query") return false;
+  return isRagEmbedProviderTimeout(error) || isRagEmbedProviderTimeoutText(message);
+}
+
+/**
  * Caller-side retrieval deadline or abort. Local warning only.
  *
  * `captureMessage` attaches a synthetic stack, so Sentry files the event as an
@@ -1729,7 +1741,7 @@ const RAG_EMBED_TIMEOUT_FINGERPRINT = ["rag", "embed-timeout"];
  * when the scope level is warning, and that issue escalates. The pressure gate
  * already backs off, and callers fail open to empty chunks. Mark the error
  * captured so a later catch cannot page it as "RAG retrieval failed".
- * Ingest document-embed timeouts stay on reportRagEmbedDocumentsTimeout.
+ * Provider-side embed timeouts (query and document lanes) stay on reportRagEmbedDocumentsTimeout.
  */
 async function reportStrategyRagRetrievalTimeout(
   error: unknown,
@@ -1767,7 +1779,7 @@ function embedDocumentsTimeoutStreakStartedMs(
   return started ? Date.parse(started) : NaN;
 }
 
-/** Ingest document-embed lane: provider slowness is a timeout, not a hard integration outage. */
+/** Embed lanes (ingest documents and retrieval queries): provider slowness is a timeout, not a hard integration outage. */
 async function reportRagEmbedDocumentsTimeout(
   error: unknown,
   context: Record<string, string | number | boolean | null | undefined>,
@@ -1855,10 +1867,8 @@ async function alertRagConnectionFailure(
       }, leaseGuard);
       return;
     }
-    const embedDocumentsProviderTimeout =
-      operation === "embed documents"
-      && (isRagEmbedProviderTimeout(rawError) || isRagEmbedProviderTimeoutText(message));
-    if (embedDocumentsProviderTimeout) {
+    const embedProviderTimeout = isRagEmbedProviderTimeoutForOperation(operation, rawError, message);
+    if (embedProviderTimeout) {
       await reportRagEmbedDocumentsTimeout(rawError ?? message, {
         provider: activeProvider ?? service,
         lane: service,
@@ -1986,6 +1996,10 @@ async function alertRagConnectionFailure(
       // connection-failed issues by this tag across lanes (Codex P2 on #3195).  An escalated
       // transport outage is tagged `hard` so `health.failure_class:hard` routing finds it.
       const failureClass = transportBlip && withinBlipWindow ? "transient-network" : "hard";
+      // Attach the provider HTTP status and error class so a hard page says WHAT failed
+      // (5xx vs 4xx vs unclassified transport) instead of only the flattened reason text.
+      const rawStatus = (rawError as { status?: unknown } | null | undefined)?.status;
+      const rawErrorName = rawError instanceof Error ? rawError.name : undefined;
       await captureRagSentryMessage(level, title, {
         provider: activeProvider ?? service,
         lane: service,
@@ -1993,7 +2007,9 @@ async function alertRagConnectionFailure(
         operation,
         userSpecific: source === "user",
         reason: message,
-        failureClass
+        failureClass,
+        ...(typeof rawStatus === "number" ? { httpStatus: rawStatus } : {}),
+        ...(rawErrorName ? { errorName: rawErrorName } : {})
       }, leaseGuard);
     }
     assertVectorStoreLease(leaseGuard);
@@ -2344,9 +2360,7 @@ async function withRagApiHealth<T>(
     const limitStatus = ragLimitStatus(rawMessage);
     const isTransient = limitStatus === "transient";
     const retrievalTimeout = isStrategyRagRetrievalTimeout(error);
-    const embedDocumentsTimeout =
-      operation === "embed documents"
-      && (isRagEmbedProviderTimeout(error) || isRagEmbedProviderTimeoutText(rawMessage));
+    const embedDocumentsTimeout = isRagEmbedProviderTimeoutForOperation(operation, error, rawMessage);
     assertVectorStoreLease(leaseGuard);
     logApiHealth({
       service: loggedService,
