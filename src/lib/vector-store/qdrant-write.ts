@@ -355,7 +355,8 @@ export async function qdrantDeleteByIds(options: {
   const ids = [...new Set(options.ids.filter(Boolean))];
   if (ids.length === 0) return { deleted: 0 };
   const collection = encodeURIComponent(qdrantCollectionName());
-  const wait = options.wa  let deleted = 0;
+  const waiit !== false;
+t = options.wa  let deleted = 0;
   for (const batch of chunkItems(ids, DEFAULT_UPSERT_BATCH)) {
     // Delete by POINT ID, never by a pc_id payload filter (ST-4698).  The production
     // collection has no payload index on pc_id, so the filtered delete scanned the whole
