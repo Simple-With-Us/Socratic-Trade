@@ -8,6 +8,9 @@ import { realityForMode } from "../lib/derive";
 import { EM_DASH, SENTENCE_GAP, fmtMoney, fmtPct, fmtQty } from "../lib/format";
 import { feedStatusLabel } from "../lib/labels";
 import { Ago, Chip, SignedText, Tooltip } from "../ui/primitives";
+import { ModelBadge } from "../ui/provider-logo";
+import { knownProviderForModel } from "../lib/models";
+import { runModelCallsLabel, runModelReceiptCost } from "@/lib/strategy-run-model-receipts";
 import { SymbolButton } from "../ui/symbol-drilldown";
 import { DayGroups } from "./day-groups";
 import { activityStatusTone } from "./status-tone";
@@ -70,6 +73,28 @@ export function StrategyRunsList({
                 <span className="con-num mt-0.5 block text-[length:var(--con-fs-xs)] font-normal text-[color:var(--con-faint)]">
                   {run.proposedCount} proposed · {run.placedCount} placed
                   {run.paperCount > 0 ? ` · ${run.paperCount} paper` : ""} · {run.blockedCount} blocked
+                </span>
+                <span className="mt-1 grid gap-1 text-[length:var(--con-fs-xs)] font-normal">
+                  {(["green", "red"] as const).map((role) => {
+                    const models = run.modelReceipts?.filter((receipt) => receipt.role === role) ?? [];
+                    return (
+                      <span key={role} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="font-semibold">{runModelCallsLabel(role)}</span>
+                        {models.length === 0 ? <span className="text-[color:var(--con-faint)]">No calls recorded</span> :
+                          models.map((receipt) => (
+                            <span key={JSON.stringify([receipt.model, receipt.providerReported])} className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5">
+                              {receipt.model && knownProviderForModel(receipt.model) ? <ModelBadge modelId={receipt.model} /> : <span>{receipt.model || "Model unknown"}</span>}
+                              <span className="text-[color:var(--con-faint)]">
+                                {receipt.model && !receipt.providerReported ? "Requested · " : ""}{runModelReceiptCost(receipt)}
+                              </span>
+                            </span>
+                          ))}
+                      </span>
+                    );
+                  })}
+                  {Boolean(run.modelReceipts?.length) && (
+                    <span className="text-[color:var(--con-faint)]">Calls can include retries without identifying the final decision model.</span>
+                  )}
                 </span>
               </span>
               <Chip
