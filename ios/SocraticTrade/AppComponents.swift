@@ -1890,22 +1890,25 @@ struct AppChromeModifier: ViewModifier {
         content
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    HStack(spacing: 12) {
-                        Button {
-                            openAlertCenter()
-                        } label: {
-                            Image(systemName: unreadCount > 0 ? "bell.badge.fill" : "bell")
-                        }
-                        .accessibilityLabel(
-                            unreadCount > 0
-                                ? "Alerts, \(unreadCount) unread"
-                                : "Alerts"
-                        )
-                        .accessibilityHint("Opens the Alerts Center in Activity")
-
-                        if showsStopPill {
-                            stopPill
-                        }
+                    Button {
+                        openAlertCenter()
+                    } label: {
+                        Image(systemName: unreadCount > 0 ? "bell.badge.fill" : "bell")
+                    }
+                    .accessibilityLabel(
+                        unreadCount > 0
+                            ? "Alerts, \(unreadCount) unread"
+                            : "Alerts"
+                    )
+                    .accessibilityHint("Opens the Alerts Center in Activity")
+                }
+                if showsStopPill {
+                    // iOS 26 groups adjacent toolbar items unless a spacer separates them.
+                    if #available(iOS 26.0, macOS 26.0, *) {
+                        ToolbarSpacer(.fixed, placement: .topBarLeading)
+                    }
+                    ToolbarItem(placement: .topBarLeading) {
+                        stopPill
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1938,8 +1941,7 @@ struct AppChromeModifier: ViewModifier {
             }
     }
 
-    /// Compact confirmed-halt pill.  Sized to sit beside the bell without crowding the
-    /// title; the confirmation dialog is the ceremony, not the tap target.
+    /// Compact, separately grouped toolbar action; it retains the existing confirmation.
     private var stopPill: some View {
         Button {
             AppHaptics.warning()
