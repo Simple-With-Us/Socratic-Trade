@@ -19,6 +19,12 @@ Show each team's served model, or explicitly label the requested model when no s
 
 **Next.** Merge, confirm the deploy, then collect the receipts in order: OD-7 dry-run census, OD-7 `--apply --confirm=prune-operational-junk`, the `soft-archive-sweep` lane check, and the OD-6 bounded execute.  The full OD-6 drain (2,011,644 coverable rows) is a multi-week campaign under the shared daily embed fuse and goes to Jay as a decision with the bounded-run receipts.
 
+## 2026-12-02 [JET] ST-4699: accurate Bear check labels
+
+**What.** The Activity feed and notifications no longer label every deterministic Bear rule result a final veto. Show the known impossible-sell hard drop separately, leave ambiguous older events neutral, and change no strategy behavior.
+
+**Next.** Verify normal release, then attribute historical Red spend only with evidence tied to the exact run and proposal. See `docs/rollouts/2026-12-02-st-4699-bear-risk-audit.md`.
+
 ## 2026-11-28 Codex — ST-4690 PR #5493 base refresh
 
 Merged freshly fetched `origin/main` (`170a8e3b927e4a35e7bfa267accebf7bfc2dc559`) into `zc/4690-backend-batch-2`; Git merged cleanly with no manual conflict resolutions. The original `datetime(...)` hourly-cap predicate and the reviewed manifest implementation are preserved. Verification: lint passed (0 errors), TypeScript passed, 16 targeted suites / 170 tests passed with `NODE_ENV=test`, and the production build passed with `NODE_ENV=production`. Details are recorded in `docs/rollouts/2026-11-28-st-4690-merge-main.md`. Next: owner review and merge of the existing PR; ST-4690 remains In Progress.
