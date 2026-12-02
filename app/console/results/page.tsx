@@ -327,20 +327,20 @@ export default function ResultsPage() {
               {!externalFlowDisplayAvailable(perf.benchmark)
                 ? `External cash flow unavailable: cash-flow timing is not verified.${SENTENCE_GAP}Return calculations are unchanged; inferred adjustments are not verified deposits or withdrawals.`
                 : hasAppliedBrokerFlow(perf.benchmark)
-                ? `Time-weighted across capital regimes.  Net applied broker-ledger flow ${fmtSignedMoney(perf.benchmark.netExternalFlows ?? 0)} (deposits +, withdrawals -).${SENTENCE_GAP}Return calculations are unchanged.`
+                ? `Time-weighted across capital regimes.  Net applied broker cash adjustment ${fmtSignedMoney(perf.benchmark.netExternalFlows ?? 0)}.${SENTENCE_GAP}These daily totals can include dividends, fees, or transfers.${SENTENCE_GAP}Return calculations are unchanged.`
                 : `No broker-ledger flow was applied by the existing return calculation.  Ledger amounts, including excluded flows, remain visible below.`}
               {(perf.benchmark.unverifiedFlows?.length ?? 0) > 0 &&
-                ` ${perf.benchmark.unverifiedFlows!.length} transfer amount(s) also failed the existing numerical sanity check and remain excluded from return math.`}
+                ` ${perf.benchmark.unverifiedFlows!.length} cash adjustment(s) also failed the existing numerical sanity check and remain excluded from return math.`}
             </p>
             {perf.benchmark.subPeriods && perf.benchmark.subPeriods.length > 1 && (
               <div className="mt-3 overflow-x-auto border-t border-[color:var(--con-line)] pt-2">
-                <div className="con-card-title mb-1.5">{externalFlowDisplayAvailable(perf.benchmark) ? "Capital Regimes (Broker Transfers)" : "Snapshot Comparison Windows"}</div>
+                <div className="con-card-title mb-1.5">{externalFlowDisplayAvailable(perf.benchmark) ? "Broker Cash Adjustments" : "Snapshot Comparison Windows"}</div>
                 <table className="w-full min-w-[32rem] text-left text-[length:var(--con-fs-xs)]">
                   <thead className="text-[color:var(--con-faint)]">
                     <tr>
                       <th className="py-1 pr-2 font-medium">Window</th>
                       <th className="py-1 pr-2 font-medium">Start → end equity</th>
-                      <th className="py-1 pr-2 font-medium">Transfer</th>
+                      <th className="py-1 pr-2 font-medium">Cash adjustment</th>
                       <th className="py-1 pr-2 font-medium">You</th>
                       <th className="py-1 font-medium">{perf.benchmark.benchmarkSymbol}</th>
                     </tr>
@@ -361,7 +361,7 @@ export default function ResultsPage() {
                             "—"
                           ) : (
                             <span className="inline-flex items-center gap-1.5">
-                              {seg.externalFlow > 0 ? "deposit" : "withdrawal"} {fmtMoney(Math.abs(seg.externalFlow))}
+                              {fmtSignedMoney(seg.externalFlow)}
                               {seg.flowUnverified && <Chip tone="warn" title="Broker-ledger amount preserved.  The existing numerical sanity check excludes this flow from return calculations.">excluded from return math</Chip>}
 
                             </span>

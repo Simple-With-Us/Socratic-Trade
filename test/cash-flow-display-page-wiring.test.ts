@@ -57,7 +57,7 @@ describe("actual page JSX wiring and timing copy", () => {
     expect(html).toContain("Snapshot Comparison Windows");
     expect(html.match(/>Unavailable</g)?.length).toBe(2);
     expect(html).not.toContain("deposit $1,000.00");
-    expect(html).not.toContain("Net applied broker-ledger flow");
+    expect(html).not.toContain("Net applied broker cash adjustment");
     expect(html).not.toContain("same deposits and withdrawals");
     expect(html).not.toContain("Same-Cash S&amp;P");
     expect(html.match(/title="Existing comparison model/g)?.length).toBe(5);
@@ -68,8 +68,9 @@ describe("actual page JSX wiring and timing copy", () => {
     const blocked = { ...b, subPeriods: b.subPeriods.map((p) => ({ ...p, flowUnverified: true })) };
     const html = render(resultsFragment, { perf: { benchmark: blocked } });
     expect(html).toContain("No broker-ledger flow was applied");
-    expect(html).not.toContain("Net applied broker-ledger flow");
-    expect(html).toContain("deposit $1,000.00");
+    expect(html).not.toContain("Net applied broker cash adjustment");
+    expect(html).toContain("+$1,000.00");
+    expect(html).not.toContain("deposit $1,000.00");
     expect(html).toContain("excluded from return math");
   });
   it("does not mistake cancelling applied flows for no applied broker flow", () => {
@@ -77,14 +78,19 @@ describe("actual page JSX wiring and timing copy", () => {
     b.netExternalFlows = 0;
     b.subPeriods[1].externalFlow = -1000;
     const html = render(resultsFragment, { perf: { benchmark: b } });
-    expect(html).toContain("Net applied broker-ledger flow");
+    expect(html).toContain("Net applied broker cash adjustment");
     expect(html).not.toContain("No broker-ledger flow was applied");
+    expect(html).toContain("-$1,000.00");
+    expect(html).not.toContain("withdrawal $1,000.00");
   });
   it("preserves broker amounts and distinguishes convention from actual timing", () => {
     const html = render(resultsFragment, { perf: { benchmark: benchmark("broker") } });
-    expect(html).toContain("deposit $1,000.00");
+    expect(html).toContain("+$1,000.00");
+    expect(html).not.toContain("deposit $1,000.00");
     expect(html).toContain("+$1,000.00");
     expect(html).toContain("rather than verified intraday timing");
+    expect(html).toContain("Broker Cash Adjustments");
+    expect(html).toContain("These daily totals can include dividends, fees, or transfers.");
     expect(html).not.toContain("External cash flow unavailable");
   });
   for (const source of [undefined, "inferred", "broker"] as const) it(`wires console Day P&L and benchmark explanation (${source})`, () => {

@@ -17,6 +17,10 @@ The Green and Red model pickers retain real zero and small positive costs, but o
 
 **Next.** Merge, confirm the deploy, then re-run the OD-7 dry-run census and the live delete on the deployed code, and check the weekly `soft-archive-sweep` lane for receipt step 3.
 
+## 2026-12-02 [JET] ST-4703: label Results cash adjustments without inferring transfers
+
+Daily broker totals can include dividends and fees, so show their signed value without naming them deposits or withdrawals. Return math and broker records are unchanged. The separate Paper and Sandbox ledger investigation remains open. See docs/rollouts/2026-12-02-st-4703-broker-adjustment-labels.md.
+
 ## 2026-11-29 [ZC:   RR.3.S] ST-4691: OD-6 / OD-7 operator runs made runnable against the live database
 
 **What.** The receipt runs for OD-6 (ST-4682) and OD-7 (ST-4683) could not complete in production.  The OD-7 census joined the 7.6M-row `document_chunks_fts` virtual table and `sec_filings` from `chunk_occurrences`, one full scan of each per row: the dry run read 1.3 TB in 21 minutes with an empty report, and `hasLocalFilingCopy` added one more full scan per low-value accession.  The OD-6 bounded execute embedded 15 filings and then died on `database is locked`, because an operator script shares the serving process's 100 ms busy pin.  On `zc/4691-operator-receipts`: the census resolves chunk text through the `document_chunks_fts_index` rowid side index and the filing form by primary-key lookups, the only-copy check keeps its three accession shapes but asks the FTS inverted index instead of scanning every chunk, operator scripts apply a 60 s lock budget on their own connection (`src/lib/operator-sqlite.ts`), and the backfill driver retries a slice that loses the lock race and otherwise stops cleanly as `sqlite-busy`.  The former join and the per-call lookup are the test oracle.  Tests: `test/operational-index-prune-inventory.test.ts` (7), `test/operator-sqlite.test.ts` (2), two driver cases.  Rollout: `docs/rollouts/2026-11-29-zc-operator-receipts-st-4691.md`.
