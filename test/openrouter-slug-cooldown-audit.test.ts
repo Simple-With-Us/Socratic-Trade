@@ -6,9 +6,15 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, afterAll } from "vitest";
 
 const FAKE_KEY = "sk-or-v1-FAKEFAKEFAKEFAKE0000";
+
+const originalDatabaseUrl = process.env.DATABASE_URL;
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-slug-cooldown-audit-${randomUUID()}.db`)}`;
