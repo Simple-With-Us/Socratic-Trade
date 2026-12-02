@@ -356,18 +356,18 @@ export async function qdrantDeleteByIds(options: {
   if (ids.length === 0) return { deleted: 0 };
   const collection = encodeURIComponent(qdrantCollectionName());
   const wait = options.wait !== false;
-  const ns = pineconeNamespaceToQdrantTenant(options.namespace);
   let deleted = 0;
   for (const batch of chunkItems(ids, DEFAULT_UPSERT_BATCH)) {
+    // Delete by POINT ID, never by a pc_id payload filter (ST-4698).  The production
+    // collection has no payload index on pc_id, so the filtered delete scanned the whole
+    // namespace per batch and timed out before deleting anything.  Every point this app
+    // writes carries the deterministic qdrantPointId(namespace, pc_id) — the upsert path
+    // in this module and the Pinecone copy script both derive it — so the point-id
+    // selector names exactly the points the filter would have matched, with no scan.
     await qdrantRequest(`/collections/${collection}/points/delete?wait=${wait ? "true" : "false"}`, {
       method: "POST",
       body: JSON.stringify({
-        filter: {
-          must: [
-            { key: "ns", match: { value: ns } },
-            { key: "pc_id", match: { any: batch } }
-          ]
-        }
+        points: batch.map((id) => qdrantPointId(options.namespace, id))
       })
     });
     deleted += batch.length;
