@@ -24,6 +24,22 @@ describe("dashboard feed helpers", () => {
     expect(rows[2]?.detail).toBe("The rule result did not include a reason.");
   });
 
+  it.each([
+    { symbol: "ABC", side: "buy", reason: "Fundamentals veto: FCF yield below floor", expected: "Buy ABC: Rule-based Bear Risk Check" },
+    { symbol: "DEF", side: "sell", reason: "No existing long position to sell", expected: "Sell DEF: Dropped by Bear Risk Check" },
+    { symbol: "XYZ", side: "buy", reason: undefined, expected: "Buy XYZ: Rule-based Bear Risk Check" }
+  ])("labels a stored Bear notification for $symbol conservatively", ({ symbol, side, reason, expected }) => {
+    const item = formatNotificationDisplay({
+      id: `bear-${symbol}`,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      type: "deterministic_bear_veto",
+      title: "Legacy Bear veto",
+      status: "sent",
+      payload: { proposal: { symbol, side }, ...(reason === undefined ? {} : { reason }) }
+    } satisfies NotificationEvent, {});
+    expect(item.title).toBe(expected);
+  });
+
   it("keeps stored average cost for position display math", () => {
     const rows = enrichPositionsForDisplay(
       [{ symbol: "AAPL", quantity: 2, averageCost: 150, marketValue: 500 }],

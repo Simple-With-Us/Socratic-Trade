@@ -15,7 +15,10 @@ No trading, model calls, writes to the audit, or override behavior change. Green
 
 ## Verification State
 
-51 focused dashboard and fail-closed strategy tests passed. Full TypeScript passed; targeted lint had no errors.
+- `./node_modules/.bin/vitest run test/dashboard-feed.test.ts test/dashboard-ui.test.ts test/strategy-bear-fail-closed.test.ts`: 3 files, 54 tests passed, including three direct notification title cases.
+- `./node_modules/.bin/tsc --noEmit`: exit 0.
+- `./node_modules/.bin/eslint src/lib/bear-risk-event-display.ts src/lib/dashboard-feed.ts src/lib/dashboard-ui.ts test/dashboard-feed.test.ts`: exit 0, two unchanged warnings.
+- [Hosted CI for the prior head](https://github.com/Simple-With-Us/Socratic-Trade/actions/runs/46777932369): historical only; confirm CI on the current head before merge.
 
 ## Next Steps & Blockers
 
