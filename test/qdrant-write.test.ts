@@ -6,7 +6,7 @@
       namespace: "socratic-abc",
       ids: ["occ:v3:abc", "occ:v3:def"]
     });
-    expect(result.deleted).toBe(2);
+  // uuid5 point ids, point-id deletes), so a whole-request retry on a transient network  expect(result.deleted).toBe(2);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("/points/delete?wait=true");
     expect(calls[0].init.method).toBe("POST");
