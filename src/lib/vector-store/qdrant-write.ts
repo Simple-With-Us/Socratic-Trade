@@ -369,7 +369,6 @@ export async function qdrantDeleteByIds(options: {
       body: JSON.stringify({
         points: batch.map((id) => qdrantPointId(options.namespace, id))
       })
-    });    })
     });
     deleted += batch.length;
   }
