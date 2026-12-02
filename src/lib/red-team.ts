@@ -7,7 +7,11 @@
 // Deliberately ABSENT (owner directive):
 // - No RED_TEAM_LLM_PROVIDER / RED_TEAM_LLM_MODEL env override and no special-cased Anthropic
 //   branch: the reviewer's provider/transport come purely from the user's explicit
-//   `redTeamLlmModel` via resolveLlmEndpoint(role:"red") — a claude-* Red model gets the
+//   `redTeamLlmModel` via resolveLlmEndpoint(role:"red") — a claude-* Red model gets declare global {
+  // eslint-disable-next-line no-var
+  var __fallbackSkipsRecorded: Map<string, Set<string>> | undefined;
+}
+const fallbackSkipsRecorded = globalThis.__fallbackSkipsRecorded ?? (globalThis.__fallbackSkipsRecorded = new Map<string, Set<string>>());the
 //   forced-tool Messages transport through the SAME shared request builder as every other site.
 // - No model default and no fallback to the Green model: an unchosen Red model resolves to "" and
 //   this function fails closed (`not_configured`) so the caller routes the opening to a human.
