@@ -327,7 +327,7 @@ export default function ResultsPage() {
               {!externalFlowDisplayAvailable(perf.benchmark)
                 ? `External cash flow unavailable: cash-flow timing is not verified.${SENTENCE_GAP}Return calculations are unchanged; inferred adjustments are not verified deposits or withdrawals.`
                 : hasAppliedBrokerFlow(perf.benchmark)
-                ? `Time-weighted across capital regimes.  Net applied broker cash adjustment ${fmtSignedMoney(perf.benchmark.netExternalFlows ?? 0)}. These daily totals can include dividends, fees, or transfers.${SENTENCE_GAP}Return calculations are unchanged.`
+                ? `Time-weighted across capital regimes.  Net applied broker cash adjustment ${fmtSignedMoney(perf.benchmark.netExternalFlows ?? 0)}.${SENTENCE_GAP}These daily totals can include dividends, fees, or transfers.${SENTENCE_GAP}Return calculations are unchanged.`
                 : `No broker-ledger flow was applied by the existing return calculation.  Ledger amounts, including excluded flows, remain visible below.`}
               {(perf.benchmark.unverifiedFlows?.length ?? 0) > 0 &&
                 ` ${perf.benchmark.unverifiedFlows!.length} cash adjustment(s) also failed the existing numerical sanity check and remain excluded from return math.`}
