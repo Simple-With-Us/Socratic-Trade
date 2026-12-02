@@ -3,6 +3,7 @@ import {
   BROKER_TRANSFER_ACTIVITY_TYPE_LIST,
   classifyAlpacaActivityType,
   flowsFromAlpacaActivities,
+  isVerifiedEmptyAlpacaPaperLedger,
   listAlpacaTransferFlows,
   resolveExternalCashFlows,
   summarizeNonTradeActivities
@@ -10,6 +11,28 @@ import {
 import type { AlpacaAccountActivity } from "../src/lib/alpaca-account-insights";
 
 describe("broker-cash-flows", () => {
+  it("uses verified empty paper history but never treats an incomplete read as zero", () => {
+    const empty = { ok: true, pages: 1, truncated: false, query: "category=non_trade_activity", activities: [] };
+    expect(isVerifiedEmptyAlpacaPaperLedger(empty, true)).toBe(true);
+    expect(isVerifiedEmptyAlpacaPaperLedger(empty, false)).toBe(false);
+    expect(isVerifiedEmptyAlpacaPaperLedger(null, true)).toBe(false);
+    expect(isVerifiedEmptyAlpacaPaperLedger({ ...empty, ok: false }, true)).toBe(false);
+    expect(isVerifiedEmptyAlpacaPaperLedger({ ...empty, pages: 0 }, true)).toBe(false);
+    expect(isVerifiedEmptyAlpacaPaperLedger({ ...empty, truncated: true }, true)).toBe(false);
+    expect(isVerifiedEmptyAlpacaPaperLedger({ ...empty, fallbackFrom: "HTTP 422" }, true)).toBe(false);
+    expect(isVerifiedEmptyAlpacaPaperLedger({ ...empty, query: "activity_types=CSD" }, true)).toBe(false);
+    expect(isVerifiedEmptyAlpacaPaperLedger({ ...empty, activities: [
+      { id: "div", activity_type: "DIV", net_amount: "12", date: "2026-11-30" }
+    ] }, true)).toBe(false);
+    const result = resolveExternalCashFlows({
+      equityCurve: [],
+      brokerActivities: [],
+      brokerLedgerComplete: isVerifiedEmptyAlpacaPaperLedger(empty, true)
+    });
+    expect(result.source).toBe("broker");
+    expect(result.flows.size).toBe(0);
+  });
+
   it("maps CSD/CSW activities to signed per-day flows", () => {
     const activities: AlpacaAccountActivity[] = [
       { id: "1", activity_type: "CSD", date: "2026-06-10", net_amount: "5000" },

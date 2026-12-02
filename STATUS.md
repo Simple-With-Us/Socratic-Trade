@@ -6,6 +6,10 @@ Show each team's served model, or explicitly label the requested model when no s
 
 The Green and Red model pickers retain real zero and small positive costs, but omit the numeric average if any included receipt is unpriced. No model calls or trade behavior change. Next: exact-head hosted CI and normal deploy. See docs/rollouts/2026-12-02-st-4701-model-picker-spend.md.
 
+## 2026-12-02 [JET] ST-4703: confirm the empty Alpaca Paper transfer ledger before treating it as zero
+
+Use a successfully retrieved, explicitly empty and scoped Alpaca Paper ledger to suppress inferred transfer residuals. Missing, incomplete, or unrelated results remain unavailable. Tradier Sandbox remains out of this slice. Next: exact-head hosted CI and normal deploy. See docs/rollouts/2026-12-02-st-4703-alpaca-paper-ledger.md.
+
 ## 2026-11-30 [ZC:   RR.3.S] ST-4667 item 4: the audit chain tip gets the index it depends on, and the plan is pinned
 
 **What.** The last backend residual of the ST-4662 wave. `audit()` finds the previous chain hash by reading the newest CHAINED row of the user, ordered by rowid, which is one index seek only when an index leads with `user_id` and carries rowid as its implicit trailing key.  The production database has that index (`idx_audit_events_user`, left behind by the 2026 chain-hash security fix) but NO migration creates it, so a fresh or restored database falls back to `idx_audit_events_user_chain` and sorts the user's rows in a temporary B-tree: the backwards walk the item was filed about.  Migration 109 now creates it (`CREATE INDEX IF NOT EXISTS`, a no-op in production, where it already exists), and `test/audit-chain-plan.test.ts` (3) pins the plan to an index seek with no temp B-tree sort, asserts the migration created the index, and keeps the tip on the newest chained row.  The first attempt carried the tip in its own table instead (PR #5514, closed without landing): a stored tip only pays off if it can be trusted, and every way of making it trustworthy costs about as much as the lookup it replaces.  Rollout: `docs/rollouts/2026-11-30-zc-st-4667-audit-chain-plan.md`.
