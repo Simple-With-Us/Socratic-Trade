@@ -11,7 +11,10 @@ export interface RunModelUsageReceipt {
   costUsd: number;
 }
 
-/** Successful on-time calls only. Late/failed attempts are usage, not decision authors. */
+/**
+ * On-time call receipts, not decision authorship. A legacy null status can mean
+ * a billed HTTP 200 whose output did not pass verdict validation.
+ */
 export function attachRunModelReceipts(
   runs: StrategyRunRow[],
   usage: readonly RunModelUsageReceipt[]
@@ -33,6 +36,10 @@ export function attachRunModelReceipts(
     team.set(key, prev);
   }
   return runs.map((run) => ({ ...run, modelReceipts: [...(byRun.get(run.id)?.values() ?? [])] }));
+}
+
+export function runModelCallsLabel(role: StrategyRunModelReceipt["role"]): string {
+  return role === "green" ? "Green Team calls" : "Red Team calls";
 }
 
 export function runModelReceiptCost(receipt: StrategyRunModelReceipt): string {

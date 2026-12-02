@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { knownProviderForModel, providerForModel } from "../app/console/lib/models";
-import { attachRunModelReceipts, runModelReceiptCost } from "../src/lib/strategy-run-model-receipts";
+import { attachRunModelReceipts, runModelCallsLabel, runModelReceiptCost } from "../src/lib/strategy-run-model-receipts";
 import type { StrategyRunRow } from "../src/lib/types";
 
 it("brands only historically attributable model IDs, not arbitrary or absent values", () => {
@@ -12,7 +12,7 @@ it("brands only historically attributable model IDs, not arbitrary or absent val
   expect(providerForModel("custom-fleet-test-id")).toBe("openai"); // routing compatibility only
 });
 
-it("attributes only on-time successful decision calls and keeps actual vs requested separate", () => {
+it("shows on-time call receipts and keeps actual vs requested separate", () => {
   const run = { id: "run-a" } as StrategyRunRow;
   const row = { runId: run.id, context: "strategy", model: "requested", servedModel: "served", status: "success", calls: 1, pricedCalls: 1, costUsd: 0.003 };
   const [result] = attachRunModelReceipts([run], [
@@ -33,4 +33,19 @@ it("labels partial metering without rounding a nonzero cost to zero", () => {
     { runId: "run-a", context: "strategy", model: "model", servedModel: "model", status: "success", calls: 2, pricedCalls: 1, costUsd: 0.004 }
   ]);
   expect(runModelReceiptCost(result.modelReceipts![0]!)).toBe("<$0.01 recorded · partial cost");
+});
+
+
+it("labels metered primary and fallback attempts as calls, not verdict authors", () => {
+  const run = { id: "run-a" } as StrategyRunRow;
+  const row = { runId: run.id, context: "red-team", status: null, calls: 1, pricedCalls: 1 };
+  const [result] = attachRunModelReceipts([run], [
+    { ...row, model: "primary", servedModel: "served-primary", costUsd: 0.002 },
+    { ...row, model: "fallback", servedModel: "served-fallback", costUsd: 0.015 }
+  ]);
+  expect(result.modelReceipts?.map((r) => [runModelCallsLabel(r.role), r.model, r.recordedCostUsd])).toEqual([
+    ["Red Team calls", "served-primary", 0.002],
+    ["Red Team calls", "served-fallback", 0.015]
+  ]);
+  expect(runModelCallsLabel("green")).toBe("Green Team calls");
 });

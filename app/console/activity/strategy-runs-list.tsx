@@ -10,7 +10,7 @@ import { feedStatusLabel } from "../lib/labels";
 import { Ago, Chip, SignedText, Tooltip } from "../ui/primitives";
 import { ModelBadge } from "../ui/provider-logo";
 import { knownProviderForModel } from "../lib/models";
-import { runModelReceiptCost } from "@/lib/strategy-run-model-receipts";
+import { runModelCallsLabel, runModelReceiptCost } from "@/lib/strategy-run-model-receipts";
 import { SymbolButton } from "../ui/symbol-drilldown";
 import { DayGroups } from "./day-groups";
 import { activityStatusTone } from "./status-tone";
@@ -79,8 +79,8 @@ export function StrategyRunsList({
                     const models = run.modelReceipts?.filter((receipt) => receipt.role === role) ?? [];
                     return (
                       <span key={role} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                        <span className="font-semibold">{role === "green" ? "Green Team" : "Red Team"}</span>
-                        {models.length === 0 ? <span className="text-[color:var(--con-faint)]">No model recorded</span> :
+                        <span className="font-semibold">{runModelCallsLabel(role)}</span>
+                        {models.length === 0 ? <span className="text-[color:var(--con-faint)]">No calls recorded</span> :
                           models.map((receipt) => (
                             <span key={JSON.stringify([receipt.model, receipt.providerReported])} className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5">
                               {receipt.model && knownProviderForModel(receipt.model) ? <ModelBadge modelId={receipt.model} /> : <span>{receipt.model || "Model unknown"}</span>}
@@ -92,6 +92,9 @@ export function StrategyRunsList({
                       </span>
                     );
                   })}
+                  {Boolean(run.modelReceipts?.length) && (
+                    <span className="text-[color:var(--con-faint)]">Calls can include retries without identifying the final decision model.</span>
+                  )}
                 </span>
               </span>
               <Chip
