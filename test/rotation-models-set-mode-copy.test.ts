@@ -2,129 +2,163 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { MODEL_SET_MODE_HELP } from "../app/console/strategy/rotation-models";
 
-// ST-4692: the Strategy page presents a seat as Single Model | Model Set.  The page has no render
-// harness (it needs the console snapshot), so the wiring that must not regress is pinned on its
-// source, the way the other console page tests do.  The transitions themselves (what each press
-// saves) are pure and unit-tested in test/strategy-seat-mode.test.ts (ST-4692 review,
-// ui-copy-intent-18).
+// ST-4692, owner ruling 4 (Dec 2, 2026): "how about "Green Model(s)" or "Red Model(s)" instead of
+// model set?"  The Strategy page shows one field per team.  The page has no render harness (it
+// needs the console snapshot), so the wiring that must not regress is pinned on its source, the
+// way the other console page tests do.  The transitions themselves (what each change saves) are
+// pure and unit-tested in test/strategy-seat-mode.test.ts.
+//
+// CHANGED (owner rulings 3, 4 and 7): this file pinned the Single Model | Model Set switch
+// ("label: \"Single Model\"", "<SeatModeControl ...>", SEAT_MODE_HELP), the hidden named
+// fallback field (SetFailoverNote, "showFallbackField") and its "Model Set is on" notes.  The
+// switch is gone (the count of chosen models decides), the fallback fields are always editable
+// (ruling 7: they follow the chosen models), and no visible text says Model Set, seat or mode.
 const read = (path: string): string => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
-describe("Strategy page: Single Model | Model Set", () => {
-  const page = read("app/console/strategy/page.tsx");
-  const checklist = read("app/console/strategy/rotation-models.tsx");
+/** The source with comments removed, so the checks read only code and copy. */
+function withoutComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+}
 
-  it("offers the two choices per seat and no longer offers rotation as a dropdown option", () => {
-    expect(page).toContain('label: "Single Model"');
-    expect(page).toContain('label: "Model Set"');
-    expect(page).toContain('<SeatModeControl seatLabel="Green Team"');
-    expect(page).toContain('<SeatModeControl seatLabel="Red Team"');
-    // The sentinel is chosen by the control above the select, never as an <option> in it.
+describe("Strategy page: one Green Model(s) / Red Model(s) field per team", () => {
+  const page = read("app/console/strategy/page.tsx");
+  const code = withoutComments(page);
+  const checklist = withoutComments(read("app/console/strategy/rotation-models.tsx"));
+
+  it("has no Single Model | Model Set switch, and builds each team's field from the shared labels", () => {
+    expect(page).not.toContain('label: "Single Model"');
+    expect(page).not.toContain('label: "Model Set"');
+    expect(page).not.toContain("SeatModeControl");
+    expect(page).not.toContain("SEAT_MODE_HELP");
+    expect(page).toContain('{teamModelsField("green")}');
+    expect(page).toContain('{teamModelsField("red")}');
+    expect(page).toContain("const label = MODEL_SET_TEAM_LABELS[seat];");
+    // The draw marker is never an <option> in the one-model select.
     expect(page).not.toContain("<option\n          value={ROTATE_ALL_MODELS_ID}");
     expect(page).not.toContain("ROTATE_ALL_MODELS_LABEL");
-    // The help is visible text, not a native title on the buttons (ui-copy-intent-14 item 7).
-    expect(page).toContain("{SEAT_MODE_HELP[proposerSeatMode]}");
-    expect(page).toContain("{SEAT_MODE_HELP[reviewerSeatMode]}");
-    expect(page).not.toMatch(/label: "Model Set", title:/);
+    // One model: the select.  Two or more, every offered model, or Add Another Model: the checklist.
+    expect(page).toContain('{view.mode === "single" && (');
+    expect(page).toContain('{view.mode === "set" && (');
+    expect(page).toContain('runSeatActionShowingRefusal(seat, { type: "add-another" })');
+    expect(page).toContain('{view.committedModel.trim() ? "Add Another Model" : "Choose Several Models"}');
   });
 
-  it("routes every seat change through the pure seat-mode transition", () => {
+  it("routes every change through the pure transition and says why a change was refused", () => {
     expect(page).toContain("const result = seatModeReducer(seat, saved, prev, action);");
-    expect(page).toContain('runSeatAction(seat, { type: "switch-mode", to })');
-    expect(page).toContain('switchSeatMode("green", to)');
-    expect(page).toContain('switchSeatMode("red", to)');
-    // A refused switch (a full stored set, an id a set cannot hold) says why under the control,
-    // instead of being dropped (strategy-ui-v1).
-    expect(page).toContain("{seatModeErrors.green && (");
-    expect(page).toContain("{seatModeErrors.red && (");
-    expect(page).not.toContain('void runSeatAction("green", { type: "switch-mode", to })');
     expect(page).toContain('runSeatAction("green", { type: "change-set", next })');
-    expect(page).toContain('runSeatAction("red", { type: "pick-model", model })');
-    // A failed save restores the seat's state from before the change.
+    expect(page).toContain('runSeatAction("red", { type: "change-set", next })');
+    expect(page).toContain('runSeatActionShowingRefusal(seat, { type: "pick-model", model })');
+    expect(page).toContain("{seatModeErrors[seat] && (");
+    // A failed save restores the team's state from before the change.
     expect(page).toContain("onError: () => setSeatState(prev)");
-    // The old ad-hoc handlers that saved the sentinel with no model chosen are gone.
-    expect(page).not.toContain("commitProposerModel(ROTATE_ALL_MODELS_ID");
-    expect(page).not.toContain("commitRedTeamModel(ROTATE_ALL_MODELS_ID");
   });
 
-  it("hides a seat's named fallback field while the SAVED seat is on Model Set, and says what happens instead", () => {
-    // Keyed on the saved seat, not on a custom id being typed (ui-copy-intent-15c).
-    expect(page).toContain("{!greenView.showFallbackField ? (");
-    expect(page).toContain("{!redView.showFallbackField ? (");
-    expect(page).toContain('<SetFailoverNote seat="green" set={greenView.set} namedFallbacks={policy.llmFallbackModels ?? []} />');
-    expect(page).toContain('<SetFailoverNote seat="red" set={redView.set} namedFallbacks={policy.redTeamFallbackModels ?? []} />');
-    // The stored list is not cleared by switching: no write of an empty fallback list on a mode switch.
-    expect(page).not.toMatch(/switch(Proposer|Reviewer)SeatMode[\s\S]{0,900}FallbackModels: \[\]/);
-    // The note is honest about the one case where the saved list still applies (every offered model).
-    expect(page).toContain("the saved fallback models still apply");
-    // CHANGED EXPECTATION (owner ruling 7, Dec 2, 2026, replacing lead decision D2's "a stored set
-    // never uses the named list": "can still have named fallbacks optionally though should
-    // fallback to other options within the list before the fallback options that are optionally
-    // listed").  Was toContain("the saved fallback models are not used") for a set that can run.
-    // Now the note gives the order: the other models of the set first, then the saved fallback
-    // models in order.  The "not used" sentence stays only for a set with no model that can run,
-    // the one ruling-7 case not changed yet (that run still stops, or holds every opening).
-    expect(page).toContain("the other models of the set are tried first, then the saved fallback models in order: ${namedFallbacks.join(\", \")}");
-    expect(page).toContain("the other models of the set are tried, and no model outside the set.");
-    expect(page).toContain("A fallback on the model that made the proposal is skipped, unless you set both teams to that model.");
-    expect(page).toContain("The saved fallback models are not used.");
-    expect(page).not.toContain("the saved fallback models are not used");
-    expect(page).not.toContain("are used only if no model of the set is available");
+  it("keeps both named fallback lists editable whatever a team holds (owner ruling 7)", () => {
+    expect(page).not.toContain("showFallbackField");
+    expect(page).not.toContain("SetFailoverNote");
+    expect(page).toContain('<Field label="Green Team Fallback Models" hint={FALLBACK_LIST_HELP} htmlFor="llm-fallback-models">');
+    expect(page).toContain('label="Red Team Fallback Models"');
+    expect(page).toContain("hint={`${FALLBACK_LIST_HELP}${SENTENCE_GAP}${RED_FALLBACK_LINE_NOTE}`}");
+    // A fallback entry that names a chosen model, or has no key, is named under the list.
+    // CHANGED (ST-4692 repair S10): the notes also get the stored list, so a blank entry, the old
+    // marker, an id with a space or a repeat is named next to the field too (JSX now multi-line).
+    expect(page).toContain("<FallbackListNotes\n              fallbacks={policy.llmFallbackModels ?? []}\n              chosen={greenView.chosen}");
+    expect(page).toContain("stored={policy.llmFallbackModels ?? []}");
+    expect(page).toContain("stored={policy.redTeamFallbackModels ?? []}");
+    expect(page).toContain("fallbacks={policy.redTeamFallbackModels ?? []}\n              chosen={redView.chosen}");
+    // Red names each fallback on a Green model's line (lead decision D1, inventory row 1).
+    expect(page).toContain("sameLineAsGreen={redFallbacksOnGreenLines(policy.redTeamFallbackModels ?? [], {");
+    // The stored list is never cleared by a team change.
+    expect(page).not.toMatch(/FallbackModels: \[\]/);
   });
 
-  it("keeps the finish-switching warning on the saved seat and offers Red an explicit Not Set", () => {
-    expect(page).toContain("{greenView.finishSwitchWarning && (");
-    expect(page).toContain("{redView.finishSwitchWarning && (");
-    expect(page).toContain("value: RED_NOT_SET_CHOICE");
+  it("shows the pick method only for two or more models, with the effective method when none is saved (ruling 5)", () => {
+    expect(page).toContain("onMethodChange={view.draws ? (green ? commitGreenRotationMode : commitRedRotationMode) : undefined}");
+    expect(page).toContain("localGreenRotationMode ?? effectiveModelSetMethod(policy.llmRotationMode)");
+    expect(page).toContain("localRedRotationMode ?? effectiveModelSetMethod(policy.redTeamRotationMode)");
+    expect(page).not.toContain('policy.llmRotationMode ?? "thin-history"');
+    expect(page).toContain("savePolicy({ llmRotationMode: next }");
+    expect(page).toContain("savePolicy({ redTeamRotationMode: next }");
   });
 
-  it("raises the custom-cost notice and the stored-effort note for custom ids inside a set", () => {
+  it("decides the can-run notes and the No key mark from provider keys, never the offered catalog (ruling 7)", () => {
+    expect(page).toContain("const keyStatus = useLlmProviderKeyStatus();");
+    expect(page).toContain("keyStatusKnown: !keyStatus.failed");
+    expect(page).toContain("noKey={(model) => modelHasNoKey(model, keyStatus.providers)}");
+    // The old catalog-only claim ("each is no longer offered", "a Green run stops") is gone.
+    expect(page).not.toContain("each is no longer offered");
+    expect(page).not.toContain("The saved fallback models are not used.");
+  });
+
+  it("shows what a save left out next to the field it came from (ruling 1, droppedEntries)", () => {
+    expect(page).toContain("const dropped = droppedModelEntriesFrom(saved);");
+    expect(page).toContain("saver.save(() => savePolicyReporting(body), {");
+    expect(page).toContain("autoSaveFallback.save(() => savePolicyReporting({ llmFallbackModels: array }), {");
+    expect(page).toContain("autoSaveRedTeamFallback.save(() => savePolicyReporting({ redTeamFallbackModels: array }), {");
+    // CHANGED (ST-4692 repair web-13): each notice's Dismiss button gets an accessible name that
+    // starts with its visible text and names the field, so the JSX is now multi-line.
+    expect(page).toContain("sentences={droppedNotices[listField]}");
+    expect(page).toContain("sentences={droppedNotices.llmFallbackModels}");
+    expect(page).toContain("sentences={droppedNotices.redTeamFallbackModels}");
+    expect(page).toContain("sentences={droppedNotices.other}");
+    expect(page).toContain('dismissLabel="Dismiss: Green Team Fallback Models left out when saving"');
+    expect(page).toContain("Left Out When Saving");
+  });
+
+  it("names every save failure in plain words (ruling 3: no mode or set in toast titles)", () => {
+    expect(page).toContain("errorTitle: modelSaveErrorTitle(seat)");
+    expect(page).toContain('errorTitle: methodSaveErrorTitle("green")');
+    expect(page).toContain('errorTitle: methodSaveErrorTitle("red")');
+    expect(page).toContain('errorTitle: "Green Team Fallback Models Not Saved"');
+    expect(page).toContain('errorTitle: "Red Team Fallback Models Not Saved"');
+    expect(page).not.toMatch(/set mode not saved/i);
+    expect(page).not.toMatch(/model set not saved/i);
+    for (const title of [...page.matchAll(/errorTitle: "([^"]+)"/g)].map((match) => match[1])) {
+      expect(title).not.toMatch(/\b(mode|set|seat|rotation)\b/i);
+    }
+  });
+
+  it("has no Model Set, seat, mode or rotation wording in any copy on the page or the checklist", () => {
+    for (const source of [code, checklist]) {
+      expect(source).not.toMatch(/Model Set/);
+      expect(source).not.toMatch(/Single Model/);
+      expect(source).not.toMatch(/\b(this|the|each|both) (team )?seats?\b/i);
+      expect(source).not.toMatch(/rotating seat|seats rotate|Rotating Models/);
+      expect(source).not.toContain("models of the set");
+      expect(source).not.toContain("falls back to the whole pool");
+      expect(source).not.toContain("2x pick weight");
+      expect(source).not.toContain("recent rotation history");
+      expect(source).not.toContain("unless none of the set is available");
+      expect(source).not.toContain("rotation models not saved");
+    }
+    // Copy that once said "No Reviewer model set" (it reads as "Model Set").
+    expect(code).not.toMatch(/model set\b/i);
+  });
+
+  it("raises the custom-cost notice and the stored-effort note for custom ids in a team's list", () => {
     expect(page).toContain("greenSetCustomIds.length > 0 ||");
     expect(page).toContain("redSetCustomIds.length > 0");
     expect(page).toContain("<RotationEffortNote customIds={greenSetCustomIds}");
     expect(page).toContain("<RotationEffortNote customIds={redSetCustomIds}");
-    expect(page).not.toContain("A custom model ID runs at this seat&apos;s stored reasoning setting.");
-    // The note's text is the unit-tested rotationEffortNoteCopy (test/strategy-seat-mode.test.ts),
-    // and the old claim about every catalog model of the set is gone (strategy-ui-v3).
     expect(page).toContain("{rotationEffortNoteCopy(customIds, effortLabel)}");
     expect(page).not.toContain("each catalog model of the set");
   });
 
-  it("shows the Red set note when every member that can run is the Green Team's model", () => {
-    expect(page).toContain("redSharesGreen={redSharesGreen}");
+  it("shows the Red note when every Red model that can run is the Green Team's model", () => {
+    expect(page).toContain("<SeatSetNotes redSharesGreen={redSharesGreen} />");
     expect(page).toContain("const redSharesGreen = redSetSharesGreenLine(");
   });
 
-  it("saves the draw mode per seat and passes it to the checklist", () => {
-    expect(page).toContain("savePolicy({ llmRotationMode: next }");
-    expect(page).toContain("savePolicy({ redTeamRotationMode: next }");
-    expect(page).toContain("mode={greenRotationMode}");
-    expect(page).toContain("onModeChange={commitRedRotationMode}");
-  });
-
-  it("no longer says a set falls back to the whole pool or that picks follow a 2x rotation-history weight", () => {
-    for (const source of [page, checklist]) {
-      expect(source).not.toContain("falls back to the whole pool");
-      expect(source).not.toContain("2x pick weight");
-      expect(source).not.toContain("recent rotation history");
-      // Lead decision D2: a set never leaves the set because none of it is available.
-      expect(source).not.toContain("unless none of the set is available");
-      // ui-copy-intent-14 item 8: the old rotation wording.
-      expect(source).not.toContain("rotation models not saved");
-    }
-    expect(checklist).toContain("another model of this set is tried");
-    expect(page).not.toContain("gpt-5.4-mini, claude-sonnet-5");
-  });
-
-  it("has one helper sentence for each draw mode", () => {
+  it("has one helper sentence for each pick method, and the history help says all time", () => {
     expect(Object.keys(MODEL_SET_MODE_HELP).sort()).toEqual(["random", "thin-history"]);
     for (const help of Object.values(MODEL_SET_MODE_HELP)) {
       expect(help.endsWith(".")).toBe(true);
       // One sentence: a single full stop, at the end.
       expect(help.indexOf(".")).toBe(help.length - 1);
     }
-    // ST-4692 merge (R7): the methods are named "Equal odds" and "Favor less-used models", the
-    // names main's live pool settings use (were "Random" and "Favor Thin History").
     expect(MODEL_SET_MODE_HELP.random.startsWith("Equal odds:")).toBe(true);
     expect(MODEL_SET_MODE_HELP["thin-history"].startsWith("Favor less-used models:")).toBe(true);
+    // Owner ruling 2 ("want all of ST's history"): this team's answered calls, all time.
+    expect(MODEL_SET_MODE_HELP["thin-history"]).toContain("counting this team's answered calls over all time");
   });
 });

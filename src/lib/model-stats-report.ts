@@ -513,25 +513,30 @@ interface WindowIndependentPart {
   vetoDates: Map<string, string>;
 }
 
-declare global {
-  // eslint-disable-next-line no-var
-  var __modelStatsWindowIndependentCache: Map<string, WindowIndependentPart> | undefined;
-  // eslint-disable-next-line no-var
-  var __modelStatsLastLedgerSyncAtMs: Map<string, number> | undefined;
-  // eslint-disable-next-line no-var
-  var __modelStatsPickerInputsCache: Map<string, PickerInputsPart> | undefined;
-}
-const windowIndependentCache =
-  globalThis.__modelStatsWindowIndependentCache ?? (globalThis.__modelStatsWindowIndependentCache = new Map<string, WindowIndependentPart>());
-const lastLedgerSyncAtMs = globalThis.__modelStatsLastLedgerSyncAtMs ?? (globalThis.__modelStatsLastLedgerSyncAtMs = new Map<string, number>());
-
 /** The Strategy page picker's own short memo of the two inputs it shares with the sheet. */
 interface PickerInputsPart {
   readAtMs: number;
   closedLots: ClosedLotLike[];
   vetoRecords: ReviewerVetoRecordLike[];
 }
-const pickerInputsCache = globalThis.__modelStatsPickerInputsCache ?? (globalThis.__modelStatsPickerInputsCache = new Map<string, PickerInputsPart>());
+
+/**
+ * The three caches are pinned on `globalThis` so every copy of this module in a Next.js bundle
+ * shares them: the model stats sheet's route and the Strategy page picker's route read the same
+ * half-report (`readPickerModelStatsInputs` reuses the sheet's part), and a module-local map per
+ * copy would keep two divergent copies and sync the ledger twice.
+ */
+declare global {
+  // eslint-disable-next-line no-var
+  var __st4692ModelStatsWindowIndependentCache: Map<string, WindowIndependentPart> | undefined;
+  // eslint-disable-next-line no-var
+  var __st4692ModelStatsLastLedgerSyncAtMs: Map<string, number> | undefined;
+  // eslint-disable-next-line no-var
+  var __st4692ModelStatsPickerInputsCache: Map<string, PickerInputsPart> | undefined;
+}
+const windowIndependentCache: Map<string, WindowIndependentPart> = (globalThis.__st4692ModelStatsWindowIndependentCache ??= new Map());
+const lastLedgerSyncAtMs: Map<string, number> = (globalThis.__st4692ModelStatsLastLedgerSyncAtMs ??= new Map());
+const pickerInputsCache: Map<string, PickerInputsPart> = (globalThis.__st4692ModelStatsPickerInputsCache ??= new Map());
 
 /** Test hook: forget every cached half-report, picker memo and sync time. */
 export function resetModelStatsReportCacheForTests(): void {

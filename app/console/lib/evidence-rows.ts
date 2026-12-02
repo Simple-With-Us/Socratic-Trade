@@ -11,8 +11,9 @@ import type { MarketQuote, SocraticDecisionCase, TradeProposal } from "@/lib/typ
 import type { DashboardSnapshot, StrategyDecision } from "../../dashboard-types";
 import { approveProposal, ConsoleApiError, LiveConfirmationRequiredError, rejectProposal } from "./api";
 import { toastForApproveResult } from "./approval-honesty";
-import { fmtPct } from "./format";
+import { fmtPct, SENTENCE_GAP } from "./format";
 import { plainLabel } from "./labels";
+import { proposalModelNotes } from "./model-notes";
 import { redTeamFailureMeta } from "./red-team";
 import { isSuccessfulApprovalResult, redSeatReceipt } from "./thesis";
 
@@ -248,6 +249,17 @@ function proposalAttributionRows(p?: TradeProposal): EvidenceRow[] {
         tone: "warn"
       });
     }
+  }
+  // ST-4692 (owner, Dec 2, 2026: never silently ignore anything): what each team's run did not
+  // use, and why, in one row; only when a receipt has something to say.
+  const notes = proposalModelNotes(p?.modelSelection);
+  if (notes.length > 0) {
+    extra.push({
+      title: "Model Notes",
+      meta: notes.map((team) => team.label).join(" · "),
+      body: notes.map((team) => `${team.label}: ${team.lines.join(SENTENCE_GAP)}`).join(SENTENCE_GAP),
+      tone: "warn"
+    });
   }
   return extra;
 }

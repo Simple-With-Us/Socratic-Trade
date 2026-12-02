@@ -45,17 +45,32 @@ describe("approval card model provenance — rotation pick vs implicit fallback"
     expect(claim).not.toContain("not a failover");
 
     // CHANGED (ST-4692 review, ui-copy-intent-14 item 8): the screens say Model Set, not rotation.
+    // CHANGED again (owner, Dec 2, 2026: "how about "Green Model(s)" or "Red Model(s)" instead of
+    // model set?"): was "Model Set; drawn model gpt-5.6-terra failed (HTTP 400); ...".
     const provenance = modelProvenance(p, rotatingPolicy);
-    expect(provenance).toBe("Model Set; drawn model gpt-5.6-terra failed (HTTP 400); served by fallback gemini-flash-latest");
+    expect(provenance).toBe("Drawn from the Green Model(s); gpt-5.6-terra failed (HTTP 400); served by fallback gemini-flash-latest");
     expect(provenance).not.toContain("rotat");
+    expect(provenance).not.toContain("Model Set");
     expect(provenance).not.toContain("(the model drawn for this run)");
   });
 
-  it("still reads as a plain draw from the set when no failover was recorded", () => {
+  it("says whether another chosen model or a fallback model served, from the Green receipt (ST-4692 repair web-7)", () => {
+    const failover = { fromModel: "gpt-5.6-terra", fromProvider: "openrouter", reason: "HTTP 400", attempt: 2, attempts: 3 };
+    const chosen = proposal({ proposedByModel: "gemini-flash-latest", greenServedByFallback: failover, modelSelection: { green: { mode: "set-random", servedFrom: "chosen" } } });
+    expect(modelProvenance(chosen, rotatingPolicy)).toBe(
+      "Drawn from the Green Model(s); gpt-5.6-terra failed (HTTP 400); served by another chosen model gemini-flash-latest"
+    );
+    expect(fallbackProvenance(chosen, rotatingPolicy)).toContain("served by another chosen model gemini-flash-latest (attempt 2 of 3)");
+    const named = proposal({ proposedByModel: "claude-haiku-latest", greenServedByFallback: failover, modelSelection: { green: { mode: "set-random", servedFrom: "named-fallback" } } });
+    expect(modelProvenance(named, rotatingPolicy)).toBe("Drawn from the Green Model(s); gpt-5.6-terra failed (HTTP 400); served by fallback model claude-haiku-latest");
+  });
+
+  it("still reads as a plain draw from the team's models when no failover was recorded", () => {
     const p = proposal({ proposedByModel: "gemini-flash-latest" });
-    expect(modelProvenance(p, rotatingPolicy)).toBe("Model Set; served gemini-flash-latest (the model drawn for this run)");
-    expect(fallbackProvenance(p, rotatingPolicy)).toBe("Model Set — the model drawn for this run served; no failover was recorded");
-    expect(modelProvenance(proposal(), rotatingPolicy)).toBe("Model Set; the model drawn was not recorded on this legacy proposal");
+    // CHANGED (owner ruling 4, Dec 2, 2026): each "Model Set" prefix now reads "Drawn from the Green Model(s)".
+    expect(modelProvenance(p, rotatingPolicy)).toBe("Drawn from the Green Model(s); served gemini-flash-latest (the model drawn for this run)");
+    expect(fallbackProvenance(p, rotatingPolicy)).toBe("Drawn from the Green Model(s) — the model drawn for this run served; no failover was recorded");
+    expect(modelProvenance(proposal(), rotatingPolicy)).toBe("Drawn from the Green Model(s); the model drawn was not recorded on this legacy proposal");
     expect(fallbackProvenance(p, rotatingPolicy)).not.toContain("failed");
     // It may still say a pick served — but only as a claim about the RECORD, never a denial that
     // a failover is possible under rotation.

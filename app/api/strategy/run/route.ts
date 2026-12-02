@@ -6,7 +6,14 @@ import {
   processPendingStrategyRunRequests,
   queueStrategyRunRequest
 } from "@/lib/strategy-run-requests";
-import { eligibleRotationPool, isModelRotationSentinel, modelSetUnservableBeforeRun, rotationSetExtraCandidates } from "@/lib/model-rotation";
+import {
+  eligibleRotationPool,
+  greenEveryOfferedUntriedNamedSentence,
+  isModelRotationSentinel,
+  modelSetUnservableBeforeRun,
+  rotationSetExtraCandidates
+} from "@/lib/model-rotation";
+import { isConfiguredModelSet } from "@/lib/model-rotation-selection";
 import {
   LLM_MODEL_REQUIRED_STRATEGY_MESSAGE,
   LLM_REQUIRED_STRATEGY_MESSAGE,
@@ -38,19 +45,27 @@ export async function POST(request: Request) {
     const eligible = await eligibleRotationPool(userId, rotationSetExtraCandidates(policy.llmRotationModels));
     // ST-4692 review (lead decision D2): a non-empty Green set is the seat's only pool, so the run
     // would fail closed when none of ITS members can serve, even with other keyed models around.
-    // Say so now, naming the set and why, with the same receipt the run would write.
-    const unservableSet = modelSetUnservableBeforeRun(policy.llmRotationModels, "green", eligible, userId);
+    // Say so now, naming the set and why, with the same receipt the run would write.  Owner ruling 7
+    // (Dec 2, 2026): when no chosen model can start, the run starts at Green's named fallbacks, so
+    // the precheck lets it through when one of them can run, and names them too when none can.
+    const unservableSet = modelSetUnservableBeforeRun(policy.llmRotationModels, "green", eligible, userId, policy.llmFallbackModels);
     if (unservableSet) {
       return NextResponse.json({ status: "failed", summary: unservableSet.message, proposals: [] }, { status: 412 });
     }
-    if (eligible.pool.length === 0) {
+    // A non-empty Green set that passed the check above starts at a chosen model or a named
+    // fallback, whatever the default pool holds; only a seat drawing from every offered model
+    // depends on the pool.
+    if (!isConfiguredModelSet(policy.llmRotationModels) && eligible.pool.length === 0) {
       return NextResponse.json(
         {
           status: "failed",
-          summary:
+          // ST-4692 repair (S11): named fallbacks that are not tried for a team drawing from every
+          // offered model are named, never left silently untried.
+          summary: `${
             eligible.availability === "unavailable"
               ? LLM_ROTATION_AVAILABILITY_UNAVAILABLE_STRATEGY_MESSAGE
-              : LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE,
+              : LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE
+          }${greenEveryOfferedUntriedNamedSentence(policy.llmFallbackModels)}`,
           proposals: []
         },
         { status: 412 }

@@ -26,7 +26,7 @@ const heldVerdict: RedTeamVerdict = {
   rejected: false,
   reason: message,
   failureKind: "not_configured"
-} as RedTeamVerdict;
+};
 
 describe("a review held for want of an independent reviewer", () => {
   it("labels the chip, its hover text and the failure label from the seat's receipt", () => {

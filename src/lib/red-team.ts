@@ -46,15 +46,25 @@ import { displaySlugFor } from "./llm-model-catalog";
 import { isSameModelLine } from "./model-identity";
 import { ownModelId } from "./model-own-id";
 import { recommendedReasoningEffortForModel } from "./model-reasoning-recommendations";
-import { recordOpenRouterModelNotFound, resolveRotatingRedSeatOutsideRun } from "./model-rotation";
+import {
+  budgetSubstituteServedFrom,
+  mergeSeatRunNotes,
+  NAMED_FALLBACK_SKIP_REASONS,
+  notAModelNamedEntryNote,
+  pickSeatRunNotes,
+  recordOpenRouterModelNotFound,
+  resolveRotatingRedSeatOutsideRun,
+  seatRunNotes,
+  type SeatSelectionRunReceipt
+} from "./model-rotation";
 import { noteRotationMemberAnswer, noteRotationMemberFailure } from "./model-rotation-failure-streak";
+import { BUDGET_REVIEW_NOT_USED_REASON, budgetModelNotUsedReason } from "./model-note-lines";
 import {
   isConfiguredModelSet,
   isOwnerExplicitSameModelPair,
   modelSelectionModeFor,
   setMemberModelId,
   storedSeatModelLines,
-  type SeatSelectionReceipt,
   type StoredSeatModelPolicy
 } from "./model-rotation-selection";
 import { cheaperModel } from "./usage-budget";
@@ -85,8 +95,13 @@ import { withLlmGeneration } from "./observability";
 import { buildRedTeamReviewSystem } from "./strategy-prompts";
 import { STRATEGY_PROMPT_VERSION } from "./strategy-prompt-version";
 import { summarizeOpenAiRequest, summarizeOpenAiResponseText } from "./telemetry-sanitize";
-import type { MarketQuoteSummary, ModelSeatUnavailableReason, SeatModelSelection, TradeProposal, TradingPolicy } from "./types";
+import type { MarketQuoteSummary, ModelSeatUnavailableReason, ModelServedFrom, ModelSkipNote, SeatModelSelection, SeatRunNotes, TradeProposal, TradingPolicy } from "./types";
 import { deriveVenueContract } from "./venue-contract";
+
+/** ST-4692 repair (S8): why a named fallback was not tried when the chosen reviewer has no key. */
+const RED_FALLBACK_NOT_TRIED_NO_KEY_REASON = "not tried: the chosen reviewer has no key";
+/** The repo's sentence gap (a real U+00A0, then a space) for a sentence appended to a hold. */
+const HOLD_SENTENCE_GAP = "  ";
 
 /** The three-way, down-only verdict set (§3.3). Anything else fails closed (§4.4). */
 export type RedTeamVerdict = "approve" | "approve-at-half" | "reject";
@@ -177,9 +192,15 @@ export interface RedTeamReviewOptions {
    *  audit and the failover audits so Red's records join to the run.  Optional: a caller that has
    *  none (the approval-time re-review) simply leaves those rows unjoined. */
   runId?: string;
-  /** ST-4692: how the run chose the Red model.  Absent = single, unless the stored Red seat is
-   *  the rotation sentinel, in which case `debateProposal` resolves it and fills this in. */
-  selection?: SeatSelectionReceipt;
+  /** ST-4692: how the run chose the Red model, with the run-time notes of its draw.  Absent =
+   *  single, unless the stored Red seat is the rotation sentinel, in which case `debateProposal`
+   *  resolves it and fills this in. */
+  selection?: SeatSelectionRunReceipt;
+  /** Owner ruling 7: the entries of the handed policy's `redTeamFallbackModels` that are named
+   *  fallbacks (the rest are chosen models), so the receipt can say which kind served.  A run
+   *  passes it, and a review that resolves the Red set itself knows it; when neither is known a
+   *  fallback that serves is stamped without `servedFrom` rather than guessed. */
+  namedFallbacks?: readonly string[];
   /**
    * ST-4692 lead decision D1: the owner's STORED seat choices, read only to answer "did the owner
    * put both seats on one model" (`isOwnerExplicitSameModelPair`), the one case in which Red may
@@ -200,6 +221,13 @@ export interface RedTeamReviewOptions {
    * any other reviewer on the proposer's line.
    */
   redModelBeforeBudgetDowngrade?: string;
+  /**
+   * ST-4692 final review (receipts-2): the owner's STORED Red named fallback list.  A strategy run
+   * passes it beside `storedSeatPolicy` so a reviewer the usage budget put in place of Red's start
+   * (the run-level downgrade, or the D16 move to another line) is labelled by what it is: one of
+   * the chosen models, a named fallback, or neither (then `servedFrom` is left out).
+   */
+  storedRedFallbackModels?: readonly unknown[] | null;
   /**
    * ST-4692 (merge verifier V1): this review is the owner's manual Red retry from the proposal
    * page.  It still carries the proposal's `runId`, so its on-time usage row and audits join to the
@@ -806,12 +834,15 @@ export function stackHeadOf(error: unknown, frames = 3): string | undefined {
 }
 
 /** Runs whose skipped fallbacks were already recorded: run id -> "seat model" keys.  Bounded, so a
- *  long-lived process never grows it without limit (oldest run dropped first). */
+ *  long-lived process never grows it without limit (oldest run dropped first).  Pinned on
+ *  `globalThis` so every copy of this module in a Next.js bundle shares one map: Green's chain
+ *  (./strategy) and Red's chain record through this function for the same run, and a map per copy
+ *  would write the same row twice. */
 declare global {
   // eslint-disable-next-line no-var
-  var __fallbackSkipsRecorded: Map<string, Set<string>> | undefined;
+  var __st4692FallbackSkipsRecorded: Map<string, Set<string>> | undefined;
 }
-const fallbackSkipsRecorded = globalThis.__fallbackSkipsRecorded ?? (globalThis.__fallbackSkipsRecorded = new Map<string, Set<string>>());
+const fallbackSkipsRecorded: Map<string, Set<string>> = (globalThis.__st4692FallbackSkipsRecorded ??= new Map());
 const FALLBACK_SKIP_RUNS_KEPT = 200;
 
 /**
@@ -918,10 +949,11 @@ const RED_REVIEW_ENDPOINT_FALLBACK_URL = "https://api.openai.com/v1/chat/complet
  * or has no key.  The hold summary on the approval card quotes it.
  */
 function noRedSetReviewerReason(policy: StoredSeatModelPolicy, proposerModel: string): string {
+  // Owner, Dec 2, 2026: "Red Model(s)" on screen, never "model set".
   if (noRedSetReviewerKind(policy, proposerModel) === "only_proposer") {
-    return `The Red Team model set holds only ${proposerModel}, the model that proposed this trade, and a proposer never reviews its own trade.  Add another model to the Red set under Strategy → Models.`;
+    return `The Red Model(s) list holds only ${proposerModel}, the model that proposed this trade, and a proposer never reviews its own trade.  Add another model to the Red Model(s) under Strategy → Models.`;
   }
-  return `No Red Team model is available from the model set: every member${proposerModel ? " other than the proposer" : ""} is cooling down after a provider error or has no API key.  Check the keys under Connections → API keys or widen the set under Strategy → Models.`;
+  return `No Red Team model is available from the Red Model(s): every model${proposerModel ? " other than the proposer" : ""} is cooling down after a provider error or has no API key.  Check the keys under Connections → API keys or add models to the Red Model(s) under Strategy → Models.`;
 }
 
 function noRedSetReviewerKind(policy: StoredSeatModelPolicy, proposerModel: string): ModelSeatUnavailableReason {
@@ -1111,7 +1143,12 @@ export async function debateProposal(
   // the proposal when its review ran, else a draw from the Red set that is never the proposer
   // (unless the owner paired the seats on its model), with the failover chain kept inside the
   // owner's set.  Nothing eligible fails CLOSED (held for a human); Red never borrows Green's model.
-  let seatSelection: SeatSelectionReceipt = review?.selection ?? { mode: "single" };
+  let seatSelection: SeatSelectionRunReceipt = review?.selection ?? { mode: "single" };
+  // Owner ruling 7: which reviewers of this review's chain are named fallbacks (the rest are chosen
+  // models).  From the run, or from the Red set resolved below; undefined when not known.
+  let chainNamedFallbacks: Set<string> | undefined = review?.namedFallbacks ? new Set(review.namedFallbacks) : undefined;
+  // True when the reviewer this review starts with is a named fallback (owner ruling 7).
+  let primaryIsNamedFallback = Boolean(seatSelection.startedAtNamedFallback);
   if (isModelRotationSentinel(policy.redTeamLlmModel)) {
     // Finding sets-runtime-9: a reviewer whose review of this proposal could NOT run is not
     // preferred again (a manual retry used to wait out the same timeout first); it goes last.
@@ -1119,8 +1156,9 @@ export async function debateProposal(
     const priorReviewer = proposal.reviewedByModel?.trim() || undefined;
     const preferredModel = (priorReviewAvailable ? priorReviewer : undefined) ?? priorReviewerForFinalSizeReview(proposal);
     const failedReviewer = (priorReviewAvailable ? undefined : priorReviewer) ?? priorUnavailableReviewerForFinalSizeReview(proposal);
-    // The resolver's own receipt for why no member can review, when it gives one.
-    const unservable: { receipt?: NonNullable<SeatModelSelection["unavailable"]> } = {};
+    // The resolver's own receipt for why no member can review, when it gives one, with the chosen
+    // models and named fallbacks that could not review (owner ruling 7).
+    const unservable: { receipt?: NonNullable<SeatModelSelection["unavailable"]>; notes?: SeatRunNotes } = {};
     let resolved: Awaited<ReturnType<typeof resolveRotatingRedSeatOutsideRun>>;
     try {
       resolved = await resolveRotatingRedSeatOutsideRun({
@@ -1130,11 +1168,12 @@ export async function debateProposal(
         preferredModel,
         onUnavailable: (receipt) => {
           unservable.receipt = { reason: receipt.reason, message: receipt.message };
+          unservable.notes = receipt.notes;
         }
       });
     } catch (error) {
       console.error("[RedTeam] could not resolve the Red Team model set:", error);
-      return unavailable("Red Team review unavailable — the Red Team model set could not be resolved.", "provider_error");
+      return unavailable("Red Team review unavailable — the Red Model(s) could not be resolved.", "provider_error");
     }
     if (!resolved) {
       const reason = unservable.receipt?.message.trim() || noRedSetReviewerReason(policy, proposerModel);
@@ -1145,7 +1184,8 @@ export async function debateProposal(
         selection: {
           mode: setMode,
           ownerSet: isConfiguredModelSet(policy.redTeamRotationModels),
-          unavailable: unservable.receipt ?? { reason: noRedSetReviewerKind(policy, proposerModel), message: reason }
+          unavailable: unservable.receipt ?? { reason: noRedSetReviewerKind(policy, proposerModel), message: reason },
+          ...pickSeatRunNotes(unservable.notes)
         }
       };
     }
@@ -1170,8 +1210,25 @@ export async function debateProposal(
       ownerSet: resolved.seat.ownerSet,
       ...(resolved.seat.demotedForFailures && resolved.seat.demotedForFailures.length > 0
         ? { demotedForFailures: [...resolved.seat.demotedForFailures] }
-        : {})
+        : {}),
+      ...(resolved.seat.startedAtNamedFallback ? { startedAtNamedFallback: true as const } : {}),
+      ...pickSeatRunNotes(resolved.seat.notes)
     };
+    // The named part of the resolved chain: the resolver says, or (no `fallbacks`) the chain is
+    // the owner's stored named list, or (an implicit whole-pool chain) there is none.
+    chainNamedFallbacks = new Set(
+      resolved.namedFallbacks ??
+        (resolved.fallbacks
+          ? []
+          : (Array.isArray(policy.redTeamFallbackModels) ? policy.redTeamFallbackModels : [])
+              .filter((entry): entry is string => typeof entry === "string")
+              .map((entry) => entry.trim())
+              .filter(Boolean))
+    );
+    // A retry that moved the failed reviewer last starts with the next one of the chain, which may
+    // be a named fallback.
+    primaryIsNamedFallback =
+      Boolean(resolved.seat.startedAtNamedFallback) || (ordered.model !== resolved.model && chainNamedFallbacks.has(ordered.model));
   }
   /** The seat part of the Red receipt: how the reviewer was chosen.  `ownerExplicitSameModel` is
    *  NOT copied from the seat: it is stamped only on the attempt that actually reviewed on the
@@ -1182,8 +1239,24 @@ export async function debateProposal(
     ...(typeof seatSelection.ownerSet === "boolean" ? { ownerSet: seatSelection.ownerSet } : {}),
     ...(seatSelection.demotedForFailures && seatSelection.demotedForFailures.length > 0
       ? { demotedForFailures: [...seatSelection.demotedForFailures] }
-      : {})
+      : {}),
+    // Owner, Dec 2, 2026 ("never silently ignore anything"): what the draw skipped, with why, plus
+    // what this review's own chain skipped (`redChainSkips` / `redChosenSkips`, filled below).
+    ...mergeSeatRunNotes(pickSeatRunNotes(seatSelection), seatRunNotes({ skippedFallbacks: redChainSkips, unservableMembers: redChosenSkips }))
   });
+  // Reviewers this review's chain did not call, with why (blank or old entries, the proposer's
+  // line, no key or route, a paused provider).  Filled as the chain is built; every receipt
+  // returned after that carries them, also when the review served.
+  const redChainSkips: ModelSkipNote[] = [];
+  // ST-4692 repair (S6, web-6): a skipped reviewer that is one of the team's CHOSEN models (the
+  // reviewer the review starts with, unless it is a named start, or an in-set member of the chain)
+  // is recorded as a chosen model left out, never as a "fallback".
+  const redChosenSkips: ModelSkipNote[] = [];
+  const isChosenRedChainEntry = (candidate: string): boolean =>
+    seatSelection.ownerSet === true && chainNamedFallbacks !== undefined && !chainNamedFallbacks.has(candidate);
+  const noteRedSkip = (note: ModelSkipNote, chosen: boolean): void => {
+    (chosen ? redChosenSkips : redChainSkips).push(note);
+  };
   // ST-4692 lead decision D16: a usage-budget downgrade never makes Red review the line that
   // proposed.  When it would, Red reviews with the cheapest model on another line of the same
   // downgrade chain, or is not downgraded for this review when there is none, and a
@@ -1191,6 +1264,10 @@ export async function debateProposal(
   // the downgrade; without it such a reviewer is skipped below like any other on the proposer's line.
   const redBeforeDowngrade = review?.redModelBeforeBudgetDowngrade?.trim();
   const downgradedRed = typeof policy.redTeamLlmModel === "string" ? policy.redTeamLlmModel.trim() : "";
+  // ST-4692 final review (receipts-2): the reviewer the usage budget put in place of the one this
+  // review would start with (the run-level downgrade, or below the D16 move to another line); the
+  // D16 "not downgraded" outcome puts the drawn reviewer back, which keeps its own label.
+  let budgetSubstituteReviewer: string | undefined = redBeforeDowngrade && downgradedRed ? downgradedRed : undefined;
   if (
     redBeforeDowngrade &&
     downgradedRed &&
@@ -1228,9 +1305,41 @@ export async function debateProposal(
         // The receipt must not decide the review: Red still reviews on another line.
         console.warn("[RedTeam] could not record the budget-downgrade exception:", error);
       }
-      policy = { ...policy, redTeamLlmModel: target.model };
+      // ST-4692 repair (F5/S9): the exception is on this trade's Red receipt too, so the card
+      // says why its reviewer is not the cheaper model the run summary names.
+      redChainSkips.push({ model: downgradedRed, reason: BUDGET_REVIEW_NOT_USED_REASON });
+      // ST-4692 repair (F3): the reviewer the review moved to is never tried a second time from
+      // the remaining chain (compared by its own id, lead decision D4).
+      const targetOwn = ownModelId(target.model) || target.model;
+      const remainingChain = Array.isArray(policy.redTeamFallbackModels)
+        ? (policy.redTeamFallbackModels as unknown[]).filter(
+            (entry) => typeof entry !== "string" || (ownModelId(entry.trim()) || entry.trim()) !== targetOwn
+          )
+        : policy.redTeamFallbackModels;
+      policy = { ...policy, redTeamLlmModel: target.model, ...(Array.isArray(remainingChain) ? { redTeamFallbackModels: remainingChain as string[] } : {}) };
+      budgetSubstituteReviewer = target.outcome === "retargeted" ? target.model : undefined;
     }
   }
+  // receipts-2: what the reviewer this review starts with is.  A chosen model, or the named
+  // fallback Red started at (owner ruling 7); a budget substitute by membership in the owner's
+  // STORED lists, and undefined when it is in neither (then the receipt leaves `servedFrom` out and
+  // a skip of it is recorded as the budget's model, never as one of the team's own).
+  const storedRedSeat = review?.storedSeatPolicy;
+  const primaryServedFrom: ModelServedFrom | undefined = budgetSubstituteReviewer
+    ? budgetSubstituteServedFrom({
+        model: budgetSubstituteReviewer,
+        chosen: seatSelection.mode === "single" ? [storedRedSeat?.redTeamLlmModel] : storedRedSeat?.redTeamRotationModels,
+        named: review?.storedRedFallbackModels
+      })
+    : primaryIsNamedFallback
+      ? "named-fallback"
+      : "chosen";
+  const primaryIsBudgetModel = Boolean(budgetSubstituteReviewer) && primaryServedFrom === undefined;
+  /** Record a skip of the reviewer this review starts with, filed by what it is (receipts-2). */
+  const notePrimarySkip = (model: string, reason: string): void => {
+    if (primaryIsBudgetModel) redChainSkips.push({ model, reason: budgetModelNotUsedReason(reason) });
+    else noteRedSkip({ model, reason }, primaryServedFrom === "chosen");
+  };
 
   const { url, key: llmKey, model, provider, keySource, keyRef, transport } = resolveLlmEndpoint(
     policy,
@@ -1262,15 +1371,34 @@ export async function debateProposal(
   const primaryOnProposerLine = isProposerLine(model);
   const primaryOwnerPaired = primaryOnProposerLine && ownerPairedOnProposerLine();
   const skipPrimary = primaryOnProposerLine && !primaryOwnerPaired;
+  // The reviewer as the policy names it (a catalog slug or a typed id), for the receipt.
+  const primaryConfigured = (typeof policy.redTeamLlmModel === "string" ? policy.redTeamLlmModel.trim() : "") || model;
   if (skipPrimary) {
     console.warn(`[RedTeam] skipping primary reviewer ${model}: it is on the model line that proposed this trade (${proposerModel}).`);
+    // web-6: the reviewer the review starts with is the team's chosen model (unless it is a named
+    // start), so it is recorded as a chosen model left out, not as a skipped fallback.  receipts-2:
+    // a budget substitute is filed by what it is.
+    notePrimarySkip(primaryConfigured, NAMED_FALLBACK_SKIP_REASONS.proposerLine);
   }
   if (!skipPrimary && !llmKey) {
-    return unavailable(
-      `No API key resolves for the Red Team reviewer's provider (${provider}) — add one under Connections → API keys.`,
-      "not_configured",
-      model
-    );
+    // ST-4692 repair (S8): a chosen reviewer with no key holds the opening before the named
+    // fallbacks are tried (today's behaviour for one chosen model; whether ruling 7's "start at the
+    // named fallbacks" extends to it is the lead's call).  The hold says so and the receipt lists
+    // every named fallback left untried, never silently.
+    const untried = (Array.isArray(policy.redTeamFallbackModels) ? (policy.redTeamFallbackModels as unknown[]) : [])
+      .map((entry) => notAModelNamedEntryNote(entry) ?? { model: String(entry).trim(), reason: RED_FALLBACK_NOT_TRIED_NO_KEY_REASON });
+    for (const note of untried) redChainSkips.push(note);
+    const tryable = untried.filter((note) => note.reason === RED_FALLBACK_NOT_TRIED_NO_KEY_REASON).map((note) => note.model);
+    return {
+      ...unavailable(
+        `No API key resolves for the Red Team reviewer's provider (${provider}) — add one under Connections → API keys.${
+          tryable.length > 0 ? `${HOLD_SENTENCE_GAP}The fallback models are not tried when the chosen reviewer has no key: ${tryable.join(", ")}.` : ""
+        }`,
+        "not_configured",
+        model
+      ),
+      selection: seatReceipt()
+    };
   }
   if (proposal.side !== "buy" && proposal.side !== "short") {
     // Structural guard for §3.5 — exits must never be reviewable. Callers already filter; refuse
@@ -1375,7 +1503,14 @@ export async function debateProposal(
     body,
     reasoningEffort: primaryReasoningEffort,
     // D1 receipt: this reviewer is on the proposer's line because the owner paired the seats there.
-    ownerExplicitSameModel: primaryOwnerPaired ? (true as const) : undefined
+    ownerExplicitSameModel: primaryOwnerPaired ? (true as const) : undefined,
+    // Owner ruling 7: a chosen model, or a named fallback (the one Red started at because no
+    // chosen model could review, or a named entry the chain was reordered to start with).
+    // receipts-2: a usage-budget substitute by what it is, or nothing when it is neither.
+    servedFrom: primaryServedFrom,
+    // ST-4692 repair (S6): the reviewer as the owner configured it, for receipt notes (the
+    // `model` above is the wire id, e.g. an OpenRouter slug, which would not merge with them).
+    configuredModel: primaryConfigured
   };
   const redAttempts: Array<typeof primaryAttempt> = skipPrimary ? [] : [primaryAttempt];
   // A FALLBACK reviewer is never the model that proposed this trade either (review round
@@ -1407,13 +1542,28 @@ export async function debateProposal(
       oncePerRun: !review?.manualRetry
     });
   const fallbackModelList = !url.startsWith("code-cli://") && Array.isArray(policy.redTeamFallbackModels) ? policy.redTeamFallbackModels : [];
-  for (const fallbackModel of fallbackModelList.filter((m): m is string => typeof m === "string").map((m) => m.trim()).filter(Boolean)) {
-    // The sentinel is a seat value, never a model: a stray entry must not reach a provider.
-    if (isModelRotationSentinel(fallbackModel)) continue;
+  if (url.startsWith("code-cli://") && Array.isArray(policy.redTeamFallbackModels)) {
+    // A Code CLI reviewer runs without a failover chain; say so for every fallback left unused.
+    for (const entry of policy.redTeamFallbackModels as unknown[]) {
+      const notAModel = notAModelNamedEntryNote(entry);
+      if (notAModel) redChainSkips.push(notAModel);
+      else noteRedSkip({ model: String(entry).trim(), reason: "not used after a Code CLI model" }, isChosenRedChainEntry(String(entry).trim()));
+    }
+  }
+  for (const rawFallbackModel of fallbackModelList as unknown[]) {
+    // A blank or non-text entry and the sentinel (a seat value) are not models: never sent to a
+    // provider, and recorded on the receipt (owner, Dec 2, 2026: "never silently ignore anything").
+    const notAModel = notAModelNamedEntryNote(rawFallbackModel);
+    if (notAModel) {
+      redChainSkips.push(notAModel);
+      continue;
+    }
+    const fallbackModel = (rawFallbackModel as string).trim();
     const fallbackOnProposerLine = isProposerLine(fallbackModel);
     const fallbackOwnerPaired = fallbackOnProposerLine && primaryOwnerPaired;
     if (fallbackOnProposerLine && !fallbackOwnerPaired) {
       skippedSelfReviewers.push(fallbackModel);
+      noteRedSkip({ model: fallbackModel, reason: NAMED_FALLBACK_SKIP_REASONS.proposerLine }, isChosenRedChainEntry(fallbackModel));
       console.warn(`[RedTeam] skipping fallback reviewer ${fallbackModel}: it proposed this trade (${proposerModel}).`);
       continue;
     }
@@ -1427,12 +1577,14 @@ export async function debateProposal(
       console.warn(`[RedTeam] skipping unavailable fallback reviewer ${fallbackModel}`);
       unservableFallbacks += 1;
       recordRedFallbackSkipped(fallbackModel, "route_unavailable");
+      noteRedSkip({ model: fallbackModel, reason: NAMED_FALLBACK_SKIP_REASONS.route }, isChosenRedChainEntry(fallbackModel));
       continue;
     }
     if (!ep.key) {
       // No credential for this provider's model — skip it rather than fail.
       unservableFallbacks += 1;
       recordRedFallbackSkipped(fallbackModel, "no_key");
+      noteRedSkip({ model: fallbackModel, reason: NAMED_FALLBACK_SKIP_REASONS.noKey }, isChosenRedChainEntry(fallbackModel));
       continue;
     }
     const fallbackReasoningEffort = interactiveStrategyReasoningEffort(ep.model, resolveReviewerReasoningEffort(policy));
@@ -1461,7 +1613,11 @@ export async function debateProposal(
           feature: "red-team"
         }
       ),
-      ownerExplicitSameModel: fallbackOwnerPaired ? (true as const) : undefined
+      ownerExplicitSameModel: fallbackOwnerPaired ? (true as const) : undefined,
+      // Owner ruling 7: one of the chosen models, or a named fallback; unknown when the caller did
+      // not say which entries are named (then the receipt leaves `servedFrom` out).
+      servedFrom: chainNamedFallbacks ? (chainNamedFallbacks.has(fallbackModel) ? "named-fallback" : "chosen") : undefined,
+      configuredModel: fallbackModel
     });
   }
 
@@ -1470,16 +1626,17 @@ export async function debateProposal(
   const reviewAccountId = policy.connectedAccountId;
   /**
    * A durable receipt that a reviewer was passed over as the proposer (D1).  Written once, at the
-   * end of the review, and only when the skip mattered: the primary was skipped, or the review got
-   * past its primary (another reviewer served it, or it ended unavailable).  A skipped FALLBACK of
-   * a review its primary answered changed nothing (red-review-v4: today's production shape with a
-   * Red fallback list that names Green's model), so it stays a console warning, as before.
+   * end of the review, whenever ANY reviewer was skipped as the proposer: the primary, or a
+   * fallback.  CHANGED (owner, Dec 2, 2026: "never silently ignore anything for every single part
+   * of the app"): a skipped FALLBACK of a review its primary answered used to stay a console
+   * warning only (red-review-v4); it is now on the audit and on the Red receipt
+   * (`skippedFallbacks`) as well.  `movedPastPrimary` is kept for the audit row.
    */
   let selfReviewSkipsRecorded = false;
   const recordSelfReviewSkips = (movedPastPrimary: boolean): void => {
     if (selfReviewSkipsRecorded) return;
     selfReviewSkipsRecorded = true;
-    if (!skipPrimary && !(movedPastPrimary && skippedSelfReviewers.length > 0)) return;
+    if (!skipPrimary && skippedSelfReviewers.length === 0) return;
     try {
       audit(
         "red_team_self_review_skipped",
@@ -1490,6 +1647,8 @@ export async function debateProposal(
           side: proposal.side,
           proposerModel,
           primarySkipped: skipPrimary,
+          // False when the primary answered, so the skipped fallback was never reached.
+          reviewMovedPastPrimary: movedPastPrimary,
           skipped: [...(skipPrimary ? [model] : []), ...skippedSelfReviewers]
         },
         userId,
@@ -1523,6 +1682,18 @@ export async function debateProposal(
     userId,
     connectedAccountId: policy.connectedAccountId
   });
+  // A reviewer left out because its provider is paused after a rate or quota error is on the
+  // receipt too (the planner audits each skip).
+  for (const attempt of redAttempts) {
+    if (plannedRedAttempts.includes(attempt)) continue;
+    // S6: named by its configured id (as every other note is), and filed as a chosen model or a
+    // fallback by what it is.
+    if (attempt === primaryAttempt) {
+      notePrimarySkip(attempt.configuredModel, "provider paused after a rate or quota error");
+      continue;
+    }
+    noteRedSkip({ model: attempt.configuredModel, reason: "provider paused after a rate or quota error" }, isChosenRedChainEntry(attempt.configuredModel));
+  }
   // The trace names the first reviewer actually called (the primary may have been skipped by D1).
   const firstAttempt = plannedRedAttempts[0] ?? redAttempts[0]!;
 
@@ -1543,8 +1714,15 @@ export async function debateProposal(
   let lastAttemptProvider: string | undefined;
   let lastAttemptSoftTimeoutMs: number | undefined;
   let lastFailure: Omit<RedTeamFailureDiagnostics, "triedModels" | "model" | "provider"> = {};
+  // Owner ruling 7: the kind of the last reviewer called (chosen model or named fallback).
+  let lastAttemptServedFrom: ModelServedFrom | undefined;
   const withAttemptReceipt = (result: RedTeamDebateResult): RedTeamDebateResult => {
-    const debate: RedTeamDebateResult = attemptSelection ? { ...result, selection: attemptSelection } : result;
+    // `servedFrom` only when a reviewer actually served, and only for a Red seat drawing from
+    // models (a single-model seat keeps today's receipt).
+    const servedFrom = result.available && seatSelection.mode !== "single" ? lastAttemptServedFrom : undefined;
+    const debate: RedTeamDebateResult = attemptSelection
+      ? { ...result, selection: { ...attemptSelection, ...(servedFrom ? { servedFrom } : {}) } }
+      : result;
     // Past the primary: the review ended unavailable, or a reviewer other than the configured
     // primary answered (a failover, or a primary passed over for its cooldown).
     recordSelfReviewSkips(!debate.available || triedModels.length > 1 || triedModels[0] !== primaryAttempt.model);
@@ -1664,6 +1842,7 @@ export async function debateProposal(
           lastAttemptProvider = attempt.provider;
           lastAttemptSoftTimeoutMs = undefined;
           lastFailure = {};
+          lastAttemptServedFrom = attempt.servedFrom;
           const previous = i > 0 ? plannedRedAttempts[i - 1] : undefined;
           const failoverFrom = previous ? remapOpenRouterTelemetry(previous.provider, previous.model).model : undefined;
           attemptSelection = {

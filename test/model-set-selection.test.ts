@@ -14,8 +14,16 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetDbForTesting } from "../src/lib/db";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   resetDbForTesting();
@@ -173,7 +181,14 @@ describe("hand-typed members (lead decision D3) and member identity (D4)", () =>
 
   it("members are distinct by their own id: a tick and its hand-typed copy are one member, a custom sibling is its own", async () => {
     const { rotationSetSelection } = await import("../src/lib/model-rotation-selection");
-    expect(rotationSetSelection(["gpt-6-luna", "custom:gpt-6-luna", "custom:openai/gpt-6-luna"])).toEqual({ catalog: ["gpt-6-luna"], custom: [], ignored: [] });
+    // ST-4692 final repair S-C (changed expectation, r3 W3): the two entries the run serves as the
+    // gpt-6-luna tick are reported as repeats, so a caller can say so; what is served is unchanged.
+    expect(rotationSetSelection(["gpt-6-luna", "custom:gpt-6-luna", "custom:openai/gpt-6-luna"])).toEqual({
+      catalog: ["gpt-6-luna"],
+      custom: [],
+      ignored: [],
+      repeats: ["custom:gpt-6-luna", "custom:openai/gpt-6-luna"]
+    });
     expect(rotationSetSelection(["custom:My-Lab/Custom-1", "my-lab/custom-1"]).custom).toEqual(["My-Lab/Custom-1"]);
     // claude-3-5-sonnet-20241022 is on Sonnet's model LINE but is its own model inside a set.
     expect(rotationSetSelection(["claude-sonnet-latest", "claude-3-5-sonnet-20241022"])).toEqual({

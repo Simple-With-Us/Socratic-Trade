@@ -15,8 +15,29 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const originalEnv = {
+  DATABASE_URL: process.env.DATABASE_URL,
+  OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+  OPENROUTER_API_URL: process.env.OPENROUTER_API_URL,
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+  OPENAI_API_URL: process.env.OPENAI_API_URL,
+  ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+  MISTRAL_API_KEY: process.env.MISTRAL_API_KEY,
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+  XAI_API_KEY: process.env.XAI_API_KEY,
+  DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY
+};
+afterAll(() => {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-red-error-capture-${randomUUID()}.db`)}`;

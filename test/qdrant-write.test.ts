@@ -4,7 +4,7 @@
  *     Qdrant selected fails closed (no silent Pinecone); DB override > env boolean > env string
  *   - uuid5 point-id scheme matching scripts/qdrant/pinecone-to-qdrant-copy.py
  *   - upsert payload keeps pc_id + ns
- *   - delete-by-ids uses ns + pc_id filter (never Pinecone health wrap)
+ *   - delete-by-ids deletes by deterministic point id (no unindexed pc_id payload filter)
  *   - meterQdrantUpsert books provider "qdrant" with zero write units
  *
  * HTTP is mocked (vi.stubGlobal fetch) — no live network.  DB uses the temp-SQLite pattern.
@@ -231,19 +231,25 @@ describe("qdrantDeleteByIds / qdrantDeleteByFilter", () => {
     process.env.QDRANT_API_KEY = "test-key";
   });
 
-  it("deletes by ns + pc_id filter, not by wrapping Pinecone health", async () => {
+  it("deletes by deterministic point id, not by pc_id payload filter (ST-4698)", async () => {
     const { calls } = stubFetch({ json: { result: { status: "ok" } } });
-    await qdrantDeleteByIds({ namespace: "socratic-abc", ids: ["occ:v3:abc", "occ:v3:def"] });
+    const result = await qdrantDeleteByIds({
+      namespace: "socratic-abc",
+      ids: ["occ:v3:abc", "occ:v3:def"]
+    });
+    expect(result.deleted).toBe(2);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("/points/delete?wait=true");
     expect(calls[0].init.method).toBe("POST");
     const body = JSON.parse(String(calls[0].init.body));
-    expect(body.filter).toEqual({
-      must: [
-        { key: "ns", match: { value: "socratic-abc" } },
-        { key: "pc_id", match: { any: ["occ:v3:abc", "occ:v3:def"] } }
-      ]
-    });
+    // pc_id has no payload index on the production collection, so a filter on it scans
+    // the namespace and times out; the point ids below are the same identity the upsert
+    // path wrote (qdrantPointId of namespace + pc_id).
+    expect(body.filter).toBeUndefined();
+    expect(body.points).toEqual([
+      qdrantPointId("socratic-abc", "occ:v3:abc"),
+      qdrantPointId("socratic-abc", "occ:v3:def")
+    ]);
   });
 
   it("translates a Pinecone metadata filter for namespace delete", async () => {
@@ -520,7 +526,7 @@ describe("qdrantProviderAuthority", () => {
 // Production evidence (litestream-runtime.log, 2026-08-29..2026-09-07): 92 "[vector-db] Error
 // storing contexts: TypeError: fetch failed" events on the RAG write path since the 2026-09-01
 // Qdrant write cutover. Every write in this module is idempotent by construction (deterministic
-// uuid5 point ids, ns+pc_id-filtered deletes), so a whole-request retry on a transient network
+// uuid5 point ids, point-id deletes), so a whole-request retry on a transient network
 // blip is safe. These tests pin that retry and its two boundaries: a caller abort/timeout is
 // never retried, and a non-retryable 4xx (e.g. a real validation error) fails immediately.
 describe("qdrantUpsertPoints — retry on a transient network failure", () => {

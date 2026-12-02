@@ -217,10 +217,12 @@ describe("normalizeRotationModelSelection keeps a hand-typed entry hand-typed", 
     for (const bad of ["__rotate__", "custom:__rotate__", "foo bar", "foo\nbar", "custom:foo bar", "tab\tid", "émoji-model"]) {
       expect(normalize(["gpt-6-luna", bad]).ok, JSON.stringify(bad)).toBe(false);
     }
-    expect(normalize(["__rotate__"])).toEqual({ ok: false, error: "llmRotationModels cannot hold the rotation setting; list model ids only." });
+    // CHANGED (ST-4692 repair web-12; owner ruling 3, Dec 2, 2026): the save toast shows these, so
+    // they name the field in the owner's words ("Green Model(s)") and never say "rotation".
+    expect(normalize(["__rotate__"])).toEqual({ ok: false, error: 'Green Model(s) cannot hold the old "every offered model" setting; list model IDs only.' });
     expect(normalize(["foo bar"])).toEqual({
       ok: false,
-      error: "llmRotationModels entries may use only letters, digits and . _ : / ~ - characters."
+      error: 'Green Model(s): "foo bar" is not a model ID (use only letters, digits and . _ : / ~ -).'
     });
     // Every catalog spelling passes the character check.
     expect(normalize(["~google/gemini-4-hydrogen", "google/gemini-4-hydrogen:batch", "MiniMax-M3.1-Flash"]).ok).toBe(true);
@@ -249,7 +251,9 @@ describe("normalizeRotationModelSelection leaves every unmarked entry as it was"
     for (const entry of raw as string[]) {
       const trimmed = entry.trim();
       if (trimmed.length === 0 || trimmed.length > ROTATION_SELECTION_MAX_ID_LENGTH) {
-        return { ok: false, error: `${field} entries must be non-empty model ids of at most ${ROTATION_SELECTION_MAX_ID_LENGTH} characters.` };
+        // CHANGED (ST-4692 repair web-12): the same refusal, in the owner's words (was
+        // `${field} entries must be non-empty model ids of at most 64 characters.`).
+        return { ok: false, error: `Green Model(s): each entry must be a model ID of 1 to ${ROTATION_SELECTION_MAX_ID_LENGTH} characters.` };
       }
       const canonical = displaySlugFor(trimmed) || trimmed;
       if (seen.has(canonical)) continue;

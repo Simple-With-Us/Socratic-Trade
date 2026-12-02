@@ -9,7 +9,15 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 const eligibleRotationPoolSpy = vi.hoisted(() => vi.fn());
 const queueStrategyRunRequestMock = vi.hoisted(() => vi.fn());
@@ -87,7 +95,9 @@ describe("POST /api/strategy/run with the Green seat on Model Set", () => {
 
     expect(response.status).toBe(412);
     const summary = ((await response.json()) as { summary: string }).summary;
-    expect(summary).toContain("No model in the Green Team model set can run: claude-opus-latest (no API key).");
+    // CHANGED EXPECTATION (owner, Dec 2, 2026: "how about "Green Model(s)" or "Red Model(s)" instead
+    // of model set?"): was "No model in the Green Team model set can run: ...".
+    expect(summary).toContain("No model in the Green Model(s) list can run: claude-opus-latest (no API key).");
     expect(eligibleRotationPoolSpy).toHaveBeenCalledWith(DEFAULT_REQUEST_USER_ID, ["claude-opus-latest"]);
     expect(queueStrategyRunRequestMock).not.toHaveBeenCalled();
   });
@@ -121,6 +131,52 @@ describe("POST /api/strategy/run with the Green seat on Model Set", () => {
 
     expect(response.status).toBe(412);
     expect(((await response.json()) as { summary: string }).summary).toBe(LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE);
+    expect(queueStrategyRunRequestMock).not.toHaveBeenCalled();
+  });
+
+  // Owner ruling 7 (Dec 2, 2026): "If no chosen model can run at all (no key, no route), the chain
+  // starts at the named fallbacks."  The precheck judges the named list with the same probe the
+  // run uses (a key and a route), whatever the default pool holds.
+  it("queues when no chosen model can run but a named fallback can, even with an empty default pool (ruling 7)", async () => {
+    const { getPolicy, setPolicy, upsertUserApiKey } = await import("../src/lib/db");
+    const { DEFAULT_REQUEST_USER_ID } = await import("../src/lib/request-user");
+    upsertUserApiKey(DEFAULT_REQUEST_USER_ID, "openai", "sk-test-precheck", "test");
+    setPolicy(
+      { ...getPolicy(DEFAULT_REQUEST_USER_ID), llmModel: "__rotate__", llmRotationModels: ["claude-opus-latest"], llmFallbackModels: ["gpt-6-luna"] },
+      DEFAULT_REQUEST_USER_ID
+    );
+    eligibleRotationPoolSpy.mockResolvedValue({ pool: [], skipped: ["claude-opus-latest"], skipReasons: { "claude-opus-latest": "no_key" }, availability: "not_checked" });
+    queueStrategyRunRequestMock.mockReturnValue({ request: { id: "run-named" }, deduped: false });
+    const { POST } = await import("../app/api/strategy/run/route");
+
+    const response = await POST(runOnce());
+
+    expect(response.status).toBe(202);
+    expect(queueStrategyRunRequestMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers 412 naming the chosen models AND the named fallbacks when none of either can run (ruling 7)", async () => {
+    const { getPolicy, setPolicy } = await import("../src/lib/db");
+    const { DEFAULT_REQUEST_USER_ID } = await import("../src/lib/request-user");
+    // A Code CLI-only model cannot run on a route that is not Code CLI.
+    setPolicy(
+      {
+        ...getPolicy(DEFAULT_REQUEST_USER_ID),
+        llmModel: "__rotate__",
+        llmRotationModels: ["claude-opus-latest"],
+        llmFallbackModels: ["muse-wonder-1.0-contributor"]
+      },
+      DEFAULT_REQUEST_USER_ID
+    );
+    eligibleRotationPoolSpy.mockResolvedValue({ pool: [], skipped: ["claude-opus-latest"], skipReasons: { "claude-opus-latest": "no_key" }, availability: "not_checked" });
+    const { POST } = await import("../app/api/strategy/run/route");
+
+    const response = await POST(runOnce());
+
+    expect(response.status).toBe(412);
+    const summary = ((await response.json()) as { summary: string }).summary;
+    expect(summary).toContain("No model in the Green Model(s) list can run: claude-opus-latest (no API key).");
+    expect(summary).toContain("No named fallback can run either: muse-wonder-1.0-contributor (not available on this route).");
     expect(queueStrategyRunRequestMock).not.toHaveBeenCalled();
   });
 

@@ -25,7 +25,17 @@ import { canonicalModelId } from "./model-identity";
 import { ROTATION_SELECTION_MAX_ID_LENGTH, setMemberModelId } from "./model-rotation-selection";
 import { normalizeSymbol } from "./money";
 import { pickHeadlineAlpha } from "./outcome-horizons";
-import type { ModelSeatUnavailableReason, ModelSelectionMode, SeatModelSelection, SocraticOutcomeHorizonRow } from "./types";
+import {
+  SEAT_NOTE_LIST_MAX,
+  SEAT_NOTE_MODEL_MAX,
+  SEAT_NOTE_REASON_MAX,
+  type ModelSeatUnavailableReason,
+  type ModelSelectionMode,
+  type ModelServedFrom,
+  type ModelSkipNote,
+  type SeatModelSelection,
+  type SocraticOutcomeHorizonRow
+} from "./types";
 
 /** The Red Team's verdict on the proposal.  `unavailable`: the Red chain could not answer
  *  (`redTeamVerdict.available === false`).  `not-reviewed`: the proposal carries no verdict. */
@@ -211,28 +221,93 @@ const SEAT_UNAVAILABLE_REASONS: Record<ModelSeatUnavailableReason, true> = {
   no_eligible_model: true
 };
 /** Cap on the seat-unavailable sentence kept on the ledger.  The longest real one lists every entry
- *  of a stored set (at most 40, each id at most 64 characters, each with a reason of at most 34)
- *  plus two fixed sentences: about 4,300 characters.  5,000 keeps every real message whole and
- *  bounds a malformed one, which is cut with an ellipsis rather than dropped. */
-const SEAT_UNAVAILABLE_MESSAGE_MAX = 5000;
+ *  of a stored set (at most 40, each id at most 64 characters, each with a reason of at most 34),
+ *  since owner ruling 7 (Dec 2, 2026) every named fallback that could not start either (the named
+ *  list holds at most 40 entries too), plus three fixed sentences: about 8,500 characters.  9,000
+ *  keeps every real message whole and bounds a malformed one, which is cut with an ellipsis rather
+ *  than dropped. */
+const SEAT_UNAVAILABLE_MESSAGE_MAX = 9000;
 
 /** A stamped list of set members (or demoted members) as the permanent ledger keeps it: strings
  *  only, trimmed, blanks dropped, an entry whose model id (marker excluded) is longer than a saved
- *  set allows dropped, at most SELECTION_SET_MAX entries.  The run stamps ids that already pass
- *  these rules, so this only bounds a malformed or older stamp. */
-function boundedModelIdList(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
+ *  set allows dropped, at most `max` entries.  The run stamps ids that already pass these rules, so
+ *  this only bounds a malformed or older stamp.  `cut` says it dropped a real model id (one too
+ *  long) or cut the list at its cap, so the receipt records `setTruncated` (owner, Dec 2, 2026:
+ *  "never silently ignore anything").  A value that is not a model id at all (a number, a null, a
+ *  blank) carries no model, so dropping it is not a cut. */
+function boundedModelIdList(value: unknown, max: number = SELECTION_SET_MAX): { list: string[]; cut: boolean } {
+  if (!Array.isArray(value)) return { list: [], cut: false };
   const out: string[] = [];
+  let cut = false;
   for (const entry of value) {
     if (typeof entry !== "string") continue;
     const trimmed = entry.trim();
+    if (!trimmed) continue;
     const modelId = setMemberModelId(trimmed);
-    if (!modelId || modelId.length > ROTATION_SELECTION_MAX_ID_LENGTH) continue;
+    if (!modelId || modelId.length > ROTATION_SELECTION_MAX_ID_LENGTH) {
+      cut = true;
+      continue;
+    }
+    if (out.length >= max) {
+      cut = true;
+      break;
+    }
     out.push(trimmed);
-    if (out.length >= SELECTION_SET_MAX) break;
   }
-  return out;
+  return { list: out, cut };
 }
+
+/** Bound a text to `max` characters, cutting with an ellipsis. */
+function cutTo(text: string, max: number): { text: string; cut: boolean } {
+  return text.length > max ? { text: `${text.slice(0, max - 1)}…`, cut: true } : { text, cut: false };
+}
+
+/** A stamped list of skip notes (`{ model, reason }`) as the ledger keeps it: well-formed notes
+ *  only, the model cut to `SEAT_NOTE_MODEL_MAX` characters and the reason to `SEAT_NOTE_REASON_MAX`,
+ *  at most `SEAT_NOTE_LIST_MAX` notes.  `cut` says it cut a note's text or the list at its cap (a
+ *  malformed entry with no model or reason carries nothing, so dropping it is not a cut). */
+function boundedSkipNoteList(value: unknown): { list: ModelSkipNote[]; cut: boolean } {
+  if (!Array.isArray(value)) return { list: [], cut: false };
+  const out: ModelSkipNote[] = [];
+  let cut = false;
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const source = entry as Record<string, unknown>;
+    const model = typeof source.model === "string" ? source.model.trim() : "";
+    const reason = typeof source.reason === "string" ? source.reason.trim() : "";
+    if (!model || !reason) continue;
+    if (out.length >= SEAT_NOTE_LIST_MAX) {
+      cut = true;
+      break;
+    }
+    const boundedModel = cutTo(model, SEAT_NOTE_MODEL_MAX);
+    const boundedReason = cutTo(reason, SEAT_NOTE_REASON_MAX);
+    cut = cut || boundedModel.cut || boundedReason.cut;
+    out.push({ model: boundedModel.text, reason: boundedReason.text });
+  }
+  return { list: out, cut };
+}
+
+/** A stamped list of plain model ids for a note field (`coolingMembers`): each cut to
+ *  `SEAT_NOTE_MODEL_MAX` characters, at most `SEAT_NOTE_LIST_MAX`. */
+function boundedNoteIdList(value: unknown): { list: string[]; cut: boolean } {
+  if (!Array.isArray(value)) return { list: [], cut: false };
+  const out: string[] = [];
+  let cut = false;
+  for (const entry of value) {
+    if (typeof entry !== "string" || !entry.trim()) continue;
+    if (out.length >= SEAT_NOTE_LIST_MAX) {
+      cut = true;
+      break;
+    }
+    const bounded = cutTo(entry.trim(), SEAT_NOTE_MODEL_MAX);
+    cut = cut || bounded.cut;
+    out.push(bounded.text);
+  }
+  return { list: out, cut };
+}
+
+const SERVED_FROM_VALUES: readonly ModelServedFrom[] = ["chosen", "named-fallback"];
 
 function seatUnavailableOrNull(value: unknown): SeatModelSelection["unavailable"] | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -274,8 +349,10 @@ export function normalizeSeatModelSelection(value: unknown): SeatModelSelection 
   const mode = SELECTION_MODES.find((candidate) => candidate === source.mode);
   if (!mode) return null;
   const selection: SeatModelSelection = { mode };
+  let truncated = false;
   const set = boundedModelIdList(source.set);
-  if (set.length > 0) selection.set = set;
+  truncated = truncated || set.cut;
+  if (set.list.length > 0) selection.set = set.list;
   const effort = textOrNull(source.effort);
   if (effort) selection.effort = effort;
   const failoverFrom = textOrNull(source.failoverFrom);
@@ -289,9 +366,26 @@ export function normalizeSeatModelSelection(value: unknown): SeatModelSelection 
   if (typeof source.ownerSet === "boolean") selection.ownerSet = source.ownerSet;
   if (source.ownerExplicitSameModel === true) selection.ownerExplicitSameModel = true;
   const demoted = boundedModelIdList(source.demotedForFailures);
-  if (demoted.length > 0) selection.demotedForFailures = demoted;
+  truncated = truncated || demoted.cut;
+  if (demoted.list.length > 0) selection.demotedForFailures = demoted.list;
   const unavailable = seatUnavailableOrNull(source.unavailable);
   if (unavailable) selection.unavailable = unavailable;
+  // ST-4692 (owner ruling 7 and "never silently ignore anything", Dec 2, 2026): which kind of model
+  // served, and the run-time notes of the draw and the chain, each bounded like the stamp.
+  const servedFrom = SERVED_FROM_VALUES.find((candidate) => candidate === source.servedFrom);
+  if (servedFrom) selection.servedFrom = servedFrom;
+  const unservable = boundedSkipNoteList(source.unservableMembers);
+  truncated = truncated || unservable.cut;
+  if (unservable.list.length > 0) selection.unservableMembers = unservable.list;
+  const cooling = boundedNoteIdList(source.coolingMembers);
+  truncated = truncated || cooling.cut;
+  if (cooling.list.length > 0) selection.coolingMembers = cooling.list;
+  if (source.coolingFailOpen === true) selection.coolingFailOpen = true;
+  if (source.historyUnavailable === true) selection.historyUnavailable = true;
+  const skippedFallbacks = boundedSkipNoteList(source.skippedFallbacks);
+  truncated = truncated || skippedFallbacks.cut;
+  if (skippedFallbacks.list.length > 0) selection.skippedFallbacks = skippedFallbacks.list;
+  if (source.setTruncated === true || truncated) selection.setTruncated = true;
   return selection;
 }
 

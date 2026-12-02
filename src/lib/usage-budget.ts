@@ -30,10 +30,11 @@ import { audit } from "./db";
 import { createDurableMap } from "./durable-state";
 import type { TradingPolicy } from "./types";
 import { resolveOpenAiModel } from "./llm-request";
-import { modelCredentialService } from "./llm-provider";
+import { modelCredentialService, resolveLlmEndpoint } from "./llm-provider";
 import { catalogEntryFor } from "./llm-model-catalog";
 import { isSameModelLine } from "./model-identity";
 import { isModelRotationSentinel } from "./llm-reasoning";
+import { isModelIdText } from "./model-rotation-selection";
 import { usageMonitorBaseUrl, usageMonitorToken, usageMonitorEnabled } from "./usage-monitor-push";
 import { alertUsageLimitHit } from "./usage-limit-alerts";
 import {
@@ -503,11 +504,25 @@ export interface BudgetSameLineException {
   /** `moved_to_other_line`: a cheaper model on another line was found.  `not_downgraded`: none
    *  exists, so this seat keeps its model for this run.  `red_reviews_from_fallbacks` (Green only):
    *  Green takes its plain downgrade onto Red's line because Red has another reviewer on another
-   *  line; the review skips Red's primary and uses that reviewer (lead decision D1). */
+   *  line with a key and a model for this user (`redReviewer`); the review skips Red's primary and
+   *  uses that reviewer (lead decision D1). */
   outcome: "moved_to_other_line" | "not_downgraded" | "red_reviews_from_fallbacks";
   /** The model line the other seat runs on, which this seat had to stay off. */
   otherSeatModel: string;
+  /** `red_reviews_from_fallbacks` only (ST-4692 final review, money-path-1): the first of Red's
+   *  other reviewers on another line that has an API key and a model for this user, the reviewer
+   *  the review turns to first once it skips Red's primary. */
+  redReviewer?: string;
+  /** Green `not_downgraded` only, and only when there were some (money-path-1; owner, Dec 2, 2026:
+   *  "never silently ignore anything"): Red's other reviewers on another line that were NOT counted
+   *  as reviewers because they have no API key or no route for this user.  At most
+   *  `BUDGET_UNUSABLE_REVIEWERS_MAX` names; `redReviewersUnusableTotal` is the full count. */
+  redReviewersUnusable?: string[];
+  redReviewersUnusableTotal?: number;
 }
+
+/** Most of Red's unusable reviewers a same-line exception names (the total is kept beside them). */
+export const BUDGET_UNUSABLE_REVIEWERS_MAX = 5;
 
 /** The decision's view of the run: the two seat models, and Red's other reviewers this run (its
  *  named fallback list, or for a rotating Red the other set or pool members it can fall back to). */
@@ -517,13 +532,82 @@ type BudgetPolicyView = {
   redTeamFallbackModels?: readonly unknown[] | null;
 };
 
-/** True when one of Red's other reviewers is on a line other than `line`, so a proposal on `line`
- *  still gets a review after the primary is skipped (lead decision D1). */
-function redHasReviewerOffLine(redFallbacks: BudgetPolicyView["redTeamFallbackModels"], line: string): boolean {
-  if (!Array.isArray(redFallbacks)) return false;
-  return redFallbacks.some(
-    (entry) => typeof entry === "string" && entry.trim() !== "" && !isModelRotationSentinel(entry) && !isSameModelLine(entry, line)
-  );
+/** Whether one of Red's other reviewers can review this run: a key and a model for this user. */
+type RedReviewerProbe = (model: string) => boolean;
+
+const RED_REVIEW_PROBE_URL = "https://api.openai.com/v1/chat/completions";
+
+/**
+ * ST-4692 final review (money-path-1): the probe the decision uses to count one of Red's other
+ * reviewers, the same check the review makes before it calls a fallback (red-team.ts: a key and a
+ * model from `resolveLlmEndpoint` on the Red route).  Each probe has its own try/catch returning
+ * false, so one unresolvable entry is simply not a reviewer and never turns the whole decision into
+ * the outer fail-open (which would drop a legitimate skip or downgrade).
+ */
+function redReviewerProbe(userId: string): RedReviewerProbe {
+  return (model) => {
+    // ST-4692 r3 (W7): the review never calls a named entry that is not model-id text ("foo bar";
+    // `notAModelNamedEntryNote` in ./model-rotation), so it is never counted as a reviewer here.
+    if (!isModelIdText(model)) return false;
+    try {
+      const endpoint = resolveLlmEndpoint({ redTeamLlmModel: model }, userId, RED_REVIEW_PROBE_URL, "red");
+      return Boolean(endpoint.key && endpoint.model);
+    } catch {
+      return false;
+    }
+  };
+}
+
+/**
+ * Red's other reviewers on a line other than `line`, in chain order: the first that can review
+ * (`reviewer`, so a proposal on `line` still gets a review after the primary is skipped, lead
+ * decision D1), and the model ids before it that cannot (no key or route).  Probing stops at the
+ * first that can.  An entry that is not a model at all (a blank, the old "every offered model"
+ * marker, or text that is not a model ID such as "foo bar") is skipped: the review never calls it,
+ * and the Strategy page and the run's receipt already name it as "not a model ID", so it is neither
+ * counted nor named here as having no key or route (ST-4692 r3, W7).  ST-4692 final review
+ * (money-path-1): a listed fallback with no key used to count as a reviewer, so Green was
+ * downgraded onto Red's line and every opening was held.
+ */
+function redReviewersOffLine(
+  redFallbacks: BudgetPolicyView["redTeamFallbackModels"],
+  line: string,
+  canReview: RedReviewerProbe
+): { reviewer?: string; unusable: string[] } {
+  const unusable: string[] = [];
+  if (!Array.isArray(redFallbacks)) return { unusable };
+  const seen = new Set<string>();
+  for (const entry of redFallbacks) {
+    if (typeof entry !== "string") continue;
+    const model = entry.trim();
+    if (!model || isModelRotationSentinel(model) || !isModelIdText(model) || isSameModelLine(model, line) || seen.has(model)) continue;
+    seen.add(model);
+    if (canReview(model)) return { reviewer: model, unusable };
+    unusable.push(model);
+  }
+  return { unusable };
+}
+
+/** Longest model reference a same-line exception carries (the receipts' 64-character bound); a
+ *  longer stored entry is cut to 61 characters plus "...", so the cut shows. */
+const BUDGET_NOTE_MODEL_MAX = 64;
+
+function budgetNoteModel(model: string): string {
+  return model.length > BUDGET_NOTE_MODEL_MAX ? `${model.slice(0, BUDGET_NOTE_MODEL_MAX - 3)}...` : model;
+}
+
+/** "a, b and 2 more" for the unusable reviewers an exception names (`total` counts them all). */
+function unusableReviewerList(names: readonly string[], total: number): string {
+  const more = total - names.length;
+  return `${names.join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
+/** The words a budget note adds when Red's listed reviewers were not counted (money-path-1). */
+function unusableReviewersClause(exception: Pick<BudgetSameLineException, "redReviewersUnusable" | "redReviewersUnusableTotal">): string {
+  const names = exception.redReviewersUnusable ?? [];
+  if (names.length === 0) return "";
+  const total = Math.max(exception.redReviewersUnusableTotal ?? names.length, names.length);
+  return ` it can use (${unusableReviewerList(names, total)} ${total === 1 ? "has" : "have"} no API key or route)`;
 }
 
 /** Every strictly cheaper step down `model`'s own downgrade chain, cheapest last (bounded). */
@@ -562,7 +646,7 @@ export async function evaluateBudgetForRun(
     if (!usageBudgetEnforceEnabled() || !usageMonitorEnabled()) return NO_DECISION;
     const status = deps.status ?? (await getBudgetStatusCached({ fetchImpl: deps.fetchImpl }));
     if (!status) return NO_DECISION; // unknown → fail-open
-    return computeBudgetDecision(policy, status, modelCredentialService(resolveOpenAiModel(policy), userId));
+    return computeBudgetDecision(policy, status, modelCredentialService(resolveOpenAiModel(policy), userId), redReviewerProbe(userId));
   } catch {
     return NO_DECISION; // fail-open
   }
@@ -579,7 +663,10 @@ export async function evaluateBudgetForRun(
 function computeBudgetDecision(
   policy: BudgetPolicyView,
   status: BudgetStatus,
-  primaryProvider: string
+  primaryProvider: string,
+  /** Whether one of Red's other reviewers can review for this user (`redReviewerProbe`); both
+   *  callers pass the same probe, so enforcement and the advisory preview agree. */
+  canReview: RedReviewerProbe
 ): BudgetRunDecision {
   // Resolve the models that will ACTUALLY serve this run, matching resolveLlmEndpoint. NO MODEL
   // DEFAULTS (owner directive 2026-07-07): both resolve to the user's explicit choices, or "" when
@@ -607,16 +694,19 @@ function computeBudgetDecision(
   // - Red's downgrade made the collision: Red moves to the cheapest model further down ITS OWN
   //   chain that is on another line; with none, Red is not downgraded.
   // - Green's downgrade landed on the line Red stays on: when Red has another reviewer on another
-  //   line (its named fallbacks, or the other members a rotating Red can fall back to), Green takes
-  //   its plain downgrade as before and the review skips Red's primary (D1).  Otherwise Green is not
-  //   downgraded.  Never a skipped cycle: at 79d9194b this path was a downgrade, not the "already
-  //   the cheapest tier" hard stop, and a downgrade here would hold every opening.
+  //   line that can run for this user (its named fallbacks, or the other members a rotating Red can
+  //   fall back to; ST-4692 final review, money-path-1: with a key and a model, not merely listed),
+  //   Green takes its plain downgrade as before and the review skips Red's primary (D1).  Otherwise
+  //   Green is not downgraded, and a listed reviewer that could not run is named.  Never a skipped
+  //   cycle: at 79d9194b this path was a downgrade, not the "already the cheapest tier" hard stop,
+  //   and a downgrade here would hold every opening.
   let sameModelLineException: BudgetSameLineException | undefined;
   const finalGreen = () => cheaperGreen ?? greenModel;
   const finalRed = () => cheaperRed ?? redModel;
   if (redModel && !isSameModelLine(greenModel, redModel) && isSameModelLine(finalGreen(), finalRed())) {
     const redOther = cheaperModelChain(redModel).filter((model) => !isSameModelLine(model, finalGreen()));
     const redAlt = redOther[redOther.length - 1];
+    const redReviewers = () => redReviewersOffLine(policy.redTeamFallbackModels, finalGreen(), canReview);
     if (redAlt) {
       sameModelLineException = { seat: "red", wouldHaveUsed: finalRed(), uses: redAlt, outcome: "moved_to_other_line", otherSeatModel: finalGreen() };
       cheaperRed = redAlt;
@@ -624,27 +714,35 @@ function computeBudgetDecision(
       // Red's own downgrade made the collision and Red has nowhere else to go: no Red downgrade.
       sameModelLineException = { seat: "red", wouldHaveUsed: finalRed(), uses: redModel, outcome: "not_downgraded", otherSeatModel: finalGreen() };
       cheaperRed = undefined;
-    } else if (redHasReviewerOffLine(policy.redTeamFallbackModels, finalGreen())) {
-      // Green's downgrade landed on Red's line, and Red has another reviewer on another line.
-      sameModelLineException = {
-        seat: "green",
-        wouldHaveUsed: finalGreen(),
-        uses: finalGreen(),
-        outcome: "red_reviews_from_fallbacks",
-        otherSeatModel: finalRed()
-      };
     } else {
-      // Green's downgrade landed on Red's line and Red has no reviewer anywhere else: Green keeps its
-      // model.  (Green's chain cannot step past Red's line here: below Red's model the downgrade
-      // chain is Red's own, which this branch already found to have nothing on another line.)
-      sameModelLineException = {
-        seat: "green",
-        wouldHaveUsed: finalGreen(),
-        uses: greenModel,
-        outcome: "not_downgraded",
-        otherSeatModel: finalRed()
-      };
-      cheaperGreen = undefined;
+      const { reviewer, unusable } = redReviewers();
+      if (reviewer) {
+        // Green's downgrade landed on Red's line, and Red has another reviewer on another line.
+        sameModelLineException = {
+          seat: "green",
+          wouldHaveUsed: finalGreen(),
+          uses: finalGreen(),
+          outcome: "red_reviews_from_fallbacks",
+          otherSeatModel: finalRed(),
+          redReviewer: budgetNoteModel(reviewer)
+        };
+      } else {
+        // Green's downgrade landed on Red's line and Red has no reviewer anywhere else that can run:
+        // Green keeps its model.  (Green's chain cannot step past Red's line here: below Red's model
+        // the downgrade chain is Red's own, which this branch already found to have nothing on
+        // another line.)
+        sameModelLineException = {
+          seat: "green",
+          wouldHaveUsed: finalGreen(),
+          uses: greenModel,
+          outcome: "not_downgraded",
+          otherSeatModel: finalRed(),
+          ...(unusable.length > 0
+            ? { redReviewersUnusable: unusable.slice(0, BUDGET_UNUSABLE_REVIEWERS_MAX).map(budgetNoteModel), redReviewersUnusableTotal: unusable.length }
+            : {})
+        };
+        cheaperGreen = undefined;
+      }
     }
   }
   const exception = sameModelLineException ? { sameModelLineException } : {};
@@ -664,7 +762,7 @@ function computeBudgetDecision(
     };
   }
   const withheldNote = greenWithheldForRed
-    ? `  "${greenModel}" was not downgraded: every cheaper tier is the Red Team's model line (${redModel}) and the Red Team has no other reviewer.`
+    ? `  "${greenModel}" was not downgraded: every cheaper tier is the Red Team's model line (${redModel}) and the Red Team has no other reviewer${unusableReviewersClause(sameModelLineException ?? {})}.`
     : "";
 
   const redChanged = !!cheaperRed && cheaperRed !== redModel;
@@ -689,6 +787,62 @@ function computeBudgetDecision(
   };
 }
 
+/** A budget decision that kept a team off its cheaper model (D16), as the run summary shows it. */
+export interface BudgetDowngradeWithheldNote {
+  team: "green" | "red";
+  reason: string;
+}
+
+/**
+ * The sentences a strategy run shows about what the usage budget did to its models (ST-4692;
+ * owner, Dec 2, 2026: "never silently ignore anything for every single part of the app"), plus
+ * the structured note for a team kept off its cheaper model so the Red Team keeps a reviewer on
+ * another model line (lead decision D16: the `downgrade_withheld` audit, or a downgrade whose
+ * same-line exception kept one team on its model).  `before` is what the run would have served
+ * without the budget.  Empty when the budget changed nothing.  Pure.
+ */
+export function budgetRunModelNotes(
+  decision: Pick<BudgetRunDecision, "downgraded" | "llmModel" | "redTeamLlmModel" | "sameModelLineException">,
+  before: { llmModel?: string | null; redTeamLlmModel?: string | null }
+): { notes: string[]; downgradeWithheld?: BudgetDowngradeWithheldNote } {
+  const notes: string[] = [];
+  const exception = decision.sameModelLineException;
+  const redMoved = exception?.seat === "red" && exception.outcome === "moved_to_other_line";
+  if (decision.downgraded) {
+    if (decision.llmModel && decision.llmModel !== before.llmModel) {
+      notes.push(`Usage budget: the Green Team runs on ${decision.llmModel} instead of ${before.llmModel || "its chosen model"}.`);
+    }
+    if (decision.redTeamLlmModel && decision.redTeamLlmModel !== before.redTeamLlmModel && !redMoved) {
+      notes.push(`Usage budget: the Red Team reviews with ${decision.redTeamLlmModel} instead of ${before.redTeamLlmModel || "its chosen model"}.`);
+    }
+  }
+  let downgradeWithheld: BudgetDowngradeWithheldNote | undefined;
+  if (exception) {
+    if (exception.outcome === "not_downgraded") {
+      const reason =
+        exception.seat === "green"
+          ? `Usage budget: the Green Team kept ${exception.uses} instead of the cheaper ${exception.wouldHaveUsed}, because that is the Red Team's model line (${exception.otherSeatModel}) and the Red Team has no other reviewer${unusableReviewersClause(exception)}.`
+          : `Usage budget: the Red Team kept ${exception.uses} instead of the cheaper ${exception.wouldHaveUsed}, because that is the model line that proposes this run (${exception.otherSeatModel}).`;
+      notes.push(reason);
+      downgradeWithheld = { team: exception.seat, reason };
+    } else if (exception.outcome === "moved_to_other_line") {
+      notes.push(
+        `Usage budget: the Red Team reviews with ${exception.uses} rather than ${exception.wouldHaveUsed}, which is on the model line that proposes this run (${exception.otherSeatModel}).`
+      );
+    } else {
+      // ST-4692 final review (money-path-1): the decision takes this outcome only when one of Red's
+      // other reviewers on another line has a key and a model, and the note names the first one
+      // (the review tries it first after skipping Red's primary), rather than promising a review.
+      notes.push(
+        `Usage budget: the Green Team's cheaper model ${exception.uses} is on the Red Team's model line (${exception.otherSeatModel}), so the Red Team skips that model and tries its other models${
+          exception.redReviewer ? `, starting with ${exception.redReviewer}` : ""
+        }.`
+      );
+    }
+  }
+  return { notes, ...(downgradeWithheld ? { downgradeWithheld } : {}) };
+}
+
 /**
  * ADVISORY preview of what `evaluateBudgetForRun` WOULD decide, ignoring the USAGE_BUDGET_ENFORCE
  * gate (only `usageMonitorEnabled()` still applies — no monitor configured means nothing to
@@ -705,7 +859,7 @@ export async function previewBudgetDecision(
     if (!usageMonitorEnabled()) return NO_DECISION;
     const status = deps.status ?? (await getBudgetStatusCached({ fetchImpl: deps.fetchImpl }));
     if (!status) return NO_DECISION;
-    return computeBudgetDecision(policy, status, modelCredentialService(resolveOpenAiModel(policy), userId));
+    return computeBudgetDecision(policy, status, modelCredentialService(resolveOpenAiModel(policy), userId), redReviewerProbe(userId));
   } catch {
     return NO_DECISION;
   }

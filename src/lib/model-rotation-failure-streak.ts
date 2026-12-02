@@ -34,11 +34,17 @@ const MAX_TRACKED_KEYS = 5_000;
 /** Same literal as HAND_TYPED_SET_MEMBER_PREFIX (./model-rotation-selection); repeated to keep this module import-light. */
 const HAND_TYPED_PREFIX = "custom:";
 
+/**
+ * Pinned on `globalThis` so every copy of this module in a Next.js bundle shares ONE map: the draw
+ * (./model-rotation) and the failure recorders (./strategy, ./red-team) can sit in different route
+ * chunks, and a module-local map per copy would let the draw read a streak the recorder never
+ * wrote to.
+ */
 declare global {
   // eslint-disable-next-line no-var
-  var __rotationFailureStreaks: Map<string, StreakEntry> | undefined;
+  var __st4692RotationFailureStreaks: Map<string, StreakEntry> | undefined;
 }
-const streaks = globalThis.__rotationFailureStreaks ?? (globalThis.__rotationFailureStreaks = new Map<string, StreakEntry>());
+const streaks: Map<string, StreakEntry> = (globalThis.__st4692RotationFailureStreaks ??= new Map());
 
 function streakKey(input: RotationFailureStreakInput): string | null {
   const userId = typeof input.userId === "string" ? input.userId.trim() : "";

@@ -9,7 +9,22 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, afterAll } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const originalEnv = {
+  DATABASE_URL: process.env.DATABASE_URL,
+  OPS_READ_TOKEN: process.env.OPS_READ_TOKEN,
+  OPS_DIAGNOSTIC_TOKEN: process.env.OPS_DIAGNOSTIC_TOKEN,
+  ADMIN_REINDEX_TOKEN: process.env.ADMIN_REINDEX_TOKEN
+};
+afterAll(() => {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 const READ = "ops-read-test-token";
 const DIAG = "ops-diag-test-token";
@@ -19,12 +34,6 @@ type Handler = (request: Request) => Promise<Response>;
 let auth: typeof import("../src/lib/ops-auth");
 const readRoutes: Array<[string, Handler]> = [];
 const controlRoutes: Array<[string, Handler]> = [];
-
-const originalDatabaseUrl = process.env.DATABASE_URL;
-afterAll(() => {
-  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
-  else process.env.DATABASE_URL = originalDatabaseUrl;
-});
 
 beforeAll(async () => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-ops-read-auth-${randomUUID()}.db`)}`;

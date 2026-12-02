@@ -19,10 +19,18 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { openRouterSlugFor } from "../src/lib/llm-model-catalog";
 import type { TradeProposal, TradingPolicy } from "../src/lib/types";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-red-self-review-${randomUUID()}.db`)}`;
@@ -65,7 +73,7 @@ function buyProposal(overrides: Partial<TradeProposal> = {}): TradeProposal {
     tradeThesisTag: "t",
     entryMarketRegime: "t",
     ...overrides
-  } as TradeProposal;
+  };
 }
 
 /** A user whose own OpenRouter key resolves every catalog model (no operator key in play). */
@@ -154,7 +162,11 @@ describe("D17: today's production shape (two Single Model seats with named fallb
     expect(rows[0]).toMatchObject({ context: "red-team", status: "success", attempt_index: 1 });
   });
 
-  it("a Red fallback list that names Green's model changes nothing when nothing fails: one call, no skip receipt", async () => {
+  // CHANGED EXPECTATION (owner, Dec 2, 2026: "never silently ignore anything for every single part
+  // of the app, I hate it when things are silently ignored."): was "..., one call, no skip receipt"
+  // (red-review-v4 kept a skipped fallback of a review its primary answered as a console warning).
+  // The review still makes one call to Red's primary; the skip is now on the audit and the receipt.
+  it("a Red fallback list that names Green's model changes no call when nothing fails, and the skip is recorded", async () => {
     const userId = await openRouterUser();
     const { setPolicy } = await import("../src/lib/db");
     const { debateProposal } = await import("../src/lib/red-team");
@@ -173,8 +185,12 @@ describe("D17: today's production shape (two Single Model seats with named fallb
     expect(result.model).toBe(B);
     expect(seen.models).toEqual([wire(B)]);
     expect(result.selection?.attempt).toBe(1);
-    // red-review-v4: the skipped fallback was never going to be called, so no receipt is written.
-    expect(await auditsOfKind(userId, "red_team_self_review_skipped")).toEqual([]);
+    // Was: no receipt (red-review-v4).  Now the skipped fallback is recorded, saying the review never
+    // got past its primary, and the Red receipt lists it with why.
+    const skipped = await auditsOfKind(userId, "red_team_self_review_skipped");
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]).toMatchObject({ proposerModel: A, primarySkipped: false, reviewMovedPastPrimary: false, skipped: [A] });
+    expect(result.selection?.skippedFallbacks).toEqual([{ model: A, reason: "same model line as the proposer" }]);
     expect(await auditsOfKind(userId, "red_team_llm_failover")).toEqual([]);
     expect((await usageRows(userId)).map((row) => row.status)).toEqual(["success"]);
   });
@@ -479,6 +495,12 @@ describe("D16: a usage-budget downgrade never makes Red review the proposer's li
       downgraded: { redTeamLlmModel: "claude-sonnet-latest" },
       after: { redTeamLlmModel: "claude-haiku-latest" }
     });
+    // ST-4692 repair (F5/S9): the exception is on this trade's Red receipt too, so its card says
+    // why the reviewer is not the cheaper model the run summary names.
+    expect(result.selection?.skippedFallbacks).toContainEqual({
+      model: "claude-sonnet-latest",
+      reason: "budget downgrade not used: same model line as the proposer"
+    });
   });
 
   it("with no cheaper model on another line, Red is not downgraded for this review and the exception is recorded", async () => {
@@ -503,6 +525,8 @@ describe("D16: a usage-budget downgrade never makes Red review the proposer's li
     const exceptions = (await auditsOfKind(userId, "usage_budget_enforced")).filter((row) => row.action === "red_downgrade_exception");
     expect(exceptions).toHaveLength(1);
     expect(exceptions[0]).toMatchObject({ outcome: "not_downgraded", after: { redTeamLlmModel: "gpt-6.1-terra" } });
+    // ST-4692 repair (F5/S9): on the receipt too.
+    expect(result.selection?.skippedFallbacks?.some((note) => note.reason === "budget downgrade not used: same model line as the proposer")).toBe(true);
   });
 
   it("a downgrade that did not land on the proposer's line is left alone", async () => {

@@ -5,9 +5,23 @@
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AUTHENTICATED_IDENTITY_SOURCE_HEADER, AUTHENTICATED_IDENTITY_SOURCES } from "../src/lib/auth/strip-identity";
 import { AUTHENTICATED_EMAIL_HEADER } from "../src/lib/request-user";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const originalEnv = {
+  DATABASE_URL: process.env.DATABASE_URL,
+  OPENROUTER_MANAGEMENT_KEY: process.env.OPENROUTER_MANAGEMENT_KEY,
+  OPENROUTER_ADMIN_KEY: process.env.OPENROUTER_ADMIN_KEY
+};
+afterAll(() => {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 const MANAGEMENT_KEY = "test-management-key";
 const INFERENCE_KEY = "test-inference-key";

@@ -18,11 +18,17 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   // ST-4692 (D1, D2): the Red seat receipt the run stamped on the proposal, so the trace labels a
   // hold for want of an independent reviewer as such.  Read-only, like the scorecard.
   const redSeatUnavailable = linkedProposal?.modelSelection?.red?.unavailable;
+  // ST-4692 repair (web-9): both teams' receipts, so the decision page shows the proposal's Model
+  // Notes for any account's decision (the console snapshot holds only the operating account's
+  // recent proposals).  Read-only, like the scorecard.
+  const modelSelection = linkedProposal?.modelSelection;
   const payload: SocraticDecisionTrace = {
     decision,
     ...(decision.runId ? { run: getStrategyRunById(decision.runId, userId) } : {}),
     ...(scorecard ? { scorecard } : {}),
-    ...(redSeatUnavailable ? { redSeatUnavailable } : {})
+    ...(redSeatUnavailable ? { redSeatUnavailable } : {}),
+    ...(modelSelection ? { modelSelection } : {}),
+    linkedProposalFound: Boolean(linkedProposal)
   };
   return NextResponse.json(payload);
 }

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import type { DroppedModelEntry } from "./model-rotation-selection";
 import { PolicyUpdateSchema } from "./policy-update-schema";
 import type { TradingPolicy } from "./types";
 
@@ -53,4 +54,26 @@ export function mobileStrategyModelSettings(accountId: string, policy: ModelPoli
   };
   const revision = createHash("sha256").update(JSON.stringify([accountId, settings])).digest("hex");
   return { accountId, revision, settings };
+}
+
+/**
+ * The PUT receipt: the read projection plus `droppedEntries`, every model entry this save left
+ * out (owner rule, Dec 2: never drop anything silently).  CHANGED (ST-4692 repair S3/C1, the
+ * contract agreed with JET, OWNER-RULINGS-2026-12-02 items 6-7): present only when the save left
+ * something out, each item `{ field, entry, reason }` with `reason` a stable code (`legacy_entry`
+ * or `duplicate`); `droppedEntriesTotal` is added only when more were left out than the 40 listed.
+ * Both sit BESIDE `settings` and are not part of `revision`, so the receipt's revision still
+ * matches the next GET.  The attempt order (chosen models, then named fallbacks) is runner-only,
+ * so neither the read nor the receipt carries an ordering field.
+ */
+export function mobileStrategyModelReceipt(
+  accountId: string,
+  policy: ModelPolicy,
+  dropped: { droppedEntries?: readonly DroppedModelEntry[]; droppedEntriesTotal?: number } = {}
+) {
+  return {
+    ...mobileStrategyModelSettings(accountId, policy),
+    ...(dropped.droppedEntries && dropped.droppedEntries.length > 0 ? { droppedEntries: [...dropped.droppedEntries] } : {}),
+    ...(typeof dropped.droppedEntriesTotal === "number" ? { droppedEntriesTotal: dropped.droppedEntriesTotal } : {})
+  };
 }

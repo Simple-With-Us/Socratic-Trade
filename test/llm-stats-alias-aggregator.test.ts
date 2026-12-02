@@ -7,11 +7,19 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { llmStatsCompositionText, type LlmStatsPayload } from "../app/admin/llm-stats/llm-stats-client";
 import { aggregateLlmStats, aggregateLlmStatsWindows, LLM_STATS_ROLE_CONTEXTS, parseLlmStatsRole, type LlmClassStatRow } from "../src/lib/llm-stats";
 import { getDb } from "../src/lib/db";
 import { recordLlmUsage } from "../src/lib/llm-usage";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-llmstats-${randomUUID()}.db`)}`;

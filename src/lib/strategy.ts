@@ -75,22 +75,34 @@ import {
 } from "./strategy-prompts";
 import { CODE_CLI_NOT_CONFIGURED_MESSAGE, isUnavailableModelResolutionError, resolveLlmEndpoint } from "./llm-provider";
 import {
+  budgetSubstituteServedFrom,
+  rotatingRedReviewersForBudget,
   isModelRotationSentinel,
+  mergeSeatRunNotes,
+  movedNamedFallbackNotes,
+  NAMED_FALLBACK_SKIP_REASONS,
+  greenEveryOfferedUntriedNamedSentence,
+  namedFallbackEntryNotes,
+  namedFallbackRepeatNotes,
   namedFallbacksAfterSet,
+  notAModelNamedEntryNote,
   orderGreenNamedFallbacksForRed,
+  pickSeatRunNotes,
   planRotationImplicitFallbacks,
   recordOpenRouterModelNotFound,
   resolveModelRotationForRun,
-  type RotationSeatReceipt
+  seatRunNotes,
+  type RotationSeatReceipt,
+  type SeatSelectionRunReceipt
 } from "./model-rotation";
 import {
   isConfiguredModelSet,
   isOwnerExplicitSameModelPair,
   modelSelectionModeFor,
-  resolveModelSetRotationMode,
-  type SeatSelectionReceipt
+  resolveModelSetRotationMode
 } from "./model-rotation-selection";
 import { noteRotationMemberAnswer, noteRotationMemberFailure } from "./model-rotation-failure-streak";
+import { budgetModelNotUsedReason, seatModelNoteLines } from "./model-note-lines";
 import { maybeOpenRouterCreditsExhaustedHint } from "./openrouter-credits";
 import { buildLlmRequestBody, llmAuthHeaders, extractLlmText, extractJsonPayload, detectLlmTruncation, toGeminiJsonSchema } from "./llm-call";
 import { describeProviderErrorDetail, humanizeLlmError, humanizeLlmTransportError } from "./llm-errors";
@@ -171,7 +183,7 @@ import {
 } from "./broker-account-questionnaire";
 import { brokerHeldExitBlockReason, evaluateBrokerHeldExitAvailability } from "./broker-held-orders";
 import { notifyStaleLimitOrders } from "./stale-limit-orders";
-import { checkBudgetAndAlert, evaluateBudgetForRun, formatBudgetAdvisory, getBudgetStatusCached, notifyBudgetSkip, previewBudgetDecision, usageBudgetEnforceEnabled } from "./usage-budget";
+import { budgetRunModelNotes, checkBudgetAndAlert, evaluateBudgetForRun, formatBudgetAdvisory, getBudgetStatusCached, notifyBudgetSkip, previewBudgetDecision, usageBudgetEnforceEnabled } from "./usage-budget";
 import { avgReturnCorrelation, correlationProfile } from "./correlation";
 import { stressScenario, type StressPositionInput } from "./stress-scenario";
 import { assertLivePreflight } from "./preflight-live-guard";
@@ -273,7 +285,7 @@ import {
   type SocraticOverrideResolution
 } from "./socratic-runtime";
 import { indexSocraticDecisionMemory } from "./socratic-memory";
-import type { ApprovedEscalation, DecisionStep, EquityOrder, EquityPosition, ExecutionMode, FillEvent, FillSource, HumanReviewReasonCode, HumanReviewReasonReceipt, LlmReasoningEffort, MarketFactorBreakdown, MarketQuote, MarketQuoteSummary, MarketScan, ModelSelectionMode, OrderSide, PolicyDecision, Portfolio, ProposalScorecard, ProposalScorecardChecklistItem, RationaleDiversity, ReviewedOrder, ScoringWeights, SeatModelSelection, SocraticDecisionCase, SocraticEvidenceItem, SocraticRagAttribution, TradingPolicy, TradeProposal, StopPlanStyle } from "./types";
+import type { ApprovedEscalation, DecisionStep, EquityOrder, EquityPosition, ExecutionMode, FillEvent, FillSource, HumanReviewReasonCode, HumanReviewReasonReceipt, LlmReasoningEffort, MarketFactorBreakdown, MarketQuote, MarketQuoteSummary, MarketScan, ModelSelectionMode, ModelServedFrom, ModelSkipNote, OrderSide, PolicyDecision, Portfolio, ProposalScorecard, ProposalScorecardChecklistItem, RationaleDiversity, ReviewedOrder, ScoringWeights, SeatModelSelection, SeatRunNotes, SocraticDecisionCase, SocraticEvidenceItem, SocraticRagAttribution, TradingPolicy, TradeProposal, StopPlanStyle } from "./types";
 import type { LlmKeySource, PositionStopPlan } from "./db-api-keys";
 import { STOP_PLAN_FALLBACK_STOP_PCT, STOP_PLAN_STYLES } from "./types";
 import { computeRationaleDiversity } from "./rationale-diversity";
@@ -383,6 +395,43 @@ export interface StrategyLlmStep {
   completionTokens?: number;
   responseAttempts?: Array<{ provider: string; model: string; finishReason?: string; truncated?: boolean; wireOutputCap?: number; completionTokens?: number }>;
   reason?: string;
+  /** Owner ruling 7: on the completed Green step of a team drawing from models, whether one of
+   *  its chosen models or one of its named fallbacks served. */
+  servedFrom?: ModelServedFrom;
+  /** ST-4692 repair (S1): on the Green step (completed or failed), every entry of the Green chain
+   *  the call did not use, with why (blank or old entries, no key, no route, a paused provider,
+   *  fallbacks left unused after a Code CLI model), so the llm_step audit records them even when
+   *  no proposal carries the receipt.  Bounded; present only when non-empty. */
+  skippedFallbacks?: ModelSkipNote[];
+  /** ST-4692 repair (S1): on the Green step, the chosen models the draw or the chain left out, with
+   *  why.  Bounded; present only when non-empty. */
+  unservableMembers?: ModelSkipNote[];
+}
+
+/**
+ * A usage-budget decision that kept a team off its cheaper model so the Red Team still has a
+ * reviewer on another model line (lead decision D16, audit `usage_budget_enforced` with action
+ * "downgrade_withheld", or a "downgrade" whose `sameModelLineException` outcome is
+ * "not_downgraded").  Shown on the run summary; `reason` is the plain sentence the owner reads.
+ */
+export interface StrategyRunDowngradeWithheld {
+  team: "green" | "red";
+  reason: string;
+}
+
+/** ST-4692 repair (S1): the Green receipt's Model Notes lines as run-summary notes, each starting
+ *  with "Green Team:" (one of `RUN_SUMMARY_NOTE_PREFIXES`, so every summary reader splits them off
+ *  before classifying a failure).  Empty when there is nothing to say. */
+function greenTeamSummaryNotes(receipt: SeatModelSelection | undefined): string[] {
+  return seatModelNoteLines(receipt).map((line) => `Green Team: ${line}`);
+}
+
+/** Append the run's model notes to its summary, each after the repo's sentence gap (U+00A0 then a
+ *  space; owner rule for every sentence a human reads). */
+function appendModelNotes(summary: string, notes: readonly string[]): string {
+  const base = summary.trimEnd();
+  const ended = /[.!?]$/.test(base) ? base : `${base}.`;
+  return notes.reduce((text, note) => `${text}  ${note}`, ended);
 }
 
 export interface StrategyResult {
@@ -396,6 +445,16 @@ export interface StrategyResult {
   llmSteps?: StrategyLlmStep[];
   /** Advisory only — rationale-diversity check result (improvement-program item #8). Never affects proposal generation or selection. */
   rationaleDiversity?: RationaleDiversity;
+  /** ST-4692 (owner, Dec 2, 2026: "never silently ignore anything"): sentences about the models
+   *  this run used in place of the owner's choice (a usage-budget downgrade, or a downgrade kept
+   *  off so Red keeps a reviewer).  ST-4692 repair (S1): also, for a run whose Green call kept no
+   *  proposal, the Green Team's Model Notes lines, each starting "Green Team:".  Each is also
+   *  appended to `summary`, which the Activity list and the Run Once result show (every summary
+   *  reader splits them off first: src/lib/run-summary-notes.ts).  Absent when there is nothing to
+   *  say. */
+  modelNotes?: string[];
+  /** The structured twin of the "kept off its cheaper model" note in `modelNotes`. */
+  downgradeWithheld?: StrategyRunDowngradeWithheld;
 }
 
 class StrategyLlmStepFailure extends Error {
@@ -403,13 +462,22 @@ class StrategyLlmStepFailure extends Error {
   /** ST-4692 addendum W12: an attempt of the failed chain answered HTTP 402 or an empty HTTP-200,
    *  the symptoms of an exhausted OpenRouter balance.  Only such a failure gets the credits hint. */
   creditsSignal: boolean;
+  /** ST-4692 repair (S1): the failed Green chain's receipt (draw notes plus every chain entry it
+   *  did not use), so the run summary can say what was skipped when no proposal carries it. */
+  greenSeatSelection?: SeatModelSelection;
 
-  constructor(message: string, llmSteps: StrategyLlmStep[], cause: unknown, options: { creditsSignal?: boolean } = {}) {
+  constructor(
+    message: string,
+    llmSteps: StrategyLlmStep[],
+    cause: unknown,
+    options: { creditsSignal?: boolean; greenSeatSelection?: SeatModelSelection } = {}
+  ) {
     super(message);
     this.name = "StrategyLlmStepFailure";
     this.llmSteps = llmSteps;
     this.cause = cause;
     this.creditsSignal = options.creditsSignal === true;
+    if (options.greenSeatSelection) this.greenSeatSelection = options.greenSeatSelection;
   }
 }
 
@@ -595,6 +663,15 @@ export async function runStrategyOnce(
   const lockGuard = startStrategyLockGuard({ owner: runId, userId, connectedAccountId });
 
   let result: StrategyResult;
+  // ST-4692 (owner, Dec 2, 2026: "never silently ignore anything"): what the usage budget did to
+  // this run's models, shown on the run summary (and so on the Activity list and the Run Once
+  // result).  Filled at the budget enforcement point below; read by every exit after it.
+  const runModelNotes: string[] = [];
+  let runDowngradeWithheld: StrategyRunDowngradeWithheld | undefined;
+  // ST-4692 repair (S1): the Green receipt of a run whose Green call kept no proposal, so its
+  // notes (chosen models that could not run, a named start, skipped fallbacks) reach the run
+  // summary when no proposal card carries them.  Set after the Green call; read by every exit.
+  let greenReceiptWithoutProposal: SeatModelSelection | undefined;
   const completedProposalResults: StrategyResult["proposals"] = [];
   let llmSteps: StrategyLlmStep[] = [];
   // W12: how far the run got (recorded on the strategy_run audit when it fails), and what is
@@ -709,11 +786,16 @@ export async function runStrategyOnce(
       // Do not collapse this into "Choose both team models" — rotation IS the model choice.
       // ST-4692 review (lead decision D2): a non-empty Green set with nothing servable fails the run
       // closed and names the set and why, instead of quietly drawing from the whole pool.
+      // ST-4692 repair (S11): a Green Team drawing from every offered model does not start at its
+      // named fallbacks (ruling 7 is applied to a team with chosen models; extending it is the
+      // lead's call), so the failure names them instead of leaving them silently untried.
       const reason = greenSeatUnavailable
         ? greenSeatUnavailable.message
-        : emptyReason === "availability_unavailable"
-          ? LLM_ROTATION_AVAILABILITY_UNAVAILABLE_STRATEGY_MESSAGE
-          : LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE;
+        : `${
+            emptyReason === "availability_unavailable"
+              ? LLM_ROTATION_AVAILABILITY_UNAVAILABLE_STRATEGY_MESSAGE
+              : LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE
+          }${greenEveryOfferedUntriedNamedSentence(policy.llmFallbackModels)}`;
       console.error(`[Strategy] ${reason}`);
       audit(
         "run_failed_rotation",
@@ -736,23 +818,23 @@ export async function runStrategyOnce(
     // it): the CONCRETE models (never the "__rotate__" sentinel) and, per lead decision D16, Red's
     // other reviewers this run, so a Green downgrade onto Red's line is taken only when Red still
     // has a reviewer on another line.  A rotating Red falls back to the other members it drew from
-    // (its own set) and then its named list (owner ruling 7), or, over the whole pool, its named
-    // list and the pool.
+    // (its own set) and then its named list (owner ruling 7).  Over the whole pool, ST-4692 final
+    // review (money-path-1): exactly the chain the run gives it, its named list when that list is
+    // not empty, else the pool (`planRotationImplicitFallbacks` builds the implicit pool chain only
+    // for an empty named list), so pool members Red will never try are not counted as reviewers.
+    // The decision itself counts only reviewers with a key and a model for this user.
     const budgetPolicyView = {
       ...policy,
       ...rotationOverride,
       ...(redRotationSeat
         ? {
-            redTeamFallbackModels: redRotationSeat.ownerSet
-              ? [
-                  ...(redRotationSeat.failoverOrder ?? []),
-                  ...namedFallbacksAfterSet({
-                    named: policy.redTeamFallbackModels,
-                    storedSet: policy.redTeamRotationModels,
-                    pick: rotationOverride.redTeamLlmModel
-                  })
-                ]
-              : [...(Array.isArray(policy.redTeamFallbackModels) ? policy.redTeamFallbackModels : []), ...(redRotationPool ?? [])]
+            redTeamFallbackModels: rotatingRedReviewersForBudget({
+              redSeat: redRotationSeat,
+              named: policy.redTeamFallbackModels,
+              storedSet: policy.redTeamRotationModels,
+              pick: rotationOverride.redTeamLlmModel,
+              pool: redRotationPool
+            })
           }
         : {})
     };
@@ -1391,6 +1473,17 @@ export async function runStrategyOnce(
         connectedAccountId
       );
     }
+    // ST-4692 (owner, Dec 2, 2026: "never silently ignore anything"): what the budget did to this
+    // run's models is shown on the run summary, not only in the audit (keyed off the same-line
+    // exception too, so a mixed decision — Red downgraded, Green kept — is shown as well).
+    {
+      const budgetNotes = budgetRunModelNotes(enforceDecision, {
+        llmModel: rotationOverride.llmModel ?? policy.llmModel,
+        redTeamLlmModel: rotationOverride.redTeamLlmModel ?? policy.redTeamLlmModel
+      });
+      runModelNotes.push(...budgetNotes.notes);
+      if (budgetNotes.downgradeWithheld) runDowngradeWithheld = budgetNotes.downgradeWithheld;
+    }
     // Derived, run-scoped policy used ONLY for LLM-model resolution (proposeTrades, debateProposal,
     // proposal revalidation, and the post-mortem reflection pass below) — never passed to setPolicy or
     // autoRevertOnCapBreach, which continue to use the pristine `policy` object so a cap-breach demotion
@@ -1429,7 +1522,14 @@ export async function runStrategyOnce(
     // the named list is ever used.  A seat rotating over the whole pool keeps the rules above.
     const explicitGreenFallbacks = Array.isArray(gatePolicy.llmFallbackModels) ? gatePolicy.llmFallbackModels : [];
     const explicitRedFallbacks = Array.isArray(gatePolicy.redTeamFallbackModels) ? gatePolicy.redTeamFallbackModels : [];
-    const { green: implicitGreenFallbacks, red: implicitRedFallbacks, greenInSet, redInSet } = planRotationImplicitFallbacks({
+    const {
+      green: implicitGreenFallbacks,
+      red: implicitRedFallbacks,
+      greenInSet,
+      redInSet,
+      greenInSetLeftOut,
+      redInSetLeftOut
+    } = planRotationImplicitFallbacks({
       userId,
       greenRotationPool,
       redRotationPool,
@@ -1445,19 +1545,24 @@ export async function runStrategyOnce(
     // Owner ruling 7: the named tail after each in-set chain (empty for a seat not in its set).
     // `pick` is the model the seat STARTS with (after any usage-budget downgrade), so it is never
     // tried twice.
+    // A seat that STARTED at a named fallback (no chosen model could start, owner ruling 7) has an
+    // empty in-set part, so its chain is the rest of its named list (the start itself is `pick`).
+    // A budget downgrade of a named start never puts the start itself back in the chain (as a
+    // downgraded chosen pick is not in its in-set chain either).
+    const notTheStart = (start: string | undefined) => (model: string) => !start || model !== start;
     const greenNamedAfterSet = greenInSet
       ? namedFallbacksAfterSet({
           named: explicitGreenFallbacks,
           storedSet: policy.llmRotationModels,
           pick: runLlmOverride.llmModel ?? rotationOverride.llmModel
-        })
+        }).filter(notTheStart(greenRotationSeat?.startedAtNamedFallback ? rotationOverride.llmModel : undefined))
       : [];
     const redNamedAfterSet = redInSet
       ? namedFallbacksAfterSet({
           named: explicitRedFallbacks,
           storedSet: policy.redTeamRotationModels,
           pick: runLlmOverride.redTeamLlmModel ?? rotationOverride.redTeamLlmModel
-        })
+        }).filter(notTheStart(redRotationSeat?.startedAtNamedFallback ? rotationOverride.redTeamLlmModel : undefined))
       : [];
     // ST-4692 review (lead decision D1, d1-named-failover): when Green fails over down its NAMED
     // list (the whole list for a single model, or the named tail after its set), an entry on the
@@ -1480,6 +1585,13 @@ export async function runStrategyOnce(
     const orderedGreenNamedFallbacks = greenUsesNamedList ? orderGreenNamed(explicitGreenFallbacks) : undefined;
     const greenNamedListReordered =
       orderedGreenNamedFallbacks !== undefined && orderedGreenNamedFallbacks.some((entry, index) => entry !== explicitGreenFallbacks[index]);
+    // ST-4692 repair (S5): a named fallback the D1 reorder moved behind entries listed after it is
+    // on Green's receipt with why (the Settings sentence says "in the order listed").
+    const greenNamedReorderNotes: ModelSkipNote[] = greenInSet
+      ? movedNamedFallbackNotes(greenNamedAfterSet, orderGreenNamed(greenNamedAfterSet))
+      : orderedGreenNamedFallbacks !== undefined
+        ? movedNamedFallbackNotes(explicitGreenFallbacks, orderedGreenNamedFallbacks)
+        : [];
     const runPolicy: RunnablePolicy = {
       ...gatePolicy,
       ...rotationOverride,
@@ -1502,34 +1614,109 @@ export async function runStrategyOnce(
     // put both seats on one model" (a drawn or downgraded pair in runPolicy would look like the
     // owner's pick); the Red model before a budget downgrade lets the review move Red to another
     // line when the downgraded reviewer turns out to be the proposer's line (a Green failover).
-    const redReviewSeatFacts: { storedSeatPolicy: RunnablePolicy; redModelBeforeBudgetDowngrade?: string } = {
+    // ST-4692 final review (receipts-2): the stored Red named list too, so a reviewer the budget
+    // substituted is labelled by what it is (a chosen model, a named fallback, or neither).
+    const redReviewSeatFacts: {
+      storedSeatPolicy: RunnablePolicy;
+      storedRedFallbackModels?: readonly unknown[] | null;
+      redModelBeforeBudgetDowngrade?: string;
+      namedFallbacks?: string[];
+    } = {
       storedSeatPolicy: policy,
+      storedRedFallbackModels: Array.isArray(policy.redTeamFallbackModels) ? policy.redTeamFallbackModels : null,
       ...(runLlmOverride.redTeamLlmModel
         ? { redModelBeforeBudgetDowngrade: rotationOverride.redTeamLlmModel ?? gatePolicy.redTeamLlmModel ?? undefined }
         : {})
     };
+    // ST-4692 final review (receipts-2): when the usage budget swapped the model Green starts with
+    // for a cheaper one, that model is labelled by what it is, never "chosen" by default: a chosen
+    // model, a named fallback, or neither (then the receipt leaves `servedFrom` out; the run's
+    // "Usage budget:" note above names the swap).
+    const greenBudgetStart: { servedFrom?: ModelServedFrom } | undefined = runLlmOverride.llmModel
+      ? {
+          servedFrom: budgetSubstituteServedFrom({
+            model: runLlmOverride.llmModel,
+            chosen: greenRotationSeat ? policy.llmRotationModels : [policy.llmModel],
+            named: policy.llmFallbackModels
+          })
+        }
+      : undefined;
     // How each seat's model was chosen this run (ST-4692), for the usage rows and the proposal
     // stamp.  A fixed seat is "single"; a rotating seat names its mode and the set it drew from.
     // ST-4692 review: also whether it drew from the owner's own set, which members were demoted
     // for failing (D5), the owner's explicit same-model pairing (D1), and, for a Red seat left
     // with no reviewer, why (D1/D2: the review reads it to say why the opening is held).
-    const seatReceiptExtras = (seat: RotationSeatReceipt): Omit<SeatSelectionReceipt, "mode" | "set"> => ({
+    //
+    // Owner, Dec 2, 2026 ("never silently ignore anything"): each receipt also carries what the
+    // draw and the chain skipped, with why: chosen models that could not run, members paused after
+    // an access error, a history read that failed, and named fallback entries that are not models
+    // (a blank, or the old "every offered model" marker; never called, so recorded here) or that
+    // were passed over before a named start (owner ruling 7).
+    const seatReceiptExtras = (seat: RotationSeatReceipt): Omit<SeatSelectionRunReceipt, "mode" | "set"> => ({
       ownerSet: seat.ownerSet,
       ...(seat.demotedForFailures && seat.demotedForFailures.length > 0 ? { demotedForFailures: [...seat.demotedForFailures] } : {}),
-      ...(seat.ownerExplicitSameModel ? { ownerExplicitSameModel: true as const } : {})
+      ...(seat.ownerExplicitSameModel ? { ownerExplicitSameModel: true as const } : {}),
+      ...(seat.startedAtNamedFallback ? { startedAtNamedFallback: true as const } : {}),
+      ...pickSeatRunNotes(seat.notes)
     });
-    const greenSeatSelection: SeatSelectionReceipt = greenRotationSeat
-      ? { mode: greenRotationSeat.selectionMode, set: greenRotationSeat.set, ...seatReceiptExtras(greenRotationSeat) }
-      : { mode: "single" };
-    const redSeatSelection: SeatSelectionReceipt = redRotationSeat
-      ? { mode: redRotationSeat.selectionMode, set: redRotationSeat.set, ...seatReceiptExtras(redRotationSeat) }
+    // ST-4692 repair (F1/S2, F4/S4, S5): chosen models the in-set chain left out (the other team's
+    // line, a pause, the per-run limit), and named entries moved behind or listed twice, are on the
+    // receipt too.
+    // ST-4692 final repair (R-C): "listed more than once" only where the chain really skips the
+    // repeat: a team drawing from its chosen models, whose named tail `namedFallbacksAfterSet`
+    // dedupes (a named start too: `planNamedFallbackStart` judges each model once).  A team holding
+    // one model, or drawing from every offered model with its named list as the chain, calls a
+    // repeated named entry once per listing (the Green and Red fallback loops do not dedupe), so
+    // its receipt does not claim the repeat was skipped.  Which models the chain calls is unchanged.
+    const greenNamedEntryNotes = seatRunNotes({
+      skippedFallbacks: [
+        ...namedFallbackEntryNotes(explicitGreenFallbacks),
+        ...(greenInSet ? namedFallbackRepeatNotes(explicitGreenFallbacks) : []),
+        ...(greenNamedReorderNotes ?? [])
+      ],
+      unservableMembers: greenInSetLeftOut ?? []
+    });
+    const redNamedEntryNotes = seatRunNotes({
+      skippedFallbacks: [...namedFallbackEntryNotes(explicitRedFallbacks), ...(redInSet ? namedFallbackRepeatNotes(explicitRedFallbacks) : [])],
+      unservableMembers: redInSetLeftOut ?? []
+    });
+    const greenSeatSelection: SeatSelectionRunReceipt = greenRotationSeat
+      ? {
+          mode: greenRotationSeat.selectionMode,
+          set: greenRotationSeat.set,
+          ...seatReceiptExtras(greenRotationSeat),
+          ...mergeSeatRunNotes(greenRotationSeat.notes, greenNamedEntryNotes)
+        }
+      : { mode: "single", ...greenNamedEntryNotes };
+    const redSeatSelection: SeatSelectionRunReceipt = redRotationSeat
+      ? {
+          mode: redRotationSeat.selectionMode,
+          set: redRotationSeat.set,
+          ...seatReceiptExtras(redRotationSeat),
+          ...mergeSeatRunNotes(redRotationSeat.notes, redNamedEntryNotes)
+        }
       : redSeatUnavailable && isModelRotationSentinel(policy.redTeamLlmModel)
         ? {
             mode: modelSelectionModeFor(true, resolveModelSetRotationMode(policy.redTeamRotationMode)),
             ownerSet: isConfiguredModelSet(policy.redTeamRotationModels),
-            unavailable: { reason: redSeatUnavailable.reason, message: redSeatUnavailable.message }
+            unavailable: { reason: redSeatUnavailable.reason, message: redSeatUnavailable.message },
+            ...mergeSeatRunNotes(redSeatUnavailable.notes, redNamedEntryNotes)
           }
-        : { mode: "single" };
+        : { mode: "single", ...redNamedEntryNotes };
+    // Owner ruling 7: which entries of each seat's run chain are named fallbacks (the rest are
+    // chosen models), so the call that serves can say which kind served.  A seat drawing from its
+    // chosen models: the named tail after them.  A seat on the whole pool with no named list: its
+    // implicit chain (no named entry).  Otherwise the chain is the owner's named list.
+    const stringsOnly = (list: readonly unknown[]): string[] =>
+      list.filter((entry): entry is string => typeof entry === "string").map((entry) => entry.trim()).filter(Boolean);
+    const greenNamedChain: string[] = greenInSet
+      ? orderGreenNamed(greenNamedAfterSet)
+      : implicitGreenFallbacks.length > 0
+        ? []
+        : stringsOnly(orderedGreenNamedFallbacks ?? explicitGreenFallbacks);
+    const redNamedChain: string[] = redInSet ? [...redNamedAfterSet] : implicitRedFallbacks.length > 0 ? [] : stringsOnly(explicitRedFallbacks);
+    // The Red review needs the named part of its chain too (red-team.ts tags each attempt).
+    redReviewSeatFacts.namedFallbacks = redNamedChain;
 
     // ── Per-user/day LLM budget ceiling ────────────────────────────────────
     // Computed HERE, AFTER the non-LLM safety work (pending-fill reconciliation + drawdown/volatility
@@ -2950,6 +3137,8 @@ export async function runStrategyOnce(
         budgetAdvisory,
         prefetched: prefetchedFills,
         seatSelection: greenSeatSelection,
+        namedFallbacks: greenNamedChain,
+        ...(greenBudgetStart ? { budgetStart: greenBudgetStart } : {}),
         ...(fmpRightsClaim && fmpDerivedProvenance.length > 0
           ? { fmpRightsClaim, fmpDerivedProvenance }
           : {})
@@ -2979,6 +3168,7 @@ export async function runStrategyOnce(
       );
       llmSteps = proposed.llmSteps;
       adversaryContext = proposed.adversaryContext;
+      if (proposed.proposals.length === 0) greenReceiptWithoutProposal = proposed.greenSeatSelection;
       // Only complete prompt evidence earns outcome attribution/usefulness credit. Truncated rows
       // remain valuable assembly telemetry, but must not be promoted into realized-return learning.
       const consumedEvidenceRefs = new Set(
@@ -5501,7 +5691,7 @@ export async function runStrategyOnce(
     // by the decision path, this is a skip — not a successful "evaluated 0 proposals" completion.
     const finishStatus: StrategyRunFinishStatus =
       skipLlmDueToBudget && tradeCount === 0 && results.length === 0 ? "skipped_budget" : "completed";
-    const summary = skipLlmDueToBudget && finishStatus === "skipped_budget"
+    let summary = skipLlmDueToBudget && finishStatus === "skipped_budget"
       ? [
           "Strategy run skipped — LLM/RAG budget or reservation blocked reasoning after risk maintenance.",
           expiry.expired > 0 ? `Expired ${expiry.expired} stale proposal${expiry.expired === 1 ? "" : "s"}.` : "",
@@ -5525,6 +5715,12 @@ export async function runStrategyOnce(
         ]
           .filter(Boolean)
           .join(" ");
+    // ST-4692: what the usage budget did to this run's models (shown, never silent), after the
+    // repo's sentence gap.
+    // ST-4692 repair (S1): and, for a Green call that kept no proposal, what the Green chain did
+    // not use (no proposal card carries those notes).
+    const shownModelNotes = skipLlmDueToBudget ? [] : [...runModelNotes, ...greenTeamSummaryNotes(greenReceiptWithoutProposal)];
+    if (finishStatus === "completed" && shownModelNotes.length > 0) summary = appendModelNotes(summary, shownModelNotes);
 
     // Persist diversity result as an advisory audit event (no schema migration needed).
     // Account-attributed like strategy_run/signal_snapshot so the Activity feed can say
@@ -5541,8 +5737,19 @@ export async function runStrategyOnce(
       portfolio: finalSnapshotPortfolio,
       positions
     });
-    result = { runId, status: finishStatus, summary, proposals: results, marketScan, accountNumber: policy.accountNumber, llmSteps, rationaleDiversity };
-    
+    result = {
+      runId,
+      status: finishStatus,
+      summary,
+      proposals: results,
+      marketScan,
+      accountNumber: policy.accountNumber,
+      llmSteps,
+      rationaleDiversity,
+      ...(finishStatus === "completed" && shownModelNotes.length > 0 ? { modelNotes: [...shownModelNotes] } : {}),
+      ...(finishStatus === "completed" && !skipLlmDueToBudget && runDowngradeWithheld ? { downgradeWithheld: runDowngradeWithheld } : {})
+    };
+
     // Phase 7: Async trigger post-mortem reflection. Skipped when LLM work was budget/reservation-suppressed
     // (it spends LLM via withLlmGeneration + semantic gate, whose checks read only the committed ledger, not
     // the live reservation). The finally holds the reservation until this promise settles so the reflection
@@ -5572,6 +5779,19 @@ export async function runStrategyOnce(
       const creditsHint = await maybeOpenRouterCreditsExhaustedHint();
       if (creditsHint) summary = `${summary}  ${creditsHint}`;
     }
+    // ST-4692: what the usage budget did to this run's models is shown on a failed run too (never
+    // on the kill-switch sentence, whose exact text selects its event type).
+    // ST-4692 repair (S1): a failed Green chain also says what it did not use, and why (the
+    // failure carries the Green receipt; no proposal card does).
+    const failedRunNotes = isKillSwitch
+      ? []
+      : [
+          ...runModelNotes,
+          ...greenTeamSummaryNotes(
+            error instanceof StrategyLlmStepFailure && error.greenSeatSelection ? error.greenSeatSelection : greenReceiptWithoutProposal
+          )
+        ];
+    if (failedRunNotes.length > 0) summary = appendModelNotes(summary, failedRunNotes);
     // W12: what the strategy_run audit records about this failure (recording only).
     runFailureFacts = strategyRunFailureFacts(error, runPhase);
     finishStrategyRun(runId, "failed", summary, userId);
@@ -5582,7 +5802,9 @@ export async function runStrategyOnce(
       summary,
       proposals: completedProposalResults,
       accountNumber: policy.accountNumber,
-      ...(llmSteps.length > 0 ? { llmSteps } : {})
+      ...(llmSteps.length > 0 ? { llmSteps } : {}),
+      ...(failedRunNotes.length > 0 ? { modelNotes: failedRunNotes } : {}),
+      ...(!isKillSwitch && runDowngradeWithheld ? { downgradeWithheld: runDowngradeWithheld } : {})
     };
     if (isKillSwitch) {
       await sendNotification({ type: "kill_switch", title: "Kill switch blocked strategy run", payload: { runId, summary } }, { policy, userId });
@@ -5903,6 +6125,9 @@ interface ProposeTradesResult {
    *  the single Red Team review happens post-sizing in the strategy loop. */
   proposals: TradeProposal[];
   llmSteps: StrategyLlmStep[];
+  /** ST-4692 repair (S1): the Green receipt this call stamps on its proposals (absent on a path
+   *  that made no Green call). */
+  greenSeatSelection?: SeatModelSelection;
   /**
    * R7 — evidence context for the single Red Team review: the same structured candidate evidence
    * + macro/portfolio/scorecard context the Bull prompt carried, so the reviewer can fact-check
@@ -5969,8 +6194,17 @@ async function proposeTrades(input: {
   candidateAtrStopPctBySymbol?: Record<string, number>;
   atrStopPctBySymbol?: Record<string, number>;
   /** ST-4692: how the Green seat's model was chosen this run (single model, or a draw from a
-   *  set).  Written on the usage row and stamped on every proposal.  Absent = single. */
-  seatSelection?: SeatSelectionReceipt;
+   *  set), with the run-time notes of the draw.  Written on the usage row and stamped on every
+   *  proposal.  Absent = single. */
+  seatSelection?: SeatSelectionRunReceipt;
+  /** Owner ruling 7: the entries of `policy.llmFallbackModels` that are named fallbacks (the rest
+   *  are chosen models), so the stamp can say which kind served (`servedFrom`). */
+  namedFallbacks?: readonly string[];
+  /** ST-4692 final review (receipts-2): present when the usage budget swapped the model the team
+   *  starts with for a cheaper one.  `servedFrom` is what that model is by membership
+   *  (`budgetSubstituteServedFrom`); absent when it is in neither list, so the stamp leaves
+   *  `servedFrom` out instead of calling it a chosen model. */
+  budgetStart?: { servedFrom?: ModelServedFrom };
 }): Promise<ProposeTradesResult> {
   const { url, key: openaiKey, model: resolvedModel, provider, keySource: llmKeySource, keyRef: llmKeyRef, transport } = resolveLlmEndpoint(input.policy, input.userId);
   // No resolvable LLM credential (neither the user's own key nor the operator failover) → HARD ERROR.
@@ -7218,15 +7452,49 @@ async function proposeTrades(input: {
       // it directly to the primary and fallback chain. `model` stays API-normalized.
       proposalModel: input.policy.llmModel?.trim() || model,
       // The effort THIS attempt's request was built with (ST-4692: recorded on the usage row).
-      reasoningEffort: bullReasoningEffort
+      reasoningEffort: bullReasoningEffort,
+      // Owner ruling 7: a chosen model, or the named fallback the team started at because no
+      // chosen model could start.  Read only for a team drawing from models.  ST-4692 final review
+      // (receipts-2): a model the usage budget put in place of the start is labelled by what it
+      // is, and left unlabelled when it is neither.
+      servedFrom: (input.budgetStart
+        ? input.budgetStart.servedFrom
+        : input.seatSelection?.startedAtNamedFallback
+          ? "named-fallback"
+          : "chosen") as ModelServedFrom | undefined
     }
   ];
+  const bullNamedFallbacks = new Set(input.namedFallbacks ?? []);
+  // Owner, Dec 2, 2026 ("never silently ignore anything"): every fallback this chain does not call
+  // is recorded on the proposal's Green receipt with why, as well as in the audit.
+  const bullChainSkips: ModelSkipNote[] = [];
+  // ST-4692 repair (S6): a chain entry that is one of the team's CHOSEN models (the in-set part of
+  // the chain, or the model the team starts with) is recorded as a chosen model, not as a fallback,
+  // so Model Notes never calls a chosen model a fallback.
+  const bullChosenSkips: ModelSkipNote[] = [];
+  const isChosenChainEntry = (model: string): boolean => input.seatSelection?.ownerSet === true && !bullNamedFallbacks.has(model);
+  const noteBullSkip = (note: ModelSkipNote, chosen: boolean): void => {
+    (chosen ? bullChosenSkips : bullChainSkips).push(note);
+  };
   const fallbackModelList = !url.startsWith("code-cli://") && Array.isArray(input.policy.llmFallbackModels) ? input.policy.llmFallbackModels : [];
-  for (const fallbackModel of fallbackModelList.filter((m): m is string => typeof m === "string").map((m) => m.trim()).filter(Boolean)) {
-    // The rotation sentinel is a seat value, never a model (ST-4692 review, sets-runtime-11): a
-    // stray entry resolved to model "" with a key and was sent as an empty model id.  The Red
-    // loop already skips it.
-    if (isModelRotationSentinel(fallbackModel)) continue;
+  if (url.startsWith("code-cli://") && Array.isArray(input.policy.llmFallbackModels)) {
+    // A Code CLI primary runs without a failover chain; say so for every fallback it leaves unused.
+    for (const entry of input.policy.llmFallbackModels as unknown[]) {
+      const notAModel = notAModelNamedEntryNote(entry);
+      if (notAModel) bullChainSkips.push(notAModel);
+      else noteBullSkip({ model: String(entry).trim(), reason: "not used after a Code CLI model" }, isChosenChainEntry(String(entry).trim()));
+    }
+  }
+  for (const rawFallbackModel of fallbackModelList as unknown[]) {
+    // A blank or non-text entry and the rotation sentinel are not models (ST-4692 review,
+    // sets-runtime-11: a stray sentinel resolved to model "" with a key and was sent as an empty
+    // model id).  Never called; recorded.
+    const notAModel = notAModelNamedEntryNote(rawFallbackModel);
+    if (notAModel) {
+      bullChainSkips.push(notAModel);
+      continue;
+    }
+    const fallbackModel = (rawFallbackModel as string).trim();
     // A fallback model whose provider is misconfigured (e.g. a code-cli route that is not ready)
     // throws out of resolveLlmEndpoint. Skip it like the no-credential case rather than aborting
     // the whole proposal phase and leaving the run with zero proposals.
@@ -7248,12 +7516,14 @@ async function proposeTrades(input: {
       audit("strategy_llm_failover", { reason, detail, model: fallbackModel, action: "skip", runId: input.runId, step: "bull" }, input.userId, input.policy.connectedAccountId);
       // W9: the uniform skipped-member record the inspector reads (once per run per model).
       recordLlmFallbackSkipped({ runId: input.runId, seat: "green", model: fallbackModel, reason: "route_unavailable", step: "bull", userId: input.userId, connectedAccountId: input.policy.connectedAccountId });
+      noteBullSkip({ model: fallbackModel, reason: NAMED_FALLBACK_SKIP_REASONS.route }, isChosenChainEntry(fallbackModel));
       continue;
     }
     if (!ep.key) {
       // No credential for this provider's model — skip it rather than fail.  W9: it used to leave
       // no record at all, so a configured fallback that never ran could not be explained.
       recordLlmFallbackSkipped({ runId: input.runId, seat: "green", model: fallbackModel, reason: "no_key", step: "bull", userId: input.userId, connectedAccountId: input.policy.connectedAccountId });
+      noteBullSkip({ model: fallbackModel, reason: NAMED_FALLBACK_SKIP_REASONS.noKey }, isChosenChainEntry(fallbackModel));
       continue;
     }
     const fallbackReasoningEffort = interactiveStrategyReasoningEffort(ep.model, input.policy.llmReasoningEffort);
@@ -7267,6 +7537,7 @@ async function proposeTrades(input: {
       keyRef: ep.keyRef,
       proposalModel: fallbackModel,
       reasoningEffort: fallbackReasoningEffort,
+      servedFrom: bullNamedFallbacks.has(fallbackModel) ? "named-fallback" : "chosen",
       body: buildLlmRequestBody(
         { provider: ep.provider, transport: ep.transport },
         {
@@ -7288,12 +7559,47 @@ async function proposeTrades(input: {
   // skipped (audited per skip) instead of being re-discovered dead every run; when EVERY lane is
   // cooling the full chain still runs, least-recently-failed first. Kill switch:
   // LLM_PROVIDER_COOLDOWN_DISABLED=1 (restores the unfiltered chain exactly).
-  const plannedBullAttempts = planLlmProviderAttempts(bullAttempts, {
+  const plannedBullLanes = planLlmProviderAttempts(bullAttempts, {
     step: "bull",
     runId: input.runId,
     userId: input.userId,
     connectedAccountId: input.policy.connectedAccountId
-  }).map((attempt) => ({ ...attempt, truncationRetry: false, wireOutputCapOverride: undefined as number | undefined }));
+  });
+  // A lane left out because its provider is paused after a rate or quota error is recorded on the
+  // receipt too (the planner audits each skip).
+  for (const attempt of bullAttempts) {
+    if (plannedBullLanes.includes(attempt)) continue;
+    const pausedReason = "provider paused after a rate or quota error";
+    // receipts-2: the usage budget's cheaper start that is neither a chosen model nor a named
+    // fallback is recorded as the budget's model, never filed as one of the team's own.
+    if (attempt === bullAttempts[0] && input.budgetStart && !attempt.servedFrom) {
+      bullChainSkips.push({ model: attempt.proposalModel, reason: budgetModelNotUsedReason(pausedReason) });
+      continue;
+    }
+    // The first attempt is the model the team starts with: a chosen model unless the team started
+    // at a named fallback (or, receipts-2, the budget's cheaper model is a named fallback).
+    const chosen = attempt === bullAttempts[0] ? attempt.servedFrom === "chosen" : isChosenChainEntry(attempt.proposalModel);
+    noteBullSkip({ model: attempt.proposalModel, reason: pausedReason }, chosen);
+  }
+  // ST-4692 repair (S1): the Green step records what the chain did not use (completed and failed
+  // steps alike), and a failed chain carries the Green receipt out to the run, so a run that ends
+  // with no proposal still says what was skipped and why.
+  const bullChainNotes = (): SeatRunNotes => seatRunNotes({ skippedFallbacks: bullChainSkips, unservableMembers: bullChosenSkips });
+  const bullStepSkipFields = (): { skippedFallbacks?: ModelSkipNote[]; unservableMembers?: ModelSkipNote[] } => {
+    // The draw's notes (blank or old named entries, chosen models that could not run) and this
+    // chain's own skips, so the llm_step audit holds every one of them.
+    const notes = mergeSeatRunNotes(pickSeatRunNotes(input.seatSelection), bullChainNotes());
+    return {
+      ...(notes.skippedFallbacks ? { skippedFallbacks: notes.skippedFallbacks } : {}),
+      ...(notes.unservableMembers ? { unservableMembers: notes.unservableMembers } : {})
+    };
+  };
+  const failedBullSeatSelection = (): SeatModelSelection => ({
+    mode: input.seatSelection?.mode ?? "single",
+    ...(typeof input.seatSelection?.ownerSet === "boolean" ? { ownerSet: input.seatSelection.ownerSet } : {}),
+    ...mergeSeatRunNotes(pickSeatRunNotes(input.seatSelection), bullChainNotes())
+  });
+  const plannedBullAttempts = plannedBullLanes.map((attempt) => ({ ...attempt, truncationRetry: false, wireOutputCapOverride: undefined as number | undefined }));
   // Which endpoint actually served the run (starts as the primary; updated on failover). Transport
   // and keySource are tracked too so the served step/audit trail reports the FALLBACK's transport
   // (e.g. anthropic-messages vs the primary's responses), not the primary's — accurate money-path tracing.
@@ -7326,6 +7632,9 @@ async function proposeTrades(input: {
   let bullServedAttemptIndex = 1;
   let bullServedReasoningEffort: LlmReasoningEffort | undefined = bullReasoningEffort;
   let bullFailedOverFrom: string | undefined;
+  // Owner ruling 7: whether a chosen model or a named fallback served (the attempt that answered).
+  // Undefined for a usage-budget substitute that is neither (receipts-2): then nothing is stamped.
+  let bullServedFrom: ModelServedFrom | undefined = bullAttempts[0].servedFrom;
   const bullSelectionMode: ModelSelectionMode = input.seatSelection?.mode ?? "single";
   const bullResponseAttempts: NonNullable<StrategyLlmStep["responseAttempts"]> = [];
   let bullResponseDetails: Pick<StrategyLlmStep, "finishReason" | "truncated" | "wireOutputCap" | "completionTokens"> = {};
@@ -7569,6 +7878,7 @@ async function proposeTrades(input: {
             bullServedProposalModel = attempt.proposalModel;
             bullServedAttemptIndex = bullAttemptsStarted;
             bullServedReasoningEffort = attempt.reasoningEffort;
+            bullServedFrom = attempt.servedFrom;
             // Served-by-fallback detection compares the ATTEMPT to the configured primary (not
             // `i > 0`): cooldown planning can drop the primary from the chain entirely, making a
             // fallback the first attempt.
@@ -7817,9 +8127,9 @@ async function proposeTrades(input: {
     let reason = humanizeLlmTransportError(error, { provider: lastBullAttemptProvider, model: lastBullAttemptModel, stepLabel: "Green Team proposal", timeoutMs: strategyLlmTimeoutMs(lastBullAttemptModel, input.policy.llmReasoningEffort) });
     reason = `${reason}${greenFailoverExhaustedSuffix(bullAttemptsStarted)}`;
     const failedEndpoint = remapOpenRouterTelemetry(lastBullAttemptProvider, lastBullAttemptModel);
-    const failedStep: StrategyLlmStep = { ...bullStepBase, ...failedEndpoint, ...bullResponseDetails, responseAttempts: bullResponseAttempts, status: "failed", reason };
+    const failedStep: StrategyLlmStep = { ...bullStepBase, ...failedEndpoint, ...bullResponseDetails, responseAttempts: bullResponseAttempts, status: "failed", reason, ...bullStepSkipFields() };
     recordStep(failedStep);
-    throw new StrategyLlmStepFailure(reason, llmSteps, error, { creditsSignal: bullCreditsSignal });
+    throw new StrategyLlmStepFailure(reason, llmSteps, error, { creditsSignal: bullCreditsSignal, greenSeatSelection: failedBullSeatSelection() });
   }
 
   const sanitizedBullProposals = sanitizeProposals(bullResult.proposals, maxProposals);
@@ -7873,7 +8183,12 @@ async function proposeTrades(input: {
     ...(typeof input.seatSelection?.ownerSet === "boolean" ? { ownerSet: input.seatSelection.ownerSet } : {}),
     ...(input.seatSelection?.demotedForFailures && input.seatSelection.demotedForFailures.length > 0
       ? { demotedForFailures: [...input.seatSelection.demotedForFailures] }
-      : {})
+      : {}),
+    // Owner ruling 7: a team drawing from models says whether a chosen model or a named fallback
+    // served (a single-model team keeps today's receipt).
+    ...(bullSelectionMode !== "single" && bullServedFrom ? { servedFrom: bullServedFrom } : {}),
+    // Owner, Dec 2, 2026 ("never silently ignore anything"): what the draw and this chain skipped.
+    ...mergeSeatRunNotes(pickSeatRunNotes(input.seatSelection), bullChainNotes())
   };
   const rawBullProposals = candidateBoundBullProposals.map(p => {
     const proposedTag = p.tradeThesisTag;
@@ -7942,7 +8257,10 @@ async function proposeTrades(input: {
       green: {
         ...bullSeatSelection,
         ...(bullSeatSelection.set ? { set: [...bullSeatSelection.set] } : {}),
-        ...(bullSeatSelection.demotedForFailures ? { demotedForFailures: [...bullSeatSelection.demotedForFailures] } : {})
+        ...(bullSeatSelection.demotedForFailures ? { demotedForFailures: [...bullSeatSelection.demotedForFailures] } : {}),
+        ...(bullSeatSelection.unservableMembers ? { unservableMembers: bullSeatSelection.unservableMembers.map((note) => ({ ...note })) } : {}),
+        ...(bullSeatSelection.coolingMembers ? { coolingMembers: [...bullSeatSelection.coolingMembers] } : {}),
+        ...(bullSeatSelection.skippedFallbacks ? { skippedFallbacks: bullSeatSelection.skippedFallbacks.map((note) => ({ ...note })) } : {})
       }
     },
     // APP-AUTHORED receipts only: overwrite unconditionally at this parse boundary so a
@@ -7996,7 +8314,12 @@ async function proposeTrades(input: {
     ...bullResponseDetails,
     responseAttempts: bullResponseAttempts,
     proposalCount: rawBullProposals.length,
-    ...(bullCompletedReason ? { reason: bullCompletedReason } : {})
+    ...(bullCompletedReason ? { reason: bullCompletedReason } : {}),
+    // Owner ruling 7: the run-level record of which kind of model served Green (the ops view reads
+    // it even for a run with no stored proposal).
+    ...(bullSeatSelection.servedFrom ? { servedFrom: bullSeatSelection.servedFrom } : {}),
+    // ST-4692 repair (S1): what this chain did not use is in the llm_step audit too.
+    ...bullStepSkipFields()
   });
 
   // Deterministic pre-filter: model-independent veto layer that runs before the Bear LLM.
@@ -8087,6 +8410,9 @@ async function proposeTrades(input: {
     proposals: bullProposals,
     llmSteps,
     adversaryContext,
+    // ST-4692 repair (S1): the Green receipt this run stamps on its proposals, so a run that keeps
+    // no proposal can still put the receipt's notes on its summary.
+    greenSeatSelection: bullSeatSelection,
     ...(ragPromptConsumption.consumed.length > 0 || ragPromptConsumption.retrievedButNotConsumed.length > 0
       ? { ragPromptConsumption }
       : {}),

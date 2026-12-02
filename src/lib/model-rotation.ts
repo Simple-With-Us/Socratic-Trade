@@ -58,7 +58,7 @@
 // pointer rows are no longer read or written (account-deletion cleanup still recognizes the
 // prefix for old rows).
 import { audit, getDb, resolveLlmCredential } from "./db";
-import { CATALOG_ROTATION_POOL, displaySlugFor, isCodeCliOnlyModel } from "./llm-model-catalog";
+import { CATALOG_ROTATION_POOL, catalogEntryFor, displaySlugFor, isCodeCliOnlyModel } from "./llm-model-catalog";
 import { boundedProviderErrorDetail } from "./llm-errors";
 import {
   codeCliOnlyModelServable,
@@ -71,6 +71,7 @@ import {
 } from "./llm-provider";
 import { isModelRotationSentinel, LLM_MODEL_ROTATION_SENTINEL } from "./llm-request";
 import { isSameModelLine } from "./model-identity";
+import { NAMED_FALLBACK_MOVED_REASON } from "./model-note-lines";
 import { ownModelId } from "./model-own-id";
 import {
   resolveRotationSeatPin,
@@ -82,23 +83,300 @@ import { recommendedReasoningEffortForModel } from "./model-reasoning-recommenda
 import { rotationMemberFailureStreak } from "./model-rotation-failure-streak";
 import {
   isConfiguredModelSet,
+  isModelIdText,
   isOwnerExplicitSameModelPair,
   modelSelectionModeFor,
+  OVER_LENGTH_MODEL_ID_REASON,
   resolveModelSetRotationMode,
   ROTATION_SELECTION_MAX_ENTRIES,
+  ROTATION_SELECTION_MAX_ID_LENGTH,
   rotationSetSelection,
+  sameModelRepeatReason,
+  sameModelRepeats,
   servableSetMemberIds,
   setMemberModelId,
   storedSeatModelLines,
+  type SameModelRepeat,
+  type SeatSelectionReceipt,
   type StoredSeatModelPolicy
 } from "./model-rotation-selection";
 import { getOpenRouterUserModelAvailability, isOpenRouterModelAvailable } from "./openrouter-model-availability";
-import type { LlmReasoningEffort, ModelSeatUnavailableReason, ModelSelectionMode, ModelSetRotationMode } from "./types";
+import {
+  SEAT_NOTE_LIST_MAX,
+  SEAT_NOTE_MODEL_MAX,
+  SEAT_NOTE_REASON_MAX,
+  type LlmReasoningEffort,
+  type ModelSeatUnavailableReason,
+  type ModelSelectionMode,
+  type ModelServedFrom,
+  type ModelSetRotationMode,
+  type ModelSkipNote,
+  type SeatRunNotes
+} from "./types";
 
 export { isModelRotationSentinel, LLM_MODEL_ROTATION_SENTINEL };
 // Re-exported so the owner of `types.ts` can type `TradingPolicy.rotationPin` by importing from
 // here (the module that USES the field) instead of reaching into the pin module directly.
 export { resolveRotationSeatPin, type ModelRotationPin, type RotationPinReport, type RotationSeatPinResolution };
+
+/**
+ * A seat's selection receipt as the run hands it to the call that stamps it: the shared
+ * `SeatSelectionReceipt` (model-rotation-selection.ts) plus the run-time notes (owner, Dec 2, 2026:
+ * "never silently ignore anything") and, for a team whose chosen models could not start, that the
+ * chain started at the named fallbacks (owner ruling 7).  The call adds `servedFrom` once a model
+ * has served.
+ */
+export type SeatSelectionRunReceipt = SeatSelectionReceipt & SeatRunNotes & { startedAtNamedFallback?: true };
+
+/** Cut a text to `max` characters, marking a cut with an ellipsis. */
+function cutText(text: string, max: number): { text: string; cut: boolean } {
+  return text.length > max ? { text: `${text.slice(0, max - 1)}…`, cut: true } : { text, cut: false };
+}
+
+/**
+ * The bounded form of a skip-note list for a receipt: duplicates (same model and reason) merged,
+ * each model id and reason cut to its bound, at most `SEAT_NOTE_LIST_MAX` notes.  `cut` says the
+ * list lost something, so the receipt can carry `setTruncated` (never a silent cut).
+ */
+export function boundedSkipNotes(notes: readonly ModelSkipNote[] | undefined): { notes: ModelSkipNote[]; cut: boolean } {
+  const out: ModelSkipNote[] = [];
+  const seen = new Set<string>();
+  let cut = false;
+  for (const note of notes ?? []) {
+    if (!note || typeof note.model !== "string" || typeof note.reason !== "string") continue;
+    const model = cutText(note.model.trim() || "(blank)", SEAT_NOTE_MODEL_MAX);
+    const reason = cutText(note.reason.trim() || "skipped", SEAT_NOTE_REASON_MAX);
+    const key = `${model.text}\u0000${reason.text}`;
+    if (seen.has(key)) continue;
+    if (out.length >= SEAT_NOTE_LIST_MAX) {
+      cut = true;
+      break;
+    }
+    seen.add(key);
+    cut = cut || model.cut || reason.cut;
+    out.push({ model: model.text, reason: reason.text });
+  }
+  return { notes: out, cut };
+}
+
+/** The bounded form of a list of model ids for a receipt (same bounds as `boundedSkipNotes`). */
+export function boundedNoteModelIds(models: readonly string[] | undefined): { models: string[]; cut: boolean } {
+  const out: string[] = [];
+  let cut = false;
+  for (const model of models ?? []) {
+    if (typeof model !== "string" || !model.trim()) continue;
+    const id = cutText(model.trim(), SEAT_NOTE_MODEL_MAX);
+    if (out.includes(id.text)) continue;
+    if (out.length >= SEAT_NOTE_LIST_MAX) {
+      cut = true;
+      break;
+    }
+    cut = cut || id.cut;
+    out.push(id.text);
+  }
+  return { models: out, cut };
+}
+
+/**
+ * Build a seat's run-time notes for its receipt from what the draw and the chain saw.  Every field
+ * is bounded and present only when it says something, so a run with nothing skipped stamps exactly
+ * today's receipt.  `truncated` adds `setTruncated` for a cut made before the notes were built (the
+ * set stamp cut at 40 members, for example).
+ */
+export function seatRunNotes(input: {
+  unservableMembers?: readonly ModelSkipNote[];
+  coolingMembers?: readonly string[];
+  coolingFailOpen?: boolean;
+  historyUnavailable?: boolean;
+  skippedFallbacks?: readonly ModelSkipNote[];
+  truncated?: boolean;
+}): SeatRunNotes {
+  const unservable = boundedSkipNotes(input.unservableMembers ? [...input.unservableMembers] : undefined);
+  const cooling = boundedNoteModelIds(input.coolingMembers ? [...input.coolingMembers] : undefined);
+  const skipped = boundedSkipNotes(input.skippedFallbacks ? [...input.skippedFallbacks] : undefined);
+  const truncated = Boolean(input.truncated) || unservable.cut || cooling.cut || skipped.cut;
+  return {
+    ...(unservable.notes.length > 0 ? { unservableMembers: unservable.notes } : {}),
+    ...(cooling.models.length > 0 ? { coolingMembers: cooling.models } : {}),
+    ...(input.coolingFailOpen ? { coolingFailOpen: true } : {}),
+    ...(input.historyUnavailable ? { historyUnavailable: true } : {}),
+    ...(skipped.notes.length > 0 ? { skippedFallbacks: skipped.notes } : {}),
+    ...(truncated ? { setTruncated: true } : {})
+  };
+}
+
+/** Merge two sets of run-time notes (the draw's and the call's) into one bounded set. */
+export function mergeSeatRunNotes(first: SeatRunNotes | undefined, second: SeatRunNotes | undefined): SeatRunNotes {
+  return seatRunNotes({
+    unservableMembers: [...(first?.unservableMembers ?? []), ...(second?.unservableMembers ?? [])],
+    coolingMembers: [...(first?.coolingMembers ?? []), ...(second?.coolingMembers ?? [])],
+    coolingFailOpen: Boolean(first?.coolingFailOpen || second?.coolingFailOpen),
+    historyUnavailable: Boolean(first?.historyUnavailable || second?.historyUnavailable),
+    skippedFallbacks: [...(first?.skippedFallbacks ?? []), ...(second?.skippedFallbacks ?? [])],
+    truncated: Boolean(first?.setTruncated || second?.setTruncated)
+  });
+}
+
+/** Only the run-time note fields of a receipt (for copying from one receipt into another). */
+export function pickSeatRunNotes(source: SeatRunNotes | undefined): SeatRunNotes {
+  return source ? mergeSeatRunNotes(source, undefined) : {};
+}
+
+/** The label and reason for a stored named-fallback entry that is not a model, in plain words. */
+const NOT_A_MODEL_NOTES = {
+  blank: { model: "(blank)", reason: "blank entry, not a model" },
+  legacy: { model: "(old entry)", reason: "an old setting, not a model" }
+} as const;
+
+/**
+ * The note for a stored named-fallback entry that is not a model, or undefined for a model id.
+ *
+ * ST-4692 r3 (W7): text that is not a model id (`isModelIdText`: a space, a missing comma such as
+ * "gemini-4-neon claude-haiku-latest", a control character) is not a model either.  On main a named
+ * list had no per-entry check, so such an entry can be stored; it used to be sent to the provider,
+ * could start a chain and could be written as a cooldown key, while the Strategy page said it is
+ * never used.  Every named chain skips an entry this returns a note for (the strategy.ts Green loop,
+ * the red-team.ts Red loop, `namedFallbacksAfterSet`, `planNamedFallbackStart`,
+ * `usableNamedFallbackModels`, `namedFallbackModelEntries`), so it is never called and never
+ * reaches a cooldown write, and the receipt says "not a model ID", the page's words; the text is
+ * cut to 64 characters (61 plus "...").  Every catalog spelling is model-id text (pinned in
+ * test/st-4692-r3-runtime.test.ts), so no implicit or chosen chain entry is affected.  An over-long
+ * MODEL id is still a model id here: runs call it until the next save drops it (the page says so).
+ */
+export function notAModelNamedEntryNote(entry: unknown): ModelSkipNote | undefined {
+  if (typeof entry !== "string" || !entry.trim()) return { ...NOT_A_MODEL_NOTES.blank };
+  const trimmed = entry.trim();
+  if (isModelRotationSentinel(trimmed)) return { ...NOT_A_MODEL_NOTES.legacy };
+  if (!isModelIdText(trimmed)) return { model: shownChosenEntryId(trimmed), reason: NOT_A_MODEL_ID_REASON };
+  return undefined;
+}
+
+/** Notes for every stored named-fallback entry that is not a model (a blank, a non-text value or
+ *  the old "every offered model" marker).  Such entries are never called; this says so. */
+export function namedFallbackEntryNotes(named: unknown): ModelSkipNote[] {
+  if (!Array.isArray(named)) return [];
+  const notes: ModelSkipNote[] = [];
+  for (const entry of named) {
+    const note = notAModelNamedEntryNote(entry);
+    if (note) notes.push(note);
+  }
+  return notes;
+}
+
+/**
+ * Why a second listing of one model is left out (S5): in a named fallback list, where the chain
+ * dedupes it (a team drawing from its chosen models, `namedFallbacksAfterSet`, or a named start,
+ * `planNamedFallbackStart`).  A team holding ONE model, or drawing from every offered model, calls
+ * a repeated named entry once per listing, so its receipt never says this for a named entry
+ * (ST-4692 final repair R-C).  A Green Model(s) / Red Model(s) entry the run serves as the same
+ * model as another is NOT given these words any more (ST-4692 r3, W4): its note uses
+ * `sameModelRepeatReason`, the Strategy page's words for it (`repeatedChosenEntryNote`).
+ */
+export const NAMED_FALLBACK_REPEAT_REASON = "listed more than once";
+/** Why a Green named fallback is tried after the ones listed below it (D1, S5).  Defined with the
+ *  Model Notes lines that show it (./model-note-lines). */
+export { NAMED_FALLBACK_MOVED_REASON };
+
+/** Why a named fallback of a team drawing from every offered model was not tried (S11). */
+export const EVERY_OFFERED_NAMED_NOT_TRIED_REASON = "not tried: the team draws from every offered model";
+
+/** The model entries of a stored named list (blank and old entries left out; each model once, by
+ *  its own id), in listed order. */
+export function namedFallbackModelEntries(named: unknown): string[] {
+  if (!Array.isArray(named)) return [];
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const entry of named) {
+    if (notAModelNamedEntryNote(entry)) continue;
+    const model = (entry as string).trim();
+    const own = ownModelId(model) || model;
+    if (seen.has(own)) continue;
+    seen.add(own);
+    models.push(model);
+  }
+  return models;
+}
+
+/** S11: the sentence (with its leading sentence gap) a Green failure adds when the team draws from
+ *  every offered model and has named fallbacks, which are not tried; "" when it has none. */
+export function greenEveryOfferedUntriedNamedSentence(named: unknown): string {
+  const untried = namedFallbackModelEntries(named);
+  return untried.length > 0
+    ? `  The fallback models are not tried when the Green Team draws from every offered model: ${untried.join(", ")}.`
+    : "";
+}
+
+/** Notes for every repeat listing of one model in a named fallback list (compared by the model's
+ *  own id, lead decision D4), the same key `namedFallbacksAfterSet` dedupes by.  Only for a chain
+ *  that tries each model once (S5): a team drawing from its chosen models.  A team holding one
+ *  model, or drawing from every offered model with its named list as the chain, calls a repeated
+ *  entry once per listing, so the caller leaves these out there (ST-4692 final repair R-C). */
+export function namedFallbackRepeatNotes(named: unknown): ModelSkipNote[] {
+  if (!Array.isArray(named)) return [];
+  const seen = new Set<string>();
+  const notes: ModelSkipNote[] = [];
+  for (const entry of named) {
+    if (notAModelNamedEntryNote(entry)) continue;
+    const model = (entry as string).trim();
+    const own = ownModelId(model) || model;
+    if (seen.has(own)) notes.push({ model, reason: NAMED_FALLBACK_REPEAT_REASON });
+    seen.add(own);
+  }
+  return notes;
+}
+
+/**
+ * Notes for named fallbacks a reorder moved behind entries the owner listed after them (S5: the
+ * Settings sentence says fallbacks are tried "in the order listed", so a reorder is never silent).
+ * `listed` is the order the owner saved; `ordered` is the order the chain will try.
+ *
+ * ST-4692 r3 (W2): entries are matched by OCCURRENCE, not by first index: the k-th listing of a
+ * model in `ordered` is its k-th listing in `listed`.  Before, a model listed twice ([N, N, L])
+ * found its second listing at the first one's index, so its own first copy looked like a later
+ * entry that "jumped ahead", and every run of a one-model or every-offered Green team with such a
+ * list carried a false "tried after the other fallbacks" note.  An order equal to the listed one,
+ * element by element, moved nothing and gives no note.
+ */
+export function movedNamedFallbackNotes(listed: readonly unknown[], ordered: readonly unknown[], reason: string = NAMED_FALLBACK_MOVED_REASON): ModelSkipNote[] {
+  const listedIds = listed.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").map((entry) => entry.trim());
+  const orderedIds = ordered.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").map((entry) => entry.trim());
+  if (listedIds.length === orderedIds.length && listedIds.every((model, index) => model === orderedIds[index])) return [];
+  // Each listed position of each model, in listed order.
+  const listedPositions = new Map<string, number[]>();
+  listedIds.forEach((model, index) => listedPositions.set(model, [...(listedPositions.get(model) ?? []), index]));
+  // The listed position of each ordered entry (its k-th occurrence), and back.
+  const seen = new Map<string, number>();
+  const listedAtOf = orderedIds.map((model) => {
+    const occurrence = seen.get(model) ?? 0;
+    seen.set(model, occurrence + 1);
+    return listedPositions.get(model)?.[occurrence] ?? -1;
+  });
+  const orderedAtOfListed = new Map<number, number>();
+  listedAtOf.forEach((listedAt, position) => {
+    if (listedAt >= 0) orderedAtOfListed.set(listedAt, position);
+  });
+  const notes: ModelSkipNote[] = [];
+  orderedIds.forEach((model, position) => {
+    const listedAt = listedAtOf[position]!;
+    if (listedAt < 0) return;
+    let jumpedAhead = false;
+    for (let later = listedAt + 1; later < listedIds.length && !jumpedAhead; later += 1) {
+      const laterPosition = orderedAtOfListed.get(later);
+      jumpedAhead = laterPosition !== undefined && laterPosition < position;
+    }
+    if (jumpedAhead) notes.push({ model, reason });
+  });
+  return notes;
+}
+
+/** Reason words for a named fallback the chain skips, as the owner reads them. */
+export const NAMED_FALLBACK_SKIP_REASONS = {
+  proposerLine: "same model line as the proposer",
+  chosen: "one of the chosen models",
+  noKey: "no API key",
+  route: "not available on this route",
+  unresolvable: "could not be resolved"
+} as const;
 
 /**
  * The rotation pool: the curated model catalog (keep in sync with
@@ -484,7 +762,18 @@ export function planRotationImplicitFallbacks(input: {
   greenSetFailoverOrder?: readonly string[];
   redSetFailoverOrder?: readonly string[];
   now?: number;
-}): { green: string[]; red: string[]; greenInSet?: true; redInSet?: true } {
+}): {
+  green: string[];
+  red: string[];
+  greenInSet?: true;
+  redInSet?: true;
+  /** ST-4692 (owner, Dec 2, 2026: "never silently ignore anything"): the chosen models each in-set
+   *  chain left out, with why (the other team's model line, paused after an access error, or past
+   *  the per-run limit).  Present only for a seat drawing from its chosen models, and only when
+   *  something was left out.  The caller puts them on the seat's receipt (`unservableMembers`). */
+  greenInSetLeftOut?: ModelSkipNote[];
+  redInSetLeftOut?: ModelSkipNote[];
+} {
   const now = input.now ?? Date.now();
   const cap = Math.min(ROTATION_IMPLICIT_GREEN_FAILOVERS, ROTATION_IMPLICIT_FAILOVER_HARD_CAP);
   const without = (pool: readonly string[], others: Array<string | null | undefined>): string[] =>
@@ -496,36 +785,79 @@ export function planRotationImplicitFallbacks(input: {
   // so only the pick itself is dropped and a custom sibling of it (claude-3-5-sonnet-20241022 next
   // to claude-sonnet-latest) stays a real failover.  The OTHER seat's model is still compared by
   // model line, the cautious reading across seats.
+  //
+  // ST-4692 repair (F3): the model the seat STARTS with (`start`, after a usage-budget downgrade
+  // onto a cheaper chosen model) is left out by its own id too, so it is never tried twice.
+  //
+  // ST-4692 repair (F1/S2): the in-set part keeps the per-run limit of
+  // `ROTATION_IMPLICIT_GREEN_FAILOVERS` other chosen models.  Each failed call can take a full call
+  // timeout and Red runs a chain per proposal, so up to 39 more calls in a row could outlast the
+  // 30-minute stale-run sweep.  Every member past the limit is recorded with why, never cut
+  // silently.  Every member left out for the other team's line or a pause is recorded too (F4/S4).
   const inSetChain = (
     order: readonly string[],
     pick: string,
-    others: Array<string | null | undefined>
-  ): string[] => {
+    start: string | null | undefined,
+    others: Array<string | null | undefined>,
+    otherLineReason: string
+  ): { chain: string[]; leftOut: ModelSkipNote[] } => {
     const pickOwn = ownModelId(pick);
+    const startOwn = typeof start === "string" && start.trim() ? ownModelId(start) || start.trim() : "";
     const seen = new Set<string>();
     const chain: string[] = [];
-    for (const model of without(order, others)) {
+    const leftOut: ModelSkipNote[] = [];
+    for (const model of order) {
       const own = ownModelId(model) || model;
-      if (own === pickOwn || seen.has(own) || isOpenRouterModelCoolingDownForUser(model, now, input.userId)) continue;
+      if (own === pickOwn || own === startOwn || seen.has(own)) continue;
       seen.add(own);
+      if (others.some((other) => isSameModelLine(model, other))) {
+        leftOut.push({ model, reason: otherLineReason });
+        continue;
+      }
+      if (isOpenRouterModelCoolingDownForUser(model, now, input.userId)) {
+        leftOut.push({ model, reason: SKIP_REASON_WORDS.cooling });
+        continue;
+      }
+      if (chain.length >= cap) {
+        leftOut.push({ model, reason: IN_SET_FAILOVER_LIMIT_REASON });
+        continue;
+      }
       chain.push(model);
     }
-    return chain.slice(0, cap);
+    return { chain, leftOut };
   };
   const greenInSet = Boolean(input.greenSetFailoverOrder && input.greenPick);
   const redInSet = Boolean(input.redSetFailoverOrder && input.redPick);
-  const green = greenInSet
-    ? inSetChain(input.greenSetFailoverOrder!, input.greenPick!, [input.redPrimary, input.redPick])
+  const greenPlan = greenInSet
+    ? inSetChain(input.greenSetFailoverOrder!, input.greenPick!, input.greenPrimary, [input.redPrimary, input.redPick], GREEN_AVOIDS_RED_LINE_REASON)
+    : undefined;
+  const redPlan = redInSet
+    ? inSetChain(input.redSetFailoverOrder!, input.redPick!, input.redPrimary, [input.greenPrimary, input.greenPick], NAMED_FALLBACK_SKIP_REASONS.proposerLine)
+    : undefined;
+  const green = greenPlan
+    ? greenPlan.chain
     : input.greenRotationPool && input.greenPick && (input.explicitGreenFallbacks ?? []).length === 0
       ? implicitGreenRotationFallbacks(without(input.greenRotationPool, [input.redPrimary, input.redPick]), input.greenPick, [], now, input.userId)
       : [];
-  const red = redInSet
-    ? inSetChain(input.redSetFailoverOrder!, input.redPick!, [input.greenPrimary, input.greenPick])
+  const red = redPlan
+    ? redPlan.chain
     : input.redRotationPool && input.redPick && (input.explicitRedFallbacks ?? []).length === 0
       ? implicitGreenRotationFallbacks(without(input.redRotationPool, [input.greenPrimary, input.greenPick]), input.redPick, [], now, input.userId)
       : [];
-  return { green, red, ...(greenInSet ? { greenInSet: true as const } : {}), ...(redInSet ? { redInSet: true as const } : {}) };
+  return {
+    green,
+    red,
+    ...(greenInSet ? { greenInSet: true as const } : {}),
+    ...(redInSet ? { redInSet: true as const } : {}),
+    ...(greenPlan && greenPlan.leftOut.length > 0 ? { greenInSetLeftOut: greenPlan.leftOut } : {}),
+    ...(redPlan && redPlan.leftOut.length > 0 ? { redInSetLeftOut: redPlan.leftOut } : {})
+  };
 }
+
+/** Why a chosen model past the per-run limit is not in a team's failover chain (F1/S2). */
+export const IN_SET_FAILOVER_LIMIT_REASON = `not tried: a run tries at most ${ROTATION_IMPLICIT_GREEN_FAILOVERS} other chosen models`;
+/** Why a Green chosen model on Red's model line is left out of Green's failover (D1). */
+export const GREEN_AVOIDS_RED_LINE_REASON = "same model line the Red Team reviews with";
 
 /**
  * The named fallback tail of a seat that draws from the owner's chosen models.  Owner ruling 7
@@ -546,22 +878,228 @@ export function namedFallbacksAfterSet(input: {
   named: readonly unknown[] | null | undefined;
   /** The seat's STORED set (`llmRotationModels` / `redTeamRotationModels`). */
   storedSet: unknown;
-  /** The model the seat starts with this run. */
+  /** The model the seat starts with this run (a chosen model, or, owner ruling 7, the named
+   *  fallback it started at because no chosen model could start).  The other named entries follow
+   *  it in the listed order; one judged unable to start is judged again at call time and skipped
+   *  there with its reason (so an entry moved behind the start for D1 is still tried). */
   pick?: string | null;
 }): string[] {
   const { catalog, custom } = rotationSetSelection(input.storedSet);
   const taken = new Set([...catalog, ...custom, input.pick ?? ""].map((model) => ownModelId(model)).filter(Boolean));
   const tail: string[] = [];
   for (const entry of Array.isArray(input.named) ? input.named : []) {
-    if (typeof entry !== "string") continue;
-    const model = entry.trim();
-    if (!model || isModelRotationSentinel(model)) continue;
+    // Not a model (blank, the sentinel, or, ST-4692 r3 W7, text that is not a model id): never in
+    // the chain.  The caller records it (`namedFallbackEntryNotes`).
+    if (notAModelNamedEntryNote(entry)) continue;
+    const model = (entry as string).trim();
     const own = ownModelId(model) || model;
     if (taken.has(own)) continue;
     taken.add(own);
     tail.push(model);
   }
   return tail;
+}
+
+/**
+ * ST-4692 final review (receipts-2): what a model the usage budget put in place of the team's start
+ * is, by membership, for the receipt's `servedFrom` (owner ruling 7: the run record says whether a
+ * chosen model or a named fallback served).  The budget's cheaper model comes from the catalog's
+ * downgrade map, not from the team's lists, so it is labelled only by what it actually is:
+ *   - "chosen" when its own id is in the team's STORED chosen list (its stored set, or its one
+ *     stored model for a single-model team; a team drawing from every offered model stores none);
+ *   - "named-fallback" when its own id is in the team's stored named fallback list;
+ *   - undefined when it is in neither: the receipt then leaves `servedFrom` out, and the run's
+ *     "Usage budget:" note says which model ran instead of which.
+ * Compared by the model's own id (lead decision D4).  A model in both lists is a chosen model, as
+ * the run's chain treats it (`namedFallbacksAfterSet`).
+ */
+export function budgetSubstituteServedFrom(input: {
+  model: string | null | undefined;
+  /** The team's stored chosen models (`llmRotationModels` / `redTeamRotationModels`), or for a
+   *  single-model team a one-entry list of its stored model. */
+  chosen: unknown;
+  /** The team's stored named fallback list. */
+  named: unknown;
+}): ModelServedFrom | undefined {
+  const model = typeof input.model === "string" ? input.model.trim() : "";
+  if (!model || isModelRotationSentinel(model)) return undefined;
+  const own = ownModelId(model) || model;
+  const sameModel = (entry: string): boolean => (ownModelId(entry) || entry.trim()) === own;
+  const { catalog, custom } = rotationSetSelection(input.chosen);
+  if ([...catalog, ...custom].some(sameModel)) return "chosen";
+  return namedFallbackModelEntries(input.named).some(sameModel) ? "named-fallback" : undefined;
+}
+
+/**
+ * The usage-budget decision's view of a ROTATING Red's other reviewers this run (lead decision D16;
+ * ST-4692 final review, money-path-1): exactly the chain the run gives Red, so the decision never
+ * counts a model Red will not try.
+ *   - Red drew from its own chosen models: their failover order, then its named fallbacks after
+ *     them (owner ruling 7).
+ *   - Red draws from every offered model: its stored named list when that list is not empty (any
+ *     entry, as `planRotationImplicitFallbacks` builds the implicit pool chain only for an EMPTY
+ *     named list), else the pool it drew from.
+ * The decision itself counts only entries with a key and a model for the user (usage-budget.ts).
+ */
+export function rotatingRedReviewersForBudget(input: {
+  redSeat: Pick<RotationSeatReceipt, "ownerSet" | "failoverOrder">;
+  /** The stored `redTeamFallbackModels`. */
+  named: readonly unknown[] | null | undefined;
+  /** The stored `redTeamRotationModels`. */
+  storedSet: unknown;
+  /** Red's pick this run. */
+  pick?: string | null;
+  /** Red's eligible pool this run (`redRotationPool`). */
+  pool?: readonly string[] | null;
+}): unknown[] {
+  if (input.redSeat.ownerSet) {
+    return [...(input.redSeat.failoverOrder ?? []), ...namedFallbacksAfterSet({ named: input.named, storedSet: input.storedSet, pick: input.pick })];
+  }
+  const named = Array.isArray(input.named) ? input.named : [];
+  return named.length > 0 ? [...named] : [...(input.pool ?? [])];
+}
+
+const RED_REVIEW_PROBE_URL = "https://api.openai.com/v1/chat/completions";
+
+/**
+ * Why one named fallback cannot start a team's chain, or undefined when it can: the same probe the
+ * call-time chain uses (strategy.ts Green loop, red-team.ts Red loop), a key and a model from
+ * `resolveLlmEndpoint` on this user's route.  Never throws: any error is a reason.
+ */
+function namedFallbackStartBlocker(model: string, seat: "green" | "red", userId: string): string | undefined {
+  try {
+    const endpoint =
+      seat === "green"
+        ? resolveLlmEndpoint({ llmModel: model }, userId)
+        : resolveLlmEndpoint({ redTeamLlmModel: model }, userId, RED_REVIEW_PROBE_URL, "red");
+    if (!endpoint.key) return NAMED_FALLBACK_SKIP_REASONS.noKey;
+    if (!endpoint.model) return NAMED_FALLBACK_SKIP_REASONS.unresolvable;
+    return undefined;
+  } catch (error) {
+    return isUnavailableModelResolutionError(error) ? NAMED_FALLBACK_SKIP_REASONS.route : NAMED_FALLBACK_SKIP_REASONS.unresolvable;
+  }
+}
+
+/**
+ * The named fallbacks of a team that could start its chain (F2): model entries that are not one
+ * of the team's chosen models and have a key and a route (the same probe as
+ * `planNamedFallbackStart`).  Listed order, each model once.
+ */
+export function usableNamedFallbackModels(input: {
+  named: readonly unknown[] | null | undefined;
+  storedSet: unknown;
+  seat: "green" | "red";
+  userId: string;
+}): string[] {
+  const { catalog, custom } = rotationSetSelection(input.storedSet);
+  const chosen = new Set([...catalog, ...custom].map((model) => ownModelId(model)).filter(Boolean));
+  const seen = new Set<string>();
+  const usable: string[] = [];
+  for (const entry of Array.isArray(input.named) ? input.named : []) {
+    if (notAModelNamedEntryNote(entry)) continue;
+    const model = (entry as string).trim();
+    const own = ownModelId(model) || model;
+    if (chosen.has(own) || seen.has(own)) continue;
+    seen.add(own);
+    if (!namedFallbackStartBlocker(model, input.seat, input.userId)) usable.push(model);
+  }
+  return usable;
+}
+
+/** The result of `planNamedFallbackStart`: the named fallback the chain starts at (absent when
+ *  none can), and every named entry passed over before it (or all of them), with why. */
+export interface NamedFallbackStart {
+  model?: string;
+  skipped: ModelSkipNote[];
+}
+
+/**
+ * Owner ruling 7 (Dec 2, 2026): "If no chosen model can run at all (no key, no route), the chain
+ * starts at the named fallbacks."  For a team drawing from its chosen models when none of them can
+ * start, the first entry of the team's named fallback list that can run, in the order the owner
+ * listed it; the entries after it follow it as the chain (`namedFallbacksAfterSet` with `after`).
+ * Nothing outside the chosen models and the named list is ever used.
+ *
+ * Passed over, each with a recorded reason (never silently): an entry that is not a model (blank,
+ * or the old "every offered model" marker); an entry that is one of the chosen models (it was
+ * judged with them and could not start); for Red, an entry on the proposer's model line (lead
+ * decision D1) unless the owner put both teams on that one model (`allowProposerLine`); and an
+ * entry with no key or route (`namedFallbackStartBlocker`).
+ *
+ * `avoidLine` (Green, lead decision D1): entries on the one model line Red can review with are
+ * tried after the others, so Green's start does not leave Red with no reviewer while Green has
+ * another choice.  They are kept, so they still start when nothing else can.
+ */
+export function planNamedFallbackStart(input: {
+  named: readonly unknown[] | null | undefined;
+  storedSet: unknown;
+  seat: "green" | "red";
+  userId: string;
+  /** Red: the model the trade's proposer runs this time (Green's start). */
+  proposer?: string | null;
+  /** Red: the owner explicitly put both teams on the proposer's line (D1's one exception). */
+  allowProposerLine?: boolean;
+  /** Green: the one model line Red can review with this run, if any. */
+  avoidLine?: string | null;
+}): NamedFallbackStart {
+  const { catalog, custom } = rotationSetSelection(input.storedSet);
+  const chosen = new Set([...catalog, ...custom].map((model) => ownModelId(model)).filter(Boolean));
+  // Notes are kept with the entry's place in the owner's list, so the receipt reads in that order
+  // whatever order the entries were judged in.
+  const notes: Array<{ index: number; note: ModelSkipNote }> = [];
+  const candidates: Array<{ index: number; model: string }> = [];
+  const seen = new Set<string>();
+  (Array.isArray(input.named) ? input.named : []).forEach((entry, index) => {
+    const notAModel = notAModelNamedEntryNote(entry);
+    if (notAModel) {
+      notes.push({ index, note: notAModel });
+      return;
+    }
+    const model = (entry as string).trim();
+    const own = ownModelId(model) || model;
+    if (chosen.has(own)) {
+      notes.push({ index, note: { model, reason: NAMED_FALLBACK_SKIP_REASONS.chosen } });
+      return;
+    }
+    // A second listing of one model is the same entry: judged once, and recorded (S5).
+    if (seen.has(own)) {
+      notes.push({ index, note: { model, reason: NAMED_FALLBACK_REPEAT_REASON } });
+      return;
+    }
+    seen.add(own);
+    candidates.push({ index, model });
+  });
+  const avoidLine = typeof input.avoidLine === "string" && input.avoidLine.trim() ? input.avoidLine.trim() : "";
+  const ordered = avoidLine
+    ? [
+        ...candidates.filter((candidate) => !isSameModelLine(candidate.model, avoidLine)),
+        ...candidates.filter((candidate) => isSameModelLine(candidate.model, avoidLine))
+      ]
+    : candidates;
+  const proposer = typeof input.proposer === "string" ? input.proposer.trim() : "";
+  const inListOrder = (): ModelSkipNote[] => [...notes].sort((a, b) => a.index - b.index).map((entry) => entry.note);
+  for (const { index, model } of ordered) {
+    if (input.seat === "red" && proposer && !input.allowProposerLine && isSameModelLine(model, proposer)) {
+      notes.push({ index, note: { model, reason: NAMED_FALLBACK_SKIP_REASONS.proposerLine } });
+      continue;
+    }
+    const blocker = namedFallbackStartBlocker(model, input.seat, input.userId);
+    if (blocker) {
+      notes.push({ index, note: { model, reason: blocker } });
+      continue;
+    }
+    // ST-4692 repair (S5): entries listed before the start that `avoidLine` moved behind it are
+    // still tried after it; say they were moved, and why.
+    if (avoidLine) {
+      for (const candidate of candidates) {
+        if (candidate.index < index && isSameModelLine(candidate.model, avoidLine)) {
+          notes.push({ index: candidate.index, note: { model: candidate.model, reason: NAMED_FALLBACK_MOVED_REASON } });
+        }
+      }
+    }
+    return { model, skipped: inListOrder() };
+  }
+  return { skipped: inListOrder() };
 }
 
 /**
@@ -590,8 +1128,10 @@ export function orderGreenNamedFallbacksForRed(input: {
   const fallbacks = [...input.fallbacks];
   const redPrimary = typeof input.redPrimary === "string" ? input.redPrimary.trim() : "";
   if (input.ownerExplicitPair || !redPrimary || isModelRotationSentinel(redPrimary)) return fallbacks;
+  // ST-4692 r3 (W7): an entry Red never calls (blank, the sentinel, text that is not a model id;
+  // `notAModelNamedEntryNote`) is not a line Red can review with.
   const redChain = Array.isArray(input.redChain)
-    ? input.redChain.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "" && !isModelRotationSentinel(entry))
+    ? input.redChain.filter((entry): entry is string => !notAModelNamedEntryNote(entry))
     : [];
   const criticalLine = soleModelLine([redPrimary, ...redChain.map((entry) => entry.trim())]);
   if (!criticalLine) return fallbacks;
@@ -955,7 +1495,17 @@ const SEAT_HISTORY_CONTEXTS: Record<"green" | "red", readonly string[]> = {
  * failing the rotation — a pick must not die because its history could not be read.
  */
 export function modelSetHistoryCounts(userId: string, seat: "green" | "red"): Map<string, number> {
+  return modelSetHistoryRead(userId, seat).counts;
+}
+
+/**
+ * `modelSetHistoryCounts` plus whether the history could be read at all (ST-4692; owner, Dec 2,
+ * 2026: "never silently ignore anything").  `unavailable` is true when the read failed and the
+ * draw falls back to equal odds; the receipt says so (`historyUnavailable`).
+ */
+export function modelSetHistoryRead(userId: string, seat: "green" | "red"): { counts: Map<string, number>; unavailable: boolean } {
   const counts = new Map<string, number>();
+  let unavailable = false;
   try {
     const contexts = SEAT_HISTORY_CONTEXTS[seat];
     const rows = getDb()
@@ -973,9 +1523,11 @@ export function modelSetHistoryCounts(userId: string, seat: "green" | "red"): Ma
       counts.set(own, (counts.get(own) ?? 0) + n);
     }
   } catch (error) {
+    unavailable = true;
+    counts.clear();
     console.warn(`[model-rotation] history read failed for seat ${seat}; sampling uniformly:`, error);
   }
-  return counts;
+  return { counts, unavailable };
 }
 
 /** History counts keyed by the pool's member ids (display slugs or custom ids), read by each
@@ -1005,6 +1557,12 @@ export interface RotationSeatReceipt {
   /** Red only: the owner explicitly put both seats on one model line, and Red drew that line
    *  (lead decision D1, the only case Red may review with the proposer's line). */
   ownerExplicitSameModel?: true;
+  /** Owner ruling 7: no chosen model could start, so the seat starts at its named fallback (the
+   *  run's model) and only the named entries listed after it follow. */
+  startedAtNamedFallback?: true;
+  /** What the draw skipped or could not do, with why (owner, Dec 2, 2026: "never silently ignore
+   *  anything"); see `SeatModelSelection` for each field. */
+  notes?: SeatRunNotes;
 }
 
 /** Why a rotating seat resolved to "" (see `resolveModelRotationForRun`). */
@@ -1014,6 +1572,9 @@ export type RotationEmptyReason = "empty_pool" | "availability_unavailable" | "m
 export interface RotationSeatUnavailable {
   reason: ModelSeatUnavailableReason;
   message: string;
+  /** The chosen models that could not run and the named fallbacks that could not start either,
+   *  with why (owner ruling 7: the chain starts at the named fallbacks before the seat is held). */
+  notes?: SeatRunNotes;
 }
 
 /** One configured seat set against this user's eligible pool (lead decision D2). */
@@ -1022,8 +1583,68 @@ interface SeatSetPool {
   keyed: string[];
   /** Keyed members inside an OpenRouter 403/404 cooldown recorded for THIS user (verify-sets-3). */
   cooling: string[];
-  /** Members (and ignored stored entries) that cannot be served, with the reason in plain words. */
+  /** Members (and ignored or repeated stored entries) that cannot be served, with the reason in
+   *  plain words. */
   unservable: Array<{ model: string; reason: string }>;
+}
+
+/** Why a stored entry of a team's chosen models is never used when it is not a model id (text with
+ *  a character outside `isModelIdText`).  Listed under "Chosen models left out" in Model Notes
+ *  (ST-4692 final review, console-ui-3).  A model id that is only too long is
+ *  `OVER_LENGTH_MODEL_ID_REASON` instead (ST-4692 final repair R-A). */
+export const NOT_A_MODEL_ID_REASON = "not a model ID";
+
+/** A stored chosen entry's model id as a receipt shows it: cut to 64 characters, the cut marked by
+ *  "..." (61 characters plus "..."), the way the Strategy page cuts it. */
+function shownChosenEntryId(id: string): string {
+  return id.length > ROTATION_SELECTION_MAX_ID_LENGTH ? `${id.slice(0, ROTATION_SELECTION_MAX_ID_LENGTH - 3)}...` : id;
+}
+
+/**
+ * The note for one stored entry of a team's chosen models that a run never uses
+ * (`rotationSetSelection(...).ignored`), in the words the Strategy page uses for it (ST-4692 final
+ * review, console-ui-3; these all used to read "no longer offered", and the raw old marker reached
+ * the approval card):
+ *   - the old "every offered model" marker, or a bare `custom:` marker: "(old entry)", "an old
+ *     setting, not a model";
+ *   - text that is not a model id: the text (marker removed), cut to 64 characters with "..." when
+ *     longer, "not a model ID";
+ *   - a model id longer than 64 characters (ST-4692 final repair R-A; the Strategy page and the save
+ *     name it so too): the id cut the same way, "longer than 64 characters"
+ *     (`OVER_LENGTH_MODEL_ID_REASON`);
+ *   - a retired catalog row: "no longer offered".
+ * None of these is a model that could not run, so each lists under "Chosen models left out"
+ * (none is in `CHOSEN_MODEL_CANNOT_RUN_REASONS`), except "no longer offered".
+ */
+export function ignoredChosenEntryNote(entry: string): ModelSkipNote {
+  const id = setMemberModelId(entry);
+  if (!id || isModelRotationSentinel(id)) return { ...NOT_A_MODEL_NOTES.legacy };
+  if (!isModelIdText(id)) return { model: shownChosenEntryId(id), reason: NOT_A_MODEL_ID_REASON };
+  if (id.length > ROTATION_SELECTION_MAX_ID_LENGTH) return { model: shownChosenEntryId(id), reason: OVER_LENGTH_MODEL_ID_REASON };
+  if (catalogEntryFor(id)?.retired) return { model: id, reason: SKIP_REASON_WORDS.no_longer_offered };
+  // Not reachable today (`rotationSetSelection` ignores nothing else); never call it retired.
+  return { model: id, reason: SKIP_REASON_WORDS.not_resolvable };
+}
+
+/**
+ * The note for one stored entry of a team's chosen models that the run leaves out because another
+ * entry is the same model (`sameModelRepeats`: `entry` left out, `sameAs` served in its place;
+ * ST-4692 final repair R-B, owner ruling 1): the entry's model id (marker removed), cut to 64
+ * characters, under "Chosen models left out" (never "could not run": the reason is not in
+ * `CHOSEN_MODEL_CANNOT_RUN_REASONS`).  The model it repeats is served (or listed with why it could
+ * not run).
+ *
+ * ST-4692 r3 (W4): the reason is `sameModelRepeatReason`, the words the Strategy page uses for the
+ * same entry, so Model Notes read "Chosen models left out: gpt-6-1-sol (the same model as
+ * gpt-6.1-sol, so a run uses it once)." and, for an exact repeat or a bare id beside its `custom:`
+ * copy, "gpt-6-luna (listed more than once, so a run uses it once)".  Before, every repeat read
+ * "listed more than once", false for an entry listed once beside another spelling.
+ */
+export function repeatedChosenEntryNote(repeat: SameModelRepeat): ModelSkipNote {
+  return {
+    model: shownChosenEntryId(setMemberModelId(repeat.entry) || repeat.entry.trim()),
+    reason: sameModelRepeatReason(repeat.entry, repeat.sameAs)
+  };
 }
 
 function seatSetPool(selection: SeatRotationSelection, eligible: EligibleRotationPool, userId: string, now: number): SeatSetPool {
@@ -1034,7 +1655,12 @@ function seatSetPool(selection: SeatRotationSelection, eligible: EligibleRotatio
     ...selection.models
       .filter((model) => !keyed.includes(model))
       .map((model) => ({ model, reason: SKIP_REASON_WORDS[eligible.skipReasons?.[model] ?? "no_key"] })),
-    ...selection.ignored.map((entry) => ({ model: setMemberModelId(entry) || entry, reason: SKIP_REASON_WORDS.no_longer_offered }))
+    // Two stored entries can read the same once named (the old marker twice, or with a bare
+    // `custom:`, or one model listed three times): listed once, in the receipt and in the sentence
+    // the owner reads.
+    ...[...selection.ignored.map((entry) => ignoredChosenEntryNote(entry)), ...selection.repeats.map((repeat) => repeatedChosenEntryNote(repeat))].filter(
+      (note, index, notes) => notes.findIndex((other) => other.model === note.model && other.reason === note.reason) === index
+    )
   ];
   return { keyed, cooling, unservable };
 }
@@ -1050,12 +1676,19 @@ export function modelSetUnservableBeforeRun(
   storedSet: unknown,
   seat: "green" | "red",
   eligible: EligibleRotationPool,
-  userId: string
+  userId: string,
+  /** Owner ruling 7: the seat's stored named fallback list (`llmFallbackModels` /
+   *  `redTeamFallbackModels`).  When no chosen model can start but a named fallback can, the run
+   *  starts there, so this returns undefined; when none can, the receipt names them too. */
+  named?: readonly unknown[] | null
 ): RotationSeatUnavailable | undefined {
   const selection = seatRotationSelection(storedSet);
   if (!selection.configured) return undefined;
   const setPool = seatSetPool(selection, eligible, userId, Date.now());
-  return setPool.keyed.length > 0 ? undefined : setUnservableReceipt(seat, setPool);
+  if (setPool.keyed.length > 0) return undefined;
+  const start = Array.isArray(named) && named.length > 0 ? planNamedFallbackStart({ named, storedSet, seat, userId }) : undefined;
+  if (start?.model) return undefined;
+  return setUnservableReceipt(seat, setPool, start?.skipped);
 }
 
 /** The members not inside a 403/404 cooldown, or all of them when every one is cooling (fail open
@@ -1081,15 +1714,36 @@ function describeUnservable(entries: ReadonlyArray<{ model: string; reason: stri
   return entries.map((entry) => `${entry.model} (${entry.reason})`).join(", ");
 }
 
-/** Receipt for a seat whose stored set has no member that can be served (lead decision D2). */
-function setUnservableReceipt(seat: "green" | "red", setPool: SeatSetPool): RotationSeatUnavailable {
-  const team = seat === "green" ? "Green Team" : "Red Team";
+/** The on-screen name of a team's chosen models (owner ruling 4: "Green Model(s)" / "Red Model(s)"). */
+function teamModelsLabel(seat: "green" | "red"): string {
+  return seat === "green" ? "Green Model(s)" : "Red Model(s)";
+}
+
+/** The sentence naming the named fallbacks that could not start either (owner ruling 7), or "" when
+ *  the team lists none. */
+function namedSkipsSentence(skipped: readonly ModelSkipNote[] | undefined, verb: "run" | "review"): string {
+  if (!skipped || skipped.length === 0) return "";
+  return `${SENTENCE_GAP}No named fallback can ${verb} either: ${describeUnservable(skipped)}.`;
+}
+
+/** The notes a held or failed seat carries: its chosen models that could not run and its named
+ *  fallbacks that could not start, each with why. */
+function unavailableNotes(unservable: readonly ModelSkipNote[], namedSkipped: readonly ModelSkipNote[] | undefined): SeatRunNotes | undefined {
+  const notes = seatRunNotes({ unservableMembers: unservable, skippedFallbacks: namedSkipped });
+  return Object.keys(notes).length > 0 ? notes : undefined;
+}
+
+/** Receipt for a seat whose stored set has no member that can be served (lead decision D2), and
+ *  (owner ruling 7) whose named fallbacks could not start either: `namedSkipped` lists them. */
+function setUnservableReceipt(seat: "green" | "red", setPool: SeatSetPool, namedSkipped?: readonly ModelSkipNote[]): RotationSeatUnavailable {
   const detail = setPool.unservable.length > 0 ? `: ${describeUnservable(setPool.unservable)}` : "";
+  const notes = unavailableNotes(setPool.unservable, namedSkipped);
   return {
     reason: "no_servable_member",
     message:
-      `No model in the ${team} model set can run${detail}.${SENTENCE_GAP}` +
-      `Add an API key under Connections → API keys or change the set under Strategy → Models.`
+      `No model in the ${teamModelsLabel(seat)} list can run${detail}.${namedSkipsSentence(namedSkipped, seat === "green" ? "run" : "review")}${SENTENCE_GAP}` +
+      `Add an API key under Connections → API keys or change the ${teamModelsLabel(seat)} under Strategy → Models.`,
+    ...(notes ? { notes } : {})
   };
 }
 
@@ -1104,36 +1758,68 @@ function redSeatUnavailableReceipt(input: {
   storedSeats: StoredSeatModelPolicy;
   redSet: SeatSetPool | undefined;
   proposer: string | undefined;
+  /** Owner ruling 7: the named fallbacks that could not start either, each with why. */
+  namedSkipped?: readonly ModelSkipNote[];
+  /** ST-4692 repair (S11): the team's stored named list, for a team drawing from every offered
+   *  model (no named start there; the hold says so). */
+  namedList?: readonly unknown[] | null;
 }): RotationSeatUnavailable {
   const proposer = input.proposer?.trim() || "";
   const proposerNote = proposer ? ` (${proposer})` : "";
   const hold = `The opening is held for your approval.`;
+  const named = namedSkipsSentence(input.namedSkipped, "review");
   if (!input.redSet) {
+    // ST-4692 repair (S11): a team drawing from every offered model does not start at its named
+    // fallbacks (ruling 7 is applied to a team with chosen models; extending it is the lead's
+    // call).  The hold names them and the receipt records them, never silently.
+    const untried = namedFallbackModelEntries(input.namedList);
+    // ST-4692 final repair (R-C): every listing is recorded as not tried, a second spelling of one
+    // model too ("x" and "openai/x"), since none of them is tried.  The run no longer adds a
+    // "listed more than once" note for a team whose chain is not deduped, so this keeps the second
+    // spelling on the receipt (two identical listings merge into one note).
+    const untriedListings = Array.isArray(input.namedList)
+      ? input.namedList.filter((entry) => !notAModelNamedEntryNote(entry)).map((entry) => (entry as string).trim())
+      : [];
+    const notes =
+      untried.length > 0
+        ? seatRunNotes({ skippedFallbacks: untriedListings.map((model) => ({ model, reason: EVERY_OFFERED_NAMED_NOT_TRIED_REASON })) })
+        : undefined;
     return {
       reason: "no_eligible_model",
-      message: `No Red Team model other than the one that proposed this trade${proposerNote} can review it.${SENTENCE_GAP}${hold}`
+      message:
+        `No Red Team model other than the one that proposed this trade${proposerNote} can review it.` +
+        `${untried.length > 0 ? `${SENTENCE_GAP}The fallback models are not tried when the Red Team draws from every offered model: ${untried.join(", ")}.` : ""}` +
+        `${SENTENCE_GAP}${hold}`,
+      ...(notes ? { notes } : {})
     };
   }
   if (input.redSet.keyed.length === 0) {
-    const none = setUnservableReceipt("red", input.redSet);
-    return { reason: none.reason, message: `${none.message}${SENTENCE_GAP}${hold}` };
+    const none = setUnservableReceipt("red", input.redSet, input.namedSkipped);
+    return { ...none, message: `${none.message}${SENTENCE_GAP}${hold}` };
   }
+  // Chosen models left out because they are on the proposer's model line (lead decision D1).
+  const proposerLineMembers: ModelSkipNote[] = proposer
+    ? input.redSet.keyed.filter((model) => isSameModelLine(model, proposer)).map((model) => ({ model, reason: NAMED_FALLBACK_SKIP_REASONS.proposerLine }))
+    : [];
+  const notes = unavailableNotes([...proposerLineMembers, ...input.redSet.unservable], input.namedSkipped);
   const storedLines = storedSeatModelLines(input.storedSeats, "red");
   const otherLines = proposer ? storedLines.filter((line) => !isSameModelLine(line, proposer)) : storedLines;
   if (otherLines.length === 0) {
     return {
       reason: "only_proposer",
       message:
-        `The Red Team model set holds no model other than the one that proposed this trade${proposerNote}.${SENTENCE_GAP}` +
-        `${hold}${SENTENCE_GAP}Add another model to the Red Team set under Strategy → Models.`
+        `The ${teamModelsLabel("red")} list holds no model other than the one that proposed this trade${proposerNote}.${named}${SENTENCE_GAP}` +
+        `${hold}${SENTENCE_GAP}Add another model to the ${teamModelsLabel("red")} under Strategy → Models.`,
+      ...(notes ? { notes } : {})
     };
   }
   const others = input.redSet.unservable.filter((entry) => !proposer || !isSameModelLine(entry.model, proposer));
   return {
     reason: "others_unservable",
     message:
-      `No Red Team set member other than the one that proposed this trade${proposerNote} can run` +
-      `${others.length > 0 ? `: ${describeUnservable(others)}` : ""}.${SENTENCE_GAP}${hold}`
+      `No ${teamModelsLabel("red")} entry other than the one that proposed this trade${proposerNote} can run` +
+      `${others.length > 0 ? `: ${describeUnservable(others)}` : ""}.${named}${SENTENCE_GAP}${hold}`,
+    ...(notes ? { notes } : {})
   };
 }
 
@@ -1174,6 +1860,10 @@ export async function resolveModelRotationForRun(input: {
     /** The stored efforts: a custom id in a set has no curated recommendation and runs at these. */
     llmReasoningEffort?: LlmReasoningEffort | null;
     redTeamReasoningEffort?: LlmReasoningEffort | null;
+    /** Owner ruling 7: each seat's optional named fallback list.  When a seat's chosen models
+     *  cannot start, its chain starts at the first of these that can (`planNamedFallbackStart`). */
+    llmFallbackModels?: readonly unknown[] | null;
+    redTeamFallbackModels?: readonly unknown[] | null;
   };
   random?: () => number;
 }): Promise<{
@@ -1279,15 +1969,78 @@ export async function resolveModelRotationForRun(input: {
             ...(setPool && setPool.cooling.length > 0 ? { coolingMembers: setPool.cooling } : {})
           }
         : {};
-    if ((!rotateGreen || greenBase.length === 0) && (!rotateRed || redKeyed.length === 0)) {
+    // Owner ruling 7 (Dec 2, 2026): "If no chosen model can run at all (no key, no route), the chain
+    // starts at the named fallbacks."  A seat whose own set has nothing that can start begins at
+    // the first named fallback that can, in the order the owner listed them; nothing outside the
+    // chosen models and the named list is used.  Green's start stays off the one model line Red can
+    // review with when it has another choice (lead decision D1): Red's fixed model, or the one line
+    // Red's keyed members are on.
+    // ST-4692 repair (F2): when Red draws from its own set but none of its chosen models has a key
+    // or route, Red will itself start at its named fallbacks, so the line Green must stay off is
+    // the one line those usable named entries are on (none when they span two or more lines).
+    const redLineForGreenStart = explicitPair
+      ? undefined
+      : !rotateRed
+        ? input.policy.redTeamLlmModel?.trim() || undefined
+        : redSet && redKeyed.length === 0
+          ? soleModelLine(
+              usableNamedFallbackModels({
+                named: input.policy.redTeamFallbackModels,
+                storedSet: input.policy.redTeamRotationModels,
+                seat: "red",
+                userId: input.userId
+              })
+            )
+          : soleModelLine(coolingFailOpen(redKeyed, input.userId, now, redCoolingScope));
+    const greenNamedStart =
+      rotateGreen && greenSet && greenBase.length === 0
+        ? planNamedFallbackStart({
+            named: input.policy.llmFallbackModels,
+            storedSet: input.policy.llmRotationModels,
+            seat: "green",
+            userId: input.userId,
+            avoidLine: redLineForGreenStart
+          })
+        : undefined;
+    const greenStartsNamed = Boolean(greenNamedStart?.model);
+    // Red's own start, judged here only for the early exit below, when Green draws nothing: Green's
+    // model is then its fixed model or its named start.  The main path judges Red again against
+    // the model Green actually starts with.
+    const earlyGreenModel = !rotateGreen ? input.policy.llmModel?.trim() || undefined : greenNamedStart?.model;
+    const earlyAllowProposerLine = Boolean(explicitPair && earlyGreenModel && pairLine && isSameModelLine(earlyGreenModel, pairLine));
+    const redEarlyNamedStart =
+      rotateRed && redSet && redKeyed.length === 0 && (!rotateGreen || greenBase.length === 0)
+        ? planNamedFallbackStart({
+            named: input.policy.redTeamFallbackModels,
+            storedSet: input.policy.redTeamRotationModels,
+            seat: "red",
+            userId: input.userId,
+            proposer: earlyGreenModel,
+            allowProposerLine: earlyAllowProposerLine
+          })
+        : undefined;
+    if (
+      (!rotateGreen || (greenBase.length === 0 && !greenStartsNamed)) &&
+      (!rotateRed || (redKeyed.length === 0 && !redEarlyNamedStart?.model))
+    ) {
       // No provider credential resolves at all — no eligible model to rotate to. Under no-defaults
       // (owner 2026-07-07: DEFAULT_OPENAI_MODEL removed) there is nothing to substitute, so resolve
       // the rotating seat(s) to "" — the SAME unconfigured/fail-closed state any model-less policy
       // reaches — instead of serving the raw "__rotate__" sentinel. The run then fails closed the
       // NORMAL way (key/model precheck → actionable Settings message / route-to-human), never a
-      // provider call with a bogus model id.
-      const greenUnavailable = rotateGreen && greenSet ? setUnservableReceipt("green", greenSet) : undefined;
-      const redUnavailable = rotateRed && redSet ? redSeatUnavailableReceipt({ storedSeats, redSet, proposer: undefined }) : undefined;
+      // provider call with a bogus model id.  Each seat's receipt names its chosen models and (owner
+      // ruling 7) its named fallbacks that could not start either, each with why.
+      const greenUnavailable = rotateGreen && greenSet ? setUnservableReceipt("green", greenSet, greenNamedStart?.skipped) : undefined;
+      const redUnavailable =
+        rotateRed && redSet
+          ? redSeatUnavailableReceipt({
+              storedSeats,
+              redSet,
+              proposer: earlyGreenModel,
+              namedSkipped: redEarlyNamedStart?.skipped,
+              namedList: input.policy.redTeamFallbackModels
+            })
+          : undefined;
       const emptyReason: RotationEmptyReason = greenUnavailable
         ? "model_set_unservable"
         : availability === "unavailable"
@@ -1338,11 +2091,12 @@ export async function resolveModelRotationForRun(input: {
     // pin (merge repair V3), and a fixed Red seat keeps the avoidance under any pin.  The probe is
     // the pure pin resolver against Green's first-pick pool before the avoidance.
     const greenFirst = greenFirstPickPool(greenBase);
-    const redCriticalLineCandidate = explicitPair
-      ? undefined
-      : !rotateRed
-        ? input.policy.redTeamLlmModel?.trim() || undefined
-        : soleModelLine(coolingFailOpen(redKeyed, input.userId, now, redCoolingScope));
+    // ST-4692 final review (money-path-2): the same line Green's named start stays off
+    // (`redLineForGreenStart`, F2), so Green's DRAW also stays off the one line Red's usable named
+    // fallbacks are on when none of Red's chosen models has a key or route (Red then starts at its
+    // named fallbacks, and would otherwise skip one on the proposer's line and hold the opening
+    // while Green had another chosen model).
+    const redCriticalLineCandidate = redLineForGreenStart;
     const greenPinProbe =
       rotateGreen && rotateRed && redSet && redCriticalLineCandidate && pinConfigured
         ? resolveRotationSeatPin({ pin: input.policy.rotationPin, seat: "green", pool: greenFirst, knownModels: MODEL_ROTATION_POOL })
@@ -1368,12 +2122,16 @@ export async function resolveModelRotationForRun(input: {
     // controlled window means "this model does not serve this seat", not "not first".
     const greenPool = excludeZeroWeighted(greenCandidates, greenPin?.weightOverrides);
     // ST-4692: one grouped history read per rotating seat per run, shared by the pick and by the
-    // failover order below.  Read in random mode too, so the audit says how thin the pick was.
-    const greenCounts = rotateGreen ? poolHistoryCounts(greenPool, modelSetHistoryCounts(input.userId, "green")) : new Map<string, number>();
+    // failover order below.  Read in random mode too, so the audit says how thin the pick was.  A
+    // failed read draws with equal odds, and the receipt says so (`historyUnavailable`).
+    const greenHistory = rotateGreen ? modelSetHistoryRead(input.userId, "green") : undefined;
+    const greenCounts = greenHistory ? poolHistoryCounts(greenPool, greenHistory.counts) : new Map<string, number>();
     // Lead decision D5: a member that keeps failing is not favoured (weight capped at 1).
     const greenDemoted = rotateGreen ? rotationMembersDemotedForFailures(greenPool, input.userId, "green") : new Set<string>();
     const greenPick = rotateGreen
-      ? greenPin?.forcedModel !== undefined
+      ? greenStartsNamed
+        ? namedStartPick(greenNamedStart!.model!)
+        : greenPin?.forcedModel !== undefined
         ? forcedRotationPick(greenPin.forcedModel)
         : weightedRotationPick({
             pool: greenPool,
@@ -1397,9 +2155,31 @@ export async function resolveModelRotationForRun(input: {
       greenSeatModel && !allowProposerLine ? redKeyed.filter((model) => !isSameModelLine(model, greenSeatModel)) : redKeyed;
     // The cooldown is applied AFTER the proposer is removed (monotone; see `redKeyed` above).
     const redPoolCandidates = coolingFailOpen(redNonProposer, input.userId, now, redCoolingScope);
+    // Owner ruling 7: a Red set left with no reviewer it may use (only the proposer's line, the
+    // other members cannot run, nothing can run, or a live Green pin forced Red's only line) starts
+    // at Red's named fallbacks before the opening is held.  A named entry on the proposer's model
+    // line is skipped with a recorded reason (lead decision D1), unless the owner paired the seats.
+    const redNamedStart =
+      rotateRed && redSet && redPoolCandidates.length === 0
+        ? planNamedFallbackStart({
+            named: input.policy.redTeamFallbackModels,
+            storedSet: input.policy.redTeamRotationModels,
+            seat: "red",
+            userId: input.userId,
+            proposer: greenSeatModel,
+            allowProposerLine
+          })
+        : undefined;
+    const redStartsNamed = Boolean(redNamedStart?.model);
     const redUnavailable =
-      rotateRed && redPoolCandidates.length === 0
-        ? redSeatUnavailableReceipt({ storedSeats, redSet, proposer: greenSeatModel })
+      rotateRed && redPoolCandidates.length === 0 && !redStartsNamed
+        ? redSeatUnavailableReceipt({
+            storedSeats,
+            redSet,
+            proposer: greenSeatModel,
+            namedSkipped: redNamedStart?.skipped,
+            namedList: input.policy.redTeamFallbackModels
+          })
         : undefined;
     // Red's pin is validated against the RED seat's pool (already minus Green's model) and is told
     // which model Green serves, so a pin can never route around the same-model guarantee.
@@ -1413,10 +2193,13 @@ export async function resolveModelRotationForRun(input: {
         })
       : undefined;
     const redPool = excludeZeroWeighted(redPoolCandidates, redPin?.weightOverrides);
-    const redCounts = rotateRed ? poolHistoryCounts(redPool, modelSetHistoryCounts(input.userId, "red")) : new Map<string, number>();
+    const redHistory = rotateRed ? modelSetHistoryRead(input.userId, "red") : undefined;
+    const redCounts = redHistory ? poolHistoryCounts(redPool, redHistory.counts) : new Map<string, number>();
     const redDemoted = rotateRed ? rotationMembersDemotedForFailures(redPool, input.userId, "red") : new Set<string>();
     const redPick = rotateRed
-      ? redPin?.forcedModel !== undefined
+      ? redStartsNamed
+        ? namedStartPick(redNamedStart!.model!)
+        : redPin?.forcedModel !== undefined
         ? forcedRotationPick(redPin.forcedModel)
         : weightedRotationPick({
             pool: redPool,
@@ -1427,8 +2210,47 @@ export async function resolveModelRotationForRun(input: {
             ...(redPin?.weightOverrides ? { weightOverrides: redPin.weightOverrides } : {})
           })
       : undefined;
-    // A Green seat whose own set has nothing servable (the other seat kept the run alive this far).
-    const greenUnavailable = rotateGreen && !greenPick && greenSet ? setUnservableReceipt("green", greenSet) : undefined;
+    // A Green seat whose own set has nothing servable (the other seat kept the run alive this far),
+    // and (owner ruling 7) whose named fallbacks could not start either.
+    const greenUnavailable =
+      rotateGreen && !greenPick && greenSet ? setUnservableReceipt("green", greenSet, greenNamedStart?.skipped) : undefined;
+    // What each seat's draw skipped or could not do, with why (owner, Dec 2, 2026: "never silently
+    // ignore anything").  Chosen models that could not run (the owner's own set only), members left
+    // out so Red keeps a reviewer or so the proposer never reviews its own trade (D1), members
+    // paused after an access error, a history read that failed, and named fallbacks passed over
+    // before a named start.
+    const coolingCheck = (scope: "set" | "pool") => (scope === "set" ? isOpenRouterModelCoolingDownForUser : isOpenRouterModelCoolingDown);
+    const greenCoolingBase = greenSet ? greenSet.keyed : defaultCredentialPool;
+    const greenCooling = rotateGreen && !greenStartsNamed ? greenCoolingBase.filter((model) => coolingCheck(greenSet ? "set" : "pool")(model, now, input.userId)) : [];
+    const greenNotes = seatRunNotes({
+      unservableMembers: [
+        ...(greenSet ? greenSet.unservable : []),
+        ...(greenAvoidedRedLine && redCriticalLine
+          ? greenFirst
+              .filter((model) => isSameModelLine(model, redCriticalLine))
+              .map((model) => ({ model, reason: "same model line the Red Team reviews with" }))
+          : [])
+      ],
+      coolingMembers: greenCooling,
+      coolingFailOpen: greenCooling.length > 0 && greenCooling.length === greenCoolingBase.length,
+      historyUnavailable: Boolean(greenHistory?.unavailable && greenMode === "thin-history" && !greenStartsNamed),
+      skippedFallbacks: greenNamedStart?.skipped,
+      truncated: greenPool.length > ROTATION_SELECTION_MAX_ENTRIES
+    });
+    const redProposerLineMembers =
+      greenSeatModel && !allowProposerLine ? redKeyed.filter((model) => isSameModelLine(model, greenSeatModel)) : [];
+    const redCooling = rotateRed && !redStartsNamed ? redNonProposer.filter((model) => coolingCheck(redCoolingScope)(model, now, input.userId)) : [];
+    const redNotes = seatRunNotes({
+      unservableMembers: redSet
+        ? [...redProposerLineMembers.map((model) => ({ model, reason: NAMED_FALLBACK_SKIP_REASONS.proposerLine })), ...redSet.unservable]
+        : [],
+      coolingMembers: redCooling,
+      coolingFailOpen: redCooling.length > 0 && redCooling.length === redNonProposer.length,
+      historyUnavailable: Boolean(redHistory?.unavailable && redMode === "thin-history" && !redStartsNamed),
+      skippedFallbacks: redNamedStart?.skipped,
+      truncated: redPool.length > ROTATION_SELECTION_MAX_ENTRIES
+    });
+    const withNotes = (notes: SeatRunNotes): { notes?: SeatRunNotes } => (Object.keys(notes).length > 0 ? { notes } : {});
     // ST-4692 in-set failover: a seat that drew from the owner's own set fails over first to the
     // other members of that set, in a weighted draw without replacement in the same mode (then to
     // its named list, owner ruling 7, appended by the caller).  Drawn after BOTH picks so a seeded
@@ -1459,15 +2281,21 @@ export async function resolveModelRotationForRun(input: {
           }
         : {})
     });
-    const greenSeat = greenPick
-      ? seatReceipt(greenMode, greenPool, Boolean(greenSet), greenPick, greenCounts, greenPin?.weightOverrides, greenDemoted)
+    const greenSeat: RotationSeatReceipt | undefined = greenPick
+      ? {
+          ...seatReceipt(greenMode, greenPool, Boolean(greenSet), greenPick, greenCounts, greenPin?.weightOverrides, greenDemoted),
+          ...(greenStartsNamed ? { startedAtNamedFallback: true as const } : {}),
+          ...withNotes(greenNotes)
+        }
       : undefined;
-    const redSeat = redPick
+    const redSeat: RotationSeatReceipt | undefined = redPick
       ? {
           ...seatReceipt(redMode, redPool, Boolean(redSet), redPick, redCounts, redPin?.weightOverrides, redDemoted),
           ...(allowProposerLine && greenSeatModel && isSameModelLine(redPick.model, greenSeatModel)
             ? { ownerExplicitSameModel: true as const }
-            : {})
+            : {}),
+          ...(redStartsNamed ? { startedAtNamedFallback: true as const } : {}),
+          ...withNotes(redNotes)
         }
       : undefined;
     // A pin that is in force is announced on the log surface the operator already watches, with its
@@ -1507,8 +2335,12 @@ export async function resolveModelRotationForRun(input: {
       // its curated recommended level, overriding the stored per-team effort on the RUN-SCOPED
       // policy only. The persisted policy keeps the owner's stored effort for whenever rotation is
       // switched off; call time still re-clamps per model.  A custom id (ST-4692) has no curated
-      // recommendation, so it runs at the policy's own effort and nothing is overridden.
-      const customPick = !displaySlugFor(pick.model);
+      // recommendation, so it runs at the policy's own effort and nothing is overridden.  A named
+      // fallback the seat started at (owner ruling 7) was not drawn: it runs at the stored effort,
+      // as every named fallback does.
+      const seatStartsNamed = seat === "green" ? greenStartsNamed : redStartsNamed;
+      const customPick = !displaySlugFor(pick.model) || seatStartsNamed;
+      const seatNotes = seat === "green" ? greenNotes : redNotes;
       const storedEffort =
         seat === "green"
           ? input.policy.llmReasoningEffort ?? undefined
@@ -1544,6 +2376,13 @@ export async function resolveModelRotationForRun(input: {
                 : {}),
             ...(seat === "red" && redSeat?.ownerExplicitSameModel ? { ownerExplicitSameModel: true } : {}),
             ...(seat === "green" && greenAvoidedRedLine ? { avoidedRedLine: redCriticalLine } : {}),
+            // Owner ruling 7 and "never silently ignore anything": the seat started at its named
+            // fallback because no chosen model could start, and what the draw skipped, with why.
+            ...(seatStartsNamed ? { startedAtNamedFallback: true, servedFrom: "named-fallback" } : {}),
+            ...(seatNotes.skippedFallbacks ? { skippedFallbacks: seatNotes.skippedFallbacks } : {}),
+            ...(seatNotes.coolingFailOpen ? { coolingFailOpen: true } : {}),
+            ...(seatNotes.historyUnavailable ? { historyUnavailable: true } : {}),
+            ...(seatNotes.setTruncated ? { setTruncated: true } : {}),
             // Selection receipts — absent when the seat has no owner selection.
             ...(seat === "green"
               ? selectionReceipt(greenSelection, greenSet, greenBase)
@@ -1599,6 +2438,8 @@ export async function resolveModelRotationForRun(input: {
             ownerSet: Boolean(setPool),
             ...(seat === "red" && greenSeatModel ? { proposerModel: greenSeatModel } : {}),
             ...selectionReceipt(selection, setPool, []),
+            // Owner ruling 7: the named fallbacks that could not start either, with why.
+            ...(unavailable.notes?.skippedFallbacks ? { skippedFallbacks: unavailable.notes.skippedFallbacks } : {}),
             skipped,
             availability,
             availabilityError
@@ -1662,11 +2503,21 @@ interface SeatRotationSelection {
   models: string[];
   /** Stored entries rotation never serves (unmarked retired catalog rows, malformed entries). */
   ignored: string[];
+  /** Stored entries left out because another entry is the same model for the run, each with the
+   *  entry served in its place (`sameModelRepeats`: trimmed, a `custom:` marker kept; ST-4692 final
+   *  repair R-B, r3 W4).  The same entries as `rotationSetSelection(raw).repeats`.  Never an
+   *  ignored entry. */
+  repeats: SameModelRepeat[];
 }
 
 function seatRotationSelection(raw: unknown): SeatRotationSelection {
   const { catalog, custom, ignored } = rotationSetSelection(raw);
-  return { configured: isConfiguredModelSet(raw), models: [...catalog, ...custom], ignored };
+  return {
+    configured: isConfiguredModelSet(raw),
+    models: [...catalog, ...custom],
+    ignored,
+    repeats: Array.isArray(raw) ? sameModelRepeats(raw as string[]) : []
+  };
 }
 
 /**
@@ -1721,6 +2572,10 @@ export async function resolveRotatingRedSeatOutsideRun(input: {
        *  other members then the named list's own tail (owner ruling 7); undefined = keep the
        *  owner's named list (whole-pool rotation with a named list). */
       fallbacks?: string[];
+      /** Owner ruling 7: the entries of the chain (the model and `fallbacks`) that are named
+       *  fallbacks rather than chosen models, so the call can say which kind served.  Undefined
+       *  when the chain keeps the owner's stored named list (all of it named). */
+      namedFallbacks?: string[];
       /** Curated effort for a catalog pick; undefined for a custom id (the policy's effort runs). */
       reasoningEffort?: LlmReasoningEffort;
       seat: RotationSeatReceipt;
@@ -1746,9 +2601,55 @@ export async function resolveRotatingRedSeatOutsideRun(input: {
   const allowProposerLine = Boolean(proposer && pairLine && isSameModelLine(proposer, pairLine));
   const nonProposer = proposer && !allowProposerLine ? keyed.filter((model) => !isSameModelLine(model, proposer)) : keyed;
   const unpinned = coolingFailOpen(nonProposer, input.userId, now, redSet ? "set" : "pool");
+  // What the draw skipped, with why (owner, Dec 2, 2026: "never silently ignore anything"): the
+  // owner's chosen models that cannot run or are on the proposer's line (D1), members paused after
+  // an access error, and blank or old entries of the named list.
+  const proposerLineMembers = proposer && !allowProposerLine ? keyed.filter((model) => isSameModelLine(model, proposer)) : [];
+  const chosenNotSoServed: ModelSkipNote[] = redSet
+    ? [...proposerLineMembers.map((model) => ({ model, reason: NAMED_FALLBACK_SKIP_REASONS.proposerLine })), ...redSet.unservable]
+    : [];
+  const coolingScope = redSet ? "set" : "pool";
+  const cooling = nonProposer.filter((model) =>
+    (coolingScope === "set" ? isOpenRouterModelCoolingDownForUser : isOpenRouterModelCoolingDown)(model, now, input.userId)
+  );
   if (unpinned.length === 0) {
-    input.onUnavailable?.(redSeatUnavailableReceipt({ storedSeats, redSet, proposer }));
-    return undefined;
+    // Owner ruling 7: no chosen model can review, so the chain starts at the named fallbacks, in
+    // the order the owner listed them; one on the proposer's line is skipped with a reason (D1).
+    const start = redSet
+      ? planNamedFallbackStart({
+          named: input.policy.redTeamFallbackModels,
+          storedSet: input.policy.redTeamRotationModels,
+          seat: "red",
+          userId: input.userId,
+          proposer,
+          allowProposerLine
+        })
+      : undefined;
+    if (!start?.model) {
+      input.onUnavailable?.(
+        redSeatUnavailableReceipt({ storedSeats, redSet, proposer, namedSkipped: start?.skipped, namedList: input.policy.redTeamFallbackModels })
+      );
+      return undefined;
+    }
+    const namedTail = namedFallbacksAfterSet({
+      named: input.policy.redTeamFallbackModels,
+      storedSet: input.policy.redTeamRotationModels,
+      pick: start.model
+    });
+    const notes = seatRunNotes({ unservableMembers: chosenNotSoServed, skippedFallbacks: start.skipped });
+    return {
+      model: start.model,
+      fallbacks: namedTail,
+      namedFallbacks: [start.model, ...namedTail],
+      seat: {
+        selectionMode: modelSelectionModeFor(true, resolveModelSetRotationMode(input.policy.redTeamRotationMode)),
+        set: [],
+        ownerSet: true,
+        failoverOrder: [],
+        startedAtNamedFallback: true,
+        ...(Object.keys(notes).length > 0 ? { notes } : {})
+      }
+    };
   }
   // The run's pin applies here too (sets-runtime-8): a model weighted to 0 does not serve the seat,
   // and a forced model wins the draw.  Never routes around the proposer rule (`excludeModel`).
@@ -1762,7 +2663,8 @@ export async function resolveRotatingRedSeatOutsideRun(input: {
   const candidates = excludeZeroWeighted(unpinned, pin.weightOverrides);
   const mode = resolveModelSetRotationMode(input.policy.redTeamRotationMode);
   const random = input.random ?? Math.random;
-  const counts = poolHistoryCounts(candidates, modelSetHistoryCounts(input.userId, "red"));
+  const history = modelSetHistoryRead(input.userId, "red");
+  const counts = poolHistoryCounts(candidates, history.counts);
   const demoted = rotationMembersDemotedForFailures(candidates, input.userId, "red");
   // The earlier reviewer, matched by its own id first (lead decision D4: inside one set a custom
   // sibling is its own member), then by model line.
@@ -1789,7 +2691,9 @@ export async function resolveRotatingRedSeatOutsideRun(input: {
     ? input.policy.redTeamFallbackModels.filter((entry) => typeof entry === "string" && entry.trim())
     : [];
   // Owner set: its other members in draw order, then (owner ruling 7) the named list's own tail.
-  const inSetOrder = ownerSet
+  // ST-4692 repair (F1/S2): the per-run limit stays (the same one a run uses) and every member past
+  // it is recorded on the receipt with why, never cut silently.
+  const fullInSetOrder = ownerSet
     ? weightedRotationOrder({
         pool: others,
         counts,
@@ -1797,17 +2701,33 @@ export async function resolveRotatingRedSeatOutsideRun(input: {
         mode,
         demoted,
         ...(pin.weightOverrides ? { weightOverrides: pin.weightOverrides } : {})
-      }).slice(0, cap)
+      })
     : undefined;
+  const inSetOrder = fullInSetOrder?.slice(0, cap);
+  const pastLimit: ModelSkipNote[] = (fullInSetOrder ?? []).slice(cap).map((member) => ({ model: member, reason: IN_SET_FAILOVER_LIMIT_REASON }));
+  const namedTail = inSetOrder ? namedFallbacksAfterSet({ named: namedList, storedSet: input.policy.redTeamRotationModels, pick: model }) : [];
   const fallbacks = inSetOrder
-    ? [...inSetOrder, ...namedFallbacksAfterSet({ named: namedList, storedSet: input.policy.redTeamRotationModels, pick: model })]
+    ? [...inSetOrder, ...namedTail]
     : namedList.length > 0
       ? undefined
       : implicitGreenRotationFallbacks(others, model, [], now, input.userId);
   const demotedForFailures = candidates.filter((candidate) => demoted.has(candidate));
+  const notes = seatRunNotes({
+    unservableMembers: [...chosenNotSoServed, ...pastLimit],
+    coolingMembers: cooling,
+    coolingFailOpen: cooling.length > 0 && cooling.length === nonProposer.length,
+    historyUnavailable: history.unavailable && mode === "thin-history",
+    // Blank, old or repeated entries of the named list are dropped from the chain above: say so.
+    skippedFallbacks: [
+      ...namedFallbackEntryNotes(input.policy.redTeamFallbackModels),
+      ...(inSetOrder ? namedFallbackRepeatNotes(input.policy.redTeamFallbackModels) : [])
+    ],
+    truncated: candidates.length > ROTATION_SELECTION_MAX_ENTRIES
+  });
   return {
     model,
     ...(fallbacks ? { fallbacks } : {}),
+    ...(inSetOrder ? { namedFallbacks: namedTail } : {}),
     ...(displaySlugFor(model) ? { reasoningEffort: recommendedReasoningEffortForModel(model, "red") } : {}),
     seat: {
       selectionMode: modelSelectionModeFor(true, mode),
@@ -1815,7 +2735,8 @@ export async function resolveRotatingRedSeatOutsideRun(input: {
       ownerSet,
       ...(inSetOrder ? { failoverOrder: inSetOrder } : {}),
       ...(demotedForFailures.length > 0 ? { demotedForFailures } : {}),
-      ...(allowProposerLine && proposer && isSameModelLine(model, proposer) ? { ownerExplicitSameModel: true as const } : {})
+      ...(allowProposerLine && proposer && isSameModelLine(model, proposer) ? { ownerExplicitSameModel: true as const } : {}),
+      ...(Object.keys(notes).length > 0 ? { notes } : {})
     }
   };
 }
@@ -1873,6 +2794,15 @@ function excludeZeroWeighted(
  */
 function forcedRotationPick(model: string): WeightedRotationPick & { forced: true } {
   return { model, weight: 0, representation: 0, pinned: true, forced: true };
+}
+
+/**
+ * Owner ruling 7: the seat starts at a named fallback because none of its chosen models could
+ * start, so there is no draw to report: `weight: 0` and `representation: 0` (the audit's
+ * `startedAtNamedFallback: true` is the field a reader keys on).
+ */
+function namedStartPick(model: string): WeightedRotationPick {
+  return { model, weight: 0, representation: 0 };
 }
 
 /**

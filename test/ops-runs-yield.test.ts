@@ -7,7 +7,15 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it, vi, afterAll } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 const yields = vi.hoisted(() => ({ count: 0 }));
 
@@ -33,12 +41,6 @@ const suffix = randomUUID().slice(0, 8);
 const USER = `ops-yield-${suffix}`;
 const ACCOUNT = `acct-yield-${suffix}`;
 const RUN = randomUUID();
-
-const originalDatabaseUrl = process.env.DATABASE_URL;
-afterAll(() => {
-  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
-  else process.env.DATABASE_URL = originalDatabaseUrl;
-});
 
 beforeAll(async () => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-ops-runs-yield-${randomUUID()}.db`)}`;

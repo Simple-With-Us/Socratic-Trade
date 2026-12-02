@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 // Alert lifecycle (acknowledge / auto-ack sweep / repeat-dedup) added on top of notification_events.
 // Each test gets its own temp SQLite file + vi.resetModules() so the module-level `db` singleton in
@@ -276,6 +284,105 @@ describe("repeat-dedup for run_failed", () => {
     const liveAttentionRows = events.filter((e) => matchesFilter(e, "attention"));
     expect(liveAttentionRows).toHaveLength(1);
     expect(liveAttentionRows[0]?.id).toBe(second.id);
+  });
+
+  // ST-4692 final review (receipts-1): a failed run's summary ends with its run-level model notes
+  // (src/lib/strategy.ts appends them after the sentence gap), and those can name the model drawn
+  // for that run.  The signature splits them off first, so the same failure is still one row.
+  it("merges repeats of one failure whose appended model notes differ from run to run", async () => {
+    const { insertNotificationEvent, listNotificationEvents } = await import("../src/lib/db");
+    const { RUN_SUMMARY_NOTE_GAP } = await import("../src/lib/run-summary-notes");
+    const { matchesFilter } = await import("../app/console/components/alert-center");
+    const userId = `user-${randomUUID()}`;
+    const connectedAccountId = randomUUID();
+    const base = "FMP-derived strategy context has no active rights generation.";
+    const noteA = "Usage budget: the Green Team runs on gemini-4-neon instead of gpt-6.1-sol.";
+    const noteB = "Usage budget: the Green Team runs on gemini-4-neon instead of claude-opus-latest.";
+    const noteC = "Green Team: gpt-6.1-sol was not used (cooling down after a rate or quota error).";
+    const withNotes = (text: string, ...notes: string[]) => [text, ...notes].join(RUN_SUMMARY_NOTE_GAP);
+    const insert = (summary: string) =>
+      insertNotificationEvent({
+        userId,
+        connectedAccountId,
+        type: "run_failed",
+        title: "Strategy run failed",
+        status: "skipped",
+        payload: { runId: randomUUID(), summary }
+      });
+
+    // A row written before the notes existed (no notes) is the same failure too.
+    const rows = [
+      insert(base),
+      insert(withNotes(base, noteA)),
+      insert(withNotes(base, noteB)),
+      insert(withNotes(base, noteA)),
+      insert(withNotes(base, noteB, noteC)),
+      insert(withNotes(base, noteC))
+    ];
+    // The same notes on a DIFFERENT failure are a different row.
+    const other = insert(withNotes("Green Team proposal failed: 400 INVALID_ARGUMENT", noteA));
+
+    const events = listNotificationEvents(userId);
+    for (const older of rows.slice(0, -1)) expect(events.find((e) => e.id === older.id)?.acknowledgedAt).toBeTruthy();
+    const newest = rows[rows.length - 1]!;
+    expect(events.find((e) => e.id === newest.id)?.acknowledgedAt).toBeUndefined();
+    expect(events.find((e) => e.id === other.id)?.acknowledgedAt).toBeUndefined();
+    const live = events.filter((e) => matchesFilter(e, "attention")).map((e) => e.id).sort();
+    expect(live).toEqual([newest.id, other.id].sort());
+    // The stored summary keeps its notes: only the signature ignores them.
+    expect(events.find((e) => e.id === newest.id)?.payload).toMatchObject({ summary: withNotes(base, noteC) });
+
+    // A summary that is all notes (its own text starts like one) keeps its full text in the key, so
+    // two different ones are never merged on the title alone.
+    const allNotesA = insert(noteA);
+    const allNotesB = insert(noteB);
+    const after = listNotificationEvents(userId);
+    expect(after.find((e) => e.id === allNotesA.id)?.acknowledgedAt).toBeUndefined();
+    expect(after.find((e) => e.id === allNotesB.id)?.acknowledgedAt).toBeUndefined();
+  });
+
+  // ST-4692 final repair (S-F): strategy.ts appendModelNotes ends a base with no end punctuation
+  // with "." before the first note, and a note is absent on some runs (the usage-budget note when
+  // the draw already landed on the cheaper model).  One failure then reads "X" on one run and
+  // "X." plus a note on the next; both are one row.
+  it("merges a failure whose base has no end punctuation, with and without appended notes", async () => {
+    const { insertNotificationEvent, listNotificationEvents } = await import("../src/lib/db");
+    const { RUN_SUMMARY_NOTE_GAP } = await import("../src/lib/run-summary-notes");
+    const { matchesFilter } = await import("../app/console/components/alert-center");
+    const userId = `user-${randomUUID()}`;
+    const connectedAccountId = randomUUID();
+    const base = "Request failed with status code 503";
+    const note = "Usage budget: the Green Team runs on gemini-4-neon instead of gpt-6.1-sol.";
+    // The appendModelNotes shape: "." added to the bare base, then the gap and the note.
+    const withNote = `${base}.${RUN_SUMMARY_NOTE_GAP}${note}`;
+    const insert = (payload: Record<string, unknown>) =>
+      insertNotificationEvent({ userId, connectedAccountId, type: "run_failed", title: "Strategy run failed", status: "skipped", payload: { runId: randomUUID(), ...payload } });
+
+    const rows = [insert({ summary: base }), insert({ summary: withNote }), insert({ summary: base }), insert({ summary: withNote })];
+    const events = listNotificationEvents(userId);
+    for (const older of rows.slice(0, -1)) expect(events.find((e) => e.id === older.id)?.acknowledgedAt).toBeTruthy();
+    const newest = rows[rows.length - 1]!;
+    expect(events.filter((e) => matchesFilter(e, "attention")).map((e) => e.id)).toEqual([newest.id]);
+
+    // The error branch too: "fetch failed" and "fetch failed." are one failure.
+    const errorUser = `user-${randomUUID()}`;
+    const insertError = (error: string) =>
+      insertNotificationEvent({ userId: errorUser, connectedAccountId, type: "run_failed", title: "Strategy run failed", status: "skipped", payload: { error } });
+    const first = insertError("fetch failed");
+    const second = insertError("fetch failed.");
+    const errorEvents = listNotificationEvents(errorUser);
+    expect(errorEvents.find((e) => e.id === first.id)?.acknowledgedAt).toBeTruthy();
+    expect(errorEvents.find((e) => e.id === second.id)?.acknowledgedAt).toBeUndefined();
+
+    // Only END punctuation is ignored: a different failure is still its own row.
+    const otherUser = `user-${randomUUID()}`;
+    const insertOther = (summary: string) =>
+      insertNotificationEvent({ userId: otherUser, connectedAccountId, type: "run_failed", title: "Strategy run failed", status: "skipped", payload: { summary } });
+    const a = insertOther("Request failed with status code 503.");
+    const b = insertOther("Request failed with status code 502.");
+    const otherEvents = listNotificationEvents(otherUser);
+    expect(otherEvents.find((e) => e.id === a.id)?.acknowledgedAt).toBeUndefined();
+    expect(otherEvents.find((e) => e.id === b.id)?.acknowledgedAt).toBeUndefined();
   });
 
   it("does not dedupe across different accounts or different error signatures", async () => {

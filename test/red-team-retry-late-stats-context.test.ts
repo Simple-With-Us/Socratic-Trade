@@ -9,11 +9,19 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { STRATEGY_RUN_USAGE_CONTEXTS } from "../src/lib/llm-usage";
 import { LLM_STATS_ROLE_CONTEXTS } from "../src/lib/llm-stats";
 import { aggregateModelStats, lateRoleForUsageContext, roleForUsageContext, runRoleForUsageContext } from "../src/lib/model-stats";
 import { RED_TEAM_RETRY_LATE_USAGE_CONTEXT } from "../src/lib/red-team";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-retry-late-stats-${randomUUID()}.db`)}`;

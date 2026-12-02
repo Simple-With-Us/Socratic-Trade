@@ -15,8 +15,16 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetDbForTesting } from "../src/lib/db";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   resetDbForTesting();
@@ -1090,7 +1098,14 @@ describe("rotation review round: cross-seat exclusion, per-user 403 cooldown, re
           greenPrimary: "gpt-6-luna"
         });
       expect(plan("user-b")).toEqual({ green: [], red: ["gemini-4-hydrogen"], redInSet: true });
-      expect(plan("user-a")).toEqual({ green: [], red: [], redInSet: true });
+      // CHANGED (ST-4692 repair S4; owner, Dec 2, 2026: "never silently ignore anything"): the
+      // chosen model the chain leaves out while paused is now returned with why, for the receipt.
+      expect(plan("user-a")).toEqual({
+        green: [],
+        red: [],
+        redInSet: true,
+        redInSetLeftOut: [{ model: "gemini-4-hydrogen", reason: "cooling down after an access error" }]
+      });
       // A 404 with no user (the historical call shape) cools only the catalog-wide key.
       clearOpenRouterModelCooldowns();
       recordOpenRouterModelNotFound("gemini-4-hydrogen");
@@ -1457,7 +1472,9 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
       expect(out.greenSeat).toBeUndefined();
       expect(out.greenUnavailable?.reason).toBe("no_servable_member");
       for (const part of detail) expect(out.greenUnavailable?.message).toContain(part);
-      expect(out.greenUnavailable?.message).toContain("No model in the Green Team model set can run");
+      // CHANGED EXPECTATION (owner, Dec 2, 2026: "how about "Green Model(s)" or "Red Model(s)"
+      // instead of model set?"): was "No model in the Green Team model set can run".
+      expect(out.greenUnavailable?.message).toContain("No model in the Green Model(s) list can run");
       // The receipt is written at once: the run fails before it would commit.
       const audits = await pickAudits(userId, runId);
       expect(audits).toHaveLength(1);

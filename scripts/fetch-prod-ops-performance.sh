@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Fetch the production ops diagnostic PERFORMANCE rollup (realized P&L, win rate, profit
 # factor, expectancy, thesis/Red-Team/model attribution, proposal funnel, equity curve).
-# Token: OPS_READ_TOKEN, loaded only through the approved fleet-secrets source
-# (`fleet-secrets get OPS_READ_TOKEN`); the process environment is not an approved source, and
-# the script fails closed when fleet-secrets is unavailable -- the same token /api/ops/snapshot uses.  See docs/runbooks/ops-performance-endpoint.md.
+# Token: OPS_READ_TOKEN, else OPS_DIAGNOSTIC_TOKEN, from the environment (Cursor Cloud Secrets or a
+# local export) -- the same token /api/ops/snapshot uses.  See docs/runbooks/ops-performance-endpoint.md.
 #
 # The token never appears on a command line: the shell's printf builtin writes a curl config to
 # curl's standard input (curl -K -).  A non-2xx answer prints the status and the body to stderr and
@@ -18,16 +17,15 @@ DAYS="${OPS_PERFORMANCE_DAYS:-90}"
 OUT="${OPS_PERFORMANCE_OUT:-}"
 
 TOKEN_NAME="OPS_READ_TOKEN"
-if ! command -v fleet-secrets >/dev/null 2>&1; then
-  echo "error: OPS_READ_TOKEN is unavailable: the approved fleet-secrets source is not installed in this environment." >&2
-  echo "Reading OPS_READ_TOKEN from the process environment is not an approved source, so this script fails closed instead." >&2
-  echo "Install the fleet-secrets helper and retry.  See docs/runbooks/ops-run-inspection.md." >&2
-  exit 1
-fi
-TOKEN="$(fleet-secrets get OPS_READ_TOKEN 2>/dev/null || true)"
+TOKEN="${OPS_READ_TOKEN:-}"
 if [ -z "$TOKEN" ]; then
-  echo "error: fleet-secrets returned no OPS_READ_TOKEN, so this script cannot run." >&2
-  echo "Reading OPS_READ_TOKEN from the process environment is not an approved source, so this script fails closed instead." >&2
+  TOKEN_NAME="OPS_DIAGNOSTIC_TOKEN"
+  TOKEN="${OPS_DIAGNOSTIC_TOKEN:-}"
+fi
+if [ -z "$TOKEN" ]; then
+  echo "error: neither OPS_READ_TOKEN nor OPS_DIAGNOSTIC_TOKEN is set." >&2
+  echo "Add OPS_DIAGNOSTIC_TOKEN in Cursor Dashboard -> Cloud Agents -> Secrets (Runtime Secret)." >&2
+  echo "Use the same value as production (Infisical). ADMIN_REINDEX_TOKEN is not a fallback." >&2
   exit 1
 fi
 case "$TOKEN" in

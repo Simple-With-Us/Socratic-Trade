@@ -82,8 +82,15 @@ export function redTeamSizingFromSnapshot(snapshot: ProposalSizingSnapshot): Red
 /** Who reviewed a proposal before its final-size re-review copy was made (ST-4692), and whether
  *  that review ran.  Kept OFF the copy on purpose: the copy is serialized into the reviewer's
  *  prompt, and the prior critic's identity is not Green evidence.  A WeakMap entry dies with the
- *  copy. */
-const priorReviewerByReviewCopy = new WeakMap<TradeProposal, { model: string; available: boolean }>();
+ *  copy.  Pinned on `globalThis` so every copy of this module in a Next.js bundle shares one map:
+ *  the copy is made where the run sizes it (./strategy, ./strategy-execution) and read by the
+ *  review (./red-team), and a map per module copy would make the reader miss what the writer set. */
+declare global {
+  // eslint-disable-next-line no-var
+  var __st4692PriorReviewerByReviewCopy: WeakMap<TradeProposal, { model: string; available: boolean }> | undefined;
+}
+const priorReviewerByReviewCopy: WeakMap<TradeProposal, { model: string; available: boolean }> =
+  (globalThis.__st4692PriorReviewerByReviewCopy ??= new WeakMap());
 
 /** A final-size rerun must not feed the prior critic's prose/verdict back as if it were Green
  * evidence. The current deterministic sizing snapshot remains attached separately.

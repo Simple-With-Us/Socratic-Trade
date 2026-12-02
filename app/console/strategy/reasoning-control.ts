@@ -69,9 +69,14 @@ export function reasoningControlForModels(models: string[]): ReasoningControl | 
 
 export function reasoningSummary(control: ReasoningControl | null): string {
   if (!control) return "These selected models do not expose a provider-specific reasoning or thinking control here.";
-  const labels = control.capabilities.map((capability) => capability.label).join(" + ");
+  // Owner ruling 3 (ST-4692, Dec 2, 2026): no "rotation" or "seat" on screen.  The draw marker's
+  // capability is labelled "Rotating Models" in src/lib/llm-reasoning.ts; it shows here as
+  // "Several Models".
+  const labels = control.capabilities
+    .map((capability) => (capability.provider === "rotation" ? "Several Models" : capability.label))
+    .join(" + ");
   if (control.capabilities.some((capability) => capability.provider === "rotation")) {
-    return `${labels} active — a rotating seat auto-sets each served model's curated recommended reasoning effort (unknown models run Medium).`;
+    return `${labels} active — a team drawing from several models auto-sets each served model's curated recommended reasoning effort (unknown models run Medium).`;
   }
   return `${labels} active.`;
 }

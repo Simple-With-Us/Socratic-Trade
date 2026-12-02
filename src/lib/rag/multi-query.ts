@@ -191,11 +191,13 @@ const HYDE_SKIP_RUN_TTL_MS = 6 * 60 * 60 * 1000;
 const HYDE_SKIP_NO_RUN_TTL_MS = 30 * 60 * 1000;
 /** Bound on the dedupe map; expired keys are dropped first, then the oldest. */
 const HYDE_SKIP_MAX_KEYS = 500;
+/** Pinned on `globalThis` so every copy of this module in a Next.js bundle shares one dedupe map,
+ *  and a run whose deep symbols are reached from two route chunks still writes one row. */
 declare global {
   // eslint-disable-next-line no-var
-  var __hydeSkipAudited: Map<string, number> | undefined;
+  var __st4692HydeSkipAudited: Map<string, number> | undefined;
 }
-const hydeSkipAudited = globalThis.__hydeSkipAudited ?? (globalThis.__hydeSkipAudited = new Map<string, number>());
+const hydeSkipAudited: Map<string, number> = (globalThis.__st4692HydeSkipAudited ??= new Map());
 
 /**
  * Audit `rag_hyde_skipped` { runId?, reason, provider?, model? } ONCE per run and reason (W9).

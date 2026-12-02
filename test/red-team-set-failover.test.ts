@@ -16,11 +16,18 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, afterAll } from "vitest";
-import { z } from "zod";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { openRouterSlugFor } from "../src/lib/llm-model-catalog";
 import type { TradeProposal, TradingPolicy } from "../src/lib/types";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 vi.mock("../src/lib/approval-quote-scan", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/lib/approval-quote-scan")>();
@@ -32,12 +39,6 @@ vi.mock("../src/lib/approval-quote-scan", async (importOriginal) => {
         []
       )
   };
-});
-
-const originalDatabaseUrl = process.env.DATABASE_URL;
-afterAll(() => {
-  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
-  else process.env.DATABASE_URL = originalDatabaseUrl;
 });
 
 beforeAll(() => {
@@ -73,7 +74,7 @@ const D = "deepseek-flash-latest";
 const wire = (model: string): string => openRouterSlugFor(model);
 
 function buyProposal(overrides: Partial<TradeProposal> = {}): TradeProposal {
-  const base: TradeProposal = {
+  return {
     symbol: "AAPL",
     side: "buy",
     type: "market",
@@ -82,9 +83,9 @@ function buyProposal(overrides: Partial<TradeProposal> = {}): TradeProposal {
     rationale: "momentum",
     confidenceScore: 90,
     tradeThesisTag: "t",
-    entryMarketRegime: "t"
+    entryMarketRegime: "t",
+    ...overrides
   };
-  return { ...base, ...overrides };
 }
 
 /** A user whose own OpenRouter key resolves every catalog model (no operator key in play). */
@@ -140,10 +141,18 @@ async function usageRows(userId: string): Promise<Array<Record<string, unknown>>
 
 async function auditsOfKind(userId: string, kind: string): Promise<Array<Record<string, unknown>>> {
   const { getDb } = await import("../src/lib/db");
-  const rows = getDb()
+  const rows: unknown[] = getDb()
     .prepare("SELECT payload FROM audit_events WHERE kind = ? AND user_id = ? ORDER BY rowid ASC")
-    .all(kind, userId) as Array<{ payload: string }>;
-  return rows.map((row) => z.record(z.string(), z.unknown()).parse(JSON.parse(row.payload)));
+    .all(kind, userId);
+  return rows.map(auditPayload);
+}
+
+/** One audit row's payload, checked rather than cast: a row without a JSON object payload fails the test. */
+function auditPayload(row: unknown): Record<string, unknown> {
+  if (!row || typeof row !== "object" || !("payload" in row) || typeof row.payload !== "string") throw new Error("audit row has no payload text");
+  const parsed: unknown = JSON.parse(row.payload);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("audit payload is not a JSON object");
+  return Object.fromEntries(Object.entries(parsed));
 }
 
 describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () => {
@@ -225,7 +234,10 @@ describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () =
     expect(closed.available).toBe(false);
     expect(closed.rejected).toBe(false);
     expect(closed.failureKind).toBe("not_configured");
-    expect(closed.reason).toMatch(/model set/i);
+    // CHANGED EXPECTATION (owner, Dec 2, 2026: "how about "Green Model(s)" or "Red Model(s)"
+    // instead of model set?"): was toMatch(/model set/i).
+    expect(closed.reason).toContain("Red Model(s)");
+    expect(closed.reason).not.toMatch(/model set/i);
     expect(closed.reason).toContain(A);
     expect(closed.selection?.unavailable?.reason).toBe("only_proposer");
     expect(closed.selection?.ownerExplicitSameModel).toBeUndefined();
@@ -334,8 +346,12 @@ describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () =
 
   // ST-4692 lead decision D2 changed this case: it used to pin "a set with no eligible member draws
   // from the whole pool and keeps the owner's named fallback list".  A non-empty stored set is now
-  // the seat's only pool, so with no servable member Red has no reviewer and the opening is held.
-  it("a stored set with no servable member is unavailable: no whole-pool draw and no named fallback (D2)", async () => {
+  // the seat's only pool.
+  // CHANGED EXPECTATION (owner ruling 7, Dec 2, 2026: "If no chosen model can run at all (no key,
+  // no route), the chain starts at the named fallbacks"): was "unavailable: no whole-pool draw and
+  // no named fallback", with no reviewer call.  Now the named fallback D reviews, the receipt says
+  // a named fallback served and why the chosen model could not; still never the whole pool.
+  it("a stored set with no servable member starts at the named fallback: no whole-pool draw (D2, ruling 7)", async () => {
     const userId = await openRouterUser();
     const { debateProposal } = await import("../src/lib/red-team");
     const seen = stubReviewer(() => jsonResponse(APPROVE, 200));
@@ -348,11 +364,38 @@ describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () =
       rotatingRedPolicy({ redTeamRotationModels: ["gpt-5.6-sol"], redTeamFallbackModels: [D] })
     );
 
+    expect(result.available).toBe(true);
+    expect(seen.models).toEqual([wire(D)]);
+    expect(result.model).toBe(D);
+    expect(result.selection).toMatchObject({
+      ownerSet: true,
+      servedFrom: "named-fallback",
+      unservableMembers: [{ model: "gpt-5.6-sol", reason: "no longer offered" }]
+    });
+    expect(result.selection?.unavailable).toBeUndefined();
+  });
+
+  it("a stored set with no servable member and only a named fallback on the proposer's line is held, with both reasons (ruling 7, D1)", async () => {
+    const userId = await openRouterUser();
+    const { debateProposal } = await import("../src/lib/red-team");
+    const seen = stubReviewer(() => jsonResponse(APPROVE, 200));
+
+    const result = await debateProposal(
+      buyProposal({ proposedByModel: A }),
+      undefined,
+      userId,
+      rotatingRedPolicy({ redTeamRotationModels: ["gpt-5.6-sol"], redTeamFallbackModels: [A] })
+    );
+
     expect(result.available).toBe(false);
     expect(result.failureKind).toBe("not_configured");
     expect(seen.models).toEqual([]);
-    expect(result.reason).toMatch(/model set/i);
-    expect(result.selection?.unavailable).toBeDefined();
+    expect(result.reason).toContain("No model in the Red Model(s) list can run: gpt-5.6-sol (no longer offered).");
+    expect(result.reason).toContain(`No named fallback can review either: ${A} (same model line as the proposer).`);
+    expect(result.selection?.unavailable?.reason).toBe("no_servable_member");
+    expect(result.selection?.servedFrom).toBeUndefined();
+    expect(result.selection?.skippedFallbacks).toEqual([{ model: A, reason: "same model line as the proposer" }]);
+    expect(result.selection?.unservableMembers).toEqual([{ model: "gpt-5.6-sol", reason: "no longer offered" }]);
   });
 
   it("keeps the selection receipt out of the reviewer's prompt", async () => {
@@ -442,7 +485,14 @@ describe("retryProposalRedTeam with a rotating Red seat", () => {
     setPolicy(rotatingRedPolicy({ accountNumber: "ACCT", redTeamRotationModels: [B, C], redTeamFallbackModels: [D] }), userId);
     const proposalId = `p-${randomUUID()}`;
     const runId = `run-${randomUUID()}`;
-    const storedProposal: TradeProposal = {
+    insertProposal({
+      id: proposalId,
+      runId,
+      accountNumber: "ACCT",
+      userId,
+      status: "proposed",
+      estimatedNotional: 8,
+      proposal: {
         symbol: "T",
         side: "buy",
         type: "limit",
@@ -457,15 +507,7 @@ describe("retryProposalRedTeam with a rotating Red seat", () => {
         proposedByModel: A,
         // The first review failed: this is the state a manual retry starts from.
         redTeamVerdict: { available: false, rejected: false, reason: "Red Team review errored out.", failureKind: "timeout" }
-    };
-    insertProposal({
-      id: proposalId,
-      runId,
-      accountNumber: "ACCT",
-      userId,
-      status: "proposed",
-      estimatedNotional: 8,
-      proposal: storedProposal,
+      } satisfies TradeProposal,
       decision: { approved: true, reasons: [] }
     });
 

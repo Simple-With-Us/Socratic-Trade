@@ -60,8 +60,20 @@ describe("the deterministic outcome reads the receipt", () => {
 
 describe("the decision trace payload's receipt", () => {
   it("accepts only a receipt with a reason and a message", () => {
-    expect(redSeatReceipt(unavailable)).toBe(unavailable);
-    for (const bad of [undefined, null, "only_proposer", {}, { reason: "only_proposer" }, { reason: "only_proposer", message: "  " }, { reason: 1, message }]) {
+    // CHANGED (Kody finding on ST#5537): the receipt is parsed with zod, so the result is an equal
+    // copy of the two fields the type has (reason, message), not the same object.
+    expect(redSeatReceipt(unavailable)).toEqual(unavailable);
+    // A reason code this build does not know is refused like any other malformed receipt.
+    for (const bad of [
+      undefined,
+      null,
+      "only_proposer",
+      {},
+      { reason: "only_proposer" },
+      { reason: "only_proposer", message: "  " },
+      { reason: 1, message },
+      { reason: "made_up", message }
+    ]) {
       expect(redSeatReceipt(bad), JSON.stringify(bad)).toBeUndefined();
     }
   });

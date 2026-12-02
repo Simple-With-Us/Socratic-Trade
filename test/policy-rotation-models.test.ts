@@ -6,7 +6,15 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeEach(() => {
   vi.resetModules();
@@ -117,18 +125,25 @@ describe("PUT /api/policy rotation sets", () => {
 // ST-4692 review (sets-runtime-11): sets and the named fallback lists refuse the rotation sentinel
 // and ids with whitespace or control characters; a list is checked only when the request sends it.
 describe("PUT /api/policy refuses the sentinel and malformed ids in sets and fallback lists", () => {
+  // CHANGED (ST-4692 repair web-12; owner ruling 3, Dec 2, 2026): the save toast shows this text,
+  // so it names the field in the owner's words ("Green Team Fallback Models"), not the storage
+  // field ("llmFallbackModels"), and never says "rotation".
   it("answers 400 naming the field for each bad entry, and stores nothing", async () => {
     const { PUT } = await import("../app/api/policy/route");
     const { getPolicy } = await import("../src/lib/db");
     const { DEFAULT_REQUEST_USER_ID } = await import("../src/lib/request-user");
     const { resetRateLimiter } = await import("../src/lib/rate-limit");
+    const { MODEL_ENTRY_FIELD_LABELS } = await import("../src/lib/model-set-labels");
     for (const field of ["llmRotationModels", "redTeamRotationModels", "llmFallbackModels", "redTeamFallbackModels"] as const) {
       // Many saves in one test: keep the settings-write limit (30 a minute) out of the way.
       resetRateLimiter();
       for (const bad of ["__rotate__", "foo bar", "foo\nbar", "x".repeat(65)]) {
         const response = await PUT(put({ [field]: ["gpt-6-luna", bad] }));
         expect(response.status, `${field} ${JSON.stringify(bad)}`).toBe(400);
-        expect(await response.text()).toContain(field);
+        const text = await response.text();
+        expect(text).toContain(MODEL_ENTRY_FIELD_LABELS[field]);
+        expect(text).not.toContain(field);
+        expect(text).not.toMatch(/rotat/i);
       }
     }
     resetRateLimiter();
@@ -160,10 +175,21 @@ describe("PUT /api/policy refuses the sentinel and malformed ids in sets and fal
       DEFAULT_REQUEST_USER_ID
     );
     // The Strategy page resends the whole stored list plus the owner's edit.
-    expect((await PUT(put({ llmRotationModels: ["gpt-6-luna", "__rotate__", "foo bar", "gemini-4-hydrogen"] }))).status).toBe(200);
+    const setSave = await PUT(put({ llmRotationModels: ["gpt-6-luna", "__rotate__", "foo bar", "gemini-4-hydrogen"] }));
+    expect(setSave.status).toBe(200);
     expect(getPolicy(DEFAULT_REQUEST_USER_ID).llmRotationModels).toEqual(["gpt-6-luna", "gemini-4-hydrogen"]);
-    expect((await PUT(put({ redTeamFallbackModels: ["gpt-6-luna", "__rotate__", "mistral-small-latest"] }))).status).toBe(200);
+    // Owner rule, Dec 2: the save says what it left out (never silently).
+    // CHANGED (ST-4692 repair S3/C1/C2): the agreed reason code, and model-id characters only.
+    expect(((await setSave.json()) as { droppedEntries?: unknown }).droppedEntries).toEqual([
+      { field: "llmRotationModels", entry: "__rotate__", reason: "legacy_entry" },
+      { field: "llmRotationModels", entry: "foo_bar", reason: "legacy_entry" }
+    ]);
+    const fallbackSave = await PUT(put({ redTeamFallbackModels: ["gpt-6-luna", "__rotate__", "mistral-small-latest"] }));
+    expect(fallbackSave.status).toBe(200);
     expect(getPolicy(DEFAULT_REQUEST_USER_ID).redTeamFallbackModels).toEqual(["gpt-6-luna", "mistral-small-latest"]);
+    expect(((await fallbackSave.json()) as { droppedEntries?: unknown }).droppedEntries).toEqual([
+      { field: "redTeamFallbackModels", entry: "__rotate__", reason: "legacy_entry" }
+    ]);
     // A newly typed bad entry is still refused.
     expect((await PUT(put({ llmRotationModels: ["gpt-6-luna", "bar baz"] }))).status).toBe(400);
     resetRateLimiter();

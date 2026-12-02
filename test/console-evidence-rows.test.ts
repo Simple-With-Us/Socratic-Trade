@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { deriveEvidenceRows, safeTopCandidates } from "../app/console/lib/evidence-rows";
 import type { DashboardSnapshot } from "../app/dashboard-types";
+import { strategyPageSnapshot } from "./helpers/strategy-page-snapshot";
 import type { SocraticDecisionCase, TradeProposal } from "../src/lib/types";
 
 describe("safeTopCandidates", () => {
@@ -191,22 +192,23 @@ describe("deriveEvidenceRows cross-contamination fix (ST-4648)", () => {
 
   it("labels a D1 hold by the proposal's Red seat receipt: no independent reviewer, never not configured (ST-4692)", () => {
     const message = "No Red model other than the proposer's line could review this proposal.";
-    const held = (withReceipt: boolean) =>
-      ({
-        symbol: "GOOGL",
-        side: "buy",
-        type: "limit",
-        timeInForce: "gfd",
-        marketHours: "regular_hours",
-        dollarAmount: 2500,
-        rationale: "Search defensibility",
-        tradeThesisTag: "moat",
-        entryMarketRegime: "Risk-On",
-        proposedByModel: "gemini-2.5-pro",
-        redTeamVerdict: { available: false, rejected: false, failureKind: "not_configured", reason: message },
-        ...(withReceipt ? { modelSelection: { red: { mode: "set", unavailable: { reason: "only_proposer", message } } } } : {})
-      }) as unknown as TradeProposal;
-    const snapshot = { pendingProposals: [] } as unknown as DashboardSnapshot;
+    // Typed through its fields (no cast), so a receipt shape that drifts is a tsc error here.
+    const receipt: TradeProposal["modelSelection"] = { red: { mode: "set-thin-history", unavailable: { reason: "only_proposer", message } } };
+    const held = (withReceipt: boolean): TradeProposal => ({
+      symbol: "GOOGL",
+      side: "buy",
+      type: "limit",
+      timeInForce: "gfd",
+      marketHours: "regular_hours",
+      dollarAmount: 2500,
+      rationale: "Search defensibility",
+      tradeThesisTag: "moat",
+      entryMarketRegime: "Risk-On",
+      proposedByModel: "gemini-2.5-pro",
+      redTeamVerdict: { available: false, rejected: false, failureKind: "not_configured", reason: message },
+      ...(withReceipt ? { modelSelection: receipt } : {})
+    });
+    const snapshot: DashboardSnapshot = strategyPageSnapshot();
 
     const receipted = deriveEvidenceRows(snapshot, undefined, undefined, held(true)).find((r) => r.title === "Adversarial review FAILED");
     expect(receipted?.meta).toBe("no independent reviewer");

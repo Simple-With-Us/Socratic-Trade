@@ -807,6 +807,10 @@ export interface ProposalRedFacts {
   /** approve | approve-at-half | reject | unavailable | not-reviewed */
   redVerdict: string;
   reviewedByModel: string | null;
+  /** Owner ruling 7: the proposal's `modelSelection.green.servedFrom` / `.red.servedFrom`.
+   *  Optional so older callers and fixtures keep working; absent reads as null. */
+  greenServedFrom?: "chosen" | "named-fallback" | null;
+  redServedFrom?: "chosen" | "named-fallback" | null;
 }
 
 export interface OpsRunProposalCounts {
@@ -824,13 +828,27 @@ export interface OpsRunProposalCounts {
 }
 
 export interface OpsRunLlmSummary {
-  green: { triedModels: string[]; servedModel: string | null; attempts: number; failovers: number; lastStatus: string | null };
+  green: {
+    triedModels: string[];
+    servedModel: string | null;
+    attempts: number;
+    failovers: number;
+    lastStatus: string | null;
+    /** Owner ruling 7: whether one of Green's chosen models or one of its named fallbacks served
+     *  (the completed Green step, else the run's stored proposals).  Absent for a single-model
+     *  Green, a run where Green did not serve, or an older run. */
+    servedFrom?: "chosen" | "named-fallback";
+  };
   red: {
     reviews: number;
     verdicts: { approve: number; approveAtHalf: number; reject: number; unavailable: number };
     failovers: number;
     selfReviewSkips: number;
     models: string[];
+    /** Owner ruling 7: how many of the run's reviews were served by one of Red's chosen models and
+     *  how many by one of its named fallbacks (stored proposals only; a review with no such stamp,
+     *  a single-model Red or a held review, counts in neither).  Absent when both are 0. */
+    servedFrom?: { chosen: number; namedFallback: number };
   };
   /** llm_usage rows charged to this run: every row with this run_id written before the run
    *  finished, plus its late replies ("strategy-late" / "red-team-late") whenever they arrived.
@@ -974,12 +992,18 @@ export function summarizeRunLlm(
   let reject = ofKind("proposal_rejected_by_red_team").length;
   let unavailable = 0;
   const redModels: string[] = [];
+  // Owner ruling 7: which kind of model served each team (chosen model or named fallback).
+  const redServedFrom = { chosen: 0, namedFallback: 0 };
+  let proposalGreenServedFrom: "chosen" | "named-fallback" | null = null;
   for (const fact of proposals) {
     if (fact.redVerdict === "approve") approve += 1;
     else if (fact.redVerdict === "approve-at-half") approveAtHalf += 1;
     else if (fact.redVerdict === "reject") reject += 1;
     else if (fact.redVerdict === "unavailable") unavailable += 1;
     if (fact.reviewedByModel && !redModels.includes(fact.reviewedByModel)) redModels.push(fact.reviewedByModel);
+    if (fact.redServedFrom === "chosen") redServedFrom.chosen += 1;
+    else if (fact.redServedFrom === "named-fallback") redServedFrom.namedFallback += 1;
+    if (!proposalGreenServedFrom && fact.greenServedFrom) proposalGreenServedFrom = fact.greenServedFrom;
   }
   for (const kind of ["proposal_rejected_by_red_team", "red_team_approved_at_half", "strategy_red_team_unavailable"]) {
     for (const row of ofKind(kind)) {
@@ -1042,20 +1066,23 @@ export function summarizeRunLlm(
     }
   }
 
+  const greenServedFrom = (served ? servedFromWord(served.payload!.servedFrom) : null) ?? proposalGreenServedFrom;
   return {
     green: {
       triedModels: triedModels.slice(0, OPS_ARRAY_CAP),
       servedModel: served && str(served.payload!.model) ? cleanOpsText(served.payload!.model, 160) : null,
       attempts: bullSteps.length > 0 || hops.length > 0 ? hops.length + 1 : 0,
       failovers: hops.length,
-      lastStatus: lastBull ? str(lastBull.payload!.status) : null
+      lastStatus: lastBull ? str(lastBull.payload!.status) : null,
+      ...(greenServedFrom ? { servedFrom: greenServedFrom } : {})
     },
     red: {
       reviews: approve + approveAtHalf + reject + unavailable,
       verdicts: { approve, approveAtHalf, reject, unavailable },
       failovers: ofKind("red_team_llm_failover").length,
       selfReviewSkips: ofKind("red_team_self_review_skipped").length,
-      models: redModels.slice(0, OPS_ARRAY_CAP)
+      models: redModels.slice(0, OPS_ARRAY_CAP),
+      ...(redServedFrom.chosen + redServedFrom.namedFallback > 0 ? { servedFrom: redServedFrom } : {})
     },
     calls,
     failedAttempts,
@@ -1272,7 +1299,9 @@ export const OPS_SQL = {
        CASE WHEN json_extract(proposal, '$.holdReason') IS NOT NULL
               OR COALESCE(json_array_length(proposal, '$.humanReviewReasons'), 0) > 0 THEN 1 ELSE 0 END AS held,
        json_extract(proposal, '$.redTeamVerdict') AS red_verdict,
-       json_extract(proposal, '$.reviewedByModel') AS reviewed_by
+       json_extract(proposal, '$.reviewedByModel') AS reviewed_by,
+       json_extract(proposal, '$.modelSelection.green.servedFrom') AS green_served_from,
+       json_extract(proposal, '$.modelSelection.red.servedFrom') AS red_served_from
      FROM trade_proposals WHERE run_id IN (${placeholders(n)}) LIMIT ?`,
   proposalsOfRun: `SELECT id, created_at, status, trade_thesis_tag, error_message, substr(proposal, 1, 400000) AS proposal
      FROM trade_proposals WHERE run_id = ? ORDER BY created_at ASC, id ASC LIMIT ?`,
@@ -1521,7 +1550,15 @@ function readProposalFacts(runIds: readonly string[], rowCap: number): { byRun: 
   if (runIds.length === 0) return { byRun, truncated: false };
   const rows = getDb()
     .prepare(OPS_SQL.proposalFacts(runIds.length))
-    .all(...runIds, rowCap + 1) as Array<{ run_id: string; status: string; held: number; red_verdict: string | null; reviewed_by: unknown }>;
+    .all(...runIds, rowCap + 1) as Array<{
+      run_id: string;
+      status: string;
+      held: number;
+      red_verdict: string | null;
+      reviewed_by: unknown;
+      green_served_from?: unknown;
+      red_served_from?: unknown;
+    }>;
   const truncated = rows.length > rowCap;
   for (const row of rows.slice(0, rowCap)) {
     byRun.get(row.run_id)?.push({
@@ -1529,7 +1566,9 @@ function readProposalFacts(runIds: readonly string[], rowCap: number): { byRun: 
       status: row.status,
       held: row.held === 1,
       redVerdict: redVerdictWord(parsePayload(row.red_verdict)),
-      reviewedByModel: typeof row.reviewed_by === "string" && row.reviewed_by.trim() ? cleanOpsText(row.reviewed_by, 160) : null
+      reviewedByModel: typeof row.reviewed_by === "string" && row.reviewed_by.trim() ? cleanOpsText(row.reviewed_by, 160) : null,
+      greenServedFrom: servedFromWord(row.green_served_from),
+      redServedFrom: servedFromWord(row.red_served_from)
     });
   }
   return { byRun, truncated };
@@ -1712,6 +1751,16 @@ export interface OpsRunSeatSelection {
   ownerExplicitSameModel: boolean;
   demotedForFailures: string[];
   unavailable: { reason: string | null; message: string } | null;
+  /** Owner ruling 7: "chosen" or "named-fallback" (which kind of model served); null when the
+   *  stamp has none (a single-model seat, a held review, or an older proposal). */
+  servedFrom: "chosen" | "named-fallback" | null;
+  /** Owner, Dec 2, 2026 ("never silently ignore anything"): the receipt's run-time notes. */
+  unservableMembers: Array<{ model: string; reason: string }>;
+  coolingMembers: string[];
+  coolingFailOpen: boolean;
+  historyUnavailable: boolean;
+  skippedFallbacks: Array<{ model: string; reason: string }>;
+  setTruncated: boolean;
 }
 
 export interface OpsRunProposalDetail {
@@ -1752,6 +1801,14 @@ function projectSeatSelection(value: unknown): OpsRunSeatSelection | null {
   const unavailable = isPlainObject(value.unavailable)
     ? { reason: str(value.unavailable.reason) ? cleanOpsText(value.unavailable.reason, 60) : null, message: cleanOpsText(value.unavailable.message ?? "") }
     : null;
+  const notes = (items: unknown): Array<{ model: string; reason: string }> =>
+    Array.isArray(items)
+      ? items
+          .slice(0, OPS_ARRAY_CAP)
+          .filter(isPlainObject)
+          .filter((item) => str(item.model) && str(item.reason))
+          .map((item) => ({ model: cleanOpsText(item.model, 160), reason: cleanOpsText(item.reason, 120) }))
+      : [];
   return {
     mode: str(value.mode) ? cleanOpsText(value.mode, 40) : null,
     set: strings(value.set),
@@ -1761,8 +1818,20 @@ function projectSeatSelection(value: unknown): OpsRunSeatSelection | null {
     ownerSet: typeof value.ownerSet === "boolean" ? value.ownerSet : null,
     ownerExplicitSameModel: value.ownerExplicitSameModel === true,
     demotedForFailures: strings(value.demotedForFailures),
-    unavailable
+    unavailable,
+    servedFrom: servedFromWord(value.servedFrom),
+    unservableMembers: notes(value.unservableMembers),
+    coolingMembers: strings(value.coolingMembers),
+    coolingFailOpen: value.coolingFailOpen === true,
+    historyUnavailable: value.historyUnavailable === true,
+    skippedFallbacks: notes(value.skippedFallbacks),
+    setTruncated: value.setTruncated === true
   };
+}
+
+/** "chosen" | "named-fallback" from a stored receipt value, else null.  PURE. */
+export function servedFromWord(value: unknown): "chosen" | "named-fallback" | null {
+  return value === "chosen" || value === "named-fallback" ? value : null;
 }
 
 function cleanOrNull(value: unknown, max = OPS_TEXT_DETAIL_MAX): string | null {
@@ -1928,12 +1997,15 @@ export async function buildOpsRunDetail(runId: string, now: Date = new Date()): 
   const proposalFacts: ProposalRedFacts[] = proposalRows.map((row) => {
     const parsed = parsePayload(row.proposal) ?? {};
     const held = Boolean(str(parsed.holdReason)) || (Array.isArray(parsed.humanReviewReasons) && parsed.humanReviewReasons.length > 0);
+    const selection = isPlainObject(parsed.modelSelection) ? parsed.modelSelection : {};
     return {
       runId: run.id,
       status: row.status,
       held,
       redVerdict: redVerdictWord(parsed.redTeamVerdict),
-      reviewedByModel: cleanOrNull(parsed.reviewedByModel, 160)
+      reviewedByModel: cleanOrNull(parsed.reviewedByModel, 160),
+      greenServedFrom: isPlainObject(selection.green) ? servedFromWord(selection.green.servedFrom) : null,
+      redServedFrom: isPlainObject(selection.red) ? servedFromWord(selection.red.servedFrom) : null
     };
   });
 
@@ -2230,8 +2302,17 @@ export async function buildOpsLlmErrors(query: OpsLlmErrorsQuery, now: Date = ne
 // ── In-process cache (R6) ────────────────────────────────────────────────────────────────────
 
 type CacheEntry = { expiresAt: number; value: unknown };
-const opsReadCache = new Map<string, CacheEntry>();
-const opsReadInFlight = new Map<string, Promise<unknown>>();
+/** Pinned on `globalThis` so every copy of this module in a Next.js bundle shares one cache and one
+ *  single-flight map: the ops routes can sit in different route chunks, and a map per copy would
+ *  build the same read once per copy. */
+declare global {
+  // eslint-disable-next-line no-var
+  var __st4692OpsReadCache: Map<string, CacheEntry> | undefined;
+  // eslint-disable-next-line no-var
+  var __st4692OpsReadInFlight: Map<string, Promise<unknown>> | undefined;
+}
+const opsReadCache: Map<string, CacheEntry> = (globalThis.__st4692OpsReadCache ??= new Map());
+const opsReadInFlight: Map<string, Promise<unknown>> = (globalThis.__st4692OpsReadInFlight ??= new Map());
 
 export interface OpsCacheMeta {
   cacheHit: boolean;

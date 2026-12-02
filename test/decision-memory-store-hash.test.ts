@@ -7,8 +7,24 @@
  * the provider SDKs and the db module mocked, as in test/vector-db-backlog-c-integration.test.ts)
  * and compares the hash the real store asks the dedup ledger about with the mirror's.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SocraticDecisionCase } from "../src/lib/types";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const originalEnv = {
+  PINECONE_API_KEY: process.env.PINECONE_API_KEY,
+  VOYAGE_API_KEY: process.env.VOYAGE_API_KEY,
+  PINECONE_INDEX_READY_WAIT_MS: process.env.PINECONE_INDEX_READY_WAIT_MS,
+  VECTOR_EMBED_BATCH_DELAY_MS: process.env.VECTOR_EMBED_BATCH_DELAY_MS,
+  RAG_RUN_BUDGET_ENABLED: process.env.RAG_RUN_BUDGET_ENABLED
+};
+afterAll(() => {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 const mocks = vi.hoisted(() => ({
   upsert: vi.fn(),

@@ -11,12 +11,14 @@ import RawDatabase from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it, afterAll } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-const originalDatabaseUrl = process.env.DATABASE_URL;
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
 afterAll(() => {
-  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
-  else process.env.DATABASE_URL = originalDatabaseUrl;
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
 });
 
 beforeAll(() => {
@@ -577,13 +579,20 @@ describe("model decision ledger contract (row mappers, list)", () => {
     ).toEqual(["custom:gpt-5.6-sol", `custom:${"y".repeat(64)}`]);
     // A message is trimmed, and an overlong one is cut, never dropped.
     expect(normalizeSeatModelSelection({ mode: "single", unavailable: { reason: "only_proposer", message: "  Held.  " } })?.unavailable?.message).toBe("Held.");
-    const long = normalizeSeatModelSelection({ mode: "single", unavailable: { reason: "only_proposer", message: "x".repeat(9000) } })?.unavailable;
+    // CHANGED EXPECTATION (owner ruling 7, Dec 2, 2026: "If no chosen model can run at all (no key,
+    // no route), the chain starts at the named fallbacks"): a held seat's sentence now also names
+    // every named fallback that could not start either, so the cap rose from 5,000 to 9,000 to
+    // keep every real sentence whole.  Was: a 9,000-character message cut to 5,000.
+    const long = normalizeSeatModelSelection({ mode: "single", unavailable: { reason: "only_proposer", message: "x".repeat(12000) } })?.unavailable;
     expect(long?.reason).toBe("only_proposer");
-    expect(long?.message).toHaveLength(5000);
+    expect(long?.message).toHaveLength(9000);
     expect(long?.message.endsWith("…")).toBe(true);
-    // A real-length receipt (40 entries of 64-character ids, each with the longest reason) is kept whole.
+    // A real-length receipt (40 entries of 64-character ids, each with the longest reason, and 40
+    // named fallbacks that could not start either) is kept whole.
     const entries = Array.from({ length: 40 }, (_, i) => `${`vendor/model-${i}-`.padEnd(64, "x")} (cooling down after an access error)`).join(", ");
-    const realLongest = `No model in the Red Team model set can run: ${entries}.  Add an API key under Connections → API keys or change the set under Strategy → Models.  The opening is held for your approval.`;
+    const named = Array.from({ length: 40 }, (_, i) => `${`vendor/named-${i}-`.padEnd(64, "y")} (same model line as the proposer)`).join(", ");
+    const realLongest = `No model in the Red Model(s) list can run: ${entries}.  No named fallback can review either: ${named}.  Add an API key under Connections → API keys or change the Red Model(s) under Strategy → Models.  The opening is held for your approval.`;
+    expect(realLongest.length).toBeLessThan(9000);
     expect(normalizeSeatModelSelection({ mode: "set-random", unavailable: { reason: "no_servable_member", message: realLongest } })?.unavailable?.message).toBe(realLongest);
   });
 

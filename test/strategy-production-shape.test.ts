@@ -23,10 +23,18 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { openRouterSlugFor } from "../src/lib/llm-model-catalog";
 import type { TradingPolicy } from "../src/lib/types";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 vi.mock("../src/lib/vector-db", () => ({
   managedVectorLedgerAuthority: vi.fn(),
@@ -385,6 +393,14 @@ describe("production shape: two Single Model seats with named fallbacks, no rota
       expect(enforced.find((row) => row.action === "downgrade_withheld")).toMatchObject({
         sameModelLineException: { seat: "green", uses: "claude-sonnet-latest", outcome: "not_downgraded" }
       });
+      // ST-4692 (owner, Dec 2, 2026: "never silently ignore anything"): the withheld downgrade is
+      // also on the run the owner sees: the summary (Activity list, Run Once result), the result's
+      // structured note, and the strategy_run audit.
+      expect(result.downgradeWithheld).toMatchObject({ team: "green" });
+      expect(result.downgradeWithheld?.reason).toContain("the Green Team kept claude-sonnet-latest");
+      expect(result.modelNotes).toEqual([result.downgradeWithheld?.reason]);
+      expect(result.summary).toContain(`  ${result.downgradeWithheld!.reason}`);
+      expect((await runAudits(result.runId, "strategy_run"))[0]).toMatchObject({ downgradeWithheld: { team: "green" }, modelNotes: result.modelNotes });
       expect(await runAudits(result.runId, "strategy_red_team_unavailable")).toEqual([]);
       for (const p of result.proposals) {
         expect(p.proposal.proposedByModel).toBe("claude-sonnet-latest");

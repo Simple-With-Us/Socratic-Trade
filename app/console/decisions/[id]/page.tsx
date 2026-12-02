@@ -12,6 +12,9 @@ import { dissentItemsForDisplay } from "../../lib/dissent";
 import { CONSOLE_PAGE_WIDTH } from "../../lib/page-width";
 import { redTeamFailureMeta, redTeamHoldTextForDisplay, redTeamVerdictLabel, type RedTeamSeatUnavailable } from "../../lib/red-team";
 import { redSeatReceipt } from "../../lib/thesis";
+import { useConsoleSnapshotOptional } from "../../lib/useConsoleData";
+import { linkedProposalModelSelection } from "../../lib/model-notes";
+import { ModelNotesList } from "../../components/model-notes";
 import { Btn, Card, Chip, SignedText, TextArea } from "../../ui/primitives";
 import { ModelBadge } from "../../ui/provider-logo";
 import { SymbolButton } from "../../ui/symbol-drilldown";
@@ -37,6 +40,10 @@ type LoadState =
       run?: StrategyRunRow;
       scorecard?: ProposalScorecard;
       redSeatUnavailable?: SeatReceipt;
+      /** ST-4692 repair (web-9): the linked proposal's receipts from the trace route (any account). */
+      modelSelection?: unknown;
+      /** The trace route said whether it found the linked proposal (absent from an older server). */
+      linkedProposalFound?: boolean;
     };
 
 const SIDE_LABEL: Record<string, string> = { buy: "BUY", sell: "SELL", short: "SHORT", cover: "COVER" };
@@ -44,6 +51,7 @@ const SIDE_LABEL: Record<string, string> = { buy: "BUY", sell: "SELL", short: "S
 export default function DecisionTracePage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
+  const snapshot = useConsoleSnapshotOptional();
   const decisionId = String(params.id ?? "");
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [note, setNote] = useState("");
@@ -69,7 +77,9 @@ export default function DecisionTracePage() {
           framework: framework.filter((proposal) => proposal.decisionId === decision.id),
           ...(payload.run ? { run: payload.run } : {}),
           ...(payload.scorecard ? { scorecard: payload.scorecard } : {}),
-          ...(redSeatUnavailable ? { redSeatUnavailable } : {})
+          ...(redSeatUnavailable ? { redSeatUnavailable } : {}),
+          ...(payload.modelSelection ? { modelSelection: payload.modelSelection } : {}),
+          ...(typeof payload.linkedProposalFound === "boolean" ? { linkedProposalFound: payload.linkedProposalFound } : {})
         });
       } catch (error) {
         setState({ status: "error", message: error instanceof Error ? error.message : "Could not load decision trace." });
@@ -171,6 +181,15 @@ export default function DecisionTracePage() {
 
   const { decision, framework, run, scorecard, redSeatUnavailable } = state;
   const outcome = decision.outcome;
+  // ST-4692: the linked proposal's model receipts.  ST-4692 repair (web-9): the trace route sends
+  // them for any account's decision; the console snapshot (operating account only) is the fallback
+  // for an older server.  When neither has them, the page says the notes are not loaded here,
+  // without guessing why.
+  const linkedProposalId = decision.proposalId;
+  const linked = linkedProposalModelSelection(snapshot, linkedProposalId);
+  const fromTrace = state.linkedProposalFound === true;
+  const modelSelection = fromTrace ? state.modelSelection : linked.modelSelection;
+  const modelNotesUnreadable = Boolean(linkedProposalId) && !fromTrace && snapshot !== null && !linked.found;
   const visibleDissent = dissentItemsForDisplay(decision);
 
   // Intentionally wider than CONSOLE_PAGE_WIDTH: this page reuses the
@@ -193,7 +212,7 @@ export default function DecisionTracePage() {
           <Chip tone="accent" title="Decision status persisted on the Socratic case file.">
             {decisionStatusLabel(decision.status)}
           </Chip>
-          <Chip tone="muted" title={authorityLabel(decision.authority).title || "Authority mode at decision time."}>
+          <Chip tone="muted" title={authorityLabel(decision.authority).title || "Authority at decision time."}>
             {authorityLabel(decision.authority).label}
           </Chip>
           {decision.updatedAt && (
@@ -319,6 +338,15 @@ export default function DecisionTracePage() {
             )}
             <EvidenceList items={visibleDissent} empty={decision.redTeamVerdict ? "" : "No dissent items are attached to this case yet — no adversarial review was triggered."} />
           </TraceSection>
+
+          {/* ST-4692 (owner, Dec 2, 2026: never silently ignore anything): what each team's run
+              did not use, and why, from the linked proposal's receipts. */}
+          <ModelNotesList modelSelection={modelSelection} className="con-card p-4" />
+          {modelNotesUnreadable && (
+            <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+              Model notes for this decision are not loaded on this page.
+            </p>
+          )}
         </div>
 
         <aside className="flex flex-col gap-4">

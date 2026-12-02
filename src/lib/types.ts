@@ -43,6 +43,26 @@ export type ModelSelectionMode = "single" | "set-random" | "set-thin-history";
  *  for this key, not on this route); `no_servable_member`: no member of the set can be served at
  *  all; `no_eligible_model`: a seat drawing from every offered model found none it may use. */
 export type ModelSeatUnavailableReason = "only_proposer" | "others_unservable" | "no_servable_member" | "no_eligible_model";
+/** A model a run did not use, and why, in plain words (ST-4692; owner, Dec 2, 2026: "never
+ *  silently ignore anything for every single part of the app").  `model` is the id as the owner
+ *  stored it (at most `SEAT_NOTE_MODEL_MAX` characters on a receipt), or a plain label such as
+ *  "(blank)" for an entry that is not a model.  `reason` is a few plain words, shown as written. */
+export interface ModelSkipNote {
+  model: string;
+  reason: string;
+}
+/** Which kind of model served a team that draws from models (owner ruling 7, Dec 2, 2026): one of
+ *  the team's chosen models, or one of its optional named fallbacks. */
+export type ModelServedFrom = "chosen" | "named-fallback";
+/** Bounds on the run-time notes of a seat receipt (`SeatModelSelection`): at most this many
+ *  entries per list, a model id cut to this many characters, a reason cut to this many.
+ *  ST-4692 r3 (W4): the reason bound fits the longest same-model reason
+ *  (`sameModelRepeatReason`: "the same model as " + a 64-character id + ", so a run uses it once",
+ *  105 characters), so Model Notes never cut the words the Strategy page shows for that entry.
+ *  It was 80. */
+export const SEAT_NOTE_LIST_MAX = 20;
+export const SEAT_NOTE_MODEL_MAX = 64;
+export const SEAT_NOTE_REASON_MAX = 112;
 /** One seat's model-selection receipt, stamped on the proposal (TradeProposal.modelSelection). */
 export interface SeatModelSelection {
   mode: ModelSelectionMode;
@@ -66,7 +86,34 @@ export interface SeatModelSelection {
   /** Why the seat had no model this time; the seat was unavailable (Green: the run failed closed;
    *  Red: the opening was held for a human).  `message` is the sentence shown to the owner. */
   unavailable?: { reason: ModelSeatUnavailableReason; message: string };
+  /** Owner ruling 7: the kind of model that actually served, after any failover, for a team that
+   *  drew from models (any set mode).  Absent for a single-model team (today's receipt), and
+   *  absent when nothing served (a held or failed review). */
+  servedFrom?: ModelServedFrom;
+  /** Chosen models that could not run this time, with why: no API key, not offered for this API
+   *  key, not available on this route, no longer offered, could not be resolved, and for Red "same
+   *  model line as the proposer" (left out so a proposer never reviews its own trade).  Owner's
+   *  own chosen models only (not every offered model). */
+  unservableMembers?: ModelSkipNote[];
+  /** Chosen models paused after an OpenRouter access error (403/404) when the draw was made. */
+  coolingMembers?: string[];
+  /** True when every chosen model was paused, so the draw used them anyway. */
+  coolingFailOpen?: boolean;
+  /** True when "Favor less-used models" could not read the call history and drew with equal odds. */
+  historyUnavailable?: boolean;
+  /** Named fallbacks (and, for Red, a first reviewer) that were skipped, with why: no API key,
+   *  not available on this route, a blank or old entry that is not a model, one of the chosen
+   *  models, or for Red "same model line as the proposer".  Recorded even when the call served. */
+  skippedFallbacks?: ModelSkipNote[];
+  /** True when this receipt cut or dropped part of a list (more than `SEAT_NOTE_LIST_MAX` notes,
+   *  more than 40 set members, or an id longer than the bound). */
+  setTruncated?: boolean;
 }
+/** The run-time notes of a seat receipt, carried from the model draw to the call that stamps it. */
+export type SeatRunNotes = Pick<
+  SeatModelSelection,
+  "unservableMembers" | "coolingMembers" | "coolingFailOpen" | "historyUnavailable" | "skippedFallbacks" | "setTruncated"
+>;
 /** How the learning loop GRADES decision outcomes: "raw" = side-adjusted return alone (the
  * original behavior); "alpha" = additionally judge against the same-window SPY-excess return
  * (spyExcessPct), so a rising market's beta can't teach the loop that every long was a good
@@ -2299,6 +2346,11 @@ export interface SocraticDecisionTrace {
    * trace page needs it to say "no independent reviewer" instead of "not configured".  Absent when
    * the proposal has none. */
   redSeatUnavailable?: SeatModelSelection["unavailable"] | null;
+  /** ST-4692 repair (web-9): the linked proposal's model receipts (`proposal.modelSelection`), for
+   *  the page's Model Notes.  Absent when the proposal has none. */
+  modelSelection?: { green?: SeatModelSelection; red?: SeatModelSelection };
+  /** Whether the trace found the decision's linked proposal at all. */
+  linkedProposalFound?: boolean;
 }
 
 // Per-field provenance: which provider supplied each enriched value. Used for the

@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   HARD_CONSTRAINT_PROMPT_CAP,
   listHardMemoryConstraints,
@@ -16,6 +16,14 @@ import type { TradeProposal } from "../src/lib/types";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { listStrategyOverlays } from "../src/lib/db-overlays";
 import { frameworkOverlayId } from "../src/lib/framework-applier";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-od9-seams-${randomUUID()}.db`)}`;

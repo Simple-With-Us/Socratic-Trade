@@ -36,7 +36,6 @@ import { BarChart2 } from "lucide-react";
 // Response shapes come from the lib that builds them (types only, erased at build): the drawer
 // used to hand-copy them, so every API change had to be made twice.
 import type { ModelStatsResponse, ModelStatsRow } from "@/lib/model-class-stats";
-import { z } from "zod";
 import { MODEL_STATS_LIVE_MIN_SAMPLES } from "@/lib/model-stats";
 // Pure curated-model DATA (no legacy UI components) — same import the strategy
 // page already uses, so the drawer lists exactly what the dropdowns offer.
@@ -435,32 +434,6 @@ export function asSentence(message: string): string {
 }
 
 /** The payload the sheet may render: only the selected window's, and only once it has loaded. */
-/** The model-stats response as it arrives over the wire: validated with Zod at the trust
- *  boundary instead of cast (Kody finding, ST-4692).  The envelope and every field the sheet
- *  branches on are checked; row internals pass through untouched (loose objects), and the
- *  parsed result is then read as the lib's response type, the same pattern as
- *  parsePersistedAdversaryContext in src/lib/red-team.ts. */
-const ModelStatsResponseSchema = z.looseObject({
-  sinceDays: z.number(),
-  benchmark: z.looseObject({ runAt: z.string(), source: z.string() }),
-  stats: z.array(z.looseObject({})),
-  classes: z.array(z.looseObject({})),
-  manual: z.looseObject({}),
-  systemRules: z.number(),
-  unattributed: z.looseObject({ green: z.number(), red: z.number() }),
-  latencySources: z.looseObject({
-    green: z.looseObject({ usageSince: z.string().nullable() }),
-    red: z.looseObject({ usageSince: z.string().nullable() })
-  }),
-  latencyAuditTruncated: z.boolean()
-});
-
-function parseModelStatsResponse(value: unknown): ModelStatsResponse | undefined {
-  const parsed = ModelStatsResponseSchema.safeParse(value);
-  if (!parsed.success) return undefined;
-  return parsed.data as ModelStatsResponse;
-}
-
 export function visibleModelStats(state: ModelStatsFetchState): ModelStatsResponse | null {
   if (state.loading || !state.data) return null;
   return state.data.sinceDays === state.requestedDays ? state.data : null;
@@ -489,9 +462,7 @@ export function ModelStatsButton({ role }: { role: PickerRole }) {
     fetch(`/api/llm-usage/model-stats${query}`, { signal: ac.signal })
       .then(async (res) => {
         if (!res.ok) throw new Error(`Stats unavailable (${res.status}).`);
-        const payload = parseModelStatsResponse(await res.json());
-        if (!payload) throw new Error("Stats unavailable (malformed response).");
-        dispatch({ type: "success", gen, payload });
+        dispatch({ type: "success", gen, payload: (await res.json()) as ModelStatsResponse });
       })
       .catch((err) => {
         // A request this component aborted was replaced by a newer one: nothing to report.

@@ -30,12 +30,15 @@ export const LLM_MODEL_REQUIRED_STRATEGY_MESSAGE =
  * the screens say Model Set, not rotation.  `\u00A0 ` is the owner's sentence gap.
  */
 export const LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE =
-  "The Green Team is on Model Set, but no provider key resolves for any model it can draw from, so it has no model to run.\u00A0 Add a provider key under Connections → API keys, or switch the Green Team to Single Model under Strategy → Models, to run a strategy session.";
+  "The Green Model(s) are set to every offered model, but no provider key resolves for any of them, so the Green Team has no model to run.\u00A0 Add a provider key under Connections → API keys, or choose the Green Model(s) under Strategy → Models, to run a strategy session.";
 
-/** Shown only when a Model Set seat still has nothing to serve after fail-open — a /models/user
- *  timeout, empty list, or alias miss must not claim models are missing from the account. */
+/** Shown only when a team drawing from every offered model still has nothing to serve after
+ *  fail-open — a /models/user timeout, empty list, or alias miss must not claim models are missing
+ *  from the account.  CHANGED (ST-4692 repair S7/web-3; owner rulings 3 and 4, Dec 2, 2026): the
+ *  Strategy page no longer has a "Single Model | Model Set" switch and never says Model Set, so both
+ *  sentences name the "Green Model(s)" field.  The Run Once sheet shows them word for word. */
 export const LLM_ROTATION_AVAILABILITY_UNAVAILABLE_STRATEGY_MESSAGE =
-  "The Green Team is on Model Set, and the check of which models are ready did not finish.\u00A0 Try again shortly, or switch the Green Team to Single Model under Strategy → Models.";
+  "The Green Model(s) are set to every offered model, and the check of which models are ready did not finish.\u00A0 Try again shortly, or choose the Green Model(s) under Strategy → Models.";
 
 /**
  * Thrown deep in the strategy path (the old silent no-key fallback site) so the no-LLM-credential

@@ -3,6 +3,14 @@ import { existsSync, mkdirSync, unlinkSync } from "fs";
 import path from "path";
 import os from "os";
 
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
+
 // Money correctness for the LLM ledger, two defects in one file:
 //
 //   1. OpenRouter reports what it actually CHARGED for a generation on every response

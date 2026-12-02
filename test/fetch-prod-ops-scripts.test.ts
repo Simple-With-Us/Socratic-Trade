@@ -49,35 +49,16 @@ const FAILING_TOOL = "#!/bin/bash\nexit 1\n";
 
 type Formatter = "pretty" | "fail";
 
-// Test double for the approved secret source: answers `fleet-secrets get OPS_READ_TOKEN` with
-// the FAKE_FLEET_TOKEN env value (empty when unset), and nothing else.
-const FAKE_FLEET_SECRETS = `#!/bin/bash
-if [ "$1" = "get" ] && [ "$2" = "OPS_READ_TOKEN" ]; then printf '%s' "\${FAKE_FLEET_TOKEN:-}"; exit 0; fi
-exit 1
-`;
-
 function run(
   script: string,
   args: string[],
   env: Record<string, string> = {},
-  opts: { jq?: Formatter; python3?: Formatter; fleetSecrets?: boolean } = {}
+  opts: { jq?: Formatter; python3?: Formatter } = {}
 ): Run {
   const dir = mkdtempSync(join(tmpdir(), "ops-fetch-test-"));
   const curl = join(dir, "curl");
   writeFileSync(curl, FAKE_CURL, "utf8");
   chmodSync(curl, 0o755);
-  if (opts.fleetSecrets !== false) {
-    const secrets = join(dir, "fleet-secrets");
-    writeFileSync(secrets, FAKE_FLEET_SECRETS, "utf8");
-    chmodSync(secrets, 0o755);
-  }
-  // The scripts no longer read the token from the environment: seed the fake secret store from
-  // the token a case names (OPS_READ_TOKEN first, else OPS_DIAGNOSTIC_TOKEN), unless the case
-  // sets FAKE_FLEET_TOKEN itself (including to "").
-  if (!("FAKE_FLEET_TOKEN" in env)) {
-    const seeded = env.OPS_READ_TOKEN ?? env.OPS_DIAGNOSTIC_TOKEN;
-    if (seeded !== undefined) env = { ...env, FAKE_FLEET_TOKEN: seeded };
-  }
   for (const [tool, mode, marker] of [
     ["jq", opts.jq, "JQ"],
     ["python3", opts.python3, "PY"]
@@ -191,28 +172,18 @@ describe("scripts/fetch-prod-ops-runs.sh", () => {
     expect(bare.argv[bare.argv.length - 1]).toBe("https://ops.example.test/api/ops/runs");
   });
 
-  it("takes the token only from fleet-secrets and ignores OPS_READ_TOKEN / OPS_DIAGNOSTIC_TOKEN in the environment", () => {
-    const fleet = run(runsScript, ["runs"], { ...base, FAKE_FLEET_TOKEN: DIAG_TOKEN, OPS_DIAGNOSTIC_TOKEN: DIAG_TOKEN });
-    expect(fleet.status).toBe(0);
-    expectTokenOnStdinOnly(fleet, DIAG_TOKEN);
-    expect(fleet.stderr).toContain("[token from OPS_READ_TOKEN]");
-
-    // Environment tokens alone are not an approved source: the script fails closed.
-    const envOnly = run(runsScript, ["runs"], { OPS_READ_TOKEN: READ_TOKEN, OPS_DIAGNOSTIC_TOKEN: DIAG_TOKEN, FAKE_FLEET_TOKEN: "" });
-    expect(envOnly.status).toBe(1);
-    expect(envOnly.stderr).toContain("fleet-secrets returned no OPS_READ_TOKEN");
-    expect(envOnly.curlCalled).toBe(false);
-
+  it("prefers OPS_READ_TOKEN, falls back to OPS_DIAGNOSTIC_TOKEN, and refuses to run with neither", () => {
+    const both = run(runsScript, ["runs"], { ...base, OPS_DIAGNOSTIC_TOKEN: DIAG_TOKEN });
+    expectTokenOnStdinOnly(both, READ_TOKEN);
+    const diagOnly = run(runsScript, ["runs"], { OPS_DIAGNOSTIC_TOKEN: DIAG_TOKEN, FAKE_BODY: "{}" });
+    expect(diagOnly.status).toBe(0);
+    expectTokenOnStdinOnly(diagOnly, DIAG_TOKEN);
+    expect(diagOnly.stderr).toContain("[token from OPS_DIAGNOSTIC_TOKEN]");
+    expect(diagOnly.argv[diagOnly.argv.length - 1]).toBe("https://socratictrade.com/api/ops/runs");
     const none = run(runsScript, ["runs"], {});
     expect(none.status).toBe(1);
-    expect(none.stderr).toContain("fleet-secrets returned no OPS_READ_TOKEN");
+    expect(none.stderr).toContain("neither OPS_READ_TOKEN nor OPS_DIAGNOSTIC_TOKEN is set");
     expect(none.curlCalled).toBe(false);
-
-    // No fleet-secrets helper at all: also fails closed, with the reason named.
-    const noHelper = run(runsScript, ["runs"], { ...base }, { fleetSecrets: false });
-    expect(noHelper.status).toBe(1);
-    expect(noHelper.stderr).toContain("the approved fleet-secrets source is not installed");
-    expect(noHelper.curlCalled).toBe(false);
   });
 
   it("prints the status and the body of a non-2xx answer and exits 1", () => {
@@ -432,10 +403,7 @@ describe.skipIf(!REAL_CURL)("ops fetch scripts: real curl with a hostile ~/.curl
       // ~/.curlrc, $CURL_HOME/.curlrc and $XDG_CONFIG_HOME/curlrc all point curl at verbose output.
       writeFileSync(join(home, ".curlrc"), "verbose\n", "utf8");
       writeFileSync(join(home, "curlrc"), "verbose\n", "utf8");
-      const secretsDir = mkdtempSync(join(tmpdir(), "ops-secrets-"));
-      writeFileSync(join(secretsDir, "fleet-secrets"), `#!/bin/bash\nprintf '%s' "${READ_TOKEN}"\n`, "utf8");
-      chmodSync(join(secretsDir, "fleet-secrets"), 0o755);
-      const env = { PATH: `${secretsDir}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin`, HOME: home, CURL_HOME: home, XDG_CONFIG_HOME: home, TMPDIR: home };
+      const env = { PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", HOME: home, CURL_HOME: home, XDG_CONFIG_HOME: home, TMPDIR: home };
       const base = `http://127.0.0.1:${port}`;
 
       // Control: this config really is read here, so a curl without -q prints the header.

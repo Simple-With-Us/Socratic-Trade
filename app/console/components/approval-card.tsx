@@ -36,7 +36,7 @@ import {
 } from "@/lib/proposal-price-review";
 import { resolveApprovalExecutionMode, toastForApproveResult, willPromptTypedApproval } from "../lib/approval-honesty";
 import { deriveReality, estimatedClosingPnl, isClosingOrder, positionMarkPrice, realityForMode } from "../lib/derive";
-import { cx, fmtMoney, fmtNum, fmtPct, fmtQty, fmtSignedMoney, timeUntil, EM_DASH } from "../lib/format";
+import { cx, fmtMoney, fmtNum, fmtPct, fmtQty, fmtSignedMoney, timeUntil, EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { plainLabel, thesisTagLabel } from "../lib/labels";
 import { modelDisplayName } from "../lib/models";
 import {
@@ -52,6 +52,9 @@ import {
 import { EXIT_ONLY_OWNER_APPROVE_NOTE } from "@/lib/proposal-actions";
 import { HOLD_REASON_LABELS } from "@/lib/hold-reason";
 import { ProposalScorecardBlock } from "./proposal-scorecard";
+import { ModelNotesList } from "./model-notes";
+import { proposalModelNotes } from "../lib/model-notes";
+import { MODEL_SET_TEAM_LABELS } from "@/lib/model-set-labels";
 import { proposalGreenRationale, proposalHumanReviewReasons } from "../lib/thesis";
 import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { sonnerToast } from "../lib/sonner-toast";
@@ -125,27 +128,37 @@ function failoverCause(fallback: NonNullable<TradeProposal["greenServedByFallbac
   return fallback.reason ? `${fallback.fromModel} failed (${fallback.reason})` : `${fallback.fromModel} did not serve`;
 }
 
+/** ST-4692 repair (web-7): after a failover, which kind of model served, from the Green receipt
+ *  (owner ruling 7: a failed draw first moves to another chosen model).  Today's words when the
+ *  receipt does not say (an older proposal, or one model). */
+function servedByWords(p: TradeProposal): string {
+  const servedFrom = p.modelSelection?.green?.servedFrom;
+  if (servedFrom === "chosen") return "served by another chosen model";
+  if (servedFrom === "named-fallback") return "served by fallback model";
+  return "served by fallback";
+}
+
 export function modelProvenance(p: TradeProposal, policy: TradingPolicy | undefined): string {
   const configured = policy?.llmModel?.trim();
   const served = p.proposedByModel?.trim();
-  // A seat on Model Set EXPECTS a different served model each run — say so plainly instead of
-  // leaking the raw "__rotate__" sentinel and framing the model drawn as an anomaly.  (ST-4692
-  // review, ui-copy-intent-14: the screens say Model Set, not rotation.)
+  // A team drawing from several models EXPECTS a different served model each run — say so plainly
+  // instead of leaking the raw "__rotate__" marker and framing the model drawn as an anomaly.
+  // (ST-4692, owner rulings 3 and 4: the screens say "Green Model(s)", never Model Set or rotation.)
   const rotating = isModelRotationSentinel(configured);
   // A persisted failover receipt outranks both branches below: it is the only source that knows
   // the served model was NOT the model the run intended, and it must not be dressed up as a pick.
   if (served && p.greenServedByFallback) {
     const cause = failoverCause(p.greenServedByFallback);
     return rotating
-      ? `Model Set; drawn model ${cause}; served by fallback ${served}`
+      ? `Drawn from the ${MODEL_SET_TEAM_LABELS.green}; ${cause}; ${servedByWords(p)} ${served}`
       : `${cause}; served by fallback ${served}`;
   }
-  if (served && rotating) return `Model Set; served ${served} (the model drawn for this run)`;
+  if (served && rotating) return `Drawn from the ${MODEL_SET_TEAM_LABELS.green}; served ${served} (the model drawn for this run)`;
   const normConfigured = normalizeModelId(configured);
   const normServed = normalizeModelId(served);
   if (served && configured && normServed !== normConfigured) return `served ${served}; configured primary was ${configured}`;
   if (served) return `served ${served}`;
-  if (rotating) return "Model Set; the model drawn was not recorded on this legacy proposal";
+  if (rotating) return `Drawn from the ${MODEL_SET_TEAM_LABELS.green}; the model drawn was not recorded on this legacy proposal`;
   if (configured) return `configured primary ${configured}; served model not persisted on this legacy proposal`;
   return "served model not exposed on this proposal";
 }
@@ -154,18 +167,18 @@ export function fallbackProvenance(p: TradeProposal, policy: TradingPolicy | und
   const fallbackModels = policy?.llmFallbackModels?.filter(Boolean) ?? [];
   const normServed = normalizeModelId(p.proposedByModel);
   const normFallbackModels = fallbackModels.map(normalizeModelId);
-  // The proposal's OWN receipt wins over every inference below.  A seat on Model Set fails over to
-  // other models (inside its set, or across every offered model when no set is stored), so "on a
-  // set, therefore not a failover" was never a safe deduction — it just happened to be
-  // unfalsifiable from this file.
+  // The proposal's OWN receipt wins over every inference below.  A team drawing from several models
+  // fails over to other models (its other chosen models, then its fallback models), so "drawing,
+  // therefore not a failover" was never a safe deduction — it just happened to be unfalsifiable
+  // from this file.
   if (p.proposedByModel && p.greenServedByFallback) {
     const fallback = p.greenServedByFallback;
     const position = fallback.attempt && fallback.attempts ? ` (attempt ${fallback.attempt} of ${fallback.attempts})` : "";
-    return `${failoverCause(fallback)}; served by fallback ${p.proposedByModel}${position}`;
+    return `${failoverCause(fallback)}; ${servedByWords(p)} ${p.proposedByModel}${position}`;
   }
   if (p.proposedByModel && normFallbackModels.includes(normServed)) return `served by configured fallback ${p.proposedByModel}`;
   if (p.proposedByModel && isModelRotationSentinel(policy?.llmModel)) {
-    return "Model Set — the model drawn for this run served; no failover was recorded";
+    return `Drawn from the ${MODEL_SET_TEAM_LABELS.green} — the model drawn for this run served; no failover was recorded`;
   }
   const normConfigured = normalizeModelId(policy?.llmModel);
   if (p.proposedByModel && policy?.llmModel && normServed !== normConfigured) return "served model differs from configured primary";
@@ -399,6 +412,8 @@ export const ApprovalCard = memo(function ApprovalCard({
   // gate list below) says "no independent reviewer", like the chip (strategy-ui-v2).  Display only.
   const humanReviewReasons = redTeamHoldReasonsForDisplay(proposalHumanReviewReasons(p), redSeatUnavailable);
   const greenRationale = proposalGreenRationale(p);
+  // ST-4692 (owner, Dec 2, 2026: never silently ignore anything): each team's Model Notes.
+  const modelNoteTeams = proposalModelNotes(p.modelSelection);
   const redCollapsed = redTeamCollapsedChip(
     redCard,
     p.redTeamVerdict,
@@ -587,6 +602,12 @@ export const ApprovalCard = memo(function ApprovalCard({
               <Chip tone="accent" title="The thesis tag this idea is filed under — its long-run hit rate is tracked on the Results screen.">
                 {thesisTagLabel(p.tradeThesisTag)}
               </Chip>
+              {/* ST-4692: the collapsed card says Model Notes exist, so they are never hidden. */}
+              {modelNoteTeams.length > 0 && (
+                <Chip tone="warn" title={modelNoteTeams.map((team) => `${team.label}: ${team.lines.join(SENTENCE_GAP)}`).join(SENTENCE_GAP)}>
+                  Model Notes
+                </Chip>
+              )}
               <span className="text-[color:var(--con-faint)]">
                 Proposed <Ago iso={pending.createdAt} />
               </span>
@@ -683,11 +704,11 @@ export const ApprovalCard = memo(function ApprovalCard({
                     className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]"
                     title={
                       greenPolicyRotates
-                        ? "The Green Team is on Model Set; this legacy proposal predates per-proposal model stamping, so the model drawn was not recorded."
+                        ? "The Green Team draws from several models; this legacy proposal predates per-proposal model stamping, so the model drawn was not recorded."
                         : "This legacy proposal has no served-model stamp and no model is currently configured.  The app has no hidden Green Team default."
                     }
                   >
-                    ({greenPolicyRotates ? "Model Set" : "model not recorded"})
+                    ({greenPolicyRotates ? `drawn from the ${MODEL_SET_TEAM_LABELS.green}` : "model not recorded"})
                   </span>
                 )}
               </div>
@@ -786,6 +807,9 @@ export const ApprovalCard = memo(function ApprovalCard({
             No adversarial review ran for this proposal — below every dissent trigger.
           </p>
         )}
+        {/* ST-4692 (owner, Dec 2, 2026: never silently ignore anything): what each team's run did
+            not use, and why.  Rendered only when a receipt has something to say. */}
+        <ModelNotesList modelSelection={p.modelSelection} />
 
         {/* §5.1 / R19 — LEGACY fallback ONLY: a pending card with NO structured red-team verdict but the
             stored `adversaryUnavailable` decision flag set (old proposals persisted before the
