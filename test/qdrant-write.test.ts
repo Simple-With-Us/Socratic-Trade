@@ -1,26 +1,6 @@
 /**
- *  *   - delete-by-ids deletes by deterministic point id (no unindexed pc_id payload filter)STAGE-2 Qdrant write backend (src/lib/vector-store/qdrant-write.ts):
- *   - backend knob resolution: default qdrant when QDRANT_URL is se  it("deletes by deterministic point id, not by pc_id payload filter (ST-4698)", async () => {
-    const { calls } = stubFetch({ json: { result: { status: "ok" } } });
-    const result = await qdrantDeleteByIds({
-      namespace: "socratic-abc",
-      ids: ["occ:v3:abc", "occ:v3:def"]
-    });
-  // uuid5 point ids, point-id deletes), so a whole-request retry on a transient network  expect(result.deleted).toBe(2);
-    expect(calls).toHaveLength(1);
-    expect(calls[0].url).toContain("/points/delete?wait=true");
-    expect(calls[0].init.method).toBe("POST");
-    const body = JSON.parse(String(calls[0].init.body));
-    // pc_id has no payload index on the production collection, so a filter on it scans
-    // the namespace and times out; the point ids below are the same identity the upsert
-    // path wrote (qdrantPointId of namespace + pc_id).
-    expect(body.filter).toBeUndefined();
-    expect(body.points).toEqual([
-      qdrantPointId("socratic-abc", "occ:v3:abc"),
-      qdrantPointId("socratic-abc", "occ:v3:def")
-    ]);
-  });
-RANT_URL with
+ * STAGE-2 Qdrant write backend (src/lib/vector-store/qdrant-write.ts):
+ *   - backend knob resolution: default qdrant when QDRANT_URL is set; missing QDRANT_URL with
  *     Qdrant selected fails closed (no silent Pinecone); DB override > env boolean > env string
  *   - uuid5 point-id scheme matching scripts/qdrant/pinecone-to-qdrant-copy.py
  *   - upsert payload keeps pc_id + ns
