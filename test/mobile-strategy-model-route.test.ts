@@ -1,10 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+let originalDatabaseUrl: string | undefined;
 beforeAll(() => {
+  originalDatabaseUrl = process.env.DATABASE_URL;
   process.env.DATABASE_URL = `file:${join(tmpdir(), `st-mobile-model-fixture-${randomUUID()}.db`)}`;
+});
+
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
 });
 
 function request(email: string, accountId?: string, body?: unknown): Request {
@@ -59,6 +66,37 @@ describe("mobile model settings round trip", () => {
     expect(db.getPolicy(userId, a).redTeamLlmModel).toBeUndefined();
     expect(db.getPolicy(userId, a).maxDailyOrders).toBe(5);
     expect(db.getActiveConnectedAccount(userId)?.id).toBe(b);
+  });
+
+  it("does not bring back legacy model settings after clearing account overrides", async () => {
+    const { db, userId, route, a, email } = await setup();
+    const { setUserSetting } = await import("../src/lib/db-settings");
+    const { DEFAULT_POLICY } = await import("../src/lib/defaults");
+    db.setPolicy({
+      ...db.getPolicy(userId, a), llmReasoningEffort: "high",
+      llmFallbackModels: ["account-fallback"], llmRotationMode: "thin-history"
+    }, userId, a);
+    setUserSetting(userId, "policy", {
+      llmReasoningEffort: "low", redTeamLlmModel: "legacy-reviewer",
+      llmFallbackModels: ["legacy-fallback"], llmRotationMode: "random"
+    });
+    const before = await route.GET(request(email, a)).json();
+    expect(before.settings).toMatchObject({
+      llmReasoningEffort: "high", redTeamLlmModel: "__rotate__",
+      llmFallbackModels: ["account-fallback"], llmRotationMode: "thin-history"
+    });
+    const response = await route.PUT(request(email, undefined, {
+      accountId: a, expectedRevision: before.revision,
+      patch: { llmReasoningEffort: null, redTeamLlmModel: null, llmFallbackModels: null, llmRotationMode: null }
+    }));
+    expect(response.status).toBe(200);
+    const saved = await response.json();
+    expect(saved.revision).not.toBe(before.revision);
+    expect(saved.settings).toMatchObject({
+      llmReasoningEffort: DEFAULT_POLICY.llmReasoningEffort, redTeamLlmModel: null,
+      llmFallbackModels: null, llmRotationMode: null
+    });
+    expect((await route.GET(request(email, a)).json()).settings).toEqual(saved.settings);
   });
 
   it("rejects stale settings, foreign accounts, and non-model fields", async () => {

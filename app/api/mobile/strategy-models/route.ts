@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { jsonError, parseRequestJson, resolveRequestUserIdOrApiError } from "@/lib/api-error";
 import { getConnectedAccount, getDb, resolveLlmCredential } from "@/lib/db";
 import { peekPolicy, writeAccountModelSettings } from "@/lib/db-profiles";
+import { DEFAULT_POLICY } from "@/lib/defaults";
 import { LLM_MODEL_CATALOG } from "@/lib/llm-model-catalog";
 import { codeCliOnlyModelServable, modelCredentialService } from "@/lib/llm-provider";
 import { MobileStrategyModelUpdate, mobileStrategyModelSettings } from "@/lib/mobile-strategy-model-contract";
@@ -55,6 +56,8 @@ export async function PUT(request: Request) {
     for (const key of Object.keys(patch) as Array<keyof TradingPolicy>) {
       if (!Object.prototype.hasOwnProperty.call(patchRecord, key)) delete next[key];
     }
+    // Store the effective Green default so an omitted key cannot inherit legacy per-user effort.
+    if (patch.llmReasoningEffort === null) next.llmReasoningEffort = DEFAULT_POLICY.llmReasoningEffort;
     const error = validateStrategyModelSettings(next, userId, {
       enforceKeyedGreenModelRule: next.llmModel !== current.llmModel,
       enforceKeyedRedModelRule: next.redTeamLlmModel !== current.redTeamLlmModel,
