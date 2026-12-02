@@ -8,10 +8,16 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, afterAll } from "vitest";
 
 type OpsRuns = typeof import("../src/lib/ops-runs");
 let ops: OpsRuns;
+
+const originalDatabaseUrl = process.env.DATABASE_URL;
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
+});
 
 beforeAll(async () => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-ops-runs-projection-${randomUUID()}.db`)}`;

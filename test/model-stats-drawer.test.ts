@@ -67,18 +67,34 @@ describe("deriveRetiredModelIds", () => {
 /** ST-4692 review (ui-copy-intent-9, -18): the window fetch.  The component only dispatches into
  *  this reducer and renders `visibleModelStats`, so these are the drawer's real transitions. */
 describe("model stats window fetch", () => {
-  const payload = (sinceDays: number): ModelStatsResponse =>
-    ({
-      sinceDays,
-      benchmark: { runAt: "2026-07-13T00:00:00.000Z", source: "test" },
-      stats: [],
-      classes: [],
-      manual: {} as ModelStatsResponse["manual"],
-      systemRules: 0,
-      unattributed: { green: 0, red: 0 },
-      latencySources: { green: { usageSince: null }, red: { usageSince: null } },
-      latencyAuditTruncated: false
-    }) as ModelStatsResponse;
+  const payload = (sinceDays: number): ModelStatsResponse => ({
+    sinceDays,
+    benchmark: { runAt: "2026-07-13T00:00:00.000Z", source: "test" },
+    stats: [],
+    classes: [],
+    manual: {
+      proposals: 0,
+      filled: 0,
+      vetoed: 0,
+      halved: 0,
+      inferred: 0,
+      executedGraded: 0,
+      winRate: null,
+      avgReturnPct: null,
+      alphaGraded: 0,
+      avgAlphaPct: null,
+      totalPnlUsd: null,
+      pnlCount: 0,
+      counterfactualGraded: 0,
+      counterfactualWinRate: null,
+      avgCounterfactualReturnPct: null,
+      counterfactualRepeats: 0
+    },
+    systemRules: 0,
+    unattributed: { green: 0, red: 0 },
+    latencySources: { green: { usageSince: null }, red: { usageSince: null } },
+    latencyAuditTruncated: false
+  });
   const run = (events: Parameters<typeof modelStatsFetchReducer>[1][]): ModelStatsFetchState =>
     events.reduce(modelStatsFetchReducer, INITIAL_MODEL_STATS_FETCH_STATE);
 

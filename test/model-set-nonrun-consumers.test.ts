@@ -11,13 +11,19 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi, afterAll } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 
 // OOS backtest is irrelevant here; "no data" keeps the tuning proposal on its plain path.
 vi.mock("../src/lib/backtest", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/lib/backtest")>();
   return { ...actual, runWalkForwardOOS: vi.fn(async () => null) };
+});
+
+const originalDatabaseUrl = process.env.DATABASE_URL;
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
 });
 
 beforeAll(() => {

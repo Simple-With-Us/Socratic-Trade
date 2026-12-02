@@ -513,8 +513,17 @@ interface WindowIndependentPart {
   vetoDates: Map<string, string>;
 }
 
-const windowIndependentCache = new Map<string, WindowIndependentPart>();
-const lastLedgerSyncAtMs = new Map<string, number>();
+declare global {
+  // eslint-disable-next-line no-var
+  var __modelStatsWindowIndependentCache: Map<string, WindowIndependentPart> | undefined;
+  // eslint-disable-next-line no-var
+  var __modelStatsLastLedgerSyncAtMs: Map<string, number> | undefined;
+  // eslint-disable-next-line no-var
+  var __modelStatsPickerInputsCache: Map<string, PickerInputsPart> | undefined;
+}
+const windowIndependentCache =
+  globalThis.__modelStatsWindowIndependentCache ?? (globalThis.__modelStatsWindowIndependentCache = new Map<string, WindowIndependentPart>());
+const lastLedgerSyncAtMs = globalThis.__modelStatsLastLedgerSyncAtMs ?? (globalThis.__modelStatsLastLedgerSyncAtMs = new Map<string, number>());
 
 /** The Strategy page picker's own short memo of the two inputs it shares with the sheet. */
 interface PickerInputsPart {
@@ -522,7 +531,7 @@ interface PickerInputsPart {
   closedLots: ClosedLotLike[];
   vetoRecords: ReviewerVetoRecordLike[];
 }
-const pickerInputsCache = new Map<string, PickerInputsPart>();
+const pickerInputsCache = globalThis.__modelStatsPickerInputsCache ?? (globalThis.__modelStatsPickerInputsCache = new Map<string, PickerInputsPart>());
 
 /** Test hook: forget every cached half-report, picker memo and sync time. */
 export function resetModelStatsReportCacheForTests(): void {

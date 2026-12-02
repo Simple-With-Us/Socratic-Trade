@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, afterAll } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 
 const lateCaptureCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
@@ -19,6 +19,12 @@ vi.mock("../src/lib/llm-late-usage", () => ({
     return Promise.resolve();
   }
 }));
+
+const originalDatabaseUrl = process.env.DATABASE_URL;
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-red-retry-late-${randomUUID()}.db`)}`;

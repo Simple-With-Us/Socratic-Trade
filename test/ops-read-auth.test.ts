@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, afterAll } from "vitest";
 
 const READ = "ops-read-test-token";
 const DIAG = "ops-diag-test-token";
@@ -19,6 +19,12 @@ type Handler = (request: Request) => Promise<Response>;
 let auth: typeof import("../src/lib/ops-auth");
 const readRoutes: Array<[string, Handler]> = [];
 const controlRoutes: Array<[string, Handler]> = [];
+
+const originalDatabaseUrl = process.env.DATABASE_URL;
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
+});
 
 beforeAll(async () => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-ops-read-auth-${randomUUID()}.db`)}`;

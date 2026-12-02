@@ -34,7 +34,11 @@ const MAX_TRACKED_KEYS = 5_000;
 /** Same literal as HAND_TYPED_SET_MEMBER_PREFIX (./model-rotation-selection); repeated to keep this module import-light. */
 const HAND_TYPED_PREFIX = "custom:";
 
-const streaks = new Map<string, StreakEntry>();
+declare global {
+  // eslint-disable-next-line no-var
+  var __rotationFailureStreaks: Map<string, StreakEntry> | undefined;
+}
+const streaks = globalThis.__rotationFailureStreaks ?? (globalThis.__rotationFailureStreaks = new Map<string, StreakEntry>());
 
 function streakKey(input: RotationFailureStreakInput): string | null {
   const userId = typeof input.userId === "string" ? input.userId.trim() : "";

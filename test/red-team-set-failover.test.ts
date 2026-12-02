@@ -16,7 +16,8 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, afterAll } from "vitest";
+import { z } from "zod";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { openRouterSlugFor } from "../src/lib/llm-model-catalog";
 import type { TradeProposal, TradingPolicy } from "../src/lib/types";
@@ -31,6 +32,12 @@ vi.mock("../src/lib/approval-quote-scan", async (importOriginal) => {
         []
       )
   };
+});
+
+const originalDatabaseUrl = process.env.DATABASE_URL;
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
 });
 
 beforeAll(() => {
@@ -66,7 +73,7 @@ const D = "deepseek-flash-latest";
 const wire = (model: string): string => openRouterSlugFor(model);
 
 function buyProposal(overrides: Partial<TradeProposal> = {}): TradeProposal {
-  return {
+  const base: TradeProposal = {
     symbol: "AAPL",
     side: "buy",
     type: "market",
@@ -75,9 +82,9 @@ function buyProposal(overrides: Partial<TradeProposal> = {}): TradeProposal {
     rationale: "momentum",
     confidenceScore: 90,
     tradeThesisTag: "t",
-    entryMarketRegime: "t",
-    ...overrides
-  } as TradeProposal;
+    entryMarketRegime: "t"
+  };
+  return { ...base, ...overrides };
 }
 
 /** A user whose own OpenRouter key resolves every catalog model (no operator key in play). */
@@ -136,7 +143,7 @@ async function auditsOfKind(userId: string, kind: string): Promise<Array<Record<
   const rows = getDb()
     .prepare("SELECT payload FROM audit_events WHERE kind = ? AND user_id = ? ORDER BY rowid ASC")
     .all(kind, userId) as Array<{ payload: string }>;
-  return rows.map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+  return rows.map((row) => z.record(z.string(), z.unknown()).parse(JSON.parse(row.payload)));
 }
 
 describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () => {
@@ -435,14 +442,7 @@ describe("retryProposalRedTeam with a rotating Red seat", () => {
     setPolicy(rotatingRedPolicy({ accountNumber: "ACCT", redTeamRotationModels: [B, C], redTeamFallbackModels: [D] }), userId);
     const proposalId = `p-${randomUUID()}`;
     const runId = `run-${randomUUID()}`;
-    insertProposal({
-      id: proposalId,
-      runId,
-      accountNumber: "ACCT",
-      userId,
-      status: "proposed",
-      estimatedNotional: 8,
-      proposal: {
+    const storedProposal: TradeProposal = {
         symbol: "T",
         side: "buy",
         type: "limit",
@@ -457,7 +457,15 @@ describe("retryProposalRedTeam with a rotating Red seat", () => {
         proposedByModel: A,
         // The first review failed: this is the state a manual retry starts from.
         redTeamVerdict: { available: false, rejected: false, reason: "Red Team review errored out.", failureKind: "timeout" }
-      } as TradeProposal,
+    };
+    insertProposal({
+      id: proposalId,
+      runId,
+      accountNumber: "ACCT",
+      userId,
+      status: "proposed",
+      estimatedNotional: 8,
+      proposal: storedProposal,
       decision: { approved: true, reasons: [] }
     });
 

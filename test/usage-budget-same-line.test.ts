@@ -18,9 +18,12 @@ import os from "os";
 const tmpDir = path.join(os.tmpdir(), `trading-test-usage-budget-same-line-${Date.now()}`);
 const tmpDbPath = path.join(tmpDir, "test.db");
 if (!existsSync(tmpDir)) mkdirSync(tmpDir, { recursive: true });
+const originalDatabaseUrl = process.env.DATABASE_URL;
 process.env.DATABASE_URL = `file:${tmpDbPath}`;
 
 afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
   for (const suffix of ["", "-wal", "-shm"]) {
     try {
       unlinkSync(`${tmpDbPath}${suffix}`);

@@ -1,4 +1,5 @@
 import type { HumanReviewReasonReceipt, OrderSide, PolicyDecision, TradeProposal } from "@/lib/types";
+import { z } from "zod";
 import { redTeamHoldTextForDisplay, type RedTeamSeatUnavailable } from "./red-team";
 
 const RED_TEAM_MARKERS = [
@@ -21,12 +22,15 @@ const RED_TEAM_FAILED_NOTE = /(?:^|\n\n)⚠\s*RED TEAM FAILED\b[\s\S]*?(?=\n\s*\
 
 /** A Red seat receipt read from a response (the decision trace's `redSeatUnavailable`), kept only
  *  when it has the shape the label helpers read: a reason and a non-empty message. */
+const RedSeatReceiptSchema = z.object({
+  reason: z.enum(["only_proposer", "others_unservable", "no_servable_member", "no_eligible_model"]),
+  message: z.string().refine((message) => message.trim().length > 0)
+});
+
 export function redSeatReceipt(value: unknown): NonNullable<RedTeamSeatUnavailable> | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const receipt = value as { reason?: unknown; message?: unknown };
-  return typeof receipt.reason === "string" && typeof receipt.message === "string" && receipt.message.trim()
-    ? (receipt as NonNullable<RedTeamSeatUnavailable>)
-    : undefined;
+  const parsed = RedSeatReceiptSchema.safeParse(value);
+  if (!parsed.success) return undefined;
+  return parsed.data;
 }
 
 export interface ThesisRationaleParts {

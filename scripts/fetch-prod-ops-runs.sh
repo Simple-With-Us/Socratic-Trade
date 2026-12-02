@@ -11,7 +11,8 @@
 #   bash scripts/fetch-prod-ops-runs.sh llm-stats [--role all|green|red]
 #
 # Environment:
-#   OPS_READ_TOKEN, else OPS_DIAGNOSTIC_TOKEN   the token (required).  Read from the environment only.
+#   OPS_READ_TOKEN   the token (required).  Loaded only through the approved fleet-secrets
+#                    source (`fleet-secrets get OPS_READ_TOKEN`); never from the environment.
 #   OPS_BASE_URL   default https://socratictrade.com (plain http is allowed only for localhost).
 #   OPS_OUT        write the response body to this file instead of printing it.
 #   OPS_RAW=1      print the body as received instead of pretty-printing it.
@@ -32,7 +33,7 @@ Usage:
   fetch-prod-ops-runs.sh model-stats [--user U] [--days 0|30|90]
   fetch-prod-ops-runs.sh llm-stats [--role all|green|red]
 
-Token: OPS_READ_TOKEN, else OPS_DIAGNOSTIC_TOKEN.  Base URL: OPS_BASE_URL (default https://socratictrade.com).
+Token: OPS_READ_TOKEN, loaded through the approved fleet-secrets source only (never the environment).  Base URL: OPS_BASE_URL (default https://socratictrade.com).
 OPS_OUT=FILE writes the body to FILE.  OPS_RAW=1 skips pretty-printing.
 Runbook: docs/runbooks/ops-run-inspection.md
 USAGE
@@ -159,15 +160,16 @@ esac
 
 # --- token (read from the environment, never printed) ------------------------------------------
 TOKEN_NAME="OPS_READ_TOKEN"
-TOKEN="${OPS_READ_TOKEN:-}"
-if [ -z "$TOKEN" ]; then
-  TOKEN_NAME="OPS_DIAGNOSTIC_TOKEN"
-  TOKEN="${OPS_DIAGNOSTIC_TOKEN:-}"
+if ! command -v fleet-secrets >/dev/null 2>&1; then
+  echo "error: OPS_READ_TOKEN is unavailable: the approved fleet-secrets source is not installed in this environment." >&2
+  echo "Reading OPS_READ_TOKEN from the process environment is not an approved source, so this script fails closed instead." >&2
+  echo "Install the fleet-secrets helper and retry.  See docs/runbooks/ops-run-inspection.md." >&2
+  exit 1
 fi
+TOKEN="$(fleet-secrets get OPS_READ_TOKEN 2>/dev/null || true)"
 if [ -z "$TOKEN" ]; then
-  echo "error: neither OPS_READ_TOKEN nor OPS_DIAGNOSTIC_TOKEN is set." >&2
-  echo "Export one in this shell (Cursor Cloud: Dashboard -> Cloud Agents -> Secrets, Runtime Secret)." >&2
-  echo "ADMIN_REINDEX_TOKEN is not a fallback.  See docs/runbooks/ops-run-inspection.md." >&2
+  echo "error: fleet-secrets returned no OPS_READ_TOKEN, so this script cannot run." >&2
+  echo "Reading OPS_READ_TOKEN from the process environment is not an approved source, so this script fails closed instead." >&2
   exit 1
 fi
 # Only token-safe characters go into the curl config (hex, base64 and base64url all qualify), so

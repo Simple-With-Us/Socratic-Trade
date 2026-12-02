@@ -191,7 +191,11 @@ const HYDE_SKIP_RUN_TTL_MS = 6 * 60 * 60 * 1000;
 const HYDE_SKIP_NO_RUN_TTL_MS = 30 * 60 * 1000;
 /** Bound on the dedupe map; expired keys are dropped first, then the oldest. */
 const HYDE_SKIP_MAX_KEYS = 500;
-const hydeSkipAudited = new Map<string, number>();
+declare global {
+  // eslint-disable-next-line no-var
+  var __hydeSkipAudited: Map<string, number> | undefined;
+}
+const hydeSkipAudited = globalThis.__hydeSkipAudited ?? (globalThis.__hydeSkipAudited = new Map<string, number>());
 
 /**
  * Audit `rag_hyde_skipped` { runId?, reason, provider?, model? } ONCE per run and reason (W9).

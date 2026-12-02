@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fetch the production ops diagnostic snapshot (strategy runs, per-account state, audit).
-# Token: OPS_READ_TOKEN, else OPS_DIAGNOSTIC_TOKEN, from the environment (Cursor Cloud Secrets or a
-# local export).  The same value must be set in production (see
+# Token: OPS_READ_TOKEN, loaded only through the approved fleet-secrets source
+# (`fleet-secrets get OPS_READ_TOKEN`); the process environment is not an approved source, and
+# the script fails closed when fleet-secrets is unavailable.  The same value must be set in production (see
 # docs/rollouts/2026-06-29-ops-diagnostic-snapshot.md).  Per-run drill-down and LLM errors:
 # scripts/fetch-prod-ops-runs.sh and docs/runbooks/ops-run-inspection.md.
 #
@@ -30,15 +31,16 @@ RUN_SINCE="${OPS_SNAPSHOT_SINCE:-}"
 OUT="${OPS_SNAPSHOT_OUT:-}"
 
 TOKEN_NAME="OPS_READ_TOKEN"
-TOKEN="${OPS_READ_TOKEN:-}"
-if [ -z "$TOKEN" ]; then
-  TOKEN_NAME="OPS_DIAGNOSTIC_TOKEN"
-  TOKEN="${OPS_DIAGNOSTIC_TOKEN:-}"
+if ! command -v fleet-secrets >/dev/null 2>&1; then
+  echo "error: OPS_READ_TOKEN is unavailable: the approved fleet-secrets source is not installed in this environment." >&2
+  echo "Reading OPS_READ_TOKEN from the process environment is not an approved source, so this script fails closed instead." >&2
+  echo "Install the fleet-secrets helper and retry.  See docs/runbooks/ops-run-inspection.md." >&2
+  exit 1
 fi
+TOKEN="$(fleet-secrets get OPS_READ_TOKEN 2>/dev/null || true)"
 if [ -z "$TOKEN" ]; then
-  echo "error: neither OPS_READ_TOKEN nor OPS_DIAGNOSTIC_TOKEN is set." >&2
-  echo "Add OPS_DIAGNOSTIC_TOKEN in Cursor Dashboard -> Cloud Agents -> Secrets (Runtime Secret)." >&2
-  echo "Use the same value on production (Infisical). ADMIN_REINDEX_TOKEN is not a fallback." >&2
+  echo "error: fleet-secrets returned no OPS_READ_TOKEN, so this script cannot run." >&2
+  echo "Reading OPS_READ_TOKEN from the process environment is not an approved source, so this script fails closed instead." >&2
   exit 1
 fi
 case "$TOKEN" in

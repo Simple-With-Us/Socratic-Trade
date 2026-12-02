@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/auth/admin";
 import { getOpenRouterSyncStatus, loadOpenRouterReconciliation, syncOpenRouterRecords } from "@/lib/openrouter-records";
 import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
+import { z } from "zod";
 
 export const dynamic = "force-dynamic";
 
@@ -27,6 +28,10 @@ export const dynamic = "force-dynamic";
 const WINDOW_DAYS = new Set([0, 30, 90]);
 /** The POST waits for the copy; a long history walk stops here and resumes on the next call. */
 const SYNC_MAX_DURATION_MS = 45_000;
+
+/** The only POST body this route accepts: two optional flags and nothing else.  Anything else
+ *  (wrong types, extra keys) is a 400, never a silent default (Kody finding, ST-4692). */
+const PostBodySchema = z.object({ force: z.boolean().optional(), backfill: z.boolean().optional() }).strict();
 
 function windowDays(value: string | null): number {
   const parsed = value === null || value.trim() === "" ? Number.NaN : Number(value);
@@ -67,10 +72,13 @@ export async function POST(request: Request) {
   const userId = targetUserId(request, url);
   if (userId instanceof Response) return userId;
 
-  const body = (await request.json().catch(() => ({}))) as { force?: unknown; backfill?: unknown } | null;
+  const parsed = PostBodySchema.safeParse(await request.json().catch(() => ({})));
+  if (!parsed.success) {
+    return NextResponse.json({ error: "invalid payload" }, { status: 400 });
+  }
   const result = await syncOpenRouterRecords(userId, {
-    force: body?.force !== false,
-    backfill: body?.backfill === true,
+    force: parsed.data.force !== false,
+    backfill: parsed.data.backfill === true,
     maxDurationMs: SYNC_MAX_DURATION_MS
   });
 
