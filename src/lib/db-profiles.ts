@@ -278,6 +278,7 @@ export function mergePolicy(policy: Partial<TradingPolicy>): TradingPolicy {
   // FMP module toggles are user-selectable again (owner 2026-08-06). Defaults stay false.
   // Direct FMP network remains hard-blocked in fmp-common / retired-direct-vendors until that
   // ban is lifted — toggles persist intent + future re-enable without another UI rewrite.
+  if (merged.redTeamLlmModel === null) delete merged.redTeamLlmModel;
   return merged;
 }
 
@@ -752,6 +753,25 @@ export function setPolicy(policy: TradingPolicy, userId: string = "local", conne
     audit("policy_change", { userId, key: "policy", value: merged }, userId);
   }
   // C1: policy changes materialize in the next dashboard snapshot — drop the short TTL cache.
+  invalidateDashboardSnapshotCache(userId);
+}
+
+/** Persist an already validated model edit to the selected account, not the profile library. */
+export function writeAccountModelSettings(
+  userId: string, accountId: string, current: TradingPolicy, next: TradingPolicy
+): void {
+  assertConnectedAccountOwnedByUser(userId, accountId);
+  const accountPolicy = pickAccountFields(next);
+  // An explicit raw null blocks the legacy per-user seed without affecting the effective policy.
+  if (next.redTeamLlmModel === undefined) {
+    (accountPolicy as Record<string, unknown>).redTeamLlmModel = null;
+  }
+  writeAccountStrategyState(userId, accountId, {
+    policy: accountPolicy as TradingPolicy,
+    prompt: getStrategyPrompt(userId, accountId),
+    scoringWeights: current.scoringWeights
+  });
+  audit("policy_change", { key: "strategyModels" }, userId, accountId);
   invalidateDashboardSnapshotCache(userId);
 }
 

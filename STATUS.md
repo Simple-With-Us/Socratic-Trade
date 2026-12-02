@@ -8,6 +8,10 @@ Settings → Alerts → Event Notifications edits the same user-wide filter as t
 
 Show each team's served model, or explicitly label the requested model when no served ID was captured. Unknown cost stays unknown. No change to trading or model routing. See docs/rollouts/2026-12-01-st-4700-strategy-run-models.md. Next: exact-head review and hosted verification.
 
+## 2026-12-02 [JET] ST-4704: native Green and Red Team model settings
+
+Add an account-bound native editor for team model, reasoning, fallback and rotation, sharing the website validation. Save uses an explicit target and rejects stale revisions. Existing settings index remains. Broader parity and verification: docs/rollouts/2026-12-02-st-4704-ios-strategy-model-settings.md.
+
 ## 2026-12-02 [JET] ST-4703: distinguish invalid Tradier capital amounts from zero
 
 Reject malformed external-capital amounts as an incomplete ledger. Preserve genuine zero, signed decimals, and pagination behavior. No broker calls or records changed. See docs/rollouts/2026-12-02-st-4703-tradier-capital-validation.md. Next: owner review and hosted CI.
