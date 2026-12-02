@@ -2059,3 +2059,42 @@ describe("portfolio cash request origin", () => {
     expect(observed).toHaveLength(2);
   });
 });
+
+describe("Tradier transfer ledger amounts", () => {
+  async function fetchLedger(pages: unknown[]) {
+    await seedTradier();
+    const { records } = installFetchMock(pages.map((body, index) => ({
+      match: (url: string, method: string) => method === "GET" &&
+        new URL(url).pathname.endsWith("/history") && new URL(url).searchParams.get("page") === String(index + 1),
+      body
+    })));
+    const { fetchTradierTransferLedger } = await import("../src/lib/tradier");
+    const result = await fetchTradierTransferLedger("local");
+    return { result, calls: records.length };
+  }
+
+  const trade = { history: { event: { type: "trade", amount: 10 } } };
+  const empty = { history: { event: [] } };
+
+  it.each([undefined, null, false, "", "   ", "not-a-number", "0xff"])(
+    "does not treat an invalid capital amount (%s) as an authoritative zero",
+    async (amount) => {
+      const invalid = { history: { event: { type: "wire", amount } } };
+      expect((await fetchLedger([trade, invalid, empty])).result).toEqual({
+        ok: false, activities: [], error: "history holds a capital movement with an invalid amount"
+      });
+    }
+  );
+
+  it("keeps real zero as a no-op, signed decimals, and explicit empty continuation", async () => {
+    const capital = { history: { event: [
+      { type: "wire", amount: "-12.50", date: "2026-11-05T00:00:00Z" },
+      { type: "ach", amount: 0, date: "2026-11-06T00:00:00Z" }
+    ] } };
+    const parsed = await fetchLedger([trade, capital, empty]);
+    expect(parsed.calls).toBe(3);
+    expect(parsed.result.ok).toBe(true);
+    expect(parsed.result.activities).toMatchObject([{ activity_type: "CSW", net_amount: "-12.5" }]);
+    expect((await fetchLedger([empty])).result.ok).toBe(false);
+  });
+});

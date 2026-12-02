@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { TRADIER_KNOWN_HISTORY_EVENT_TYPES, tradierHistoryToActivities, type TradierTransferLedger } from "./tradier-transfer-ledger";
+import { TRADIER_KNOWN_HISTORY_EVENT_TYPES, hasInvalidTradierCapitalAmount, tradierHistoryToActivities, type TradierTransferLedger } from "./tradier-transfer-ledger";
 const TRADIER_HISTORY_PAGE_CAP = 40;
 /** GET /accounts/{id}/history: `history` is an object, the string "null", or null; `event` is one object or an array. */
 const TradierHistoryResponseSchema = z.object({
@@ -820,6 +820,9 @@ class TradierBrokerGateway implements BrokerGateway {
       const field = typeof history === "object" && history ? history.event : undefined;
       const rows = arr<Record<string, unknown>>(field);
       if (rows.length === 0) break;
+      if (rows.some(hasInvalidTradierCapitalAmount)) {
+        return { ok: false, activities: [], error: "history holds a capital movement with an invalid amount" };
+      }
       // A journal can be a cash transfer or an internal corporate-action / assignment entry and the
       // event does not say which, so the ledger cannot be called complete. Fail closed.
       if (rows.some((row) => String(row.type ?? "").trim().toLowerCase() === "journal")) {
