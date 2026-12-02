@@ -24,6 +24,22 @@ describe("runRoleForUsageContext", () => {
 });
 
 describe("aggregateModelStats per-run cost", () => {
+  it("keeps unrecorded, partial, true zero and sub-cent costs distinct", () => {
+    const stats = aggregateModelStats({
+      usageRows: [], latencyEvents: [], benchmarkSummaries: [], closedLots: [],
+      runUsageRows: [
+        { runId: "A", model: "gpt-6-luna", context: "strategy", calls: 1, pricedCalls: 0, costUsd: 0 },
+        { runId: "B", model: "gpt-6.1-sol", context: "strategy", calls: 2, pricedCalls: 1, costUsd: 0.02 },
+        { runId: "C", model: "gpt-6.1-sol", context: "red-team", calls: 1, costUsd: 0 },
+        { runId: "D", model: "gpt-6-luna", context: "red-team", calls: 1, costUsd: 0.0000003 }
+      ]
+    });
+    expect(statFor(stats, "gpt-6-luna", "green").avgCostPerRunUsd).toBeNull();
+    expect(statFor(stats, "gpt-6.1-sol", "green").avgCostPerRunUsd).toBeNull();
+    expect(statFor(stats, "gpt-6.1-sol", "red").avgCostPerRunUsd).toBe(0);
+    expect(statFor(stats, "gpt-6-luna", "red").avgCostPerRunUsd).toBe(0.0000003);
+  });
+
   it("divides a seat's spend by the distinct runs the model served in it", () => {
     const stats = aggregateModelStats({
       usageRows: [],

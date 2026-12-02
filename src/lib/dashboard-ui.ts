@@ -1,3 +1,4 @@
+import { bearRiskEventTitle } from "./bear-risk-event-display";
 import type { EnrichmentSources, EquityPosition, MarketQuote, NotificationEvent, NotificationEventType, NotificationStatus, OrderSide } from "./types";
 import type { SymbolMeta } from "./dashboard-feed";
 import { SUPPORTED_INDEX_UNIVERSES, indexUniverseLabel } from "./index-universes";
@@ -348,7 +349,7 @@ export const NOTIFICATION_EVENT_TYPE_LABELS: Record<NotificationEventType, strin
   liveness_warning: "Liveness warning",
   budget_alert: "Budget alert",
   learning_review: "Learning review",
-  deterministic_bear_veto: "Vetoed by Bear risk",
+  deterministic_bear_veto: "Rule-based Bear Risk Check",
   red_team_veto_override_requested: "Red Team override requested",
   red_team_veto_overridden: "Red Team veto overridden",
   prompt_injection_suspected: "Prompt injection suspected",
@@ -417,7 +418,7 @@ export function formatNotificationDisplay(
     const expired = stringValue(payload.source) === "expiry";
     title = `${actionLabel(side)} ${symbol ?? "Proposal"} ${expired ? "Expired" : "Withdrawn"}`;
   } else if (event.type === "deterministic_bear_veto") {
-    title = `${actionLabel(side)} ${symbol ?? "Trade"} Vetoed by Bear Risk`;
+    title = `${actionLabel(side)} ${symbol ?? "Trade"}: ${bearRiskEventTitle(payload.reason)}`;
   } else if (event.type === "red_team_veto_override_requested") {
     title = `Red Team Override Requested ${symbol ? `for ${symbol}` : ""}`;
   } else if (event.type === "red_team_veto_overridden") {

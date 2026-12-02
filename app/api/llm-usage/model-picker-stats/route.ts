@@ -31,7 +31,7 @@ export async function GET(request: Request) {
     benchmarkSummaries: [],
     closedLots,
     reviewerPerfByModel,
-    runUsageRows: getLlmUsageByStrategyRun({ userId }),
+    runUsageRows: getLlmUsageByStrategyRun({ userId, includeReceiptDetails: true }),
     models: [...CATALOG_DISPLAY_SLUGS]
   });
 
