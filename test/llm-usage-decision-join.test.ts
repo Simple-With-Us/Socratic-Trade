@@ -1,4 +1,10 @@
-// ST-4692: migrations 110-113 and the decision-join columns on llm_usage.  (They were 108-111 on
+// ST-4692: miimport { beforeAll, describe, expect, it, afterAll } from "vitest";grconst originalDatabaseUrl = process.env.DATABASE_URL;
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
+});
+
+beforeAll(() => {ations 110-113 and the decision-join columns on llm_usage.  (They were 108-111 on
 // the branch; main's ST-4693 migration 108 "llm_usage_run_id" landed first, already ran in
 // production, and adds llm_usage.run_id, so this branch's four were renumbered to follow it as
 // 109-112; then main's ST-4667 migration 109 "audit_events_user_index" landed too, so they
