@@ -1,5 +1,5 @@
 /**
- * STAGE-2 Qdrant write backend (src/lib/vector-store/qdrant-write.ts):
+ *  *   - delete-by-ids deletes by deterministic point id (no unindexed pc_id payload filter)STAGE-2 Qdrant write backend (src/lib/vector-store/qdrant-write.ts):
  *   - backend knob resolution: default qdrant when QDRANT_URL is set; missing QDRANT_URL with
  *     Qdrant selected fails closed (no silent Pinecone); DB override > env boolean > env string
  *   - uuid5 point-id scheme matching scripts/qdrant/pinecone-to-qdrant-copy.py
