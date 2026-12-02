@@ -5,6 +5,9 @@ import { combineAbortSignals, createRagQueryAbort, isStrategyRagRetrievalTimeout
 import * as dbModule from "./db";
 import { audit, getInternalSetting, resolveApiKey, setInternalSetting, type ApiKeySource } from "./db";
 import { filterNewDocumentChunks, insertDocumentChunks } from "./db";
+// Owning module, not the ./db barrel: suites that mock ./db with explicit export lists
+// would otherwise throw on the missing binding before the fail-soft guard can run.
+import { recordVectorDocsSeen } from "./db-memory-lifecycle";
 import { deleteStagedEmbeddings, getStagedEmbeddings, stageEmbeddedVectors } from "./db-embed-stage";
 import {
   DEFAULT_NEAR_DUP_THRESHOLD,
@@ -37,15 +40,15 @@ import {
 import { applyOpenRouterClassifierEnrichment } from "./llm-call";
 import { logError, logWarn, recordEmbedFailure, recordRagRejection } from "./sentry-metrics";
 import { withGenAiSpan, withSentrySpan } from "./sentry-gen-ai";
-import { timeSync as timeSyncGuard } from "./slow-sync-guard";
-import { CHARS_PER_TOKEN_CEILING, DEFAULT_MAX_TOKENS, canonicalTicker, chunkDocument, hashContent, type ChunkInput, type ChunkOptions } from "./rag/chunk";
+import { timeSync as timeSyncGuard, yieldEventLoop } from "./slow-sync-guard";
+import { CHARS_PER_TOKEN_CEILING, DEFAULT_MAX_TOKENS, canonicalTicker, chunkDocumentAsync, hashContent, type ChunkInput, type ChunkOptions } from "./rag/chunk";
 import { EARNINGSCALLS_TRANSCRIPT_SOURCE, earningsCallsTranscriptsEnabled } from "./earningscalls-gate";
 import { ROIC_TRANSCRIPT_SOURCE, roicTranscriptsEnabled } from "./roic-transcripts-gate";
 import { envFlagOn } from "./rag/env-flag";
 import { bareSecAccession } from "./rag/pinecone-write-class";
 import { resolveSourceBool } from "./source-settings";
-import { serverKnobBool } from "./server-knobs";
-import { expandPostRerankParentContext } from "./rag/parent-context";
+import { serverKnobBool, serverKnobNumber } from "./server-knobs";
+import { boundStoredParentText, expandPostRerankParentContext } from "./rag/parent-context";
 import { fuseHybrid, rrfFuse } from "./rag/hybrid";
 import { searchCorpusWideLexicalCandidatesOffLoop, type CorpusWideLexicalCandidate } from "./rag/corpus-wide-lexical";
 import { fuseDenseAndLexicalRecall, hasLexicalRecall } from "./rag/recall-fusion";
@@ -57,13 +60,18 @@ import {
   beginEmbedProviderAttempt,
   contentEmbeddingCacheKey,
   createEmbedAttemptAbort,
+  embedAttemptTimeoutMs,
+  embedDocumentTotalTimeoutMs,
   EmbedCircuitOpenError,
   settleEmbedProviderAttempt,
   getCachedContentEmbedding,
+  EmbedGroupDeadlineError,
   isEmbedCircuitOpenError,
+  isEmbedGroupDeadlineError,
   isRagEmbedProviderTimeout,
   isRagEmbedProviderTimeoutText,
   noteEmbedProviderFailure,
+  RAG_EMBED_PROVIDER_TIMEOUT_MESSAGE,
   noteEmbedProviderSuccess,
   setCachedContentEmbedding
 } from "./rag/embed-resilience";
@@ -414,10 +422,20 @@ export function activeEmbeddingModel(userId: string = "local"): string {
   return "baai/bge-m3";
 }
 
-export function embeddingSpaceRevisionForModel(model: string): string {
-  const rev = currentEmbedRev();
+export function embeddingSpaceRevisionForModel(model: string, managedContext = false): string {
+  const rev = currentEmbedRev(managedContext);
   if (model === "voyage-finance-2") return `v${rev}`;
   return `v${rev}-${model.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+}
+
+/**
+ * Model-aware embedding-space revision for the MANAGED filing/transcript class — the exact string
+ * `storeDocument` now stamps on `vector_ingest_commits.embed_revision` and vector metadata
+ * (rev 4 space, ST-4682 OD-6). Retrieval/reuse compares against ITS OWN commit, so rows stamped
+ * v1/v2 remain readable; they are stale to reuse, never a read failure.
+ */
+export function currentManagedEmbedRevisionForModel(model: string): string {
+  return embeddingSpaceRevisionForModel(model, true);
 }
 
 export function embedSpaceFilterForModel(model: string): Record<string, unknown> {
@@ -430,8 +448,8 @@ export function embedSpaceFilterForModel(model: string): Record<string, unknown>
   return { embed_model: { $in: [...variants] } };
 }
 
-function embeddingSpaceRevision(userId: string = "local"): string {
-  return embeddingSpaceRevisionForModel(activeEmbeddingModel(userId));
+function embeddingSpaceRevision(userId: string = "local", managedContext = false): string {
+  return embeddingSpaceRevisionForModel(activeEmbeddingModel(userId), managedContext);
 }
 
 function buildEmbedSpaceFilter(userId: string): Record<string, unknown> {
@@ -504,13 +522,45 @@ function activeRerankRoute(userId: string, allowMockClient = false) {
  * `VECTOR_EMBED_CLEAN_TEXT` is on — so enabling clean-text is migration-safe to *detect* (new
  * vectors are tagged differently) even before a full reindex. Do not purge rev-1 until an
  * inventory/backfill/completeness/switchover receipt says so.
+ *
+ * MANAGED_CONTEXT (4, ST-4682 / OD-6, 2026-11-25): ST-4664 made every `storeDocument`
+ * filing/transcript chunk prepend a `[TICKER | FORM PERIOD | SECTION]` header into its
+ * embeddingText (unconditional in that path, independent of `VECTOR_EMBED_CLEAN_TEXT`). The
+ * committed vector population from before that change embeds headerless text, so its stamped
+ * revisions (1/2) must stop short-circuiting `storeDocument`'s committed-receipt reuse. Passing
+ * `managedContext = true` selects rev 4 for exactly that class — `storeDocument`'s embedding-space
+ * revision (and with it the deterministic commit/vector ids and `embed_revision` receipts) jumps
+ * to 4, while every non-managed `storeContexts` writer keeps revs 1/2 and is NOT invalidated.
+ * Rev 3 is deliberately skipped so this value never collides with an in-flight 3 from a sibling
+ * workstream.
+ * Rows stamped 1/2 stay readable: retrieval receipt admission and reconciliation compare a
+ * vector's `embed_revision` against ITS OWN commit/receipt, never against the live revision, so
+ * an older stamp is stale-to-re-embed, never a read failure.
  */
 const BASE_EMBED_REV = 1;
 const CLEAN_TEXT_EMBED_REV = 2;
+// Rev 3 is intentionally unused (reserved against in-flight work elsewhere); the structured-header
+// managed space is 4 (ST-4682 OD-6).
+const MANAGED_CONTEXT_EMBED_REV = 4;
 
-/** Live representation revision stamped on every newly-written vector (`embed_rev` metadata). */
-export function currentEmbedRev(): number {
-  return embedCleanTextEnabled() ? CLEAN_TEXT_EMBED_REV : BASE_EMBED_REV;
+/**
+ * Live representation revision stamped on every newly-written vector (`embed_rev` metadata).
+ * `managedContext = true` targets the storeDocument filing/transcript class whose embeddingText
+ * gained the structured context header (ST-4682); the default (false) preserves the historical
+ * 1/2 clean-text semantics for every other writer.
+ */
+export function currentEmbedRev(managedContext = false): number {
+  const base = embedCleanTextEnabled() ? CLEAN_TEXT_EMBED_REV : BASE_EMBED_REV;
+  return managedContext ? Math.max(MANAGED_CONTEXT_EMBED_REV, base) : base;
+}
+
+/**
+ * The embedding representation revision for the MANAGED filing/transcript class (rev 4, ST-4682
+ * OD-6 — the structured `[TICKER | FORM PERIOD | SECTION]` embeddingText header). Backfill
+ * tooling reads stale stamps against this value.
+ */
+export function managedContextEmbedRev(): number {
+  return currentEmbedRev(true);
 }
 const EMBEDDING_DIMENSION = 1024; // voyage-finance-2 dimension
 const DEFAULT_INDEX_NAME = "socratic-trade";
@@ -519,7 +569,6 @@ const DEFAULT_EMBED_BATCH_DELAY_MS = 21_000; // unpaid Voyage limit is 3 RPM; pa
 const DEFAULT_CONTEXT_MAX_CHARS = 2400;
 const DEFAULT_EMBED_RETRY_ATTEMPTS = 2;
 const DEFAULT_EMBED_RETRY_DELAY_MS = 20_000;
-const DEFAULT_INGEST_MAX_TEXTS_PER_DAY = 20_000;
 const DEFAULT_PINECONE_WRITE_UNITS_PER_DAY = 200_000;
 
 /**
@@ -759,9 +808,16 @@ function ingestBudgetEnabled(): boolean {
   return serverKnobBool("RAG_INGEST_BUDGET_ENABLED");
 }
 
-function ingestMaxTextsPerDay(): number {
-  const configured = Math.floor(numericEnv("RAG_INGEST_MAX_TEXTS_PER_DAY", DEFAULT_INGEST_MAX_TEXTS_PER_DAY, 1));
-  return pineconeTrialState(Date.now(), pineconeMonthToDateWriteUnits()).effectiveTextsPerDay || configured;
+export function ingestMaxTextsPerDay(): number {
+  // Server knob (ST-4675): Admin > Operations DB override > RAG_INGEST_MAX_TEXTS_PER_DAY env > 40,000.
+  // The env layer is not clamped by the catalog, so floor it at 1 and cap it at the
+  // 500,000 catalog max here (Kody on #5482: an oversized env value otherwise permits
+  // unbounded daily embed volume and cost).
+  const configured = Math.min(500_000, Math.max(1, Math.floor(serverKnobNumber("RAG_INGEST_MAX_TEXTS_PER_DAY"))));
+  // The Pinecone free-tier text clamp protects Pinecone write units only.  Qdrant writes spend
+  // none, so it must not hold the owner's cap at 20,000 when ingest writes go to Qdrant.
+  if (qdrantWritesConfigured()) return configured;
+  return pineconeTrialState(Date.now(), pineconeMonthToDateWriteUnits(), configured).effectiveTextsPerDay || configured;
 }
 
 function remainingIngestTexts(userId: string, requested: number): { allowed: number; used: number; limit: number } {
@@ -1722,18 +1778,6 @@ const RAG_PROVIDER_DISPLAY_NAMES: Record<string, string> = {
 const RAG_EMBED_TIMEOUT_FINGERPRINT = ["rag", "embed-timeout"];
 
 /**
- * Provider-side embed slowness (per-attempt "embed provider timed out" timer or undici connect
- * timeout) on EITHER embed lane. Query embeds hit the same 8s per-attempt timer as document embeds;
- * gating this on "embed documents" alone paged OpenRouter query-embed slowness as a hard
- * "OpenRouter embed connection failed" outage (SOCRATIC-TRADE-1X). The strategy-run deadline is
- * excluded by isRagEmbedProviderTimeout(Text) and stays on reportStrategyRagRetrievalTimeout.
- */
-function isRagEmbedProviderTimeoutForOperation(operation: string, error: unknown, message: string): boolean {
-  if (operation !== "embed documents" && operation !== "embed query") return false;
-  return isRagEmbedProviderTimeout(error) || isRagEmbedProviderTimeoutText(message);
-}
-
-/**
  * Caller-side retrieval deadline or abort. Local warning only.
  *
  * `captureMessage` attaches a synthetic stack, so Sentry files the event as an
@@ -1779,7 +1823,10 @@ function embedDocumentsTimeoutStreakStartedMs(
   return started ? Date.parse(started) : NaN;
 }
 
-/** Embed lanes (ingest documents and retrieval queries): provider slowness is a timeout, not a hard integration outage. */
+/**
+ * Document- and query-embed provider timeouts: provider slowness is a timeout, not a hard
+ * integration outage.  Ingest since ST-4607, retrieval since ST-4673 (SOCRATIC-TRADE-1X).
+ */
 async function reportRagEmbedDocumentsTimeout(
   error: unknown,
   context: Record<string, string | number | boolean | null | undefined>,
@@ -1795,7 +1842,11 @@ async function reportRagEmbedDocumentsTimeout(
     Date.now() - streakStartedMs < transientEscalationWindowMs();
   const level: "warning" | "error" = withinEscalationWindow ? "warning" : "error";
   const baseKey = `${RAG_CONNECTION_ALERT_PREFIX}:${service}:${source}:${targetUserId}`;
-  const key = `${baseKey}:embed-timeout`;
+  // Warning-window and escalated pages keep separate cooldown keys (parity with the transport-blip
+  // `:transient` key in alertRagConnectionFailure).  One shared key stored the streak start during the
+  // window, so the first error-level check read a ~10-minute-old stamp against the hour cooldown and
+  // held the page until about an hour after the streak began (Sentry on #5469).
+  const key = withinEscalationWindow ? `${baseKey}:embed-timeout:transient` : `${baseKey}:embed-timeout`;
   const cooldownMs = withinEscalationWindow ? transientEscalationWindowMs() : RAG_CONNECTION_ALERT_COOLDOWN_MS;
   const last = getInternalSetting<string>(key);
   if (last && Date.now() - Date.parse(last) < cooldownMs) return;
@@ -1867,7 +1918,13 @@ async function alertRagConnectionFailure(
       }, leaseGuard);
       return;
     }
-    const embedProviderTimeout = isRagEmbedProviderTimeoutForOperation(operation, rawError, message);
+    // ST-4607 covered ingest ("embed documents").  ST-4673 adds retrieval ("embed query"), which
+    // still paged as a hard "OpenRouter embed connection failed" (SOCRATIC-TRADE-1X) before the
+    // SiliconFlow query rescue even ran.  Failures that carry an HTTP status are not timeouts and
+    // keep the hard path below.
+    const embedProviderTimeout =
+      (operation === "embed documents" || operation === "embed query")
+      && (isRagEmbedProviderTimeout(rawError) || isRagEmbedProviderTimeoutText(message));
     if (embedProviderTimeout) {
       await reportRagEmbedDocumentsTimeout(rawError ?? message, {
         provider: activeProvider ?? service,
@@ -2360,16 +2417,25 @@ async function withRagApiHealth<T>(
     const limitStatus = ragLimitStatus(rawMessage);
     const isTransient = limitStatus === "transient";
     const retrievalTimeout = isStrategyRagRetrievalTimeout(error);
-    const embedDocumentsTimeout = isRagEmbedProviderTimeoutForOperation(operation, error, rawMessage);
+    // Same predicate as alertRagConnectionFailure (ST-4673): query and document embed timeouts are
+    // provider slowness, so the health row is soft for both and never counts toward a STOPPED streak.
+    const embedProviderTimeout =
+      (operation === "embed documents" || operation === "embed query")
+      && (isRagEmbedProviderTimeout(error) || isRagEmbedProviderTimeoutText(rawMessage));
+    // A bare TimeoutError/AbortError carries no timeout text.  Stamp the marker into the row so
+    // embedDocumentsTimeoutStreakStartedMs still sees the streak and can escalate it after the window.
+    const errorText = embedProviderTimeout && !isRagEmbedProviderTimeoutText(rawMessage)
+      ? `${operation}: ${RAG_EMBED_PROVIDER_TIMEOUT_MESSAGE} (${rawMessage})`
+      : message;
     assertVectorStoreLease(leaseGuard);
     logApiHealth({
       service: loggedService,
       ok: false,
       latencyMs: Date.now() - start,
-      errorText: message,
+      errorText,
       keySource: source,
       userId: targetUserId,
-      ...(wuExhausted || isTransient || retrievalTimeout || embedDocumentsTimeout ? { soft: true } : {})
+      ...(wuExhausted || isTransient || retrievalTimeout || embedProviderTimeout ? { soft: true } : {})
     });
     markRagSentryCaptured(error);
     const alert = wuExhausted
@@ -2700,6 +2766,11 @@ function cleanMetadata(
   // via resolveAsOfEpochMs. Changes only NEW upserts; existing vectors are handled by the backfill.
   const asOfEpochMs = resolveAsOfEpochMs(metadata);
   if (asOfEpochMs != null) out[AS_OF_EPOCH_FIELD] = asOfEpochMs;
+  // OD-7/A2: the 40,896-byte soft limit is PINE-ONLY. It dates from Pinecone's per-vector
+  // metadata cap and silently truncated/dropped fields (parent_text first, then the child's
+  // own text) on the Qdrant backend, whose payload limits are far larger. Qdrant writes now
+  // keep the full metadata; the Pinecone fallback path keeps the historical cap.
+  if (usesQdrantWrites()) return out as RecordMetadata;
   return enforcePineconeMetadataLimit(out as RecordMetadata);
 }
 
@@ -2833,6 +2904,57 @@ function positionIndependentContextId(document: ContextDocument): string | undef
     return contextId(document, 0);
   }
   return undefined;
+}
+
+/** Doc types whose vectors get a vector_doc_lifecycle row on a successful plain
+ * `storeContexts` upsert (ST-4652). Mirrors EPISODIC_DOC_TYPES in experience-memory.ts
+ * (plus "experience", the memory_kind those writers stamp) -- duplicated as a literal
+ * rather than imported because experience-memory.ts already depends on this module.
+ * Filing/disclosure doc types are deliberately excluded: their chunk volume would grow
+ * the lifecycle table by orders of magnitude for a decay signal nothing reads. */
+const LIFECYCLE_TRACKED_DOC_TYPES = new Set(["socratic-decision", "coach-note", "lesson", "experience"]);
+
+/**
+ * Record first-seen lifecycle rows for episodic vectors that were ACTUALLY upserted by
+ * this storeContexts call (ST-4652, closing audit L2: `bumpVectorDocRetrieved` updated
+ * rows no writer ever inserted). `recordVectorDocSeen` upserts on PRIMARY KEY
+ * (user_id, vector_id), so a repeat write of the same stable `contextId` refreshes
+ * doc_type/updated_at and preserves first_seen_at/retrieval_count -- never a duplicate
+ * row. Best-effort by design: any lifecycle failure (missing table on an unmigrated DB,
+ * a test double without the export, SQLite contention) is swallowed so memory storage
+ * can never fail because of lifecycle bookkeeping.
+ */
+function recordEpisodicVectorLifecycle(
+  documents: ContextDocument[],
+  indexedDocIdentities: Set<ContextDocument>,
+  vectorIdByDocument: Map<ContextDocument, string>,
+  userId: string
+): void {
+  if (typeof recordVectorDocsSeen !== "function") return;
+  const entries: Array<{ vectorId: string; docType: string }> = [];
+  for (const document of documents) {
+    if (!indexedDocIdentities.has(document)) continue;
+    const docType = String(document.metadata?.doc_type ?? "").trim().toLowerCase();
+    if (!LIFECYCLE_TRACKED_DOC_TYPES.has(docType)) continue;
+    const vectorId = vectorIdByDocument.get(document);
+    if (vectorId) entries.push({ vectorId, docType });
+  }
+  if (entries.length === 0) return;
+
+  try {
+    const result = recordVectorDocsSeen({ userId, documents: entries });
+    if (result.failures > 0) {
+      console.warn(
+        `[vector-db] vector_doc_lifecycle record failed for ${result.failures} document(s) (non-fatal, storeContexts path):`,
+        result.firstError ?? "unknown error"
+      );
+    }
+  } catch (err) {
+    console.warn(
+      `[vector-db] vector_doc_lifecycle record failed for ${entries.length} document(s) (non-fatal, storeContexts path):`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
 }
 
 function estimatePineconeWriteUnitsForDocument(
@@ -3042,10 +3164,29 @@ async function embedWithRetry(
     }
   }
 
+  // Kody 5470 (ST-4674): packed groups (and context-length splits) run in sequence, so a
+  // per-group budget alone let one call hold an ingest worker for groups x 20s.  One deadline
+  // caps the whole call (60s for documents by default); each group gets the smaller of its own
+  // attempt budget and whatever is left of the call.
+  // Queries keep only the per-group deadline: a query is one group, and a whole-call budget equal
+  // to one attempt left a retry after backoff with almost no time (Kody on #5470).
+  const callDeadline = inputType === "document"
+    ? Date.now() + embedDocumentTotalTimeoutMs()
+    : Number.POSITIVE_INFINITY;
+
   const embedOnce = async (texts: string[], alreadyShrunk = false): Promise<any> => {
+    // ONE group deadline bounds every retry of this group, so a retry never resets a full budget.
+    const groupDeadline = Math.min(callDeadline, Date.now() + embedAttemptTimeoutMs(inputType));
     for (let attempt = 0; ; attempt++) {
       if (boundSignal?.aborted) {
         throw boundSignal.reason instanceof Error ? boundSignal.reason : new Error("RAG embed aborted");
+      }
+      // Kody 682Qp: a post-backoff retry can start with the group deadline already past —
+      // dispatching into a 0ms abort reports a misleading "0ms provider timeout", and naming it
+      // TimeoutError would advance the PROVIDER breaker with no provider fault (Kody 682ebq).
+      // Throw the dedicated non-counting class instead.
+      if (Date.now() >= groupDeadline) {
+        throw new EmbedGroupDeadlineError(inputType);
       }
       try {
         const runCall = async () => {
@@ -3078,7 +3219,8 @@ async function embedWithRetry(
           // Per-attempt abort from main (#4606).  The caller signal still wins, the timer is
           // unref'd, and cancel() in the finally below drops it when the fetch settles so a
           // finished call cannot pin a test worker.  Abort/timeout is not retried (see catch).
-          const attemptAbort = createEmbedAttemptAbort(boundSignal);
+          // Document batches get the longer ingest budget (ST-4674); queries keep 8 seconds.
+          const attemptAbort = createEmbedAttemptAbort(boundSignal, Math.max(0, groupDeadline - Date.now()));
           try {
             const response = await withGenAiSpan(
               url,
@@ -3144,8 +3286,9 @@ async function embedWithRetry(
             );
           }
         }
-        // Never retry on abort, the strategy retrieval deadline, or a per-attempt timeout.
-        // A deadline must not start another backoff after the caller has already moved on.
+        // Never retry on abort, the strategy retrieval deadline, a per-attempt timeout, or our
+        // own group deadline — none of them starts another backoff after the caller moved on.
+        if (isEmbedGroupDeadlineError(error)) throw error;
         if (boundSignal?.aborted || isStrategyRagRetrievalTimeout(error) || isAbortOrTimeoutError(error)) {
           const abortedReason = boundSignal?.aborted && boundSignal.reason instanceof Error ? boundSignal.reason : error;
           throw abortedReason;
@@ -3584,8 +3727,8 @@ export interface StoreContextsOptions {
     providerAuthority: string;
     ledgerAuthority: string;
     namespace: "managed" | "fmp-transcripts";
-    persistReceipts: () => void;
-    markCommitted: () => void;
+    persistReceipts: () => void | Promise<void>;
+    markCommitted: () => void | Promise<void>;
   };
 }
 
@@ -3879,10 +4022,11 @@ async function storeContextsImpl(
           }
         }
       }
-      // Atomic table chunks (chunk.ts never splits a table, regardless of token count) are EXEMPT
-      // from char trimming — truncating mid-row would corrupt numeric data, which is worse than a
-      // large vector. content_hash (computed pre-trim in chunk.ts) stays consistent with the stored
-      // text specifically because this chunk never gets trimmed.
+      // Table chunks are EXEMPT from char trimming — truncating mid-row would corrupt numeric data,
+      // which is worse than a large vector. chunk.ts splits an oversized table by row groups
+      // (splitTableByRowGroups), so each is_table chunk is a whole-row group rather than the entire
+      // table. content_hash (computed pre-trim in chunk.ts) stays consistent with the stored text
+      // specifically because this chunk never gets trimmed.
       const isTable = doc.metadata?.is_table === true;
       const storedText = isTable ? text.trim() : trimContextText(text, options?.maxChars);
       const rawEmbeddingText = doc.embeddingText?.trim();
@@ -3944,13 +4088,28 @@ async function storeContextsImpl(
   let documentsToStore = validDocuments;
   let skippedByDedup = 0;
   if (dedupPrefix) {
-    dedupHashes = validDocuments.map((doc) => ({
-      content_hash: hashContent(doc.text),
-      symbol: doc.metadata?.symbol ?? "",
-      source: `${dedupPrefix}:${doc.metadata?.source ?? ""}`,
-      chunk_id: contextId(doc, 0)
-    }));
-    const newHashes = filterNewDocumentChunks(dedupHashes);
+    // Yielded slices (2026-11-27 stall follow-up): hashing every document and
+    // running the dedup lookup in one synchronous pass pinned the event loop
+    // when this ran over ~1,459 documents about once a minute. Hash in
+    // 100-document slices and run the lookup in 500-hash slices (also safely
+    // under SQLite variable limits), yielding between slices.
+    dedupHashes = [];
+    for (let start = 0; start < validDocuments.length; start += 100) {
+      for (const doc of validDocuments.slice(start, start + 100)) {
+        dedupHashes.push({
+          content_hash: hashContent(doc.text),
+          symbol: doc.metadata?.symbol ?? "",
+          source: `${dedupPrefix}:${doc.metadata?.source ?? ""}`,
+          chunk_id: contextId(doc, 0)
+        });
+      }
+      if (start + 100 < validDocuments.length) await yieldEventLoop();
+    }
+    const newHashes: NonNullable<typeof dedupHashes> = [];
+    for (let start = 0; start < dedupHashes.length; start += 500) {
+      newHashes.push(...filterNewDocumentChunks(dedupHashes.slice(start, start + 500)));
+      if (start + 500 < dedupHashes.length) await yieldEventLoop();
+    }
     const newHashSet = new Set(newHashes.map((h) => h.content_hash));
     documentsToStore = validDocuments.filter((_doc, i) => newHashSet.has(dedupHashes![i]!.content_hash));
     skippedByDedup = validDocuments.length - documentsToStore.length;
@@ -4707,7 +4866,7 @@ async function storeContextsImpl(
       try {
         // This is the exact relational receipt transaction. Provider records are still pending and
         // server-side retrieval filters exclude them if this callback throws.
-        options.managedCommit.persistReceipts();
+        await options.managedCommit.persistReceipts();
       } catch (error) {
         throw new Error("document-receipt-write-failed", { cause: error });
       }
@@ -4742,7 +4901,7 @@ async function storeContextsImpl(
         assertVectorStoreLease(options.leaseGuard);
       }
       try {
-        options.managedCommit.markCommitted();
+        await options.managedCommit.markCommitted();
       } catch (error) {
         throw new Error("document-local-commit-finalize-failed", { cause: error });
       }
@@ -4846,6 +5005,18 @@ async function storeContextsImpl(
           err instanceof Error ? err.message : String(err)
         );
       }
+    }
+
+    // ST-4652: first-seen lifecycle rows for the episodic vectors this call actually
+    // upserted (same `indexedDocIdentities` invariant as the signature block above: a
+    // failed upsert throws to the catch below, so an unwritten vector never gets a row).
+    // Managed commits are skipped -- their records are still ingest_state "pending" at
+    // this point in spirit (committed above only on full success) and `storeDocument`'s
+    // filing doc types are outside the tracked set regardless. Dedup-skipped documents
+    // are not in `documentsToStore`'s indexed set, so a pre-existing episodic vector
+    // written before this wiring only gains a row on its next real re-upsert.
+    if (!options?.managedCommit && indexedDocIdentities.size > 0) {
+      recordEpisodicVectorLifecycle(documentsToStore, indexedDocIdentities, vectorIdByDocument, userId);
     }
 
     // Persist the outcome so RAG ingestion health is visible in the audit log / dashboard
@@ -5063,7 +5234,56 @@ function committedVectorCommitDisposition(
     : { disposition: "mismatch" };
 }
 
-function persistDocumentReceipts(
+type ReceiptDb = ReturnType<typeof dbModule.getDb>;
+
+// The CRUD helpers intentionally use INSERT OR IGNORE for idempotency. Verify the postcondition
+// inside the same transaction as the inserts so a conflicting/stale occurrence cannot be mistaken
+// for a successful receipt merely because SQLite did not throw.
+function verifyDocumentChunkReceipts(db: ReceiptDb, chunks: DocumentChunkReceipt[]): void {
+  const findChunk = db.prepare("SELECT 1 AS ok FROM document_chunks WHERE content_hash = ?");
+  for (const chunk of chunks) {
+    if (!findChunk.get(chunk.content_hash)) throw new Error("document_chunks receipt was not persisted");
+  }
+}
+
+function verifyChunkOccurrenceReceipts(db: ReceiptDb, occurrences: ChunkOccurrenceReceipt[]): void {
+  const findOccurrence = db.prepare(`
+    SELECT 1 AS ok
+    FROM chunk_occurrences
+    WHERE vector_id = ? AND content_hash = ? AND symbol = ? AND source = ? AND accession = ?
+      AND sequence IS ? AND document_name IS ? AND section = ? AND ordinal = ? AND accepted_at = ?
+      AND tenant_scope = ? AND content_version = ? AND commit_id = ? AND receipt_state = 'pending'
+  `);
+  for (const occurrence of occurrences) {
+    if (!findOccurrence.get(
+      occurrence.vectorId,
+      occurrence.contentHash,
+      occurrence.symbol,
+      occurrence.source,
+      occurrence.accession,
+      occurrence.sequence ?? null,
+      occurrence.documentName ?? null,
+      occurrence.section,
+      occurrence.ordinal,
+      occurrence.acceptedAt,
+      occurrence.tenantScope,
+      occurrence.contentVersion,
+      occurrence.commitId
+    )) throw new Error("chunk_occurrences receipt was not persisted");
+  }
+}
+
+function markReceiptsPersistedOrThrow(commitId: string, attemptToken: string): void {
+  if (typeof dbModule.markVectorCommitReceiptsPersisted === "function") {
+    dbModule.markVectorCommitReceiptsPersisted(commitId, attemptToken);
+  } else if (process.env.NODE_ENV !== "test") {
+    throw new Error("Vector commit receipt ledger is unavailable.");
+  }
+}
+
+/** Synchronous single-transaction receipt persistence. Retained as the supported sync path;
+ * storeDocument uses {@link persistDocumentReceiptsAsync} so large filings yield the event loop. */
+export function persistDocumentReceipts(
   chunksToRecord: DocumentChunkReceipt[],
   occurrencesToRecord: ChunkOccurrenceReceipt[],
   commitId: string,
@@ -5077,44 +5297,49 @@ function persistDocumentReceipts(
   db.transaction(() => {
     insertDocumentChunks(chunksToRecord);
     dbModule.insertManagedChunkOccurrences(occurrencesToRecord);
-    if (typeof dbModule.markVectorCommitReceiptsPersisted === "function") {
-      dbModule.markVectorCommitReceiptsPersisted(commitId, attemptToken);
-    } else if (process.env.NODE_ENV !== "test") {
-      throw new Error("Vector commit receipt ledger is unavailable.");
-    }
-
-    // The CRUD helpers intentionally use INSERT OR IGNORE for idempotency. Verify the postcondition
-    // inside the same transaction so a conflicting/stale occurrence cannot be mistaken for a
-    // successful receipt merely because SQLite did not throw.
-    const findChunk = db.prepare("SELECT 1 AS ok FROM document_chunks WHERE content_hash = ?");
-    for (const chunk of chunksToRecord) {
-      if (!findChunk.get(chunk.content_hash)) throw new Error("document_chunks receipt was not persisted");
-    }
-    const findOccurrence = db.prepare(`
-      SELECT 1 AS ok
-      FROM chunk_occurrences
-      WHERE vector_id = ? AND content_hash = ? AND symbol = ? AND source = ? AND accession = ?
-        AND sequence IS ? AND document_name IS ? AND section = ? AND ordinal = ? AND accepted_at = ?
-        AND tenant_scope = ? AND content_version = ? AND commit_id = ? AND receipt_state = 'pending'
-    `);
-    for (const occurrence of occurrencesToRecord) {
-      if (!findOccurrence.get(
-        occurrence.vectorId,
-        occurrence.contentHash,
-        occurrence.symbol,
-        occurrence.source,
-        occurrence.accession,
-        occurrence.sequence ?? null,
-        occurrence.documentName ?? null,
-        occurrence.section,
-        occurrence.ordinal,
-        occurrence.acceptedAt,
-        occurrence.tenantScope,
-        occurrence.contentVersion,
-        occurrence.commitId
-      )) throw new Error("chunk_occurrences receipt was not persisted");
-    }
+    markReceiptsPersistedOrThrow(commitId, attemptToken);
+    verifyDocumentChunkReceipts(db, chunksToRecord);
+    verifyChunkOccurrenceReceipts(db, occurrencesToRecord);
   })());
+}
+
+/** Bounded slice for async receipt persistence; matches the db-vector-commits insert chunk. */
+const RECEIPT_PERSIST_CHUNK = 250;
+
+/**
+ * Same end state as {@link persistDocumentReceipts}, but the receipt writes run in bounded
+ * slice transactions with event-loop yields between them, so persisting a large filing's
+ * receipts cannot freeze /api/live for 17-19s the way the single whole-document transaction
+ * did (2026-11-25 stall profiles). Each slice transaction still inserts that slice's
+ * document_chunks and chunk_occurrences together and verifies the slice postcondition
+ * before committing, and the commit row only flips to 'receipts_persisted' in a final
+ * transaction after every slice is durable. A failure mid-way leaves the commit 'pending'
+ * with partial pending receipts: invisible to retrieval, and the idempotent retry (the
+ * caller aborts, a later attempt re-begins and re-runs this with INSERT OR IGNORE writes)
+ * converges, exactly as a crash inside the sync transaction does today.
+ */
+async function persistDocumentReceiptsAsync(
+  chunksToRecord: DocumentChunkReceipt[],
+  occurrencesToRecord: ChunkOccurrenceReceipt[],
+  commitId: string,
+  attemptToken: string
+): Promise<void> {
+  const db = dbModule.getDb();
+  const total = Math.max(chunksToRecord.length, occurrencesToRecord.length);
+  for (let offset = 0; offset < total; offset += RECEIPT_PERSIST_CHUNK) {
+    if (offset > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const chunkSlice = chunksToRecord.slice(offset, offset + RECEIPT_PERSIST_CHUNK);
+    const occurrenceSlice = occurrencesToRecord.slice(offset, offset + RECEIPT_PERSIST_CHUNK);
+    db.transaction(() => {
+      insertDocumentChunks(chunkSlice);
+      dbModule.insertManagedChunkOccurrences(occurrenceSlice);
+      verifyDocumentChunkReceipts(db, chunkSlice);
+      verifyChunkOccurrenceReceipts(db, occurrenceSlice);
+    })();
+  }
+  db.transaction(() => {
+    markReceiptsPersistedOrThrow(commitId, attemptToken);
+  })();
 }
 
 export async function storeDocument(
@@ -5147,7 +5372,7 @@ async function storeDocumentImpl(
   options: StoreDocumentOptions
 ): Promise<StoreContextsResult> {
   assertVectorStoreLease(options.leaseGuard);
-  const chunked = chunkDocument(doc, options);
+  const chunked = await chunkDocumentAsync(doc, options);
   // Empty/whitespace-only input has no commit cardinality. Do not leave an unfinishable
   // expected_vectors=0 row in the durable pending ledger.
   if (chunked.length === 0) return { attempted: 0, indexed: 0, documentComplete: false };
@@ -5236,7 +5461,13 @@ async function storeDocumentImpl(
   // Model-aware embedding-space revision (PR #1669 P1): stays the historical bare `v1` while the
   // Voyage model is active; a non-Voyage model yields a suffixed tag so its vector ids/commits can
   // never collide with or overwrite the Voyage corpus rows for the same content.
-  const embedRev = embeddingSpaceRevision(userId);
+  // ST-4682 (OD-6): this is the managed filing/transcript path — every document it builds
+  // unconditionally carries the structured `[TICKER | FORM PERIOD | SECTION]` header in
+  // embeddingText (see formatEmbedContextHeader below), so its vectors live in the
+  // MANAGED_CONTEXT space. Stamping rev 4 here makes every pre-header
+  // committed receipt (rev 1/2) stale to reuse on rerun while leaving non-managed storeContexts
+  // writers on their own 1/2 space untouched. See the currentEmbedRev doc comment.
+  const embedRev = embeddingSpaceRevision(userId, true);
   const parserRev = options?.parserRevision?.trim() || "v1";
   const accession = doc.doc_id || "unknown_accession";
   const documentKey = options?.documentKey?.trim() || accession;
@@ -5363,11 +5594,20 @@ async function storeDocumentImpl(
   ]), "utf8").digest("hex")}`;
   const attemptToken = crypto.randomUUID();
 
+  const formatEmbedContextHeader = (chunk: (typeof occurrenceDescriptors)[number]["chunk"]): string => {
+    const tickerLabel = (chunk.ticker[0] ?? fallbackSymbol ?? "N/A").trim() || "N/A";
+    const formLabel = (chunk.doc_type || "filing").toUpperCase();
+    const periodLabel = String(chunk.acceptance_datetime || chunk.published_at || "").split("T")[0] || "";
+    const formPeriod = periodLabel ? `${formLabel} ${periodLabel}` : formLabel;
+    const sectionLabel = (chunk.section || chunk.title || "body").trim();
+    return `[${tickerLabel} | ${formPeriod} | ${sectionLabel}]`;
+  };
+
   const documents: ContextDocument[] = occurrenceDescriptors.map(({ chunk, ordinal, vectorId }) => ({
     text: `${chunk.context_header}\n\n${chunk.text}`,
-    // The vector is content-derived and safe to reuse; the stored text/metadata below remains
-    // occurrence-specific for filtering, point-in-time correctness, and citation display.
-    embeddingText: chunk.text,
+    // Prepend structured [TICKER | FORM PERIOD | SECTION] context header into embeddingText so
+    // managed filing/transcript vectors encode issuer, form/period, and section context.
+    embeddingText: `${formatEmbedContextHeader(chunk)}\n${chunk.text}`,
     metadata: {
       symbol: chunk.ticker[0] ?? fallbackSymbol,
       source: chunk.source,
@@ -5396,7 +5636,10 @@ async function storeDocumentImpl(
       embed_revision: embedRev,
       receipt_required: true,
       ingest_state: "pending",
-      parent_text: chunk.parent_text || chunk.text,
+      // OD-7/A2: parent-context expansion attaches at most 6,000 chars of one parent, so the
+      // stored copy is bounded to exactly that. Before this bound the FULL parent text was
+      // duplicated onto every child vector of a document.
+      parent_text: boundStoredParentText(chunk.parent_text || chunk.text),
       ...(doc.url ? { url: doc.url } : {})
     }
   }));
@@ -5524,14 +5767,16 @@ async function storeDocumentImpl(
         providerAuthority,
         ledgerAuthority,
         namespace: vectorNamespace,
-        persistReceipts: () => persistDocumentReceipts(
+        persistReceipts: () => persistDocumentReceiptsAsync(
           chunkHashes,
           occurrencesToRecord,
           commitId,
           attemptToken
         ),
-        markCommitted: () => {
-          if (typeof dbModule.markVectorCommitCommitted === "function") {
+        markCommitted: async () => {
+          if (typeof dbModule.markVectorCommitCommittedAsync === "function") {
+            await dbModule.markVectorCommitCommittedAsync(commitId, attemptToken);
+          } else if (typeof dbModule.markVectorCommitCommitted === "function") {
             dbModule.markVectorCommitCommitted(commitId, attemptToken);
           } else if (process.env.NODE_ENV !== "test") {
             throw new Error("Vector commit finalizer is unavailable.");
@@ -5992,6 +6237,14 @@ export async function inventoryVectorRecordsByMetadata(options: {
   leaseGuard?: VectorStoreLeaseGuard;
   /** Managed corpus is isolated from legacy/direct vectors and other applications in shared BYOK indexes. */
   namespace?: VectorDataNamespace;
+  /**
+   * STREAMED mode (Kody 4701859474): consume each matching batch as it is parsed instead of
+   * materializing (and sorting) the whole inventory in one array. When provided the
+   * function returns `[]` and the caller owns accumulation; returning `false` stops the
+   * scan early. The caller passes the same filter options and receives only rows that
+   * passed them. Whole-inventory callers with a deliberate high maxScanned omit `visit`.
+   */
+  visit?: (rows: VectorMetadataInventoryRow[]) => Promise<boolean | void>;
 } = {}): Promise<VectorMetadataInventoryRow[]> {
   const userId = options.userId ?? "local";
   const batchSize = Math.max(1, Math.min(1_000, Math.floor(options.batchSize ?? 100)));
@@ -6009,7 +6262,11 @@ export async function inventoryVectorRecordsByMetadata(options: {
       docType: options.docType,
       receiptRequired: options.receiptRequired,
       batchSize: options.batchSize,
-      maxScanned: options.maxScanned,
+      // Pass the wrapper's computed envelope so a whole-index inventory (reconcile, OD-7
+      // prune receipts) is not silently clamped to the Qdrant helper's cheap private
+      // default of 50k. The helper still hard-caps at its own 1,000,000 ceiling.
+      maxScanned,
+      visit: options.visit,
       signal: options.signal && options.leaseGuard?.signal
         ? AbortSignal.any([options.signal, options.leaseGuard.signal])
         : options.signal ?? options.leaseGuard?.signal
@@ -6056,6 +6313,7 @@ export async function inventoryVectorRecordsByMetadata(options: {
         options.leaseGuard,
         options.accountDeletionRequestId ? { accountDeletionRequestId: options.accountDeletionRequestId } : undefined
       );
+      const batchRows: VectorMetadataInventoryRow[] = [];
       for (const id of idBatch) {
         const record = fetched.records?.[id];
         // Pinecone listing is eventually consistent after deletes. A listed id that the
@@ -6066,11 +6324,20 @@ export async function inventoryVectorRecordsByMetadata(options: {
         if (options.source !== undefined && metadata.source !== options.source) continue;
         if (options.docType !== undefined && String(metadata.doc_type ?? "").toLowerCase() !== options.docType.toLowerCase()) continue;
         if (options.receiptRequired !== undefined && metadata.receipt_required !== options.receiptRequired) continue;
-        found.push({ id, metadata });
+        batchRows.push({ id, metadata });
+      }
+      if (options.visit) {
+        if ((await options.visit(batchRows)) === false) {
+          assertVectorStoreLease(options.leaseGuard);
+          return [];
+        }
+      } else {
+        found.push(...batchRows);
       }
     }
   } while (paginationToken);
   assertVectorStoreLease(options.leaseGuard);
+  if (options.visit) return [];
   return found.sort((a, b) => a.id.localeCompare(b.id));
 }
 
@@ -6930,6 +7197,16 @@ export async function reconcileManagedVectorRecords(options: {
   userId?: string;
   source?: string;
   dryRun?: boolean;
+  /**
+   * OD-7 (owner-approved 2026-11-25): retire SUPERSEDED GENERATIONS. When true, committed
+   * commits that are no longer the document head have their remaining provider vectors
+   * deleted under the same CAS lease fences every other reconcile mutation uses (and the
+   * commit is invalidated in the ledger). False (the default) preserves the pre-OD-7
+   * behavior: superseded generations are left as historical provider evidence and can only
+   * ever be marked for repair. Dry runs with the flag report the deletions without making
+   * them — the receipt path for the operator-approved one-shot purge.
+   */
+  purgeSuperseded?: boolean;
   signal?: AbortSignal;
 } = {}): Promise<ReconcileManagedVectorRecordsResult> {
   if (options.dryRun !== false) return reconcileManagedVectorRecordsUnlocked(options);
@@ -6976,11 +7253,18 @@ function emptyReconcileResult(dryRun: boolean, skipped = false): ReconcileManage
 }
 
 async function reconcileManagedVectorRecordsUnlocked(
-  options: { userId?: string; source?: string; dryRun?: boolean; signal?: AbortSignal },
+  options: {
+    userId?: string;
+    source?: string;
+    dryRun?: boolean;
+    purgeSuperseded?: boolean;
+    signal?: AbortSignal;
+  },
   operationLeaseGuard?: VectorStoreLeaseGuard
 ): Promise<ReconcileManagedVectorRecordsResult> {
   assertVectorStoreLease(operationLeaseGuard);
   const dryRun = options.dryRun !== false;
+  const purgeSuperseded = options.purgeSuperseded === true;
   try {
     assertGatherSafeWholeIndexInventory();
   } catch (error) {
@@ -7012,17 +7296,32 @@ async function reconcileManagedVectorRecordsUnlocked(
     : "managed";
   let providerRows: VectorMetadataInventoryRow[];
   try {
-    providerRows = (await inventoryVectorRecordsByMetadata({
+    // Kody 4701859474: stream the provider inventory into the ONE filtered accumulation the
+    // reconcile algorithm already needs, instead of materializing (and sorting) the full
+    // payload inventory plus a second filtered copy. The scan ceiling still bounds the
+    // streaming scroll; the visitor receives only rows that pass the provider-side filters.
+    const collected: VectorMetadataInventoryRow[] = [];
+    await inventoryVectorRecordsByMetadata({
       userId,
       namespace: targetNamespace,
       prefix: managedOccurrenceVectorPrefix({ ledgerAuthority, providerAuthority }),
       leaseGuard: operationLeaseGuard,
-      signal: options.signal
-    })).filter((row) => (
-      row.metadata.receipt_required === true ||
-      typeof row.metadata.vector_commit_id === "string" ||
-      isManagedOccurrenceVectorId(row.id)
-    ));
+      signal: options.signal,
+      visit: async (page) => {
+        for (const row of page) {
+          if (
+            row.metadata.receipt_required === true ||
+            typeof row.metadata.vector_commit_id === "string" ||
+            isManagedOccurrenceVectorId(row.id)
+          ) {
+            collected.push(row);
+          }
+        }
+      }
+    });
+    // Kody 4703050979: streamed pages arrive in scroll order, so sort back into the id order
+    // the eager inventory always returned — receipts must not depend on page boundaries.
+    providerRows = collected.sort((a, b) => a.id.localeCompare(b.id));
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (isVectorInventoryOverCeilingError(error)) {
@@ -7216,6 +7515,24 @@ async function reconcileManagedVectorRecordsUnlocked(
     );
     if (hasLiveLease) continue;
     if (commit.state === "aborted" && providerGroup.length === 0) continue;
+
+    // OD-7 superseded-generation purge (owner-approved 2026-11-25, operator flag only):
+    // a COMMITTED commit that is no longer the document head still holds its full provider
+    // vector set, so every generation ever ingested piles up in the index. Delete those
+    // vectors under the same claim/CAS/lease fences as every other reconcile mutation. The
+    // head has provably moved (that is the only way is_active flips), so id-scoped deletes
+    // here can never touch the serving generation; the local receipts and content-addressed
+    // v3 ids for the retired generation remain, so a later backfill can rebuild it exactly.
+    // Deliberately scoped to committed non-head commits: pending/receipts_persisted/aborted
+    // rows keep their existing crash-repair semantics below.
+    if (purgeSuperseded && commit.state === "committed" && commit.is_active !== 1) {
+      if (providerGroup.length === 0) continue;
+      const claimedToken = claimForMutation(commit);
+      if (!claimedToken) continue;
+      for (const row of providerGroup) deleteRows.set(row.id, row);
+      commitsToInvalidate.set(commit.id, claimedToken);
+      continue;
+    }
 
     const expectedReceiptState = commit.state === "committed" ? "committed" : "pending";
     const exactLocalSet =
@@ -7465,7 +7782,11 @@ async function reconcileManagedVectorRecordsUnlocked(
   // is deleted above and remains locally non-queryable until the deterministic ingest retries.
   for (const [commitId, attemptToken] of commitsToFinalize) {
     renewReconciliationLease(commitId, attemptToken);
-    dbModule.markVectorCommitCommitted(commitId, attemptToken);
+    if (typeof dbModule.markVectorCommitCommittedAsync === "function") {
+      await dbModule.markVectorCommitCommittedAsync(commitId, attemptToken);
+    } else {
+      dbModule.markVectorCommitCommitted(commitId, attemptToken);
+    }
   }
 
   const claimedDeleteGroups = new Map<string, { attemptToken: string; ids: string[] }>();
@@ -8143,14 +8464,24 @@ export function filterMatchesForTenantVisibility<T extends { metadata?: Record<s
  * before it can enter ranking/candidate persistence. Any local validation fault drops managed
  * matches while retaining unrelated legacy/direct records.
  */
-export function filterMatchesForCommittedReceipts<T extends {
+type CommittedReceiptFilterPlan<T> =
+  | { kind: "done"; result: T[] }
+  | {
+      kind: "lookup";
+      ids: string[];
+      scope: dbModule.ManagedReceiptScope;
+      apply: (receipts: Map<string, dbModule.CommittedManagedVectorReceipt>) => T[];
+      failClosed: () => T[];
+    };
+
+function planCommittedReceiptFilter<T extends {
   id?: string;
   metadata?: Record<string, unknown>;
 }>(
   matches: T[],
   asOf?: string,
   authority?: { userId?: string; providerAuthority?: string; ledgerAuthority?: string }
-): T[] {
+): CommittedReceiptFilterPlan<T> {
   const requestingUserId = authority?.userId ?? "local";
   const providerAuthority = authority?.providerAuthority;
   const visibleTenantScopes = new Set([
@@ -8163,7 +8494,7 @@ export function filterMatchesForCommittedReceipts<T extends {
     (typeof match.id === "string" && isManagedOccurrenceVectorId(match.id))
   );
   const managed = matches.filter(isManaged);
-  if (managed.length === 0) return matches;
+  if (managed.length === 0) return { kind: "done", result: matches };
   // Fail closed, explicitly and early, when the caller could not name the physical provider
   // authority.  Every managed match must prove `metadata.provider_authority === providerAuthority`
   // AND `receipt.providerAuthority === providerAuthority`; with no authority to compare against
@@ -8172,66 +8503,109 @@ export function filterMatchesForCommittedReceipts<T extends {
   // ~25-term predicate below — stated here so it cannot be weakened by accident, and so it also
   // covers the receipts lookup itself.
   if (typeof providerAuthority !== "string" || providerAuthority.length === 0) {
-    return matches.filter((match) => !isManaged(match));
+    return { kind: "done", result: matches.filter((match) => !isManaged(match)) };
   }
   const ids = managed.map((match) => typeof match.id === "string" ? match.id : "").filter(Boolean);
+  return {
+    kind: "lookup",
+    ids,
+    // The same tenant-scope and provider-authority rules `apply` enforces, pushed into the SQL.
+    scope: { tenantScopes: [...visibleTenantScopes], providerAuthority },
+    apply: (receipts: Map<string, dbModule.CommittedManagedVectorReceipt>) => {
+      const ledgerAuthority = authority?.ledgerAuthority ?? managedVectorLedgerAuthority();
+      return matches.filter((match) => {
+        if (!isManaged(match)) return true;
+        if (typeof match.id !== "string" || !match.id) return false;
+        const metadata = match.metadata;
+        if (!metadata) return false;
+        const receipt = receipts.get(match.id);
+        if (!receipt) return false;
+        const expectedScope = receipt.tenantScope === vectorTenantScope("local", SHARED_SCOPE)
+          ? SHARED_SCOPE
+          : PRIVATE_SCOPE;
+        const expectedMetadataUserId = expectedScope === SHARED_SCOPE
+          ? "local"
+          : vectorUserIdFor(requestingUserId);
+        return (
+          typeof providerAuthority === "string" &&
+          providerAuthority.length > 0 &&
+          visibleTenantScopes.has(receipt.tenantScope) &&
+          match.id.startsWith("occ:v3:") &&
+          managedOccurrenceVectorIdMatches({
+            id: match.id,
+            ledgerAuthority,
+            providerAuthority,
+            tenantScope: receipt.tenantScope,
+            source: receipt.source
+          }) &&
+          metadata.receipt_required === true &&
+          metadata.ingest_state === "committed" &&
+          metadata.scope === expectedScope &&
+          metadata.userId === expectedMetadataUserId &&
+          metadata.ledger_authority === ledgerAuthority &&
+          metadata.provider_authority === providerAuthority &&
+          receipt.providerAuthority === providerAuthority &&
+          receipt.ledgerAuthority === ledgerAuthority &&
+          receipt.vectorNamespace === metadata.vector_namespace &&
+          metadata.vector_commit_id === receipt.commitId &&
+          metadata.document_key === receipt.documentKey &&
+          metadata.vector_attempt_token === receipt.attemptToken &&
+          metadata.content_version === receipt.contentVersion &&
+          metadata.tenant_scope === receipt.tenantScope &&
+          metadata.content_hash === receipt.contentHash &&
+          metadata.symbol === receipt.symbol &&
+          metadata.source === receipt.source &&
+          metadata.accession === receipt.accession &&
+          metadata.section === receipt.section &&
+          metadata.chunk_ordinal === receipt.ordinal &&
+          metadata.parser_revision === receipt.parserRevision &&
+          metadata.embed_revision === receipt.embedRevision &&
+          metadata.retrieval_metadata_version === receipt.retrievalMetadataVersion &&
+          retrievalMetadataVersionFromMetadata(metadata) === receipt.retrievalMetadataVersion &&
+          metadata[AS_OF_EPOCH_FIELD] === resolveAsOfEpochMs(metadata)
+        );
+      });
+    },
+    failClosed: () => matches.filter((match) => !isManaged(match))
+  };
+}
+
+export function filterMatchesForCommittedReceipts<T extends {
+  id?: string;
+  metadata?: Record<string, unknown>;
+}>(
+  matches: T[],
+  asOf?: string,
+  authority?: { userId?: string; providerAuthority?: string; ledgerAuthority?: string }
+): T[] {
+  const plan = planCommittedReceiptFilter(matches, asOf, authority);
+  if (plan.kind === "done") return plan.result;
   try {
-    const ledgerAuthority = authority?.ledgerAuthority ?? managedVectorLedgerAuthority();
-    const receipts = dbModule.committedManagedVectorReceipts(ids, asOf);
-    return matches.filter((match) => {
-      if (!isManaged(match)) return true;
-      if (typeof match.id !== "string" || !match.id) return false;
-      const metadata = match.metadata;
-      if (!metadata) return false;
-      const receipt = receipts.get(match.id);
-      if (!receipt) return false;
-      const expectedScope = receipt.tenantScope === vectorTenantScope("local", SHARED_SCOPE)
-        ? SHARED_SCOPE
-        : PRIVATE_SCOPE;
-      const expectedMetadataUserId = expectedScope === SHARED_SCOPE
-        ? "local"
-        : vectorUserIdFor(requestingUserId);
-      return (
-        typeof providerAuthority === "string" &&
-        providerAuthority.length > 0 &&
-        visibleTenantScopes.has(receipt.tenantScope) &&
-        match.id.startsWith("occ:v3:") &&
-        managedOccurrenceVectorIdMatches({
-          id: match.id,
-          ledgerAuthority,
-          providerAuthority,
-          tenantScope: receipt.tenantScope,
-          source: receipt.source
-        }) &&
-        metadata.receipt_required === true &&
-        metadata.ingest_state === "committed" &&
-        metadata.scope === expectedScope &&
-        metadata.userId === expectedMetadataUserId &&
-        metadata.ledger_authority === ledgerAuthority &&
-        metadata.provider_authority === providerAuthority &&
-        receipt.providerAuthority === providerAuthority &&
-        receipt.ledgerAuthority === ledgerAuthority &&
-        receipt.vectorNamespace === metadata.vector_namespace &&
-        metadata.vector_commit_id === receipt.commitId &&
-        metadata.document_key === receipt.documentKey &&
-        metadata.vector_attempt_token === receipt.attemptToken &&
-        metadata.content_version === receipt.contentVersion &&
-        metadata.tenant_scope === receipt.tenantScope &&
-        metadata.content_hash === receipt.contentHash &&
-        metadata.symbol === receipt.symbol &&
-        metadata.source === receipt.source &&
-        metadata.accession === receipt.accession &&
-        metadata.section === receipt.section &&
-        metadata.chunk_ordinal === receipt.ordinal &&
-        metadata.parser_revision === receipt.parserRevision &&
-        metadata.embed_revision === receipt.embedRevision &&
-        metadata.retrieval_metadata_version === receipt.retrievalMetadataVersion &&
-        retrievalMetadataVersionFromMetadata(metadata) === receipt.retrievalMetadataVersion &&
-        metadata[AS_OF_EPOCH_FIELD] === resolveAsOfEpochMs(metadata)
-      );
-    });
+    return plan.apply(dbModule.committedManagedVectorReceipts(plan.ids, asOf, plan.scope));
   } catch {
-    return matches.filter((match) => !isManaged(match));
+    return plan.failClosed();
+  }
+}
+
+/**
+ * Async twin of {@link filterMatchesForCommittedReceipts} for retrieval (ST-4635): identical
+ * admission rules, but the receipt lookup runs in bounded batches that yield the event loop, so a
+ * 60,000-candidate pool cannot freeze /api/health.
+ */
+export async function filterMatchesForCommittedReceiptsAsync<T extends {
+  id?: string;
+  metadata?: Record<string, unknown>;
+}>(
+  matches: T[],
+  asOf?: string,
+  authority?: { userId?: string; providerAuthority?: string; ledgerAuthority?: string }
+): Promise<T[]> {
+  const plan = planCommittedReceiptFilter(matches, asOf, authority);
+  if (plan.kind === "done") return plan.result;
+  try {
+    return plan.apply(await dbModule.committedManagedVectorReceiptsAsync(plan.ids, asOf, { scope: plan.scope }));
+  } catch {
+    return plan.failClosed();
   }
 }
 
@@ -8768,7 +9142,7 @@ export async function retrieveContextDetailed(
       // Mandatory eligibility must run before tier quotas. Otherwise high-scoring stale generations
       // can consume an entire tier's share of the 1,000-document rerank budget and then be dropped,
       // hiding lower-scoring current evidence that the provider already returned.
-      const receiptEligibleMatches = filterMatchesForCommittedReceipts(visibleTiers.flat(), options?.asOf, {
+      const receiptEligibleMatches = await filterMatchesForCommittedReceiptsAsync(visibleTiers.flat(), options?.asOf, {
         userId,
         providerAuthority,
         ...(ledgerAuthority ? { ledgerAuthority } : {})
@@ -8963,7 +9337,7 @@ export async function retrieveContextDetailed(
     matches = filterMatchesForTenantVisibility(matches, userId);
     const visibleCandidateCount = poolObservation?.visibleCandidateCount ?? matches.length;
     const beforeReceiptCount = visibleCandidateCount;
-    matches = filterMatchesForCommittedReceipts(matches, options?.asOf, {
+    matches = await filterMatchesForCommittedReceiptsAsync(matches, options?.asOf, {
       userId,
       providerAuthority,
       ...(ledgerAuthority ? { ledgerAuthority } : {})
@@ -9597,20 +9971,22 @@ export async function rankPool(
   const endRerank = rerankRan
     ? options.trace?.start("rerank", { candidatesIn: rerankPool.length })
     : undefined;
+  const rerankTopN = Math.min(rerankPool.length, Math.max(limit * 3, 24));
   let ordered: any[];
   try {
-    ordered = rerankRan ? await options.rerank!(query, rerankPool, limit) : fusedPool;
+    ordered = rerankRan ? await options.rerank!(query, rerankPool, rerankTopN) : fusedPool;
     endRerank?.({ candidatesOut: ordered.length, dropped: rerankPool.length - ordered.length });
   } catch (error) {
     endRerank?.({ error });
     throw error;
   }
   if (wantDispositions && rerankRan) {
-    // Voyage's rerank call is itself invoked with `topK: Math.min(limit, fusedPool.length)`
-    // (see `rerankMatches`), so any candidate in `fusedPool` that did NOT come back in `ordered`
-    // was truncated by that top-K cut, not by a relevance-floor comparison (the floor runs next,
-    // against `ordered` only). Compare by `resolveKey` (not `===`) since `rerankMatches` returns
-    // NEW spread objects for reordered items — see the identity/real-id lookup note above.
+    // The rerank call is invoked with `rerankTopN = Math.min(rerankPool.length, Math.max(limit * 3, 24))`
+    // (passed to `rerankMatches` as its `top_n`), so any candidate in `fusedPool` that did NOT come
+    // back in `ordered` was truncated by that top-K cut (or fell outside the rerank candidate pool),
+    // not by a relevance-floor comparison (the floor runs next, against `ordered` only). Compare by
+    // `resolveKey` (not `===`) since `rerankMatches` returns NEW spread objects for reordered items —
+    // see the identity/real-id lookup note above.
     const orderedKeys = new Set(ordered.map((m: any) => resolveKey(m)));
     for (const match of fusedPool) {
       if (!orderedKeys.has(resolveKey(match))) trackDrop(match, "dropped_rerank_truncate");
