@@ -54,7 +54,7 @@ import {
   type PrefetchedPnl
 } from "./performance";
 import { computeSpyBenchmarkDetailed, type SpyBenchmarkResult } from "./benchmark";
-import { brokerFlowOnDay, isBrokerTransferActivity } from "./broker-cash-flows";
+import { brokerFlowOnDay, isBrokerTransferActivity, isVerifiedEmptyAlpacaPaperLedger } from "./broker-cash-flows";
 import { computeDayPnlInferredHint, isoDate } from "./cash-flows";
 import { fetchTradierTransferLedger } from "./tradier";
 import { recordBenchmarkState } from "./benchmark-state";
@@ -1252,26 +1252,30 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
     const benchmarkFills = scorecardSource === "live" ? liveFills : paperFills;
     const activityWait = snapshotSectionWaitMs(snapshotStartedAt, 4_000);
     let brokerActivities: Awaited<ReturnType<typeof fetchAlpacaNonTradeActivities>>["activities"] = [];
+    let brokerLedgerComplete = false;
     if (activeAccount?.broker === "alpaca") {
       if (activityWait <= 0) {
         timedOutSections.push("fetchAlpacaNonTradeActivities");
       } else {
-        brokerActivities = await withDeadline(
+        const ledger = await withDeadline<Awaited<ReturnType<typeof fetchAlpacaNonTradeActivities>> | null>(
           // category=non_trade_activity, classified client-side in broker-cash-flows: a server-side
           // activity_types filter once carried a non-Alpaca code ("DIVTX") and could not name every
           // IRA cash type (2026-09-24).  Same fallback-aware reader as the drawdown HWM and the ops
           // routes, so a rejected `category` degrades to the documented type list, not to [].
-          fetchAlpacaNonTradeActivities(userId, { connectedAccountId: activeAccount?.id }).then((ledger) => ledger.activities),
+          fetchAlpacaNonTradeActivities(userId, { connectedAccountId: activeAccount.id }),
           activityWait,
-          () => [],
+          () => null,
           "fetchAlpacaNonTradeActivities",
           timedOutSections
+        );
+        brokerActivities = ledger?.activities ?? [];
+        brokerLedgerComplete = isVerifiedEmptyAlpacaPaperLedger(
+          ledger, activeAccount.environment === "paper" && scorecardSource === "paper"
         );
       }
     }
     // Tradier: its own history is the transfer ledger (read-only). Only a complete, non-empty read
     // makes the ledger authoritative; any failure leaves the existing no-guessing behavior.
-    let brokerLedgerComplete = false;
     if (activeAccount?.broker === "tradier") {
       if (activityWait <= 0) {
         timedOutSections.push("fetchTradierTransferLedger");
@@ -1290,8 +1294,8 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
       }
     }
     const todayKey = centralTradingDayKey(new Date());
-    // Only transfer-class rows make the broker ledger authoritative for today's flow (a category
-    // read also returns splits / option events, which must not suppress the inference fallback).
+    // Reported movements or a verified complete ledger are authoritative for today's flow.
+    // A partial read with only non-transfer rows still cannot prove zero.
     if (brokerLedgerComplete || brokerActivities.some(isBrokerTransferActivity)) {
       performance.dayPnlHints = {
         todayBrokerFlow: brokerFlowOnDay(brokerActivities, todayKey),
