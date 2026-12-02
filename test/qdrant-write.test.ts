@@ -520,7 +520,7 @@ describe("qdrantProviderAuthority", () => {
 // Production evidence (litestream-runtime.log, 2026-08-29..2026-09-07): 92 "[vector-db] Error
 // storing contexts: TypeError: fetch failed" events on the RAG write path since the 2026-09-01
 // Qdrant write cutover. Every write in this module is idempotent by construction (deterministic
-// uuid5 point ids, ns+pc_id-filtered deletes), so a whole-request retry on a transient network
+// uuid5 point ids, point-id deletes), so a whole-request retry on a transient network
 // blip is safe. These tests pin that retry and its two boundaries: a caller abort/timeout is
 // never retried, and a non-retryable 4xx (e.g. a real validation error) fails immediately.
 describe("qdrantUpsertPoints — retry on a transient network failure", () => {
