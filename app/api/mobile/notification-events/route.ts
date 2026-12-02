@@ -62,6 +62,7 @@ export async function PUT(request: Request) {
     return jsonError(400, "invalid_notification_events", "Choose valid notification events.");
   }
   const { expectedRevision, changes } = checked.data;
+  // Reserve the writer before reading the revision so WAL cannot invalidate the snapshot during an upgrade.
   return getDb().transaction(() => {
     const { policy, settings, enabled } = current(userId);
     const before = receipt(userId, enabled);
@@ -84,5 +85,5 @@ export async function PUT(request: Request) {
       invalidateDashboardSnapshotCache(userId);
     }
     return NextResponse.json(result, { headers });
-  })();
+  }).immediate();
 }

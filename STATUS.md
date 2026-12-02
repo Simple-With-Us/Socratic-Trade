@@ -1,6 +1,6 @@
 ## 2026-12-02 [JET] ST-4704: iOS event notification filters
 
-Settings → Alerts → Event Notifications edits the same user-wide filter as the web console. It is separate from iPhone push permission and the Delivery screen. Nothing changes until Save, and an old revision cannot overwrite a newer web edit. Unknown event IDs and unrelated preferences stay intact.
+Settings → Alerts → Event Notifications edits the same user-wide filter as the web console. It is separate from iPhone push permission and the Delivery screen. Nothing changes until Save, and an old revision cannot overwrite a newer web edit. The revision check runs after acquiring the SQLite write lock so a concurrent commit cannot invalidate its snapshot. Unknown event IDs and unrelated preferences stay intact.
 
 **Next:** hosted iOS build and XCTest, review, standard server and TestFlight rollout. Delivery channel editing is a separate follow-up. See [rollout](docs/rollouts/2026-12-02-st-4704-ios-event-notifications.md).
 

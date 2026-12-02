@@ -12,8 +12,10 @@ Let the iPhone edit the website’s Event notifications filter for the signed-in
 ## Decisions & Trade-offs
 The saved filter remains shared, not a broker setting or a device registration. Unknown saved IDs and the delivery-only watchlist digest are untouched. The editor neither changes notification channels nor sends alerts. It does not introduce a second setting or trigger orders or model calls.
 
+The PUT starts an immediate SQLite transaction before reading the revision. This keeps stale edits on the conflict path rather than attempting to upgrade a potentially invalid WAL read snapshot.
+
 ## Verification State
-- `NODE_ENV=test node_modules/.bin/vitest run test/mobile-notification-events-route.test.ts`: three tests using an isolated temporary database.
+- `NODE_ENV=test node_modules/.bin/vitest run test/mobile-notification-events-route.test.ts`: three tests using an isolated temporary database, including stale revision rejection. Also ran the existing two-connection WAL regression suite at `test/sqlite-peer-read-busy-snapshot.test.ts`.
 - `node_modules/.bin/eslint app/api/mobile/notification-events/route.ts test/mobile-notification-events-route.test.ts` and `node_modules/.bin/tsc --noEmit --incremental false`.
 - Hosted unsigned Swift/XCTest, server deployment and TestFlight distribution are separate gates; no live edits or notification sends were made.
 
