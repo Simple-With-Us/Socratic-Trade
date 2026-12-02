@@ -2,6 +2,10 @@
 
 Show each team's served model, or explicitly label the requested model when no served ID was captured. Unknown cost stays unknown. No change to trading or model routing. See docs/rollouts/2026-12-01-st-4700-strategy-run-models.md. Next: exact-head review and hosted verification.
 
+## 2026-12-02 [JET] ST-4703: distinguish invalid Tradier capital amounts from zero
+
+Reject malformed external-capital amounts as an incomplete ledger. Preserve genuine zero, signed decimals, and pagination behavior. No broker calls or records changed. See docs/rollouts/2026-12-02-st-4703-tradier-capital-validation.md. Next: owner review and hosted CI.
+
 ## 2026-12-02 [JET] ST-4701: unknown model picker spend is not zero
 
 The Green and Red model pickers retain real zero and small positive costs, but omit the numeric average if any included receipt is unpriced. No model calls or trade behavior change. Next: exact-head hosted CI and normal deploy. See docs/rollouts/2026-12-02-st-4701-model-picker-spend.md.

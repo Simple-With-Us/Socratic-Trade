@@ -25,6 +25,18 @@ export const TRADIER_KNOWN_HISTORY_EVENT_TYPES = new Set([
   "adjustment"
 ]);
 
+function tradierAmount(value: unknown): number | undefined {
+  if (typeof value !== "number" && typeof value !== "string") return undefined;
+  if (typeof value === "string" && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return undefined;
+  const amount = Number(value);
+  return Number.isFinite(amount) ? amount : undefined;
+}
+
+export function hasInvalidTradierCapitalAmount(event: Record<string, unknown>): boolean {
+  const type = String(event.type ?? "").trim().toLowerCase();
+  return TRADIER_CAPITAL_EVENT_TYPES.has(type) && tradierAmount(event.amount) === undefined;
+}
+
 /**
  * Map Tradier history events to the broker-activity shape the benchmark already consumes
  * (CSD = money in, CSW = money out). Zero or non-numeric amounts and every non-capital event are
@@ -36,8 +48,8 @@ export function tradierHistoryToActivities(events: Record<string, unknown>[]): A
   for (const event of events) {
     const type = String(event.type ?? "").trim().toLowerCase();
     if (!TRADIER_CAPITAL_EVENT_TYPES.has(type)) continue;
-    const amount = Number(event.amount);
-    if (!Number.isFinite(amount) || amount === 0) continue;
+    const amount = tradierAmount(event.amount);
+    if (amount === undefined || amount === 0) continue;
     const rawDate = typeof event.date === "string" ? event.date : "";
     const day = /^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : undefined;
     const base = `tradier-${type}-${rawDate}-${amount}`;
