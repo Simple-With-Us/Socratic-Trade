@@ -94,7 +94,6 @@ APP = "socratic-trade"
 CRON_SCHEDULES = {
     "CI": "47 7 * * *",
     "Cleanup Actions Caches": "5 3 * * *",
-    "Effort Issues Sync": "12 6 * * *",
     "iOS TestFlight ship": "*/30 * * * *",
     "Security": "41 10 * * 1",
     "Playwright Smoke": "17 9 * * *",
@@ -124,7 +123,6 @@ CHECKIN_MARGIN_OVERRIDES = {
     "Deploy freshness": 600,
     "RTH Deploy Latch": 600,
     "Cleanup Actions Caches": 600,
-    "Effort Issues Sync": 600,
     "CI": 600,
     "iOS TestFlight ship": 600,
 }
