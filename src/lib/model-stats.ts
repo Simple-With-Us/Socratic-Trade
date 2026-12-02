@@ -81,6 +81,7 @@ export interface RunUsageRowLike {
   context: string | null;
   calls: number;
   costUsd: number;
+  pricedCalls?: number;
 }
 
 /** One llm_call_latency audit event (payload is the raw audit JSON). */
@@ -326,7 +327,7 @@ export function aggregateModelStats(input: AggregateModelStatsInput): ModelRoleS
   // Per-run spend per (model, role):  distinct runs the model served in the seat, and the spend
   // summed across them.  A run with several calls (failover retries, one Red debate per
   // proposal, a late reply) is still one run.
-  const runSpend = new Map<string, { runIds: Set<string>; totalCostUsd: number }>();
+  const runSpend = new Map<string, { runIds: Set<string>; totalCostUsd: number; missingCost: boolean }>();
   for (const row of input.runUsageRows ?? []) {
     const role = runRoleForUsageContext(row.context);
     if (!role || !row.model || !row.runId) continue;
@@ -334,8 +335,9 @@ export function aggregateModelStats(input: AggregateModelStatsInput): ModelRoleS
     if (!model) continue;
     modelSet.add(model);
     const k = key(model, role);
-    const bucket = runSpend.get(k) ?? { runIds: new Set<string>(), totalCostUsd: 0 };
+    const bucket = runSpend.get(k) ?? { runIds: new Set<string>(), totalCostUsd: 0, missingCost: false };
     bucket.runIds.add(row.runId);
+    if (!Number.isFinite(row.costUsd) || (row.pricedCalls ?? row.calls) < row.calls) bucket.missingCost = true;
     bucket.totalCostUsd += Number.isFinite(row.costUsd) ? row.costUsd : 0;
     runSpend.set(k, bucket);
   }
@@ -448,7 +450,7 @@ export function aggregateModelStats(input: AggregateModelStatsInput): ModelRoleS
         role,
         liveCalls: c?.calls ?? 0,
         runs,
-        avgCostPerRunUsd: spend && runs > 0 ? Number((spend.totalCostUsd / runs).toFixed(6)) : null,
+        avgCostPerRunUsd: spend && runs > 0 && !spend.missingCost ? spend.totalCostUsd / runs : null,
         avgCostUsd: c && c.calls > 0 ? Number((c.totalCostUsd / c.calls).toFixed(6)) : null,
         totalCostUsd: c && c.calls > 0 ? Number(c.totalCostUsd.toFixed(6)) : null,
         p50LatencyMs: medianMs(lat),
