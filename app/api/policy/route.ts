@@ -9,7 +9,12 @@ import {
   setPolicy,
   setStrategyPrompt
 } from "@/lib/db";
-import { normalizeStrategyModelPools, validateStrategyModelSettings } from "@/lib/strategy-model-settings";
+import {
+  droppedEntriesResponseFields,
+  normalizeStrategyModelPools,
+  recordDroppedModelEntries,
+  validateStrategyModelSettings
+} from "@/lib/strategy-model-settings";
 import { isIndexUniverse, normalizeIncludedIndices } from "@/lib/index-universes";
 import { getBrokerGateway } from "@/lib/broker";
 import { stripNullsDeep } from "@/lib/policy-null-stripping";
@@ -170,8 +175,13 @@ export async function PUT(request: Request) {
   if (body.learningReviewModel === null) {
     return new NextResponse("learningReviewModel must be a non-empty model id.", { status: 400 });
   }
-  const rotationError = normalizeStrategyModelPools(body, policy);
-  if (rotationError) return new NextResponse(rotationError, { status: 400 });
+  // ST-4692 + ST-4704: the set, named-fallback and method checks live in one shared helper so
+  // the website and the iOS settings route validate exactly the same way.  `current` lets a
+  // legacy entry that is already stored be dropped on this save instead of refused.  Every entry
+  // the save leaves out (that legacy entry, or a repeat of an earlier entry) comes back in
+  // `droppedEntries` and goes to the audit log, never silently (owner rule, Dec 2).
+  const pools = normalizeStrategyModelPools(body, policy, current);
+  if (pools.error) return new NextResponse(pools.error, { status: 400 });
   stripNullsDeep(policy as unknown as Record<string, unknown>);
   const capFields = ["maxOrderNotional", "maxOrderPctOfNav", "maxDailyNotional", "maxDailyPctOfNav"] as const;
   const capPreference = capFields.some((key) => Object.prototype.hasOwnProperty.call(body, key))
@@ -233,11 +243,15 @@ export async function PUT(request: Request) {
     if (typeof body.strategyPrompt === "string") {
       setStrategyPrompt(body.strategyPrompt, userId, targetConnectedAccountId);
     }
+    recordDroppedModelEntries(userId, targetConnectedAccountId, pools);
   })();
   if (targetDisappeared) {
     return new NextResponse("The target connected account changed before this update could be saved.", { status: 409 });
   }
-  return NextResponse.json(getPolicy(userId, targetConnectedAccountId));
+  // The saved policy plus `droppedEntries` when the save left something out (absent otherwise, the
+  // contract agreed with JET; ST-4692 repair S3/C1), so the Strategy page can show it.  GET
+  // /api/policy does not carry it.
+  return NextResponse.json({ ...getPolicy(userId, targetConnectedAccountId), ...droppedEntriesResponseFields(pools) });
   } catch (error) {
     return brokerReadOrInternalError(error);
   }

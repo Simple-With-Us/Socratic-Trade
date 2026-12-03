@@ -3,6 +3,7 @@ import "server-only";
 import crypto from "crypto";
 import { audit, getDb } from "./db";
 import { enqueueMemoryWrite } from "./db-memory-outbox";
+import { describeProviderErrorDetail, redactProviderText } from "./llm-errors";
 import { mergeHorizonRows } from "./outcome-horizons";
 import type {
   OrderSide,
@@ -273,8 +274,15 @@ export function upsertSocraticDecisionCase(input: {
   autonomyOverride?: SocraticDecisionCase["autonomyOverride"];
   lessons?: string[];
   coachNotes?: string[];
+  /**
+   * When the decision was made, for a row written after the fact (ST-4692 D11: the veto backfill
+   * dates a historical case at its veto).  Bound to created_at on INSERT only: an existing row
+   * keeps its own created_at (the ON CONFLICT list never touches it).  Omitted: now.
+   */
+  createdAt?: string;
 }): string {
   const now = new Date().toISOString();
+  const createdAt = input.createdAt ?? now;
   const id = input.id ?? input.proposalId ?? crypto.randomUUID();
   getDb()
     .prepare(
@@ -344,7 +352,7 @@ export function upsertSocraticDecisionCase(input: {
       input.autonomyOverride ? JSON.stringify(input.autonomyOverride) : null,
       JSON.stringify(input.lessons ?? []),
       JSON.stringify(input.coachNotes ?? []),
-      now,
+      createdAt,
       now
     );
   return id;
@@ -586,7 +594,15 @@ export function listSocraticDecisionCasesNeedingOutcome(
   const clauses = [
     "user_id = ?",
     "status IN ('placed', 'blocked', 'rejected', 'filled', 'rejected_by_broker')",
-    "(outcome IS NULL OR (json_extract(outcome, '$.status') = 'open' AND COALESCE(json_extract(outcome, '$.measuredAt'), '') <= ?))"
+    "(outcome IS NULL OR (json_extract(outcome, '$.status') = 'open' AND COALESCE(json_extract(outcome, '$.measuredAt'), '') <= ?))",
+    // ST-4692 F7 (D10): an executed EXIT (a sell or cover that was placed or filled) opens no lot,
+    // so the engine never grades it and its outcome stays 'open' for good.  Once its four horizons
+    // are all terminal (stored rows are terminal only, mergeHorizonRows keeps the first) nothing
+    // the engine measures can change, yet every pass rewrote it, re-indexed it and spent a slot of
+    // this oldest-first queue on it.  It is no longer selected; no grade is invented and its
+    // status is untouched.  COALESCEs keep a NULL outcome or side selectable (NOT NULL would drop
+    // the row).  Side effect: the exit's sniper-point receipt stays as of its last measured pass.
+    "NOT (COALESCE(side, '') IN ('sell', 'cover') AND status IN ('placed', 'filled') AND COALESCE(json_array_length(outcome, '$.outcomes'), 0) >= 4)"
   ];
   const args: unknown[] = [userId, measuredBefore];
   if (opts.connectedAccountId) {
@@ -625,10 +641,21 @@ function hasPostMortemLessons(lessons: string[]): boolean {
  * forever, because listSocraticDecisionCasesNeedingOutcome only returns non-terminal cases.
  * Cases with coach-promoted (non-template) lessons are excluded so a retry never clobbers them.
  * Oldest first, mirroring the outcome queue.
+ *
+ * `after` is a keyset cursor (ST-4692 review, ledger-engine-3): pass the createdAt and id of the
+ * last case a previous call returned, and the next page starts right after it.  The order is
+ * created_at, then rowid (insertion order), exactly as without a cursor, so a caller that passes
+ * no `after` gets the same rows in the same order as before the cursor existed.  The cursor's id
+ * is resolved to its rowid by a primary-key probe scoped to this user; rows that share the
+ * cursor's created_at are ordered by that rowid.  If the cursor's row no longer exists (or is not
+ * this user's), only the rows strictly after its created_at are returned: rows tied with it are
+ * skipped for this read, and a caller that restarts from the head sees them again.  Served by
+ * idx_socratic_decisions_user_created as a range from the cursor's created_at (no rescan of the
+ * rows before it); ties on created_at are sorted per tie group, as without a cursor.
  */
 export function listSocraticDecisionCasesNeedingLessons(
   userId: string = "local",
-  opts: { limit?: number; connectedAccountId?: string } = {}
+  opts: { limit?: number; connectedAccountId?: string; after?: { createdAt: string; id: string } } = {}
 ): SocraticDecisionCase[] {
   const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 25)));
   const clauses = [
@@ -642,6 +669,15 @@ export function listSocraticDecisionCasesNeedingLessons(
   if (opts.connectedAccountId) {
     clauses.push("connected_account_id = ?");
     args.push(opts.connectedAccountId);
+  }
+  if (opts.after) {
+    // The `created_at >= ?` term is what lets the index start at the cursor; the OR alone would
+    // walk the user's rows from the oldest on every page.
+    clauses.push(
+      `created_at >= ? AND (created_at > ? OR rowid > (SELECT cursor_row.rowid FROM socratic_decisions AS cursor_row
+                                                     WHERE cursor_row.id = ? AND cursor_row.user_id = ?))`
+    );
+    args.push(opts.after.createdAt, opts.after.createdAt, opts.after.id, userId);
   }
   // Apply template-only eligibility in SQL before LIMIT (trim char set mirrors JS String.trim
   // White_Space + line terminators exactly, so the SQL and JS predicates cannot disagree).
@@ -891,4 +927,146 @@ export function setSocraticFrameworkProposalAiReview(
     .run(review ? JSON.stringify(review) : null, now, id, userId);
   const row = getDb().prepare("SELECT * FROM socratic_framework_proposals WHERE id = ? AND user_id = ?").get(id, userId) as FrameworkRow | undefined;
   return row ? rowToFramework(row) : undefined;
+}
+
+// ── Learning-loop side calls: the specific error, recorded (ST-4692 W11) ────────────────────────
+//
+// framework-review, proposal-revalidation, the scheduled auto-tune, the interactive tune route and
+// the post-mortem reflection each make one LLM call outside a strategy run's Green/Red seats.  A
+// failure used to reach the console only.  It now writes one `llm_side_call_failed` audit, which
+// /api/ops/llm-errors and /api/ops/runs read (src/lib/ops-runs.ts).  The lesson pass keeps its
+// failure on `socratic_lessons_skipped` instead (outcome-engine.ts), so nothing is counted twice.
+//
+// Every string here passes redactProviderText (src/lib/llm-errors.ts) and is one line, HTML tags
+// stripped and capped.  Never recorded: a request body, prompt text, a header value, a key, a key
+// reference or a key hash.  Hosted here (not in a module of its own) so the side jobs share one
+// writer; callers import it from "./db-socratic" directly.
+
+/** How a side call failed: an HTTP status, a timeout, the network, an unparseable or empty reply,
+ *  a programming error on our side, or anything else. */
+export type LlmSideCallFailureKind = "http" | "timeout" | "network" | "parse" | "empty" | "internal" | "error";
+
+export interface LlmSideCallFailure {
+  kind: LlmSideCallFailureKind;
+  /** Redacted, one line, at most LLM_SIDE_CALL_DETAIL_MAX characters. */
+  detail: string;
+  httpStatus?: number;
+  /** The thrown error's name (TypeError, AbortError, ...), when one was thrown. */
+  errorName?: string;
+}
+
+/** Cap of a recorded error detail (spec: 500 characters for an error detail). */
+export const LLM_SIDE_CALL_DETAIL_MAX = 500;
+
+/** Redact, strip HTML tags, collapse to one line and cap.  Redaction runs BEFORE the cap, so a
+ *  credential cut in half by the cap can never leave a shorter, unredacted tail. */
+export function cleanLlmFailureText(text: string, max: number = LLM_SIDE_CALL_DETAIL_MAX): string {
+  const flat = redactProviderText(text.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, Math.max(0, max - 3))}...` : flat;
+}
+
+/** A non-OK HTTP reply: the provider's own detail (describeProviderErrorDetail redacts and caps
+ *  it), never the humanized sentence, whose fallbacks are not redacted. */
+export function describeLlmHttpFailure(body: string | undefined | null, opts: { status: number; model?: string }): LlmSideCallFailure {
+  const detail = describeProviderErrorDetail(body, { status: opts.status, model: opts.model }) || `HTTP ${opts.status}`;
+  return { kind: "http", httpStatus: opts.status, detail: cleanLlmFailureText(detail) };
+}
+
+/** An error's `code` (string or number), whole and unredacted: it only ever reaches a stored
+ *  field inside a line that `cleanLlmFailureText` redacts as a whole before it caps it. */
+function errorCodeOf(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const code = (value as { code?: unknown }).code;
+  return typeof code === "string" || typeof code === "number" ? String(code) : undefined;
+}
+
+/** `cause.code` plus the cause's own name and message: what turns "fetch failed" into
+ *  "fetch failed (cause: UND_ERR_CONNECT_TIMEOUT ConnectTimeoutError: ...)".  Not cut here (ST-4692
+ *  review G-C-1): a cut BEFORE redaction can leave a token shorter than the redactor's thresholds
+ *  (a 40-character run, an 8-character secret after `key=`), which would then be stored as is.  The
+ *  caller redacts the whole line, then caps it. */
+function describeErrorCause(cause: unknown): string {
+  const code = errorCodeOf(cause);
+  if (cause instanceof Error) return `${code ? `${code} ` : ""}${cause.name}: ${cause.message}`;
+  if (code) return code;
+  return String(cause);
+}
+
+const NETWORK_ERROR_CODE = /^(?:E(?:CONN\w+|NOTFOUND|AI_AGAIN|PIPE|HOSTUNREACH|NETUNREACH)|UND_ERR_\w+)$/;
+
+function thrownFailureKind(error: unknown, message: string, rawCauseCode: string | undefined): LlmSideCallFailureKind {
+  const name = error instanceof Error ? error.name : "";
+  // Classification only (never stored): a real code is short, so a bounded prefix is enough.
+  const causeCode = rawCauseCode?.slice(0, 60);
+  if (name === "AbortError" || name === "TimeoutError" || /TIMEOUT|TIMEDOUT/.test(causeCode ?? "") || /\b(?:timed out|timeout|aborted)\b/i.test(message)) {
+    return "timeout";
+  }
+  if ((causeCode && NETWORK_ERROR_CODE.test(causeCode)) || /\bfetch failed\b|\bnetwork error\b|\bsocket hang up\b/i.test(message)) return "network";
+  if (name === "SyntaxError") return "parse";
+  if (name === "TypeError" || name === "ReferenceError" || name === "RangeError") return "internal";
+  return "error";
+}
+
+/** A thrown error, described as `name: message (cause: code name: message)`, redacted and capped. */
+export function describeLlmThrownFailure(error: unknown): LlmSideCallFailure {
+  const name = error instanceof Error ? error.name || "Error" : typeof error === "string" ? "Error" : typeof error;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "");
+  const cause = error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
+  const causeCode = errorCodeOf(cause) ?? errorCodeOf(error);
+  const text = `${name}: ${message}${cause !== undefined && cause !== null ? ` (cause: ${describeErrorCause(cause)})` : ""}`;
+  return {
+    kind: thrownFailureKind(error, message, causeCode),
+    detail: cleanLlmFailureText(text),
+    errorName: cleanLlmFailureText(name, 60)
+  };
+}
+
+/**
+ * True for a database error (better-sqlite3's SqliteError: SQLITE_BUSY, SQLITE_IOERR, ...).  A job
+ * that wraps its LLM call together with policy reads and writes (the tuner) uses it to keep a
+ * database fault out of `llm_side_call_failed`: it is not an LLM failure (ST-4692 review G-C-4).
+ */
+export function isDatabaseError(error: unknown): boolean {
+  return error instanceof Error && error.name === "SqliteError";
+}
+
+/**
+ * Write one `llm_side_call_failed` audit.  Never throws: these jobs fail open (a skip, a local
+ * fallback) and a busy database must not turn that skip into a failure; a write that fails is
+ * reported to the console by its error's name only.
+ */
+export function recordLlmSideCallFailure(input: {
+  /** The job: framework-review, proposal-revalidation, auto-tune, strategy-tune, post-mortem. */
+  job: string;
+  /** The llm_usage context of the same call, so ops reads group the audit with its usage rows. */
+  context: string;
+  userId: string;
+  connectedAccountId?: string;
+  runId?: string;
+  model?: string;
+  provider?: string;
+  failure: LlmSideCallFailure;
+}): void {
+  try {
+    const { failure } = input;
+    audit(
+      "llm_side_call_failed",
+      {
+        job: input.job,
+        context: input.context,
+        ...(input.runId ? { runId: input.runId } : {}),
+        ...(input.model ? { model: cleanLlmFailureText(input.model, 160) } : {}),
+        ...(input.provider ? { provider: cleanLlmFailureText(input.provider, 60) } : {}),
+        kind: failure.kind,
+        ...(failure.httpStatus !== undefined ? { httpStatus: failure.httpStatus } : {}),
+        ...(failure.errorName ? { errorName: failure.errorName } : {}),
+        // Re-cleaned here, so a caller that built its own failure cannot store an unredacted one.
+        detail: cleanLlmFailureText(failure.detail)
+      },
+      input.userId,
+      input.connectedAccountId
+    );
+  } catch (err) {
+    console.warn("[llm-side-call] could not record the failure:", err instanceof Error ? err.name : "unknown error");
+  }
 }

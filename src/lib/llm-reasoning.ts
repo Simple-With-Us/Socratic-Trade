@@ -150,9 +150,9 @@ function geminiAllowsThinkingOff(model: string | undefined): boolean {
 function geminiSupportsMinimalThinking(model: string | undefined): boolean {
   const lower = lowerModel(model);
   // 3.7/3.8 Flash + the catalog alias that resolved to it: high/medium/low only. The Gemini 4
-  // class rows (Hydrogen/Neon/Argon) keep the same mandatory-thinking shape.
+  // class rows (Hydrogen/Carbon/Neon/Argon) keep the same mandatory-thinking shape.
   if (/gemini-3\.(?:7|8)-flash/.test(lower) || /gemini-flash-latest/.test(lower)) return false;
-  if (/gemini-4-(?:hydrogen|neon|argon)/.test(lower)) return false;
+  if (/gemini-4-(?:hydrogen|carbon|neon|argon)/.test(lower)) return false;
   return isGeminiModel(model);
 }
 

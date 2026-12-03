@@ -1,9 +1,27 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { LLM_OUTPUT_TOKEN_CAPS, LLM_REQUEST_DEFAULTS } from "../src/lib/llm-request";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const originalEnv = {
+  DATABASE_URL: process.env.DATABASE_URL,
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+  OPENAI_API_URL: process.env.OPENAI_API_URL,
+  OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+  OPENROUTER_API_URL: process.env.OPENROUTER_API_URL,
+  ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+  ANTHROPIC_API_URL: process.env.ANTHROPIC_API_URL
+};
+afterAll(() => {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-red-team-${randomUUID()}.db`)}`;
@@ -349,7 +367,10 @@ describe("debateProposal LLM request bounds", () => {
       rejected: false,
       available: true,
       reason: "No fatal flaw found.",
-      model: "gpt-mini-latest"
+      model: "gpt-mini-latest",
+      // CHANGED (ST-4692): the result now carries the reviewer's selection receipt (a fixed seat
+      // is "single", served on its first attempt); stampRedTeamResult writes it to the proposal.
+      selection: { mode: "single", attempt: 1 }
     });
     expect(bodies).toHaveLength(1);
     expect(bodies[0].max_completion_tokens).toBe(LLM_OUTPUT_TOKEN_CAPS.adversaryReview);
@@ -416,7 +437,9 @@ describe("debateProposal — Claude Red Team (via OpenRouter)", () => {
       rejected: true,
       available: true,
       reason: "Overbought into earnings.",
-      model: "claude-opus-latest"
+      model: "claude-opus-latest",
+      // CHANGED (ST-4692): the selection receipt, with the effort the review ran at.
+      selection: { mode: "single", effort: "medium", attempt: 1 }
     });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("openrouter.ai");

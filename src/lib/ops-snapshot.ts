@@ -34,6 +34,8 @@ import { dirname, join } from "path";
 import { summarizeRoicArchiveCoverage } from "./web-sources/roic-transcripts";
 import { peekRoicArtifactFileCount, refreshRoicArtifactFileCount } from "./roic-archive-artifacts";
 import { readCachedStorageHygieneReport, type StorageHygieneReport } from "./sqlite-storage-hygiene";
+import { redactProviderText } from "./llm-errors";
+import { isRecord } from "./is-record";
 
 const LITESTREAM_AGE_CACHE_MS = 60_000;
 let litestreamAgeCache: { ageSeconds: number | null; expiresAt: number } | undefined;
@@ -74,7 +76,18 @@ export function resetOpsSnapshotLitestreamAgeCacheForTests(): void {
   litestreamAgeCache = undefined;
 }
 
-const OPS_AUDIT_KINDS = new Set([
+/**
+ * Audit kinds listed in `recentAudit`, newest first.  ST-4692 (R7) added the LLM and Red Team
+ * receipts, so a remote read sees Green and Red failovers, Red outages and vetoes, skipped Red
+ * self-reviews, provider cooldowns, late replies, restart-sweep crashes, unparseable Green replies
+ * and failed side calls, each with its specific error text (redacted and capped).
+ *
+ * `llm_step` is read separately and filtered: only its `failed` and `fallback` rows appear, from
+ * the last 7 days (`OPS_LLM_STEP_WINDOW_MS`), because every run writes several healthy ones.
+ * Whoever adds a new LLM or Red Team kind adds it here and to `OPS_LLM_DETAIL_KINDS` (with a
+ * headline in `llmAuditHeadline`) and, when its fields are new, to `OPS_LLM_DETAIL_FIELDS`.
+ */
+export const OPS_AUDIT_KINDS: ReadonlySet<string> = new Set([
   "strategy_run",
   "recoverable_issue",
   "run_skipped_score_threshold",
@@ -95,8 +108,50 @@ const OPS_AUDIT_KINDS = new Set([
   // Why the vs-S&P card is missing (fetch-failed / no-bars / stale-series / snapshot-timing-unknown),
   // so a remote diagnostic can read the reason instead of asking the owner to open the console.
   "benchmark_unavailable",
-  "benchmark_timing_unknown"
+  "benchmark_timing_unknown",
+  // ST-4692 R7: the LLM and Red Team receipts (detail format: `formatOpsLlmAuditDetail`).
+  "strategy_run_crashed",
+  "llm_step",
+  "strategy_llm_failover",
+  "red_team_llm_failover",
+  "strategy_red_team_unavailable",
+  "red_team_self_review_skipped",
+  "proposal_rejected_by_red_team",
+  "llm_provider_cooldown_set",
+  "llm_late_response",
+  // ST-4692 Part W kinds (W4, W9 and W11).  Listed before their writers land, so they show up the
+  // day they are first written.
+  "strategy_bull_unparseable",
+  "llm_side_call_failed",
+  // W9: a fallback or set member skipped without a call, an OpenRouter model slug put on cooldown,
+  // and a HyDE retrieval rewrite skipped (no key, or over budget).
+  "llm_fallback_skipped",
+  "openrouter_slug_cooldown_set",
+  "rag_hyde_skipped",
+  // W2: the final-size Red re-review after a broker-minimum bump.  When it could not run
+  // (available: false) the row carries the review's diagnostics.  Rare: one per bumped proposal.
+  "red_team_rereview_after_broker_minimum"
 ]);
+
+const OPS_LLM_STEP_KIND = "llm_step";
+/** `llm_step` statuses that `recentAudit` shows.  started, completed and skipped are routine. */
+const OPS_LLM_STEP_STATUSES: ReadonlySet<string> = new Set(["failed", "fallback"]);
+/** How far back `recentAudit` looks for failed or fallback `llm_step` rows. */
+const OPS_LLM_STEP_WINDOW_MS = 7 * 24 * 60 * 60 * 1_000;
+/** Row cap on that windowed `llm_step` read; hitting it marks `recentAuditTruncated`. */
+const OPS_LLM_STEP_SCAN_CAP = 2_000;
+
+/** Cap on one error-ish field inside a detail (provider detail, reason, error message). */
+const OPS_DETAIL_FIELD_MAX = 500;
+/** Cap on a run summary (recentRuns[].summary and the strategy_run audit detail's summary). */
+export const OPS_RUN_SUMMARY_MAX = 2_000;
+/** Cap on a whole detail line for every kind except strategy_run. */
+const OPS_DETAIL_LINE_MAX = 2_000;
+/** Cap on a whole strategy_run detail line (summary plus the LLM step summary). */
+const OPS_STRATEGY_RUN_DETAIL_MAX = 4_000;
+/** strategy_run detail: at most this many LLM steps, each reason capped shorter. */
+const OPS_STRATEGY_RUN_STEPS_MAX = 8;
+const OPS_STRATEGY_RUN_STEP_REASON_MAX = 300;
 
 export interface OpsAccountSnapshot {
   connectedAccountId: string;
@@ -231,8 +286,15 @@ export interface OpsUserSnapshot {
   /** Latest persisted market scan metadata (no scan payload). */
   marketScan: OpsMarketScanRecordSummary;
   accounts: OpsAccountSnapshot[];
+  /** Newest first.  `summary` is HTML-stripped, redacted, one line and capped at 2,000 characters.
+   *  Narrowed by the optional `runFilters` (account, statuses, since). */
   recentRuns: OpsStrategyRunRow[];
+  /** True when more runs matched than the `runs` cap returned. */
+  recentRunsTruncated: boolean;
   recentAudit: OpsAuditRow[];
+  /** True when more audit rows matched than the `audit` cap returned, or the windowed `llm_step`
+   *  read hit its row cap. */
+  recentAuditTruncated: boolean;
 }
 
 export interface OpsSnapshotSectionTimingsMs {
@@ -318,6 +380,10 @@ export interface OpsSnapshot {
       localMtdUntrusted: boolean;
     };
   };
+  /** The `recentRuns` filters this snapshot applied, normalized (account, sorted statuses, ISO
+   *  since); `{}` when none.  A caller that asked for a filter and sees it missing here got an
+   *  unfiltered list (scripts/fetch-prod-ops-snapshot.sh warns on that). */
+  recentRunsFilters: OpsSnapshotRunFilters;
   users: OpsUserSnapshot[];
   /** Open API circuit breakers (paid-quote 429/402 holds and consecutive-failure lanes). */
   quoteProviderBreakers?: OpenCircuitBreaker[];
@@ -361,15 +427,370 @@ export function summarizeBrokerOrderList(orders: EquityOrder[]): OpsOrderListSum
   };
 }
 
-function sanitizeAuditDetail(kind: string, payload: unknown): string {
-  if (!payload || typeof payload !== "object") return "";
-  const p = payload as Record<string, unknown>;
-  if (kind === "strategy_run") {
-    const status = typeof p.status === "string" ? p.status : "unknown";
-    const summary = typeof p.summary === "string" ? p.summary : "";
-    const proposals = Array.isArray(p.proposals) ? p.proposals.length : 0;
-    return [status, summary, proposals > 0 ? `${proposals} proposal(s)` : ""].filter(Boolean).join(" · ");
+const HTML_COMMENT = /<!--[\s\S]*?-->/g;
+const HTML_SCRIPT_OR_STYLE = /<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+// A tag starts with a letter, "/" or "!" right after "<", so "a < b" and "x<5" are left alone.
+const HTML_TAG = /<\/?[A-Za-z!][^<>]*>/g;
+const HTML_ENTITIES: Record<string, string> = {
+  "&nbsp;": " ",
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": "\"",
+  "&#39;": "'",
+  "&#x27;": "'"
+};
+
+function stringifyForOps(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return "";
   }
+}
+
+/**
+ * One line of ops text from a provider, an exception, a run summary or an audit payload (ST-4692
+ * rules): HTML tags stripped, credentials redacted by `redactProviderText`, whitespace collapsed,
+ * capped at `max` characters with "..." appended when cut.  U+00A0 survives the collapse, so a
+ * sentence gap written as U+00A0 plus a space stays intact.
+ */
+export function opsText(value: unknown, max: number): string {
+  if (value === null || value === undefined) return "";
+  const raw =
+    typeof value === "string"
+      ? value
+      : typeof value === "number" || typeof value === "boolean"
+        ? String(value)
+        : stringifyForOps(value);
+  const stripped = raw
+    .replace(HTML_COMMENT, " ")
+    .replace(HTML_SCRIPT_OR_STYLE, " ")
+    .replace(HTML_TAG, " ")
+    .replace(/&(?:nbsp|amp|lt|gt|quot|#39|#x27);/gi, (entity) => HTML_ENTITIES[entity.toLowerCase()] ?? entity);
+  const flat = redactProviderText(stripped).replace(/[^\S ]+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}...` : flat;
+}
+
+/** Cap a line whose parts already went through `opsText`.  Redacting the joined line again could
+ *  let the header rule swallow the text after an "Authorization: [redacted]" up to the next comma. */
+function capOpsLine(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+
+/** True for a field name that suggests a credential.  Token COUNTS (completionTokens) are not. */
+function isSecretLikeFieldName(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (/tokens$/.test(lower)) return false;
+  return /key|token|secret|authori[sz]ation|password|cookie|bearer|credential/.test(lower);
+}
+
+function scalarText(value: unknown): string | undefined {
+  if (typeof value === "string") return value.trim() ? value : undefined;
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : undefined;
+  if (typeof value === "boolean") return String(value);
+  return undefined;
+}
+
+/** A field value as ops text: scalars as-is, arrays as up to 20 items, objects flattened one level
+ *  (scalar members only, credential-like names dropped). */
+function opsFieldValue(value: unknown, max: number): string {
+  const scalar = scalarText(value);
+  if (scalar !== undefined) return opsText(scalar, max);
+  if (Array.isArray(value)) {
+    const items = value
+      .slice(0, 20)
+      .map((item) => scalarText(item) ?? (item && typeof item === "object" ? opsFieldValue(item, max) : undefined))
+      .filter((item): item is string => Boolean(item));
+    const more = value.length > 20 ? ` (+${value.length - 20} more)` : "";
+    return items.length > 0 ? opsText(`${items.join(", ")}${more}`, max) : "";
+  }
+  if (value && typeof value === "object") {
+    const pairs = Object.entries(value as Record<string, unknown>)
+      .filter(([name]) => !isSecretLikeFieldName(name))
+      .map(([name, member]) => {
+        const text = scalarText(member);
+        return text === undefined ? undefined : `${name} ${text}`;
+      })
+      .filter((pair): pair is string => Boolean(pair))
+      .slice(0, 10);
+    return pairs.length > 0 ? opsText(pairs.join(", "), max) : "";
+  }
+  return "";
+}
+
+/**
+ * The error-bearing fields an LLM or Red Team audit row may carry, rendered in this order as
+ * `name=value` after the row's headline.  Covers today's payloads and the fields ST-4692 Part W adds
+ * (providerDetail, errorMessage, cause, timedOut, bodySnippet, finishReason, completionTokens,
+ * reasoningTokens, servedModel, triedModels, billing, phase, errorName, stackHead, lastStep,
+ * retryAfter, providerRequestId), so those appear here with no further edit.  Model reply text
+ * (textSnippet), prompts and anything named like a credential are never rendered.
+ */
+const OPS_LLM_DETAIL_FIELDS: readonly string[] = [
+  "reason",
+  "failureKind",
+  "kind",
+  "billing",
+  "httpStatus",
+  "providerDetail",
+  "errorMessage",
+  "errorName",
+  "error",
+  "cause",
+  "timedOut",
+  "timeoutMs",
+  "detail",
+  "bodySnippet",
+  "finishReason",
+  "truncated",
+  "wireOutputCap",
+  "completionTokens",
+  "reasoningTokens",
+  "servedModel",
+  "model",
+  "provider",
+  "triedModels",
+  "context",
+  "phase",
+  "lastStep",
+  "stackHead",
+  "thesisTag",
+  "skipped",
+  "primarySkipped",
+  "heldForHuman",
+  "haltExempt",
+  "retryAfter",
+  "providerRequestId"
+];
+
+function textField(p: Record<string, unknown>, name: string): string {
+  return opsText(scalarText(p[name]) ?? "", 200);
+}
+
+/** "model (provider)", or whichever half is present. */
+function endpointText(model: unknown, provider: unknown): string {
+  const m = opsText(scalarText(model) ?? "", 200);
+  const pr = opsText(scalarText(provider) ?? "", 60);
+  if (m && pr) return `${m} (${pr})`;
+  return m || pr;
+}
+
+function sideSymbol(p: Record<string, unknown>): string {
+  return [textField(p, "side"), textField(p, "symbol")].filter(Boolean).join(" ");
+}
+
+/** Headline per LLM or Red kind, plus the payload fields it already rendered. */
+function llmAuditHeadline(kind: string, p: Record<string, unknown>): { head: string; used: string[] } {
+  const step = textField(p, "step");
+  const lead = (text: string) => (step ? `${step}: ${text}` : text);
+  switch (kind) {
+    case "strategy_llm_failover":
+    case "red_team_llm_failover": {
+      if (p.action === "skip") {
+        return { head: `skipped fallback ${endpointText(p.model, p.provider) || "(unknown model)"}`, used: ["action", "model", "provider", "step"] };
+      }
+      const from = endpointText(p.fromModel, p.fromProvider) || "(unknown)";
+      const to = endpointText(p.toModel, p.toProvider) || "(unknown)";
+      return { head: lead(`${from} -> ${to}`), used: ["step", "fromModel", "fromProvider", "toModel", "toProvider"] };
+    }
+    case "strategy_red_team_unavailable": {
+      const held = p.heldForHuman === true ? "held for a human" : p.heldForHuman === false ? "not held" : "";
+      return { head: [sideSymbol(p), "Red Team unavailable", held].filter(Boolean).join(", "), used: ["side", "symbol", "heldForHuman", "step"] };
+    }
+    case "proposal_rejected_by_red_team": {
+      const by = endpointText(p.model, p.provider);
+      return { head: `${sideSymbol(p) || "proposal"} rejected by Red Team${by ? ` (${by})` : ""}`, used: ["side", "symbol", "model", "provider", "step"] };
+    }
+    case "red_team_self_review_skipped":
+      return {
+        head: lead(`${sideSymbol(p) || "proposal"}: Red skipped reviewing its own proposer ${opsText(scalarText(p.proposerModel) ?? "", 200) || "(unknown)"}`),
+        used: ["side", "symbol", "proposerModel", "step"]
+      };
+    case "llm_provider_cooldown_set": {
+      const cooled = [textField(p, "provider") || "provider", textField(p, "kind"), "cooldown"].filter(Boolean).join(" ");
+      const until = textField(p, "until");
+      return { head: lead(`${cooled}${until ? ` until ${until}` : ""}`), used: ["provider", "kind", "until", "ttlMs", "step"] };
+    }
+    case "llm_late_response": {
+      const ms = typeof p.durationMs === "number" ? ` after ${Math.round(p.durationMs)}ms` : "";
+      const ok = p.ok === true ? "ok" : p.ok === false ? "not ok" : "";
+      const http = typeof p.status === "number" ? `HTTP ${p.status}` : "";
+      return {
+        head: lead([`late reply from ${endpointText(p.model, p.provider) || "(unknown)"}${ms}`, ok, http].filter(Boolean).join(", ")),
+        used: ["step", "model", "provider", "durationMs", "ok", "status", "late"]
+      };
+    }
+    case "strategy_run_crashed": {
+      const startedAt = textField(p, "startedAt");
+      return { head: `${textField(p, "reason") || "crashed"}${startedAt ? `, run started ${startedAt}` : ""}`, used: ["reason", "startedAt"] };
+    }
+    case "llm_step":
+      return {
+        head: lead([textField(p, "status") || "unknown", endpointText(p.model, p.provider)].filter(Boolean).join(" ")),
+        used: ["step", "status", "model", "provider"]
+      };
+    case "strategy_bull_unparseable":
+      return { head: lead(`unparseable reply from ${endpointText(p.model, p.provider) || "(unknown)"}`), used: ["step", "model", "provider"] };
+    case "llm_side_call_failed":
+      return {
+        head: `${textField(p, "job") || "side call"} failed${endpointText(p.model, p.provider) ? ` using ${endpointText(p.model, p.provider)}` : ""}`,
+        used: ["job", "model", "provider"]
+      };
+    // W9: { runId, seat, model, reason, step }.  The writer (recordLlmFallbackSkipped) records
+    // reason no_key or route_unavailable today; over_budget and cooling are reserved names that no
+    // writer records yet.  The headline shows whatever reason the row carries.
+    case "llm_fallback_skipped": {
+      const seat = textField(p, "seat");
+      const reason = textField(p, "reason");
+      const skipped = `${seat ? `${seat} ` : ""}skipped ${endpointText(p.model, p.provider) || "(unknown model)"} without a call`;
+      return { head: lead(`${skipped}${reason ? ` (${reason})` : ""}`), used: ["step", "seat", "model", "provider", "reason"] };
+    }
+    // W9: { userId, model, status, until, scope, runId?, providerDetail? }; `status` is the HTTP
+    // status and `scope` says which entries were set ("user": this user only, "catalog": for all).
+    case "openrouter_slug_cooldown_set": {
+      const status = typeof p.status === "number" && Number.isFinite(p.status) ? ` after HTTP ${p.status}` : "";
+      const until = textField(p, "until");
+      const scope = p.scope === "user" ? " (this user only)" : p.scope === "catalog" ? " (catalog-wide)" : "";
+      return {
+        head: `OpenRouter slug ${textField(p, "model") || "(unknown model)"} cooling down${scope}${status}${until ? ` until ${until}` : ""}`,
+        used: ["model", "status", "until", "scope"]
+      };
+    }
+    // W9: { runId?, reason: no_key | over_budget, provider?, model? }.
+    case "rag_hyde_skipped": {
+      const reason = textField(p, "reason");
+      const by = endpointText(p.model, p.provider);
+      return { head: `HyDE rewrite skipped${reason ? ` (${reason})` : ""}${by ? ` for ${by}` : ""}`, used: ["reason", "model", "provider"] };
+    }
+    // W2: { runId (run) or proposalId (approval time), symbol, side, verdict, available, model,
+    // ownerApprovalRequired, ownerApprovalReason, notionals }.  When available is false, the
+    // review's diagnostics too (triedModels, provider, httpStatus, providerDetail, errorName,
+    // errorMessage, timedOut, timeoutMs, cause...), which render as fields after this headline.
+    case "red_team_rereview_after_broker_minimum": {
+      const outcome = p.available === false ? "unavailable" : textField(p, "verdict") || "reviewed";
+      const held = p.ownerApprovalRequired === true ? "held for owner approval" : "";
+      return {
+        head: [`${sideSymbol(p) || "proposal"}: final-size Red re-review ${outcome}`, held].filter(Boolean).join(", "),
+        used: ["side", "symbol", "available", "verdict", "ownerApprovalRequired", "step"]
+      };
+    }
+    default:
+      return { head: lead(kind), used: ["step"] };
+  }
+}
+
+function runIdSuffix(p: Record<string, unknown>): string {
+  const ids: string[] = [];
+  const runId = scalarText(p.runId);
+  const proposalId = scalarText(p.proposalId);
+  if (runId) ids.push(`runId=${opsText(runId, 80)}`);
+  if (proposalId) ids.push(`proposalId=${opsText(proposalId, 80)}`);
+  return ids.length > 0 ? ` (${ids.join(" ")})` : "";
+}
+
+/**
+ * Detail line for the ST-4692 LLM and Red Team kinds: a headline (who, which model, what happened)
+ * followed by every present field of `OPS_LLM_DETAIL_FIELDS` as `name=value`, each value redacted
+ * and capped at 500 characters, then the run id.  The whole line is capped at 2,000 characters.
+ */
+export function formatOpsLlmAuditDetail(kind: string, payload: unknown): string {
+  // A stored audit payload: only an object is read (each field is checked where it is used).
+  if (!isRecord(payload)) return "";
+  const p = payload;
+  const { head, used } = llmAuditHeadline(kind, p);
+  const skip = new Set(used);
+  const parts = [head];
+  for (const name of OPS_LLM_DETAIL_FIELDS) {
+    if (skip.has(name) || !(name in p) || isSecretLikeFieldName(name)) continue;
+    const value = opsFieldValue(p[name], OPS_DETAIL_FIELD_MAX);
+    if (value) parts.push(`${name}=${value}`);
+  }
+  return capOpsLine(`${parts.filter(Boolean).join(" · ")}${runIdSuffix(p)}`, OPS_DETAIL_LINE_MAX);
+}
+
+const OPS_LLM_DETAIL_KINDS: ReadonlySet<string> = new Set([
+  "strategy_run_crashed",
+  "llm_step",
+  "strategy_llm_failover",
+  "red_team_llm_failover",
+  "strategy_red_team_unavailable",
+  "red_team_self_review_skipped",
+  "proposal_rejected_by_red_team",
+  "llm_provider_cooldown_set",
+  "llm_late_response",
+  "strategy_bull_unparseable",
+  "llm_side_call_failed",
+  "llm_fallback_skipped",
+  "openrouter_slug_cooldown_set",
+  "rag_hyde_skipped",
+  "red_team_rereview_after_broker_minimum"
+]);
+
+/** The strategy_run audit's `llmSteps`, one short clause per step (status, model, reason). */
+function summarizeLlmSteps(steps: unknown): string {
+  if (!Array.isArray(steps) || steps.length === 0) return "";
+  const records = steps.filter((step): step is Record<string, unknown> => Boolean(step) && typeof step === "object");
+  // "started" is routine when the same step later finished; keep it only when nothing followed it.
+  const shown = records.filter((step, index) => {
+    if (step.status !== "started") return true;
+    return !records.slice(index + 1).some((later) => later.step === step.step);
+  });
+  const clauses = shown.slice(0, OPS_STRATEGY_RUN_STEPS_MAX).map((step) => {
+    const head = [textField(step, "step"), textField(step, "status"), endpointText(step.model, step.provider)].filter(Boolean).join(" ");
+    const extras: string[] = [];
+    const finishReason = textField(step, "finishReason");
+    if (finishReason) extras.push(`finishReason=${finishReason}`);
+    const reason = opsText(scalarText(step.reason) ?? "", OPS_STRATEGY_RUN_STEP_REASON_MAX);
+    if (reason) extras.push(reason);
+    return extras.length > 0 ? `${head} (${extras.join("; ")})` : head;
+  });
+  const more = shown.length > OPS_STRATEGY_RUN_STEPS_MAX ? `; +${shown.length - OPS_STRATEGY_RUN_STEPS_MAX} more` : "";
+  return clauses.length > 0 ? `LLM steps: ${clauses.join("; ")}${more}` : "";
+}
+
+/** One-line detail for an audit row in `recentAudit`.  Exported for tests. */
+export function formatOpsAuditDetail(kind: string, payload: unknown): string {
+  try {
+    return sanitizeAuditDetail(kind, payload);
+  } catch {
+    // One odd payload must never fail the snapshot.
+    return "(detail unavailable)";
+  }
+}
+
+function sanitizeAuditDetail(kind: string, payload: unknown): string {
+  // A stored audit payload: only an object is read (each field is checked where it is used).
+  if (!isRecord(payload)) return "";
+  const p = payload;
+  if (kind === "strategy_run") {
+    const status = typeof p.status === "string" ? opsText(p.status, 60) || "unknown" : "unknown";
+    const summary = typeof p.summary === "string" ? opsText(p.summary, OPS_RUN_SUMMARY_MAX) : "";
+    const proposals = Array.isArray(p.proposals) ? p.proposals.length : 0;
+    // ST-4692 Part W12 adds errorName, phase, the error in one line (`cause`) and a stack head
+    // (first frames, file names only) to a failed run's audit; show them when present, redacted and
+    // capped like every other field.
+    const cause = opsFieldValue(p.cause, OPS_DETAIL_FIELD_MAX);
+    const errorMessage = opsFieldValue(p.errorMessage, OPS_DETAIL_FIELD_MAX);
+    const stackHead = opsFieldValue(p.stackHead, 300);
+    const failure = [
+      typeof p.phase === "string" && p.phase ? `phase=${opsText(p.phase, 60)}` : "",
+      typeof p.errorName === "string" && p.errorName ? `errorName=${opsText(p.errorName, 120)}` : "",
+      cause ? `cause=${cause}` : "",
+      errorMessage && errorMessage !== cause ? `errorMessage=${errorMessage}` : "",
+      stackHead ? `stackHead=${stackHead}` : ""
+    ].filter(Boolean).join(" ");
+    return capOpsLine(
+      [status, summary, proposals > 0 ? `${proposals} proposal(s)` : "", failure, summarizeLlmSteps(p.llmSteps)].filter(Boolean).join(" · "),
+      OPS_STRATEGY_RUN_DETAIL_MAX
+    );
+  }
+  if (OPS_LLM_DETAIL_KINDS.has(kind)) return formatOpsLlmAuditDetail(kind, p);
+  return opsText(sanitizeLegacyAuditDetail(kind, p), OPS_DETAIL_LINE_MAX);
+}
+
+/** The pre-ST-4692 formats, unchanged (the caller redacts, strips HTML and caps the result). */
+function sanitizeLegacyAuditDetail(kind: string, p: Record<string, unknown>): string {
   if (kind === "recoverable_issue") {
     const message = typeof p.message === "string" ? p.message : "";
     const fallback = typeof p.fallback === "string" ? p.fallback : "";
@@ -387,7 +808,8 @@ function sanitizeAuditDetail(kind: string, payload: unknown): string {
   const error = typeof p.error === "string" ? p.error : "";
   const note = typeof p.note === "string" ? p.note : "";
   const semantic = reason || summary || message || error || note;
-  if (!semantic) return JSON.stringify(p).slice(0, 500);
+  // Redact the whole JSON before cutting it, so the cut can never leave half a key unredacted.
+  if (!semantic) return opsText(stringifyForOps(p), 500);
   // append key identifiers so failure rows link back to the proposal/order
   const ids: string[] = [];
   if (typeof p.refId === "string" && p.refId) ids.push(`refId=${p.refId}`);
@@ -436,28 +858,140 @@ function proposalCountsByRunId(runIds: string[]): Map<string, ProposalCountRow> 
   return map;
 }
 
-function listOpsStrategyRuns(userId: string, limit: number, labels: Map<string, string>): OpsStrategyRunRow[] {
-  const rows = getDb()
+/**
+ * Optional narrowing of `recentRuns` (ST-4692 R7).  Each filter is ANDed; absent means no filter.
+ * The `runs` cap still applies after filtering.
+ */
+export interface OpsSnapshotRunFilters {
+  /** A connected account id, or an account label (case-insensitive; every account of the user
+   *  with that label matches).  A value matching no current account is compared as a raw id, so a
+   *  disconnected account's runs can still be listed. */
+  account?: string;
+  /** strategy_runs statuses (running, completed, failed, skipped, skipped_budget, ...). */
+  statuses?: string[];
+  /** ISO 8601 UTC; runs that started at or after this time. */
+  since?: string;
+}
+
+const RUN_STATUS_TOKEN = /^[a-z][a-z_]{0,39}$/;
+
+/**
+ * Parse `account`, `status` (comma list) and `since` (ISO 8601) from the snapshot route's query.
+ * Returns `error` (a 400-worthy sentence) for a malformed value instead of silently widening the read.
+ */
+export function parseOpsSnapshotRunFilters(params: URLSearchParams): { filters: OpsSnapshotRunFilters; error?: string } {
+  const filters: OpsSnapshotRunFilters = {};
+  const account = (params.get("account") ?? "").trim();
+  if (account) {
+    if (account.length > 200) return { filters: {}, error: "account must be at most 200 characters." };
+    filters.account = account;
+  }
+  const status = (params.get("status") ?? "").trim();
+  if (status) {
+    const statuses = [...new Set(status.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean))];
+    if (statuses.length > 10 || statuses.some((s) => !RUN_STATUS_TOKEN.test(s))) {
+      return { filters: {}, error: "status must be a comma list of up to 10 run statuses, for example failed,completed." };
+    }
+    if (statuses.length > 0) filters.statuses = statuses;
+  }
+  const since = (params.get("since") ?? "").trim();
+  if (since) {
+    const ms = Date.parse(since);
+    if (!Number.isFinite(ms)) return { filters: {}, error: "since must be an ISO 8601 time, for example 2026-11-30T14:00:00Z." };
+    filters.since = new Date(ms).toISOString();
+  }
+  return { filters };
+}
+
+function normalizedRunFilters(filters: OpsSnapshotRunFilters | undefined): OpsSnapshotRunFilters {
+  if (!filters) return {};
+  const out: OpsSnapshotRunFilters = {};
+  const account = filters.account?.trim();
+  if (account) out.account = account;
+  const statuses = filters.statuses?.map((s) => s.trim()).filter(Boolean);
+  if (statuses && statuses.length > 0) out.statuses = [...new Set(statuses)].sort();
+  if (filters.since) {
+    const ms = Date.parse(filters.since);
+    if (Number.isFinite(ms)) out.since = new Date(ms).toISOString();
+  }
+  return out;
+}
+
+/** Account ids the `account` filter names for this user: by id, or by label (case-insensitive). */
+function accountIdsForFilter(account: string, labels: Map<string, string>): string[] {
+  const wanted = account.toLowerCase();
+  const ids = [...labels.entries()]
+    .filter(([id, label]) => id === account || label.trim().toLowerCase() === wanted)
+    .map(([id]) => id);
+  return ids.length > 0 ? ids : [account];
+}
+
+function listOpsStrategyRuns(
+  userId: string,
+  limit: number,
+  labels: Map<string, string>,
+  filters: OpsSnapshotRunFilters = {}
+): { runs: OpsStrategyRunRow[]; truncated: boolean } {
+  // Two bounded steps, like listOpsAudit.  (1) Rowids only, newest first, capped at limit + 1 (the
+  // extra row says whether the cap cut the list).  With no filter, or `since` only, that is a
+  // covering seek of idx_strategy_runs_user_started (user_id, started_at DESC).  With an account
+  // filter the planner either walks that index newest first until the cap (no statistics) or seeks
+  // idx_strategy_runs_liveness (user_id, connected_account_id, status, started_at DESC) as a
+  // covering index and sorts only that account's (rowid, started_at) pairs (production-shaped
+  // statistics); no summary is read for a row that misses the cap.  A status filter alone walks
+  // idx_strategy_runs_user_started newest first until the cap.  (2) The capped rows by rowid.
+  const where = ["user_id = ?"];
+  const params: unknown[] = [userId];
+  if (filters.account) {
+    const ids = accountIdsForFilter(filters.account, labels);
+    where.push(`connected_account_id IN (${ids.map(() => "?").join(", ")})`);
+    params.push(...ids);
+  }
+  if (filters.statuses && filters.statuses.length > 0) {
+    where.push(`status IN (${filters.statuses.map(() => "?").join(", ")})`);
+    params.push(...filters.statuses);
+  }
+  if (filters.since) {
+    where.push("started_at >= ?");
+    params.push(filters.since);
+  }
+  const db = getDb();
+  const picked = db
     .prepare(
-      `SELECT id, started_at, finished_at, status, summary, connected_account_id
+      `SELECT rowid AS rid
        FROM strategy_runs
-       WHERE user_id = ?
+       WHERE ${where.join(" AND ")}
        ORDER BY started_at DESC
        LIMIT ?`
     )
-    .all(userId, limit) as StrategyRunListRow[];
+    .all(...params, limit + 1) as Array<{ rid: number }>;
+  const truncated = picked.length > limit;
+  const chosen = (truncated ? picked.slice(0, limit) : picked).map((row) => row.rid);
+  const byRid = new Map<number, StrategyRunListRow>();
+  if (chosen.length > 0) {
+    const fetched = db
+      .prepare(
+        `SELECT rowid AS rid, id, started_at, finished_at, status, summary, connected_account_id
+         FROM strategy_runs
+         WHERE rowid IN (${chosen.map(() => "?").join(", ")})`
+      )
+      .all(...chosen) as Array<StrategyRunListRow & { rid: number }>;
+    for (const row of fetched) byRid.set(row.rid, row);
+  }
+  const rows = chosen.map((rid) => byRid.get(rid)).filter((row): row is StrategyRunListRow => row !== undefined);
 
   const counts = proposalCountsByRunId(rows.map((row) => row.id));
   const zeroCounts = { placed_count: 0, paper_count: 0, blocked_count: 0, proposed_count: 0 };
 
-  return rows.map((row) => {
+  const runs = rows.map((row) => {
     const c = counts.get(row.id) ?? zeroCounts;
     return {
       id: row.id,
       startedAt: row.started_at,
       finishedAt: row.finished_at,
       status: row.status,
-      summary: row.summary,
+      // ST-4692 R7: summaries can embed a broker's raw HTML error page or provider text.
+      summary: row.summary === null ? null : opsText(row.summary, OPS_RUN_SUMMARY_MAX),
       connectedAccountId: row.connected_account_id,
       accountLabel: row.connected_account_id ? labels.get(row.connected_account_id) ?? null : null,
       placedCount: c.placed_count,
@@ -466,42 +1000,113 @@ function listOpsStrategyRuns(userId: string, limit: number, labels: Map<string, 
       proposedCount: c.proposed_count
     };
   });
+  return { runs, truncated };
 }
 
-function listOpsAudit(userId: string, limit: number, labels: Map<string, string>): OpsAuditRow[] {
-  const placeholders = Array.from(OPS_AUDIT_KINDS).map(() => "?").join(", ");
-  const rows = getDb()
+type AuditCandidate = { rid: number; created_at: string };
+
+function newestFirst(a: AuditCandidate, b: AuditCandidate): number {
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? 1 : -1;
+  return b.rid - a.rid;
+}
+
+/**
+ * The newest `limit` audit rows of `OPS_AUDIT_KINDS` for one user, read in bounded steps so the
+ * cost never depends on the query planner or on how much history a user has (ST-4692 R7):
+ *
+ * 1. One seek per kind, `kind = ? AND user_id = ? ORDER BY created_at DESC LIMIT ?`, which the
+ *    covering index idx_audit_events_kind_user_created (kind, user_id, created_at DESC) answers
+ *    with at most `limit + 1` index entries and no payload read.
+ * 2. `llm_step` only: the rows of the last 7 days (and no older than the current Nth newest row),
+ *    capped at 2,000, keeping status failed or fallback.  The status test reads `json_extract` of
+ *    small step payloads inside that window only.
+ * 3. The merged newest `limit` rows are fetched by rowid.
+ *
+ * A multi-kind `IN (...) ORDER BY created_at DESC LIMIT` either walks the user's whole audit
+ * history (no statistics) or sorts every matching row with its payload (production-shaped
+ * statistics), and old strategy_run payloads reach megabytes.
+ */
+function listOpsAudit(userId: string, limit: number, labels: Map<string, string>): { rows: OpsAuditRow[]; truncated: boolean } {
+  const db = getDb();
+  const perKind = db.prepare(
+    `SELECT rowid AS rid, created_at
+     FROM audit_events
+     WHERE kind = ? AND user_id = ?
+     ORDER BY created_at DESC
+     LIMIT ?`
+  );
+  const candidates: AuditCandidate[] = [];
+  for (const kind of OPS_AUDIT_KINDS) {
+    if (kind === OPS_LLM_STEP_KIND) continue;
+    candidates.push(...(perKind.all(kind, userId, limit + 1) as AuditCandidate[]));
+  }
+  candidates.sort(newestFirst);
+
+  // When the other kinds already overflow the cap (so `truncated` is true anyway), an llm_step row
+  // older than the current Nth newest cannot make the list, and the window starts at the later of
+  // that row and seven days ago.  At exactly the cap the full window is read, so an older failure
+  // still pushes the count over and marks the list truncated.
+  const windowStart = new Date(Date.now() - OPS_LLM_STEP_WINDOW_MS).toISOString();
+  const nth = candidates.length > limit ? candidates[limit - 1].created_at : undefined;
+  const llmStepFloor = nth && nth > windowStart ? nth : windowStart;
+  const stepRows = db
     .prepare(
-      `SELECT id, connected_account_id, created_at, kind, payload
+      `SELECT rowid AS rid, created_at,
+         CASE WHEN json_valid(payload) THEN json_extract(payload, '$.status') END AS step_status
        FROM audit_events
-       WHERE user_id = ? AND kind IN (${placeholders})
+       WHERE kind = ? AND user_id = ? AND created_at >= ?
        ORDER BY created_at DESC
        LIMIT ?`
     )
-    .all(userId, ...Array.from(OPS_AUDIT_KINDS), limit) as Array<{
+    .all(OPS_LLM_STEP_KIND, userId, llmStepFloor, OPS_LLM_STEP_SCAN_CAP) as Array<AuditCandidate & { step_status: unknown }>;
+  const stepScanCut = stepRows.length >= OPS_LLM_STEP_SCAN_CAP;
+  for (const row of stepRows) {
+    if (typeof row.step_status === "string" && OPS_LLM_STEP_STATUSES.has(row.step_status)) {
+      candidates.push({ rid: row.rid, created_at: row.created_at });
+    }
+  }
+  candidates.sort(newestFirst);
+
+  const truncated = candidates.length > limit || stepScanCut;
+  const chosen = candidates.slice(0, limit);
+  if (chosen.length === 0) return { rows: [], truncated };
+
+  const fetched = db
+    .prepare(
+      `SELECT rowid AS rid, id, connected_account_id, created_at, kind, payload
+       FROM audit_events
+       WHERE rowid IN (${chosen.map(() => "?").join(", ")})`
+    )
+    .all(...chosen.map((c) => c.rid)) as Array<{
+    rid: number;
     id: string;
     connected_account_id: string | null;
     created_at: string;
     kind: string;
     payload: string;
   }>;
+  const byRid = new Map(fetched.map((row) => [row.rid, row]));
 
-  return rows.map((row) => {
+  const rows: OpsAuditRow[] = [];
+  for (const candidate of chosen) {
+    const row = byRid.get(candidate.rid);
+    if (!row) continue;
     let payload: unknown;
     try {
       payload = JSON.parse(row.payload);
     } catch {
       payload = {};
     }
-    return {
+    rows.push({
       id: row.id,
       createdAt: row.created_at,
       kind: row.kind,
       connectedAccountId: row.connected_account_id,
       accountLabel: row.connected_account_id ? labels.get(row.connected_account_id) ?? null : null,
-      detail: sanitizeAuditDetail(row.kind, payload)
-    };
-  });
+      detail: formatOpsAuditDetail(row.kind, payload)
+    });
+  }
+  return { rows, truncated };
 }
 
 /** Diagnostics must never fail the snapshot: a cause lookup that throws reads as "unknown" (null). */
@@ -521,7 +1126,12 @@ function safeAutoResumeOnBoot(userId: string): boolean {
   }
 }
 
-export type BuildOpsSnapshotInput = { runsPerUser?: number; auditPerUser?: number };
+export type BuildOpsSnapshotInput = {
+  runsPerUser?: number;
+  auditPerUser?: number;
+  /** Optional narrowing of `recentRuns` (see `parseOpsSnapshotRunFilters`). */
+  runFilters?: OpsSnapshotRunFilters;
+};
 
 function sectionMs(started: number): number {
   return Date.now() - started;
@@ -530,6 +1140,7 @@ function sectionMs(started: number): number {
 export async function buildOpsSnapshot(input: BuildOpsSnapshotInput = {}): Promise<OpsSnapshot> {
   const runsPerUser = input.runsPerUser ?? 20;
   const auditPerUser = input.auditPerUser ?? 40;
+  const runFilters = normalizedRunFilters(input.runFilters);
   const buildStarted = Date.now();
   const timings: OpsSnapshotSectionTimingsMs = {
     total: 0,
@@ -633,14 +1244,18 @@ export async function buildOpsSnapshot(input: BuildOpsSnapshotInput = {}): Promi
       }
     });
 
+    const recentRuns = listOpsStrategyRuns(userId, runsPerUser, labels, runFilters);
+    const recentAudit = listOpsAudit(userId, auditPerUser, labels);
     users.push({
       userId,
       llmAnyProviderConfigured: userHasAnyLlmCredential(userId),
       autoResumeOnBoot: safeAutoResumeOnBoot(userId),
       marketScan,
       accounts,
-      recentRuns: listOpsStrategyRuns(userId, runsPerUser, labels),
-      recentAudit: listOpsAudit(userId, auditPerUser, labels)
+      recentRuns: recentRuns.runs,
+      recentRunsTruncated: recentRuns.truncated,
+      recentAudit: recentAudit.rows,
+      recentAuditTruncated: recentAudit.truncated
     });
     await yieldEventLoop();
   }
@@ -808,18 +1423,51 @@ export async function buildOpsSnapshot(input: BuildOpsSnapshotInput = {}): Promi
     taskJournal,
     pineconeIngest,
     quoteProviderBreakers: listOpenApiCircuitBreakers(),
+    recentRunsFilters: runFilters,
     users
   };
 }
 
 const OPS_SNAPSHOT_CACHE_TTL_MS = 45_000;
 
-type OpsSnapshotCacheEntry = { expiresAt: number; value: OpsSnapshot };
+/** Most snapshots the cache holds at once.  Each entry is a full snapshot, and the run filters put
+ *  free-form values (an account label, a `since` time) into the key, so an agent polling with a
+ *  moving `since` must not grow the cache for the life of the trading process. */
+export const OPS_SNAPSHOT_CACHE_MAX_ENTRIES = 16;
+
+type BoundedCacheEntry<V> = { expiresAt: number; value: V };
+
+/**
+ * Store one cache entry and keep the cache bounded: sweep expired entries, re-insert `key` as the
+ * newest, then drop the oldest (Map insertion order) until at most `maxEntries` remain.
+ */
+export function storeBoundedCacheEntry<V>(
+  cache: Map<string, BoundedCacheEntry<V>>,
+  key: string,
+  entry: BoundedCacheEntry<V>,
+  maxEntries: number,
+  now: number = Date.now()
+): void {
+  for (const [cachedKey, cached] of cache) {
+    if (cached.expiresAt <= now) cache.delete(cachedKey);
+  }
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > Math.max(1, maxEntries)) {
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    cache.delete(oldest.value);
+  }
+}
+
+type OpsSnapshotCacheEntry = BoundedCacheEntry<OpsSnapshot>;
 const opsSnapshotCache = new Map<string, OpsSnapshotCacheEntry>();
 const opsSnapshotInFlight = new Map<string, Promise<OpsSnapshot>>();
 
 function opsSnapshotCacheKey(input: BuildOpsSnapshotInput): string {
-  return `${input.runsPerUser ?? 20}\0${input.auditPerUser ?? 40}`;
+  // The run filters are part of the key, so a filtered list is never served to an unfiltered caller.
+  const filters = normalizedRunFilters(input.runFilters);
+  return `${input.runsPerUser ?? 20}\0${input.auditPerUser ?? 40}\0${filters.account ?? ""}\0${(filters.statuses ?? []).join(",")}\0${filters.since ?? ""}`;
 }
 
 /** Caller-owned snapshot.  `attachOpsOrderSummaries` assigns `account.orders` on the
@@ -836,7 +1484,8 @@ function opsSnapshotForCaller(snapshot: OpsSnapshot, buildMeta: OpsSnapshotBuild
   };
 }
 
-/** Cached wrapper — 45s TTL, single-flight per (runs, audit) limits prod hammering. */
+/** Cached wrapper — 45s TTL, single-flight per (runs, audit, run filters) limits prod hammering.
+ *  The cache holds at most OPS_SNAPSHOT_CACHE_MAX_ENTRIES snapshots. */
 export async function getOrBuildOpsSnapshot(input: BuildOpsSnapshotInput = {}): Promise<OpsSnapshot> {
   const key = opsSnapshotCacheKey(input);
   const now = Date.now();
@@ -855,7 +1504,12 @@ export async function getOrBuildOpsSnapshot(input: BuildOpsSnapshotInput = {}): 
           ...value,
           buildMeta: { cacheHit: false, cacheTtlSeconds: ttlSeconds }
         };
-        opsSnapshotCache.set(key, { expiresAt: Date.now() + OPS_SNAPSHOT_CACHE_TTL_MS, value: withMeta });
+        storeBoundedCacheEntry(
+          opsSnapshotCache,
+          key,
+          { expiresAt: Date.now() + OPS_SNAPSHOT_CACHE_TTL_MS, value: withMeta },
+          OPS_SNAPSHOT_CACHE_MAX_ENTRIES
+        );
         return withMeta;
       } finally {
         opsSnapshotInFlight.delete(key);
@@ -866,6 +1520,11 @@ export async function getOrBuildOpsSnapshot(input: BuildOpsSnapshotInput = {}): 
 
   const built = await pending;
   return opsSnapshotForCaller(built, built.buildMeta ?? { cacheHit: false, cacheTtlSeconds: ttlSeconds });
+}
+
+/** Entries currently held by the snapshot cache (tests pin the bound). */
+export function opsSnapshotCacheSizeForTests(): number {
+  return opsSnapshotCache.size;
 }
 
 export function resetOpsSnapshotCacheForTests(): void {

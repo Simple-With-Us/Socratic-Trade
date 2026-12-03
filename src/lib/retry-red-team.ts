@@ -134,8 +134,17 @@ export async function retryProposalRedTeam(
     currentDate: new Date().toISOString().slice(0, 10),
     candidatesUnderReview: quote ? [quote] : (persistedContext?.candidatesUnderReview ?? [])
   };
+  // ST-4692: `policy` is the STORED policy, so a Red seat that draws from a model set still holds
+  // the rotation sentinel here.  debateProposal resolves it (the reviewer already on the proposal
+  // when still eligible, else a draw from the Red set that is never the proposer); the proposal's
+  // run id keeps the retry's usage row and audits joined to the run that produced the proposal.
+  // `manualRetry` (merge verifier V1): a reviewer reply that lands after the soft timeout is spend
+  // outside any run, so it is metered with no run id under its own context instead of being charged
+  // to the run that made the proposal.
   const result = await debateProposal(proposal, quote, userId, policy, {
     context: retryContext,
+    runId: row.runId,
+    manualRetry: true,
     sizing: {
       sizeBasis:
         typeof proposal.quantity === "number" && proposal.quantity > 0 ? "quantity" : "notional",

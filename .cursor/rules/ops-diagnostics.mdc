@@ -17,9 +17,20 @@ Optional: save to a file for parsing:
 OPS_SNAPSHOT_OUT=/tmp/ops-snapshot.json bash scripts/fetch-prod-ops-snapshot.sh
 ```
 
+To open one run in full, list every LLM failure with the provider's own message, or read model performance:
+
+```bash
+bash scripts/fetch-prod-ops-runs.sh runs --status failed
+bash scripts/fetch-prod-ops-runs.sh run <runId>
+bash scripts/fetch-prod-ops-runs.sh errors --since 2026-11-29T00:00:00Z
+bash scripts/fetch-prod-ops-runs.sh model-stats --days 30
+```
+
+Read `docs/runbooks/ops-run-inspection.md` first.  It says what each route returns, how to explain a bad run (errors, then timeline, then proposals), and what each audit and error kind means.  The scripts take `OPS_READ_TOKEN`, else `OPS_DIAGNOSTIC_TOKEN`, from the environment and hand it to curl on standard input.
+
 ## Prerequisites (owner one-time setup)
 
-1. **Production** (Coolify `socratic-app`): set `OPS_DIAGNOSTIC_TOKEN` (same value as cloud secret) in Infisical, then restart the Coolify app. Endpoint must be deployed (`GET /api/ops/snapshot`). Do not `pm2 restart trading` on the Mac.
+1. **Production** (Coolify `socratic-app`): set `OPS_DIAGNOSTIC_TOKEN` (same value as cloud secret) in Infisical, then restart the Coolify app.  Endpoint must be deployed (`GET /api/ops/snapshot`).  Do not `pm2 restart trading` on the Mac.
 2. **Cursor Cloud Secrets** (cursor.com dashboard -> Cloud Agents -> Secrets):
    - Name: `OPS_DIAGNOSTIC_TOKEN`
    - Type: **Runtime Secret** (recommended)
@@ -31,10 +42,10 @@ OPS_SNAPSHOT_OUT=/tmp/ops-snapshot.json bash scripts/fetch-prod-ops-snapshot.sh
 ## How to use the response
 
 - `users[].accounts[]` — per-account `systemState`, `strategyAuthority`, `llmModel`, `llmKeyConfigured`, `lastRunStartedAt`
-- `users[].recentRuns[]` — `accountLabel`, `status`, `summary` (look for "not available", "Account Mismatch", LLM errors)
-- `users[].recentAudit[]` — `recoverable_issue`, `run_skipped_score_threshold`, policy violations
+- `users[].recentRuns[]` — `accountLabel`, `status`, `summary` (look for "not available", "Account Mismatch", LLM errors).  For a filtered run list use `fetch-prod-ops-runs.sh runs`.  The snapshot script also sends `OPS_SNAPSHOT_ACCOUNT`, `OPS_SNAPSHOT_STATUS` and `OPS_SNAPSHOT_SINCE`; trust them only when the top-level `recentRunsFilters` echoes them (the script warns when it does not).
+- `users[].recentAudit[]` — `recoverable_issue`, `run_skipped_score_threshold`, policy violations, and the LLM and Red Team receipts (failovers with `httpStatus` and `providerDetail`, Red outages and vetoes, cooldowns, late replies, failed or fallback `llm_step` rows, restart-sweep crashes)
 - `schedulerLastTick` / `schedulerAgeSeconds` — is autonomy ticking?
 
-If the script exits 1 with "OPS_DIAGNOSTIC_TOKEN is not set", tell the user to add the secret in Cursor Cloud settings and matching env on prod.
+If the script exits 1 with "neither OPS_READ_TOKEN nor OPS_DIAGNOSTIC_TOKEN is set", tell the user to add the secret in Cursor Cloud settings and matching env on prod.  On a refusal the script prints the HTTP status and the response body.
 
 If curl returns 404, the ops endpoint is not deployed yet — merge/deploy PR with `/api/ops/snapshot` first.

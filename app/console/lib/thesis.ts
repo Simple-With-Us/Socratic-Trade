@@ -1,4 +1,6 @@
 import type { HumanReviewReasonReceipt, OrderSide, PolicyDecision, TradeProposal } from "@/lib/types";
+import { z } from "zod";
+import { redTeamHoldTextForDisplay, type RedTeamSeatUnavailable } from "./red-team";
 
 const RED_TEAM_MARKERS = [
   "\n\nRed Team Review Survived:",
@@ -7,6 +9,30 @@ const RED_TEAM_MARKERS = [
   "\n\n⚠ Red Team"
 ] as const;
 
+/**
+ * The run's own Red outage note, "⚠ RED TEAM FAILED (<kind>): ...", which routeOnAdversaryUnavailable
+ * (src/lib/red-team-routing.ts) appends to the rationale in capitals, so the case-sensitive
+ * "⚠ Red Team" marker never matched it: it was shown as a sizing receipt, or as Green's thesis on a
+ * legacy row (ST-4692 review, wave3-07 handoff 3).  It is Red Team text, and the Red Team section
+ * shows the failure itself (with "no independent reviewer" when the seat's receipt says so), so the
+ * split drops that one paragraph.  It is removed rather than cut at, because the run can append a
+ * later receipt (the rationale-diversity gate) after it, and that receipt must stay visible.
+ */
+const RED_TEAM_FAILED_NOTE = /(?:^|\n\n)⚠\s*RED TEAM FAILED\b[\s\S]*?(?=\n\s*\n|$)/g;
+
+/** A Red seat receipt read from a response (the decision trace's `redSeatUnavailable`), kept only
+ *  when it has the shape the label helpers read: a reason and a non-empty message. */
+const RedSeatReceiptSchema = z.object({
+  reason: z.enum(["only_proposer", "others_unservable", "no_servable_member", "no_eligible_model"]),
+  message: z.string().refine((message) => message.trim().length > 0)
+});
+
+export function redSeatReceipt(value: unknown): NonNullable<RedTeamSeatUnavailable> | undefined {
+  const parsed = RedSeatReceiptSchema.safeParse(value);
+  if (!parsed.success) return undefined;
+  return parsed.data;
+}
+
 export interface ThesisRationaleParts {
   greenTeam: string;
   checks?: string;
@@ -14,7 +40,8 @@ export interface ThesisRationaleParts {
 
 /** Split the legacy append-only rationale without guessing at arbitrary prose. New decisions carry
  * an exact greenTeamRationale; old decisions are cut only at known app-authored Red Team markers. */
-export function splitThesisRationale(rationale: string, greenTeamRationale?: string): ThesisRationaleParts {
+export function splitThesisRationale(rawRationale: string, greenTeamRationale?: string): ThesisRationaleParts {
+  const rationale = rawRationale.replace(RED_TEAM_FAILED_NOTE, "");
   const firstMarker = RED_TEAM_MARKERS
     .map((marker) => rationale.indexOf(marker))
     .filter((index) => index >= 0)
@@ -38,12 +65,17 @@ export interface DeterministicOutcomePresentation {
   tone: OutcomeTone;
 }
 
+/** `redSeatUnavailable` is the proposal's Red seat receipt (`modelSelection.red.unavailable`).  The
+ *  run stores the policy line "Red Team review unavailable (not configured): <receipt message>" for
+ *  a review held for want of an independent reviewer (lead decisions D1 and D2); with the receipt,
+ *  each such line reads "(no independent reviewer)", as on the approval card.  Display only. */
 export function deterministicOutcomePresentation(
   status: string | undefined,
-  decision?: PolicyDecision
+  decision?: PolicyDecision,
+  redSeatUnavailable?: RedTeamSeatUnavailable
 ): DeterministicOutcomePresentation | undefined {
   if (!status && !decision) return undefined;
-  const reasons = decision?.reasons?.filter(Boolean) ?? [];
+  const reasons = (decision?.reasons?.filter(Boolean) ?? []).map((reason) => redTeamHoldTextForDisplay(reason, redSeatUnavailable));
   const reasonText = reasons.length > 0 ? reasons.join(" ") : "";
 
   if (status === "filled") {

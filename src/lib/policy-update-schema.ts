@@ -46,8 +46,12 @@ export const PolicyUpdateSchema = z
     redTeamFallbackModels: optionalList,
     llmRotationModels: optionalList,
     redTeamRotationModels: optionalList,
-    llmRotationMode: z.enum(["random", "thin-history"]).nullable().optional(),
-    redTeamRotationMode: z.enum(["random", "thin-history"]).nullable().optional(),
+    // ST-4692 set modes.  The schema is strict, so an unlisted field would 400 every save that
+    // sends it; the allowed values ("random" | "thin-history", MODEL_SET_ROTATION_MODES) are
+    // checked in the route (normalizeRotationMode) so the 400 names them.  One definition: main's
+    // PR #5525 added the same two fields as a zod enum; this merge keeps the route check only.
+    llmRotationMode: optionalString,
+    redTeamRotationMode: optionalString,
     llmReasoningEffort: optionalString,
     redTeamReasoningEffort: optionalString,
     holdingHorizon: optionalString,

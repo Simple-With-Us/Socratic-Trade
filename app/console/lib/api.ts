@@ -271,9 +271,14 @@ export function setSystemState(
 
 export type PolicyPatchBody = Record<string, unknown> & { strategyPrompt?: string };
 
-export function savePolicy(patch: PolicyPatchBody, targetConnectedAccountId?: string): Promise<TradingPolicy> {
+/** PUT /api/policy's 200 body: the saved policy plus `droppedEntries`, the model entries the save
+ *  left out and why (ST-4692, owner ruling 1).  Read it with `droppedModelEntriesFrom`
+ *  (./dropped-model-entries), which treats an absent or malformed field as nothing left out. */
+export type SavedPolicyResponse = TradingPolicy & { droppedEntries?: unknown };
+
+export function savePolicy(patch: PolicyPatchBody, targetConnectedAccountId?: string): Promise<SavedPolicyResponse> {
   return enqueuePolicyWrite(() =>
-    request<TradingPolicy>("/api/policy", {
+    request<SavedPolicyResponse>("/api/policy", {
       method: "PUT",
       body: targetedPolicyBody(patch, targetConnectedAccountId)
     })

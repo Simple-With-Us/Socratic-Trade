@@ -1,10 +1,20 @@
 import os from "os";
 import path from "path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 process.env.DATABASE_URL = `file:${path.join(os.tmpdir(), `llm-catalog-test-${Date.now()}.db`)}`;
 
-// 22 offered rows as of 2026-11-24 (Gemini elemental sweep: Argon retired, saved selections
+// 23 offered rows as of 2026-11-29 (ST-4692: Gemini 4 Carbon added as a second Pro-class model
+// beside Neon; class ids became stable family ids: google-flash, google-pro).
+// Was 22 on 2026-11-24 (Gemini elemental sweep: Argon retired, saved selections
 // migrate to Neon; was 23 on 2026-11-21 — Gemini class remap: Flash -> Hydrogen, Pro -> Neon,
 // Argon added as an extra option; was 22 on 2026-11-05 — owner: no minimax-m3; Muse = the 3 contributor
 // models); 26 on 2026-11-04 (ST-4589: four OpenAI classes, latest variants, MiniMax M3.1
@@ -24,6 +34,7 @@ const OWNER_ROWS: Array<[string, string, string]> = [
   ["grok-latest", "~x-ai/grok-latest", "grok-4.7"],
   ["gemini-flash-lite-latest", "google/gemini-3.5-flash-lite", "gemini-flash-lite-latest"],
   ["gemini-4-hydrogen", "google/gemini-4-hydrogen", "gemini-4-hydrogen"],
+  ["gemini-4-carbon", "google/gemini-4-carbon", "gemini-4-carbon"],
   ["gemini-4-neon", "google/gemini-4-neon", "gemini-4-neon"],
   ["mistral-large-latest", "mistralai/mistral-large-4-0", "mistral-large-4-0"],
   ["mistral-medium-latest", "mistralai/mistral-medium-3-5", "mistral-medium-latest"],
@@ -48,7 +59,8 @@ const RETIRED_ROWS: Array<[string, string, string, string]> = [
   // OpenRouter slugs as origin/main (meta/muse-wonder was new in this branch).
   ["minimax-m3", "minimax/minimax-m3", "MiniMax-M3", "minimax"],
   // Owner 2026-11-24: Argon left the picker (elemental sweep); stored selections migrate to Neon.
-  ["gemini-4-argon", "google/gemini-4-argon", "gemini-4-argon", "google-argon"],
+  // ST-4692: Argon was a Pro-class generation, so its class is google-pro (was google-argon).
+  ["gemini-4-argon", "google/gemini-4-argon", "gemini-4-argon", "google-pro"],
   ["muse-spark-1.3", "meta/muse-spark-1.3", "muse-spark-1.3", "meta-spark"],
   ["muse-glimmer-30b", "meta/muse-glimmer-30b", "muse-glimmer-30b", "meta-glimmer"],
   ["muse-wonder-1.0", "meta/muse-wonder", "muse-wonder-1.0", "meta-wonder"]
@@ -80,6 +92,9 @@ const ALIASES: Array<[string, string]> = [
   ["gemini-pro-latest", "gemini-4-neon"],
   ["gemini-2.5-flash", "gemini-4-hydrogen"],
   ["gemini-2.5-pro", "gemini-4-neon"],
+  // ST-4692: Carbon claims only its own ids; every older Pro spelling stays with Neon.
+  ["google/gemini-4-carbon", "gemini-4-carbon"],
+  ["gemini-3.1-pro-preview", "gemini-4-neon"],
   ["mistral-medium-3.5", "mistral-medium-latest"],
   ["mistral-medium-3-5", "mistral-medium-latest"]
 ];
@@ -181,6 +196,10 @@ describe("three-column LLM catalog", () => {
     expect(perM("moonshotai/kimi-k3.1-pro")).toEqual([2, 10]);
     expect(perM("google/gemini-4-hydrogen")).toEqual([1.5, 7.5]);
     expect(perM("google/gemini-4-neon")).toEqual([3, 15]);
+    // ST-4692: Carbon at its OpenRouter list price, by display slug, wire slug and a dated id.
+    expect(perM("gemini-4-carbon")).toEqual([2, 10]);
+    expect(perM("google/gemini-4-carbon")).toEqual([2, 10]);
+    expect(perM("google/gemini-4-carbon-20261120")).toEqual([2, 10]);
     // Argon introductory list until 2026-11-30; $4/$20 from 2026-12-01.
     expect(perM("google/gemini-4-argon")).toEqual([2, 10]);
     expect(perM("~deepseek/deepseek-flash-latest")).toEqual([0.3, 1.2]);
@@ -305,13 +324,58 @@ describe("three-column LLM catalog", () => {
     expect(catalogEntryFor("gpt-6.1-sol")?.predecessors?.[0]).toBe("gpt-5.6-sol");
     expect(catalogEntryFor("gpt-6-luna")?.predecessors?.[0]).toBe("gpt-5.6-luna");
     expect(catalogEntryFor("gpt-6.1-terra")?.predecessors).toEqual(["gpt-5.6-terra"]);
-    expect(modelClassLabel("openai-astra")).toBe("Astra");
-    expect(modelClassLabel("anthropic-opus")).toBe("Opus");
+    // ST-4692: labels come from MODEL_CLASS_LABELS; an id outside the map keeps the derived label.
+    expect(modelClassLabel("openai-astra")).toBe("GPT Astra");
+    expect(modelClassLabel("anthropic-opus")).toBe("Claude Opus");
     expect(modelClassLabel("meta-muse")).toBe("Muse");
-    expect(modelClassLabel("meta-wonder-full")).toBe("Wonder Full");
-    expect(modelClassLabel("google-flash-lite")).toBe("Flash Lite");
-    expect(modelClassLabel("minimax")).toBe("Minimax");
+    expect(modelClassLabel("meta-wonder-full")).toBe("Muse Wonder Full");
+    expect(modelClassLabel("google-flash-lite")).toBe("Gemini Flash Lite");
+    expect(modelClassLabel("minimax")).toBe("MiniMax M-Series");
     expect(modelClassLabel(undefined)).toBe("");
+  });
+
+  it("names Gemini classes by family, not by the current codename (ST-4692)", async () => {
+    const catalog = await import("../src/lib/llm-model-catalog");
+    const { modelClassFor, modelClassLabel, catalogEntryFor, getPredecessorModelIds, MODEL_CLASS_LABELS } = catalog;
+    // Flash was replaced by Hydrogen; the class is still Flash.
+    expect(modelClassFor("gemini-4-hydrogen")).toBe("google-flash");
+    expect(modelClassFor("google/gemini-3.7-flash")).toBe("google-flash");
+    // Pro evolved to Argon, then Carbon and Neon: one class, three models.
+    expect(modelClassFor("gemini-4-carbon")).toBe("google-pro");
+    expect(modelClassFor("gemini-4-neon")).toBe("google-pro");
+    expect(modelClassFor("gemini-4-argon")).toBe("google-pro");
+    expect(modelClassFor("gemini-pro-latest")).toBe("google-pro");
+    // Flash Lite stays its own class.
+    expect(modelClassFor("gemini-flash-lite-latest")).toBe("google-flash-lite");
+    expect(modelClassLabel("google-flash")).toBe("Gemini Flash");
+    expect(modelClassLabel("google-pro")).toBe("Gemini Pro");
+    for (const retiredId of ["google-hydrogen", "google-neon", "google-argon"]) {
+      expect(MODEL_CLASS_LABELS[retiredId], retiredId).toBeUndefined();
+      for (const row of [...catalog.LLM_MODEL_CATALOG, ...catalog.RETIRED_LLM_MODEL_CATALOG]) {
+        expect(row.lineage, row.displaySlug).not.toBe(retiredId);
+      }
+    }
+    // Every class a catalog row carries has a label.
+    for (const row of [...catalog.LLM_MODEL_CATALOG, ...catalog.RETIRED_LLM_MODEL_CATALOG]) {
+      expect(MODEL_CLASS_LABELS[row.lineage ?? ""], `${row.displaySlug} (${row.lineage})`).toBeTruthy();
+    }
+    // Carbon sits next to Neon (ascending price) and is offered; Argon stays retired.
+    const slugs = catalog.CATALOG_DISPLAY_SLUGS;
+    expect(slugs.indexOf("gemini-4-carbon")).toBe(slugs.indexOf("gemini-4-neon") - 1);
+    expect(catalog.isRetiredCatalogModel("gemini-4-carbon")).toBe(false);
+    expect(catalog.isRetiredCatalogModel("gemini-4-argon")).toBe(true);
+    expect(catalog.CATALOG_ROTATION_POOL).toContain("gemini-4-carbon");
+    expect(catalogEntryFor("gemini-4-carbon")?.tier).toBe("$$$");
+    expect(catalogEntryFor("gemini-4-carbon")?.label).toBe("gemini-4-carbon — Gemini 4 Pro-class, lower-cost sibling of Neon");
+    // Argon is a same-class predecessor of both current Pro models (estimate only).
+    expect(getPredecessorModelIds("gemini-4-carbon")).toEqual(["gemini-4-argon"]);
+    expect(getPredecessorModelIds("gemini-4-neon")).toContain("gemini-4-argon");
+    // Offered rows still win every key: Argon's ids answer only for the retired Argon row.
+    expect(catalogEntryFor("google/gemini-4-argon")?.displaySlug).toBe("gemini-4-argon");
+    expect(catalog.selectionMigrationTarget("gemini-4-carbon")).toBeUndefined();
+    // MiniMax M3 (full model) and M3.1 Flash are two classes.
+    expect(modelClassFor("minimax-m3")).toBe("minimax");
+    expect(modelClassFor("minimax-m3.1-flash")).toBe("minimax-flash");
   });
 
   it("never routes two rows to the same OpenRouter wire slug (Code CLI-only rows have none)", () => {

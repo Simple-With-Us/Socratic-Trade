@@ -44,6 +44,9 @@ export function canonicalModelId(model: string | null | undefined): string {
   if (/gemini.*pro/i.test(lower)) return "gemini-4-neon";
   if (/gemini.*hydrogen/i.test(lower)) return "gemini-4-hydrogen";
   if (/gemini.*neon/i.test(lower)) return "gemini-4-neon";
+  // ST-4692: Carbon is its own Pro-class model.  A dated or suffixed Carbon id stays Carbon
+  // instead of becoming a raw name (which would have no class and no price).
+  if (/gemini.*carbon/i.test(lower)) return "gemini-4-carbon";
   if (/gemini.*argon/i.test(lower)) return "gemini-4-argon";
 
   if (/deepseek.*(r1|reasoner)/i.test(lower)) return "deepseek-r1";

@@ -5,7 +5,7 @@
  *  rationales by the policy-aware routing path. Pure module: safe for console AND mobile. */
 
 import { isModelRotationSentinel } from "@/lib/llm-reasoning";
-import { describeRedTeamFailureKind } from "@/lib/red-team-routing";
+import { describeRedTeamFailureKind, type RedSeatUnavailable } from "@/lib/red-team-routing";
 import type { TradeProposal } from "@/lib/types";
 
 export type RedTeamVerdict = NonNullable<TradeProposal["redTeamVerdict"]>;
@@ -76,8 +76,20 @@ export function redTeamVerdictLabel(verdict: RedTeamVerdict, overrideApplied?: b
   return "Approved at full size";
 }
 
-export function redTeamFailureMeta(failureKind: RedTeamVerdict["failureKind"]): { label: string; title: string } {
-  const label = describeRedTeamFailureKind(failureKind);
+/** Why the Red seat had no reviewer it may use, as stamped on `proposal.modelSelection.red`. */
+export type RedTeamSeatUnavailable = RedSeatUnavailable;
+
+/** Label and hover text for a failed review.  ST-4692 review (lead decisions D1 and D2): a review
+ *  held because no Red model other than the proposer's could review it, or because no member of the
+ *  Red set can run, keeps failureKind "not_configured" so it is routed to a human; pass the seat's
+ *  `unavailable` receipt and the label says "no independent reviewer" with the receipt's own
+ *  sentence as the hover text, never "not configured" for a seat that has a reviewer configured. */
+export function redTeamFailureMeta(
+  failureKind: RedTeamVerdict["failureKind"],
+  unavailable?: RedTeamSeatUnavailable
+): { label: string; title: string } {
+  const label = describeRedTeamFailureKind(failureKind, unavailable);
+  if (unavailable) return { label, title: unavailable.message };
   switch (failureKind) {
     case "not_configured":
       return { label, title: "No adversarial-review model/key is configured, so no Red Team verdict exists for this decision." };
@@ -112,6 +124,48 @@ export function redTeamCardState(hasVerdict: boolean, adversaryUnavailable: bool
   if (hasVerdict) return "verdict-panel";
   if (adversaryUnavailable) return "legacy-unavailable";
   return "no-review";
+}
+
+/** Whether a card offers "Retry Red Team" for this verdict.  A failed review is retried, except a
+ *  plain "not configured" one (no reviewer exists to retry).  A review held because no reviewer
+ *  independent of the proposer could run (ST-4692 review, D1 and D2) IS retried: a manual retry
+ *  succeeds once a set member recovers or the stored Red seat is not the run's collided model. */
+export function redTeamRetryOffered(verdict: RedTeamVerdict | undefined, unavailable?: RedTeamSeatUnavailable): boolean {
+  if (!verdict || verdict.available) return false;
+  return verdict.failureKind !== "not_configured" || Boolean(unavailable);
+}
+
+/** One stored Red hold text as a card shows it.  ST-4692 review (strategy-ui-v2, lead decisions D1
+ *  and D2): a run stores a review held for want of an independent reviewer as "...could not run
+ *  (not configured): <the seat receipt's message>", because the hold keeps failureKind
+ *  "not_configured" (src/lib/strategy.ts and src/lib/strategy-execution.ts).  When the proposal's
+ *  Red receipt is present and the text quotes that receipt's own message, the label is shown as
+ *  "no independent reviewer", so the text agrees with the chip.  Display only: the stored text is
+ *  never rewritten.  Quoting the receipt's message ties the text to the same review, so an older
+ *  hold for a different cause (a Red seat that really was not configured then) keeps its words. */
+export function redTeamHoldTextForDisplay(text: string, unavailable?: RedTeamSeatUnavailable): string {
+  const message = unavailable?.message?.trim();
+  if (!message) return text;
+  const stored = `(${describeRedTeamFailureKind("not_configured")})`;
+  if (!text.includes(stored) || !text.includes(message)) return text;
+  return text.replace(stored, `(${describeRedTeamFailureKind("not_configured", unavailable)})`);
+}
+
+/** The Red hold reasons a card's "Why your approval is required" block may correct: the opening's
+ *  own review and the final-size re-review (both are replaced by each later review). */
+const RED_HOLD_REASON_CODES: ReadonlySet<string> = new Set(["initial_red_team", "final_size_red_team"]);
+
+/** The "Why your approval is required" reasons as a card shows them (see redTeamHoldTextForDisplay). */
+export function redTeamHoldReasonsForDisplay<T extends { code: string; summary: string }>(
+  reasons: T[],
+  unavailable?: RedTeamSeatUnavailable
+): T[] {
+  if (!unavailable) return reasons;
+  return reasons.map((reason) => {
+    if (!RED_HOLD_REASON_CODES.has(reason.code)) return reason;
+    const summary = redTeamHoldTextForDisplay(reason.summary, unavailable);
+    return summary === reason.summary ? reason : { ...reason, summary };
+  });
 }
 
 /** The model to attribute a FAILED review to, without fabricating one: the verdict's own

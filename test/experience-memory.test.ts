@@ -18,8 +18,16 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { MarketScan, TradeProposal } from "../src/lib/types";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 const mocks = vi.hoisted(() => ({
   storeContexts: vi.fn(async () => ({ attempted: 1, indexed: 1 })),
@@ -118,7 +126,17 @@ describe("closed-lot write hook (recordFillFromProposal → recordClosedLotExper
         quantity: 10,
         limitPrice: 100,
         rationale: "Momentum breakout with congress accumulation",
-        confidenceScore: 82
+        confidenceScore: 82,
+        // ST-4692: who proposed / reviewed the entry, and that Red halved it.
+        proposedByModel: "google/gemini-4-neon",
+        reviewedByModel: "claude-sonnet-latest",
+        redTeamVerdict: {
+          verdict: "approve-at-half",
+          rejected: false,
+          available: true,
+          reason: "Thin liquidity: take half.",
+          model: "claude-sonnet-latest"
+        }
       }),
       marketScan: scanFor("NVDA", 100)
     });
@@ -190,6 +208,43 @@ describe("closed-lot write hook (recordFillFromProposal → recordClosedLotExper
     expect(doc.metadata.return_pct).toBeCloseTo(10, 5);
     expect(typeof doc.metadata.holding_days).toBe("number");
     expect(String(doc.metadata.accession)).toBe("exp:prop-entry-1:prop-exit-1");
+
+    // ST-4692: model identity and the Red verdict come from the ENTRY fill's proposal snapshot
+    // and ride in metadata only (canonical id + stable class id). In the embedded text they would
+    // pull analogs toward "same model" instead of "same situation".
+    expect(doc.metadata).toMatchObject({
+      green_model: "gemini-4-neon",
+      green_model_class: "google-pro",
+      red_model: "claude-sonnet-latest",
+      red_model_class: "anthropic-sonnet",
+      red_verdict: "approve-at-half",
+      executed: true
+    });
+    expect(doc.text.toLowerCase()).not.toMatch(/gemini|neon|claude|sonnet|approve-at-half/);
+
+    // ...and the card for that lot says Red halved it.
+    const { formatAnalogCard } = await import("../src/lib/experience-memory");
+    const card = formatAnalogCard({ id: "v1", score: 0.8, doc_type: "socratic-decision", text: doc.text, metadata: doc.metadata });
+    expect(card).toContain("action: HALF SIZE (Red halved it)");
+    expect(card).toContain("models: proposer Gemini Pro; reviewer Claude Sonnet");
+  });
+
+  it("claims no model and no verdict when the entry fill carries no proposal snapshot", async () => {
+    const { buildClosedLotExperienceDocument } = await import("../src/lib/experience-memory");
+    const doc = buildClosedLotExperienceDocument({
+      userId: "local",
+      accountNumber: "ANY",
+      symbol: "AAPL",
+      side: "long",
+      returnPct: -2,
+      pnl: -20,
+      exitAt: "2026-07-05T15:00:00.000Z",
+      riskExit: false
+    });
+    expect(doc.metadata.executed).toBe(true);
+    for (const key of ["green_model", "green_model_class", "red_model", "red_model_class", "red_verdict"]) {
+      expect(doc.metadata).not.toHaveProperty(key);
+    }
   });
 
   it("does not embed anything for an opening (buy) fill", async () => {
@@ -367,10 +422,13 @@ describe("decision-time retrieval (retrieveDecisionExperiences)", () => {
     expect(result.asOf).toBe(asOf);
     expect(result.analogsBlock).toContain(`as of ${asOf}`);
 
-    // Top-analog similarity shown; opposite-realized-sign prior labeled COUNTEREXAMPLE.
+    // Top-analog similarity shown; opposite-outcome-sign prior labeled COUNTEREXAMPLE (ST-4692,
+    // decision-memory-7: "outcome", not "realized", since an untraded idea's outcome is a
+    // counterfactual).  An even split labels the side that lost, and the header says so.
     expect(result.topAnalogSimilarity).toBeCloseTo(0.77, 5);
     expect(result.analogsBlock).toContain("top-analog similarity 0.77");
-    expect(result.analogsBlock).toContain("[COUNTEREXAMPLE — opposite realized sign]");
+    expect(result.analogsBlock).toContain("[COUNTEREXAMPLE — opposite outcome sign]");
+    expect(result.analogsBlock).toContain("(on an even split, the ones that lost)");
     expect(result.analogsBlock).toContain("ANALOG MSFT");
     expect(result.analogsBlock).toContain("return_pct 8.2");
     expect(result.analogsBlock).toContain("ANALOG AMD");
@@ -425,7 +483,7 @@ describe("decision-time retrieval (retrieveDecisionExperiences)", () => {
 
     expect(result.injected.find((ref) => ref.id === "reserved-loser")?.counterexample).toBe(true);
     expect(result.injected.some((ref) => ref.id === "win-4")).toBe(false);
-    expect(result.analogsBlock).toContain("[COUNTEREXAMPLE — opposite realized sign]");
+    expect(result.analogsBlock).toContain("[COUNTEREXAMPLE — opposite outcome sign]");
     expect(result.analogsBlock).toContain("ANALOG AMD long");
     expect(result.analogsBlock).toContain("return_pct -6.1");
     expect(result.analogsBlock).toContain("risk_exit yes");

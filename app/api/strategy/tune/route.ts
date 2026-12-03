@@ -8,6 +8,7 @@ import {
   insertStrategyTuningReview,
   setStrategyTuningReviewStatus
 } from "@/lib/db";
+import { describeLlmThrownFailure, isDatabaseError, recordLlmSideCallFailure } from "@/lib/db-socratic";
 import { ALL_LLM_REASONING_EFFORTS } from "@/lib/llm-request";
 import type { LlmReasoningEffort } from "@/lib/types";
 import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
@@ -52,7 +53,28 @@ export async function POST(request: Request) {
       // active connected account proposeStrategyTuning would otherwise fall back to internally) so
       // the persisted review is attributed to the same account regardless of which path was taken.
       const resolvedAccountId = explicitTarget ?? getPolicy(userId, explicitTarget).connectedAccountId;
-      const proposal = await proposeStrategyTuning(userId, model, reasoningEffort, explicitTarget);
+      let proposal: Awaited<ReturnType<typeof proposeStrategyTuning>>;
+      try {
+        proposal = await proposeStrategyTuning(userId, model, reasoningEffort, explicitTarget);
+      } catch (error) {
+        // ST-4692 W11: the failure is recorded with its specific error (it used to leave no
+        // record), then rethrown exactly as before.  The tuner throws its humanized sentence
+        // without the status, so the detail is that sentence, redacted; the model is the one the
+        // owner asked for, when they named one.  recordLlmSideCallFailure never throws.  A
+        // database error (the tuner reads the policy and the evidence) is not an LLM failure and
+        // is not recorded as one (ST-4692 review G-C-4).
+        if (!isDatabaseError(error)) {
+          recordLlmSideCallFailure({
+            job: "strategy-tune",
+            context: "strategy-tuning",
+            userId,
+            connectedAccountId: resolvedAccountId,
+            model,
+            failure: describeLlmThrownFailure(error)
+          });
+        }
+        throw error;
+      }
       // P0-3: in the MANUAL path, tuning-config invariant violations are surfaced as WARNINGS (never blocks) —
       // the human reviews them alongside the proposal. (The AUTONOMOUS path fails closed on the same set.)
       // The dashboard renders `proposal.cautions`, so APPEND the warnings there (with a clear prefix) so manual

@@ -10,6 +10,7 @@ import type { RunModelUsageReceipt } from "./strategy-run-model-receipts";
 import crypto from "crypto";
 import { audit, getDb } from "./db";
 import { apiKeyEnvVarForService, DELETED_KEY_TOMBSTONE, getUserApiKey, keyFingerprint, LOCAL_USER, maskApiKeyPreview, type LlmKeySource } from "./db-api-keys";
+import { recordOrEmpty } from "./is-record";
 import { isCodeCliOnlyModel } from "./llm-model-catalog";
 import { canonicalModelId } from "./model-identity";
 import { setGenAiUsageOnActiveSpan } from "./sentry-gen-ai";
@@ -53,17 +54,32 @@ export interface LlmUsageEntry {
   requestCount?: number;
   /** OpenRouter's per-generation id (response `id`), so the monitor can call GET
    *  /api/v1/generation?id=... to verify reported cost against the provider's own ledger. Only
-   *  meaningful when `provider === "openrouter"` — see `providerRequestIdFromPayload`. */
+   *  meaningful when `provider === "openrouter"` — see `providerRequestIdFromPayload`.
+   *  Persisted in `provider_request_id` since migration 110 (ST-4692) so the app can reconcile
+   *  its own ledger against OpenRouter's record too. */
   providerRequestId?: string;
+  /** The strategy run that issued this call, when the caller knows it (`run_id`, migration 108).
+   *  ST-4693 stamps it on late replies so a reply that lands after its run, even after the next
+   *  run on the account has started, is charged to the run that made the call
+   *  (getLlmUsageByStrategyRun).  ST-4692 stamps it on every Green / Red row too, so a ledger row
+   *  joins to its run and proposals.  Null for every other caller. */
+  runId?: string;
+  /** Which team made the call (ST-4692 decision join, migration 110, like the three fields below:
+   *  all optional, only the Green / Red call sites know them, and every other caller keeps writing
+   *  rows with these columns NULL).  Anything other than "green" / "red" is stored as NULL. */
+  seat?: "green" | "red";
+  /** The reasoning / thinking effort the call actually ran at (after the per-model clamp). */
+  reasoningEffort?: string;
+  /** 1-based position of the attempt that produced this row within the seat's failover chain. */
+  attemptIndex?: number;
+  /** How the seat's model was chosen: "single" | "set-random" | "set-thin-history"
+   *  (ModelSelectionMode in types.ts).  Free text here so the ledger never rejects a new mode. */
+  selectionMode?: string;
   /** The amount the transport actually BILLED for this call, in USD, as reported by the response
    *  itself (`usage.cost`).  Only OpenRouter reports one, so `recordLlmUsage` only trusts it when
    *  `provider === "openrouter"`; every other provider leaves the ledger on the estimate.  When
    *  present it REPLACES the price-table estimate and the row is stamped `cost_source = 'billed'`. */
   billedCostUsd?: number;
-  /** The strategy run that issued this call, when the caller knows it (ST-4693).  Stamped on
-   *  late replies so a reply that lands after its run, even after the next run on the account
-   *  has started, is charged to the run that made the call.  Null for every other row. */
-  runId?: string;
   /** Wall-clock latency for this call in milliseconds. Optional so legacy callers that don't yet
    *  measure latency can still record rows; the LLM stats console reads it for p50/p95/p99.
    *  Pre-call throw sites (4xx/5xx up-front) and timeouts should still record a value so the
@@ -202,6 +218,8 @@ const MODEL_PRICE_PER_M: Record<string, [number, number]> = {
   // Flash class, Neon the Pro class. The flash/pro rows above stay as historical price
   // snapshots for records written under those ids; class attribution resolves in the catalog.
   "gemini-4-hydrogen": [1.5, 7.5],
+  // ST-4692: google/gemini-4-carbon list price on OpenRouter's public model list (2026-11-29).
+  "gemini-4-carbon": [2, 10],
   "gemini-4-neon": [3, 15],
   "mistral-large-2512": [0.5, 1.5], // Large 3, deprecated 2026-10-31 (historical usage)
   "mistral-large-4-0": [0.7, 2.1],
@@ -345,20 +363,24 @@ export function estimateLlmCostUsd(
  *  prompt on every provider: OpenAI/DeepSeek report it that way natively, while Anthropic's
  *  `input_tokens` EXCLUDES cache read/creation tokens — those are added back here. */
 export function extractLlmUsage(responseJson: unknown): LlmTokenUsage {
-  const u = (responseJson as { usage?: Record<string, unknown> } | undefined)?.usage;
-  if (!u || typeof u !== "object") return {};
+  // The provider's response is outside data: every level is read through a runtime guard, so a
+  // field of the wrong type reads as absent (ST-4692 Kody review, no unchecked casts).
+  const root = recordOrEmpty(responseJson);
+  const usage = root.usage;
+  if (!usage || typeof usage !== "object") return {};
+  const u = recordOrEmpty(usage);
   const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
-  const details = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
+  const details = recordOrEmpty(u.prompt_tokens_details);
   // Cache reads: OpenAI/Gemini-compat nest under prompt_tokens_details; DeepSeek and Anthropic are top-level.
   const cachedPromptTokens = num(details.cached_tokens) ?? num(u.prompt_cache_hit_tokens) ?? num(u.cache_read_input_tokens);
   // Anthropic reports cache writes top-level; OpenRouter nests them under prompt_tokens_details.
   const cacheCreationTokens = num(u.cache_creation_input_tokens) ?? num(details.cache_write_tokens);
-  const creationBreakdown = (u.cache_creation ?? {}) as Record<string, unknown>;
+  const creationBreakdown = recordOrEmpty(u.cache_creation);
   const cacheCreation1hTokens = num(creationBreakdown.ephemeral_1h_input_tokens);
   const reasoningTokens =
-    num(((u.completion_tokens_details ?? {}) as Record<string, unknown>).reasoning_tokens) ??
-    num(((u.output_tokens_details ?? {}) as Record<string, unknown>).reasoning_tokens);
-  const rawModel = (responseJson as { model?: unknown }).model;
+    num(recordOrEmpty(u.completion_tokens_details).reasoning_tokens) ??
+    num(recordOrEmpty(u.output_tokens_details).reasoning_tokens);
+  const rawModel = root.model;
   const servedModel = typeof rawModel === "string" && rawModel.trim() ? rawModel.trim().slice(0, 160) : undefined;
   const anthropicIn = num(u.input_tokens);
   const promptTokens =
@@ -370,7 +392,16 @@ export function extractLlmUsage(responseJson: unknown): LlmTokenUsage {
   // OpenRouter's own billed amount for this generation.  Negative values are nonsense (a refund is
   // not a call cost) so they are dropped rather than allowed to reduce a running total.
   const rawCost = num(u.cost);
-  const billedCostUsd = rawCost !== undefined && rawCost >= 0 ? rawCost : undefined;
+  const openRouterCostUsd = rawCost !== undefined && rawCost >= 0 ? rawCost : undefined;
+  // ST-4692 BYOK: when OpenRouter routes a call through the owner's OWN provider key
+  // (`usage.is_byok === true`), `usage.cost` is only OpenRouter's fee and the provider's real
+  // charge arrives separately as `usage.cost_details.upstream_inference_cost`.  Storing the fee
+  // alone recorded those calls at or near $0, so the charge is the sum of the two.  Without the
+  // BYOK flag the upstream figure is OpenRouter's own cost of serving the call (already inside
+  // `usage.cost`), so adding it there would double count: it is left alone.
+  const upstreamCostUsd = num(recordOrEmpty(u.cost_details).upstream_inference_cost);
+  const byokUpstreamCostUsd = u.is_byok === true && upstreamCostUsd !== undefined && upstreamCostUsd >= 0 ? upstreamCostUsd : undefined;
+  const billedCostUsd = byokUpstreamCostUsd !== undefined ? (openRouterCostUsd ?? 0) + byokUpstreamCostUsd : openRouterCostUsd;
   return {
     promptTokens,
     completionTokens,
@@ -394,7 +425,7 @@ export function extractLlmUsage(responseJson: unknown): LlmTokenUsage {
  */
 export function providerRequestIdFromPayload(provider: string, payload: unknown): string | undefined {
   if (provider !== "openrouter") return undefined;
-  const id = (payload as { id?: unknown } | null | undefined)?.id;
+  const id = recordOrEmpty(payload).id;
   return typeof id === "string" && id.length > 0 ? id : undefined;
 }
 
@@ -427,6 +458,11 @@ export function remapOpenRouterTelemetry(provider: string, model: string | undef
 /** A finite, non-negative integer, else null (the column stays NULL). */
 function nonNegativeInt(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+}
+
+/** A trimmed, non-empty string capped at 160 chars (the served_model cap), else null. */
+function shortText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim().slice(0, 160) : null;
 }
 
 /** Record one LLM call against a user. Never throws — usage accounting must not break an LLM run. */
@@ -501,11 +537,21 @@ export function recordLlmUsage(entry: LlmUsageEntry): void {
     const servedModel = typeof entry.servedModel === "string" && entry.servedModel.trim() ? entry.servedModel.trim().slice(0, 160) : null;
     const requestCountRaw = nonNegativeInt(entry.requestCount);
     const requestCount = requestCountRaw !== null && requestCountRaw > 1 ? requestCountRaw : null;
-    const runId = typeof entry.runId === "string" && entry.runId.trim() ? entry.runId.trim().slice(0, 64) : null;
+    // Decision-join columns (run_id: migration #108, ST-4693; the rest: migration #110, ST-4692).
+    // Sanitised like the detail columns above: anything malformed becomes NULL instead of failing
+    // the insert (a failed insert here is swallowed below, which would silently lose the whole
+    // usage row).  run_id is written once, for late replies (ST-4693) and on-time Green / Red rows
+    // (ST-4692) alike.
+    const runId = shortText(entry.runId);
+    const seat = entry.seat === "green" || entry.seat === "red" ? entry.seat : null;
+    const reasoningEffort = shortText(entry.reasoningEffort);
+    const attemptIndex = nonNegativeInt(entry.attemptIndex);
+    const selectionMode = shortText(entry.selectionMode);
+    const providerRequestId = shortText(entry.providerRequestId);
     getDb()
       .prepare(
-        `INSERT INTO llm_usage (id, user_id, provider, model, context, key_source, key_ref, connected_account_id, prompt_tokens, completion_tokens, total_tokens, cost_usd, cost_source, latency_ms, status, cached_prompt_tokens, cache_creation_tokens, cache_creation_1h_tokens, reasoning_tokens, served_model, request_count, run_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO llm_usage (id, user_id, provider, model, context, key_source, key_ref, connected_account_id, prompt_tokens, completion_tokens, total_tokens, cost_usd, cost_source, latency_ms, status, cached_prompt_tokens, cache_creation_tokens, cache_creation_1h_tokens, reasoning_tokens, served_model, request_count, run_id, seat, reasoning_effort, attempt_index, selection_mode, provider_request_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         usageId,
@@ -530,6 +576,11 @@ export function recordLlmUsage(entry: LlmUsageEntry): void {
         servedModel,
         requestCount,
         runId,
+        seat,
+        reasoningEffort,
+        attemptIndex,
+        selectionMode,
+        providerRequestId,
         occurredAt
       );
     setGenAiUsageOnActiveSpan({
@@ -711,15 +762,16 @@ export interface LlmUsageRunRow {
 
 /**
  * Green / Red Team spend grouped per strategy run (ST-4693, the model pickers' average cost per
- * run).  A row stamped with the run that issued it (`run_id`, written on late replies) belongs to
- * that run, so a late reply that lands after the next run on the account started is still charged
- * to the run that made the call.  Every other row (on-time calls, and rows written before the
- * column existed) is owned by exactly one run:  the latest run on the same user and connected
- * account (null matches null) that started at or before the row.
- * A row written after that run finished counts only when it is a late reply ("strategy-late",
- * "red-team-late"), which is metered when the abandoned reply lands, normally after the run
- * finished.  Other rows outside the owner's window (a manual Red Team retry between runs) are
- * not part of a run's cost.  One owner per row means a run left open by a crash never claims
+ * run).  A row stamped with the run that issued it (`run_id`:  late replies since ST-4693, every
+ * Green / Red row since ST-4692) belongs to that run, so a late reply that lands after the next run
+ * on the account started is still charged to the run that made the call.  Every other row (rows
+ * written before the column existed, and any row with no run id) is owned by exactly one run:
+ * the latest run on the same user and connected account (null matches null) that started at or
+ * before the row.  Either way, a row written after its run finished counts only when it is a late
+ * reply ("strategy-late", "red-team-late"), which is metered when the abandoned reply lands,
+ * normally after the run finished.  Other rows outside the run's window (a manual Red Team retry
+ * between runs, even though it names the run that made the proposal) are not part of a run's
+ * cost.  One owner per row means a run left open by a crash never claims
  * the spend of the runs that follow it.  A failed call that cost nothing (the seat then failed
  * over to another model) is left out, so it never counts as a run that model served.
  *
@@ -755,7 +807,7 @@ export function getLlmUsageByStrategyRun(opts: {
   const contexts = STRATEGY_RUN_USAGE_CONTEXTS;
   const usage = db
     .prepare(
-      `SELECT model, context, connected_account_id, cost_usd, run_id, created_at${opts.includeReceiptDetails ? ", served_model, status" : ""}
+      `SELECT model, context, connected_account_id, cost_usd, run_id, created_at${opts.includeReceiptDetails ? ", served_model, status, total_tokens" : ""}
        FROM llm_usage
        WHERE user_id = ? AND created_at >= ?${accountScope} AND context IN (${contexts.map(() => "?").join(",")})
          AND NOT (COALESCE(status,'') IN ('error','timeout','canceled') AND COALESCE(cost_usd,0) = 0)`
@@ -764,6 +816,7 @@ export function getLlmUsageByStrategyRun(opts: {
     model: string | null;
     served_model?: string | null;
     status?: string | null;
+    total_tokens?: number | null;
     context: string;
     connected_account_id: string | null;
     cost_usd: number | null;
@@ -787,7 +840,17 @@ export function getLlmUsageByStrategyRun(opts: {
     const details = opts.includeReceiptDetails ? JSON.stringify([row.served_model ?? null, row.status ?? null]) : "";
     const k = `${runIdKey}\u0000${row.model ?? ""}\u0000${row.context}\u0000${details}`;
     const bucket = out.get(k) ?? { runId: runIdKey, model: row.model, context: row.context, calls: 0, costUsd: 0 };
-    const priced = typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd >= 0;
+    // A call's cost is on record when it is a finite, non-negative amount, except $0 with tokens
+    // above zero (ST-4692 lead decision D9: a call routed through the owner's own provider key
+    // stored at OpenRouter's fee only, or a Code CLI call), which is a cost NOT on record, so a
+    // receipt reads "partial cost" and the picker shows no average rather than summing it as $0.
+    // `total_tokens` is read only with the receipt details; without them priced only decides what
+    // is added to costUsd, and a $0 row adds nothing either way.
+    const priced =
+      typeof row.cost_usd === "number" &&
+      Number.isFinite(row.cost_usd) &&
+      row.cost_usd >= 0 &&
+      !(row.cost_usd === 0 && typeof row.total_tokens === "number" && row.total_tokens > 0);
     if (opts.includeReceiptDetails) {
       bucket.servedModel = row.served_model ?? null;
       bucket.status = row.status ?? null;
@@ -799,14 +862,21 @@ export function getLlmUsageByStrategyRun(opts: {
   };
   const runById = new Map(runs.map((run) => [run.id, run]));
   for (const row of usage) {
-    // A row that names its run is that run's spend, whenever it landed.  Only a run of this user
-    // on the row's own account counts, so a stray id can never move spend between accounts.  A
-    // named run outside the window (started before `sinceIso`) keeps its row out rather than
-    // letting the time rule hand it to a later run.
+    // A row that names its run is that run's spend.  Only a run of this user on the row's own
+    // account counts, so a stray id can never move spend between accounts.  A named run outside
+    // the window (started before `sinceIso`) keeps its row out rather than letting the time rule
+    // hand it to a later run.
+    // Since ST-4692 every Green / Red row carries its run id, not only late replies, and a manual
+    // Red Team retry from the proposal page carries the id of the run that made the proposal.  So
+    // the finish rule below applies here too:  a named row written after its run finished counts
+    // only when it is a late reply.  Anything else (that manual retry) is spend outside any run
+    // and stays out, as documented above, instead of being charged to the run it names.
     if (row.run_id) {
       const tagged = runById.get(row.run_id);
       if (!tagged) continue;
       if (accountKey(tagged.connected_account_id) === accountKey(row.connected_account_id)) {
+        const lateReply = row.context === "strategy-late" || row.context === "red-team-late";
+        if (tagged.finished_at && row.created_at > tagged.finished_at && !lateReply) continue;
         add(tagged.id, row);
         continue;
       }

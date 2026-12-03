@@ -10,6 +10,7 @@ import { feedStatusLabel } from "../lib/labels";
 import { Ago, Chip, SignedText, Tooltip } from "../ui/primitives";
 import { ModelBadge } from "../ui/provider-logo";
 import { knownProviderForModel } from "../lib/models";
+import { runSummaryModelNotes } from "../lib/model-notes";
 import { runModelCallsLabel, runModelReceiptCost } from "@/lib/strategy-run-model-receipts";
 import { SymbolButton } from "../ui/symbol-drilldown";
 import { DayGroups } from "./day-groups";
@@ -54,9 +55,14 @@ export function StrategyRunsList({
       emptyText="No strategy runs yet."
       renderItem={(run) => {
         const proposals = byRun.get(run.id) ?? [];
+        // ST-4692 (owner, Dec 2, 2026: never silently ignore anything): the usage-budget sentences
+        // a run appends to its summary (a downgrade, or a downgrade withheld so the Red Team keeps
+        // a reviewer) get their own "Model Notes" line, on completed AND failed runs.  The rest of
+        // the summary reads, and a failure is classified, exactly as before.
+        const { notes: modelNotes, rest: summaryText } = runSummaryModelNotes(run.summary);
         const failure =
           run.status === "failed"
-            ? plainEnglishRunFailure({ status: run.status, summary: run.summary })
+            ? plainEnglishRunFailure({ status: run.status, summary: summaryText })
             : null;
         const accountLabel = run.connectedAccountId ? accountLabelById?.[run.connectedAccountId] : undefined;
         return (
@@ -96,6 +102,13 @@ export function StrategyRunsList({
                     <span className="text-[color:var(--con-faint)]">Calls can include retries without identifying the final decision model.</span>
                   )}
                 </span>
+                {/* Shown in the always-visible part of the run, not behind Run Details. */}
+                {modelNotes.length > 0 && (
+                  <span className="mt-1 block text-[length:var(--con-fs-xs)] font-normal leading-relaxed text-[color:var(--con-warn)]">
+                    <span className="font-semibold">Model Notes:</span>{" "}
+                    {modelNotes.join(SENTENCE_GAP)}
+                  </span>
+                )}
               </span>
               <Chip
                 tone={
@@ -118,9 +131,9 @@ export function StrategyRunsList({
                   {failure}
                 </p>
               )}
-              {!failure && run.summary && (
+              {!failure && summaryText && (
                 <p className="mb-2 text-[length:var(--con-fs-sm)] leading-relaxed text-[color:var(--con-muted)]">
-                  {run.summary}
+                  {summaryText}
                 </p>
               )}
               {run.status === "completed" && run.totalCount === 0 && (

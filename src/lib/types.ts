@@ -31,6 +31,89 @@ export type StrategyAuthority = "propose" | "decide";
 export type SellToFundBuyMode = "off" | "suggest" | "propose" | "automated";
 
 export type LlmReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/** How a seat that runs a model SET picks one member per run (ST-4692): uniformly at random, or
+ *  weighted toward members with less history in this app.  See TradingPolicy.llmRotationMode. */
+export type ModelSetRotationMode = "random" | "thin-history";
+/** How the model that served a seat was chosen: a fixed model, or a draw from the seat's set. */
+export type ModelSelectionMode = "single" | "set-random" | "set-thin-history";
+/** Why a seat on a model set had no model for a run or a review (ST-4692 review, lead decisions D1
+ *  and D2).  `only_proposer`: the stored set holds no model line other than the one that proposed;
+ *  `others_unservable`: it holds other lines, but none can be served right now (no key, not offered
+ *  for this key, not on this route); `no_servable_member`: no member of the set can be served at
+ *  all; `no_eligible_model`: a seat drawing from every offered model found none it may use. */
+export type ModelSeatUnavailableReason = "only_proposer" | "others_unservable" | "no_servable_member" | "no_eligible_model";
+/** A model a run did not use, and why, in plain words (ST-4692; owner, Dec 2, 2026: "never
+ *  silently ignore anything for every single part of the app").  `model` is the id as the owner
+ *  stored it (at most `SEAT_NOTE_MODEL_MAX` characters on a receipt), or a plain label such as
+ *  "(blank)" for an entry that is not a model.  `reason` is a few plain words, shown as written. */
+export interface ModelSkipNote {
+  model: string;
+  reason: string;
+}
+/** Which kind of model served a team that draws from models (owner ruling 7, Dec 2, 2026): one of
+ *  the team's chosen models, or one of its optional named fallbacks. */
+export type ModelServedFrom = "chosen" | "named-fallback";
+/** Bounds on the run-time notes of a seat receipt (`SeatModelSelection`): at most this many
+ *  entries per list, a model id cut to this many characters, a reason cut to this many.
+ *  ST-4692 r3 (W4): the reason bound fits the longest same-model reason
+ *  (`sameModelRepeatReason`: "the same model as " + a 64-character id + ", so a run uses it once",
+ *  105 characters), so Model Notes never cut the words the Strategy page shows for that entry.
+ *  It was 80. */
+export const SEAT_NOTE_LIST_MAX = 20;
+export const SEAT_NOTE_MODEL_MAX = 64;
+export const SEAT_NOTE_REASON_MAX = 112;
+/** One seat's model-selection receipt, stamped on the proposal (TradeProposal.modelSelection). */
+export interface SeatModelSelection {
+  mode: ModelSelectionMode;
+  /** The display slugs the seat could draw from (set modes only), max 40. */
+  set?: string[];
+  /** Reasoning effort the call ran at. */
+  effort?: string;
+  /** Model that failed before this one served. */
+  failoverFrom?: string;
+  /** 1-based attempt index that served. */
+  attempt?: number;
+  /** Set modes only: true when the seat drew from the owner's own stored set, false when it drew
+   *  from every offered model (an empty stored set).  A stored set is the seat's only pool (D2). */
+  ownerSet?: boolean;
+  /** The owner explicitly put both seats on one model line (two Single Model seats, or one-line
+   *  sets, on the same model): the only case in which Red may review with the proposer's model
+   *  line (lead decision D1).  Absent otherwise. */
+  ownerExplicitSameModel?: true;
+  /** Members whose draw weight was capped at 1 because they kept failing (lead decision D5). */
+  demotedForFailures?: string[];
+  /** Why the seat had no model this time; the seat was unavailable (Green: the run failed closed;
+   *  Red: the opening was held for a human).  `message` is the sentence shown to the owner. */
+  unavailable?: { reason: ModelSeatUnavailableReason; message: string };
+  /** Owner ruling 7: the kind of model that actually served, after any failover, for a team that
+   *  drew from models (any set mode).  Absent for a single-model team (today's receipt), and
+   *  absent when nothing served (a held or failed review). */
+  servedFrom?: ModelServedFrom;
+  /** Chosen models that could not run this time, with why: no API key, not offered for this API
+   *  key, not available on this route, no longer offered, could not be resolved, and for Red "same
+   *  model line as the proposer" (left out so a proposer never reviews its own trade).  Owner's
+   *  own chosen models only (not every offered model). */
+  unservableMembers?: ModelSkipNote[];
+  /** Chosen models paused after an OpenRouter access error (403/404) when the draw was made. */
+  coolingMembers?: string[];
+  /** True when every chosen model was paused, so the draw used them anyway. */
+  coolingFailOpen?: boolean;
+  /** True when "Favor less-used models" could not read the call history and drew with equal odds. */
+  historyUnavailable?: boolean;
+  /** Named fallbacks (and, for Red, a first reviewer) that were skipped, with why: no API key,
+   *  not available on this route, a blank or old entry that is not a model, one of the chosen
+   *  models, or for Red "same model line as the proposer".  Recorded even when the call served. */
+  skippedFallbacks?: ModelSkipNote[];
+  /** True when this receipt cut or dropped part of a list (more than `SEAT_NOTE_LIST_MAX` notes,
+   *  more than 40 set members, or an id longer than the bound). */
+  setTruncated?: boolean;
+}
+/** The run-time notes of a seat receipt, carried from the model draw to the call that stamps it. */
+export type SeatRunNotes = Pick<
+  SeatModelSelection,
+  "unservableMembers" | "coolingMembers" | "coolingFailOpen" | "historyUnavailable" | "skippedFallbacks" | "setTruncated"
+>;
 /** How the learning loop GRADES decision outcomes: "raw" = side-adjusted return alone (the
  * original behavior); "alpha" = additionally judge against the same-window SPY-excess return
  * (spyExcessPct), so a rising market's beta can't teach the loop that every long was a good
@@ -1186,8 +1269,6 @@ export interface UniverseFloor {
   minDollarVolume?: number;
 }
 
-export type ModelRotationMode = "random" | "thin-history";
-
 export interface TradingPolicy {
   systemState: SystemState;
   accountNumber?: string;
@@ -1314,26 +1395,52 @@ export interface TradingPolicy {
    * audit per hop, plus the served model/provider and a reason on the Green Team llm step.
    * Empty/unset = single primary endpoint, unless the Green seat is rotating — then a small
    * implicit pool failover is appended (issue #2577).
+   *
+   * While the Green seat draws from its own model set (ST-4692: `llmModel` is the rotation
+   * sentinel and `llmRotationModels` holds at least one member that can be served), this list
+   * comes AFTER the set (owner ruling 7, Dec 2, 2026): on a failure the run tries the OTHER
+   * members of the set first, in the draw order of the seat's method, then these models in this
+   * order, and never the default pool.  An entry that is itself a member of the set is not
+   * repeated.  A seat that rotates over the whole pool (no members chosen) keeps the rule above.
    */
   llmFallbackModels?: string[];
   /**
    * Optional ordered list of failover models (e.g. `["gemini-2.5-flash", "claude-3-5-haiku-20241022"]`)
    * to try if the primary `redTeamLlmModel` fails (timeout, rate limit, or 5xx).
+   *
+   * While the Red seat draws from its own model set (ST-4692), this list comes AFTER the set,
+   * exactly as `llmFallbackModels` does for Green (owner ruling 7): the review tries the other
+   * members of `redTeamRotationModels` first, then these models in order.  A fallback reviewer is
+   * never the model that proposed the trade (skipped with a recorded reason), and a chain with no
+   * reviewer left is unavailable (the opening is held for a human), with a set or without one.
    */
   redTeamFallbackModels?: string[];
   /**
-   * Owner-chosen rotation set for the Green Team seat (ST-4589): catalog display slugs the
-   * `__rotate__` option may pick from.  Only read while `llmModel` is the rotation sentinel.
-   * Undefined/empty = rotate over the whole eligible pool (the pre-ST-4589 behaviour).  A ticked
-   * model is honoured even if it is excluded from the default pool for cost.  Normalised by
-   * `normalizeRotationModelSelection` (src/lib/model-rotation-selection.ts) on save.
+   * The Green Team seat's model set (ST-4589, ST-4692): the models the seat draws one from per
+   * run.  Only read while `llmModel` is the rotation sentinel (`__rotate__`).  Entries are catalog
+   * display slugs AND custom model ids: an id with no catalog row is a candidate when its endpoint
+   * and key resolve for this user, and runs at the policy's stored reasoning effort; a retired
+   * catalog row is ignored.  A listed model is honoured even if it is excluded from the default
+   * pool for cost.  With a set, failover tries the other members first, then the named list (see
+   * `llmFallbackModels`).  Undefined/empty = rotate over the whole eligible pool (the pre-ST-4589
+   * behaviour).  Normalised by `normalizeRotationModelSelection`
+   * (src/lib/model-rotation-selection.ts) on save: trimmed, deduped, at most 40 entries.
    */
   llmRotationModels?: string[];
-  /** Same as `llmRotationModels`, for the Red Team reviewer seat (`redTeamLlmModel`). */
+  /** Same as `llmRotationModels`, for the Red Team reviewer seat (`redTeamLlmModel`): catalog
+   *  display slugs and custom model ids, with failover inside the set (see
+   *  `redTeamFallbackModels`).  Red draws from the set minus the model serving the Green seat this
+   *  run; model-rotation.ts documents the one-model edge. */
   redTeamRotationModels?: string[];
-  /** Existing saved policies keep their historical default when absent. */
-  llmRotationMode?: ModelRotationMode;
-  redTeamRotationMode?: ModelRotationMode;
+  /**
+   * How the Green Team seat draws from its model set (ST-4692).  Only read while `llmModel` is
+   * the rotation sentinel.  `"random"`: every eligible member is equally likely.
+   * `"thin-history"`: members with less history in this app are favoured, so thin samples fill
+   * in faster.  Unset means `"thin-history"`.
+   */
+  llmRotationMode?: ModelSetRotationMode;
+  /** Same as `llmRotationMode`, for the Red Team reviewer seat. */
+  redTeamRotationMode?: ModelSetRotationMode;
   /**
    * The Green Team / proposer's provider-specific reasoning/thinking effort, for models that
    * support it (ignored by models without that knob). Per-team split 2026-07-10: this legacy
@@ -1819,6 +1926,13 @@ export interface TradeProposal {
    */
   reviewedByModel?: string;
   /**
+   * How each seat's model was chosen for this proposal, and the options it ran at (ST-4692).
+   * Stamped by the runtime beside `proposedByModel` / `reviewedByModel` and read by the model
+   * decision ledger as plain JSON, so "model + options + decision" is kept with the decision
+   * itself.  Optional: proposals persisted before ST-4692 do not carry it.
+   */
+  modelSelection?: { green?: SeatModelSelection; red?: SeatModelSelection };
+  /**
    * Decision-time market price captured when the proposal was generated. Serves as the entry anchor
    * for the deterministic entry-drift guard (policy.maxEntryDriftPct) at approval time. Persisted with
    * the proposal so the guard can compare it against the fresh price even when approval happens hours
@@ -2227,6 +2341,16 @@ export interface SocraticDecisionTrace {
   /** The linked proposal's persisted scorecard (read-only render in the decision trace). Joined by
    * the trace API from the trade_proposals row — the case itself stores no duplicate copy. */
   scorecard?: ProposalScorecard;
+  /** The linked proposal's Red seat receipt (`proposal.modelSelection.red.unavailable`), joined the
+   * same way.  ST-4692 review (lead decisions D1 and D2): a decision case stores no receipt, so the
+   * trace page needs it to say "no independent reviewer" instead of "not configured".  Absent when
+   * the proposal has none. */
+  redSeatUnavailable?: SeatModelSelection["unavailable"] | null;
+  /** ST-4692 repair (web-9): the linked proposal's model receipts (`proposal.modelSelection`), for
+   *  the page's Model Notes.  Absent when the proposal has none. */
+  modelSelection?: { green?: SeatModelSelection; red?: SeatModelSelection };
+  /** Whether the trace found the decision's linked proposal at all. */
+  linkedProposalFound?: boolean;
 }
 
 // Per-field provenance: which provider supplied each enriched value. Used for the

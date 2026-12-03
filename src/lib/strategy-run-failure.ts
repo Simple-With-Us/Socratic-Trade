@@ -6,6 +6,8 @@
  * Two spaces between sentences.  Never dump raw JSON as the primary explanation.
  */
 
+import { RUN_SUMMARY_NOTE_GAP, splitRunSummaryNotes } from "./run-summary-notes";
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
@@ -102,14 +104,20 @@ const FAILURE_PATTERNS: FailurePattern[] = [
  */
 export function humanizeFailureText(raw?: string | null): string | null {
   if (!raw) return null;
-  const text = raw.trim();
-  if (!text || looksLikeJson(text)) return null;
+  // ST-4692 repair (web-1): a run appends its model notes ("Usage budget: ...", "Green Team: ...")
+  // to its summary.  They are split off BEFORE matching (and before tidyProse collapses the gap the
+  // split keys on), so a note's words never decide what the failure was, and are shown after it.
+  const { notes, rest } = splitRunSummaryNotes(raw.trim());
+  const withNotes = (body: string): string => (notes.length > 0 ? [body, ...notes].join(RUN_SUMMARY_NOTE_GAP) : body);
+  const text = rest.trim();
+  if (!text) return notes.length > 0 ? notes.join(RUN_SUMMARY_NOTE_GAP) : null;
+  if (looksLikeJson(text)) return null;
   const lower = text.toLowerCase();
   for (const pattern of FAILURE_PATTERNS) {
-    if (pattern.test(lower)) return pattern.copy;
+    if (pattern.test(lower)) return withNotes(pattern.copy);
   }
-  if (text.length > 400) return `${tidyProse(text.slice(0, 380))}…`;
-  return tidyProse(text);
+  if (text.length > 400) return withNotes(`${tidyProse(text.slice(0, 380))}…`);
+  return withNotes(tidyProse(text));
 }
 
 export function payloadFailureSource(payload: unknown): string | undefined {

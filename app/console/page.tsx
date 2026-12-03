@@ -714,8 +714,12 @@ function ThesisNarrative({
     decision?.greenTeamRationale ?? proposal?.greenTeamRationale
   );
   const redTeam = decision?.redTeamVerdict ?? proposal?.redTeamVerdict;
+  // ST-4692 review (lead decisions D1 and D2): the Red seat's receipt, so a review held for want of
+  // an independent reviewer reads "no independent reviewer" here, as on the approval card, instead
+  // of "not configured".  A decision case stores no receipt; only the proposal carries it.
+  const redSeatUnavailable = proposal?.modelSelection?.red?.unavailable;
   const sizing = decision?.sizingSnapshot ?? proposal?.sizingSnapshot;
-  const outcome = deterministicOutcomePresentation(status, decision?.policyDecision);
+  const outcome = deterministicOutcomePresentation(status, decision?.policyDecision, redSeatUnavailable);
   const symbol = decision?.symbol ?? proposal?.symbol;
   const side = decision?.side ?? proposal?.side;
   const expression = symbol ? `Current expression: ${side ? `${side.toUpperCase()} ` : ""}${symbol}. ` : "";
@@ -770,7 +774,7 @@ function ThesisNarrative({
             </div>
             <Chip
               tone={!redTeam.available ? "warn" : redTeam.rejected ? "neg" : "pos"}
-              title={!redTeam.available ? redTeamFailureMeta(redTeam.failureKind).title : undefined}
+              title={!redTeam.available ? redTeamFailureMeta(redTeam.failureKind, redSeatUnavailable).title : undefined}
             >
               {redTeamVerdictLabel(redTeam, decision?.policyDecision?.socraticOverride?.applied, status)}
             </Chip>
@@ -779,7 +783,7 @@ function ThesisNarrative({
             // #2552 parity with the PWA: name the CAUSE (which reviewer, which failure) instead
             // of only the outcome — the reviewer model is only shown when one actually ran.
             <p className="mt-1 text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-warn)]">
-              Red Team failed{redTeam.model ? ` — ${redTeam.model}` : ""} ({redTeamFailureMeta(redTeam.failureKind).label})
+              Red Team failed{redTeam.model ? ` — ${redTeam.model}` : ""} ({redTeamFailureMeta(redTeam.failureKind, redSeatUnavailable).label})
             </p>
           )}
           <p className="mt-1">{redTeam.reason}</p>

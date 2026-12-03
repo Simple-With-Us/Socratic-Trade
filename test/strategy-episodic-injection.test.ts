@@ -14,8 +14,18 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const originalEnv = { DATABASE_URL: process.env.DATABASE_URL, OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY };
+afterAll(() => {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 const mocks = vi.hoisted(() => ({ retrieveContextDetailed: vi.fn() }));
 
@@ -191,7 +201,8 @@ describe("strategy.ts episodic analogs + owner coaching injection", () => {
       expect(analogs, `${label} payload missing top-analog similarity`).toContain("top-analog similarity 0.81");
       expect(analogs, `${label} payload missing winning analog`).toContain("Prior momentum breakout on MSFT worked");
       expect(analogs, `${label} payload missing analog card header`).toContain("ANALOG MSFT");
-      expect(analogs, `${label} payload missing counterexample label`).toContain("[COUNTEREXAMPLE — opposite realized sign]");
+      // ST-4692 decision-memory-7: "outcome sign" (an untraded idea's outcome is a counterfactual).
+      expect(analogs, `${label} payload missing counterexample label`).toContain("[COUNTEREXAMPLE — opposite outcome sign]");
       expect(analogs, `${label} payload missing losing analog`).toContain("Similar setup on AMD reversed hard");
       expect(analogs, `${label} payload dumped provenance wrapper`).not.toContain("[SOCRATIC-DECISION");
       expect(coaching, `${label} payload missing coaching block`).toContain("OWNER COACHING");

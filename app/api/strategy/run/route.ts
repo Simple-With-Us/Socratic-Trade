@@ -6,7 +6,14 @@ import {
   processPendingStrategyRunRequests,
   queueStrategyRunRequest
 } from "@/lib/strategy-run-requests";
-import { eligibleRotationPool, isModelRotationSentinel } from "@/lib/model-rotation";
+import {
+  eligibleRotationPool,
+  greenEveryOfferedUntriedNamedSentence,
+  isModelRotationSentinel,
+  modelSetUnservableBeforeRun,
+  rotationSetExtraCandidates
+} from "@/lib/model-rotation";
+import { isConfiguredModelSet } from "@/lib/model-rotation-selection";
 import {
   LLM_MODEL_REQUIRED_STRATEGY_MESSAGE,
   LLM_REQUIRED_STRATEGY_MESSAGE,
@@ -32,15 +39,33 @@ export async function POST(request: Request) {
     // anyway (rotation resolves the seat to ""), so 412 now with the actionable rotation message.
     // (A RED "__rotate__" needs no gate here for the same reason a blank red model doesn't — see
     // the blank-red note below.)
-    const eligible = await eligibleRotationPool(userId);
-    if (eligible.pool.length === 0) {
+    // ST-4692: judge the SAME candidates the run will.  The owner's Green set may hold models that
+    // are not in the default pool (an opt-in model such as an expensive one, or a custom id); a set
+    // made only of those used to 412 here although the run could serve it.
+    const eligible = await eligibleRotationPool(userId, rotationSetExtraCandidates(policy.llmRotationModels));
+    // ST-4692 review (lead decision D2): a non-empty Green set is the seat's only pool, so the run
+    // would fail closed when none of ITS members can serve, even with other keyed models around.
+    // Say so now, naming the set and why, with the same receipt the run would write.  Owner ruling 7
+    // (Dec 2, 2026): when no chosen model can start, the run starts at Green's named fallbacks, so
+    // the precheck lets it through when one of them can run, and names them too when none can.
+    const unservableSet = modelSetUnservableBeforeRun(policy.llmRotationModels, "green", eligible, userId, policy.llmFallbackModels);
+    if (unservableSet) {
+      return NextResponse.json({ status: "failed", summary: unservableSet.message, proposals: [] }, { status: 412 });
+    }
+    // A non-empty Green set that passed the check above starts at a chosen model or a named
+    // fallback, whatever the default pool holds; only a seat drawing from every offered model
+    // depends on the pool.
+    if (!isConfiguredModelSet(policy.llmRotationModels) && eligible.pool.length === 0) {
       return NextResponse.json(
         {
           status: "failed",
-          summary:
+          // ST-4692 repair (S11): named fallbacks that are not tried for a team drawing from every
+          // offered model are named, never left silently untried.
+          summary: `${
             eligible.availability === "unavailable"
               ? LLM_ROTATION_AVAILABILITY_UNAVAILABLE_STRATEGY_MESSAGE
-              : LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE,
+              : LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE
+          }${greenEveryOfferedUntriedNamedSentence(policy.llmFallbackModels)}`,
           proposals: []
         },
         { status: 412 }

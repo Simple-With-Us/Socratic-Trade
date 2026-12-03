@@ -40,6 +40,7 @@
 
 import { audit } from "./db";
 import { createDurableMap } from "./durable-state";
+import { boundedProviderErrorDetail, capProviderDetail, redactedOneLine } from "./llm-errors";
 import { sendNotification } from "./notifications";
 
 export type LlmCooldownKind = "transient" | "billing";
@@ -50,9 +51,27 @@ export interface LlmProviderCooldownRecord {
   /** Unix ms of the failure that set (or refreshed) the cooldown. */
   failedAt: number;
   kind: LlmCooldownKind;
-  /** Short raw-ish reason (truncated) for audit/debug — never shown as if it were data. */
+  /** Short reason (redacted, one line, 240 chars) for audit/debug — never shown as if it were
+   *  data.  Records stored before ST-4692 W8 may still hold unredacted text until they expire, so
+   *  every reader goes through `cooldownProviderDetail`. */
   detail?: string;
+  /** The provider's own words for the failure that set the cooldown (boundedProviderErrorDetail:
+   *  HTTP status, model, provider code and message; redacted and capped at 500). */
+  providerDetail?: string;
   model?: string;
+}
+
+/** Cap on the durable record's short `detail`. */
+const COOLDOWN_DETAIL_MAX = 240;
+
+/** The provider detail of a stored cooldown, for the skip / exhaustion audits (W8).  Prefers the
+ *  detail computed when the cooldown was set (re-redacted and re-capped at 500 on read); a record
+ *  stored before W8 carries only its raw `detail`, which is described (and so redacted and capped)
+ *  here on read. */
+function cooldownProviderDetail(record: LlmProviderCooldownRecord): string | undefined {
+  if (record.providerDetail) return capProviderDetail(record.providerDetail) || undefined;
+  if (record.detail) return boundedProviderErrorDetail(record.detail, { model: record.model }) || undefined;
+  return undefined;
 }
 
 // Lane key: operator lanes are "<provider> operator" (one shared credential — a global cooldown
@@ -147,12 +166,18 @@ export function recordLlmProviderFailure(input: {
   if (!kind) return undefined;
   const now = Date.now();
   const ttlMs = kind === "billing" ? llmBillingCooldownMs() : llmTransientCooldownMs();
+  // W8: classification above reads the RAW text; everything STORED is redacted.  The provider
+  // detail names the status, model, upstream provider and message, so an operator can check why a
+  // lane (or the whole OpenRouter credential, for "billing") was cooled.
+  const providerDetail = boundedProviderErrorDetail(input.detail, { status: input.status, model: input.model }) || undefined;
+  const shortDetail = input.detail ? redactedOneLine(input.detail, COOLDOWN_DETAIL_MAX) : "";
   const record: LlmProviderCooldownRecord = {
     until: now + ttlMs,
     failedAt: now,
     kind,
     ...(input.model ? { model: input.model } : {}),
-    ...(input.detail ? { detail: input.detail.replace(/\s+/g, " ").slice(0, 240) } : {})
+    ...(shortDetail ? { detail: shortDetail } : {}),
+    ...(providerDetail ? { providerDetail } : {})
   };
   // Transient (rate/5xx) failures cool only the vendor sub-lane so a busy OpenAI-family primary
   // doesn't cool a healthy Gemini/Anthropic fallback. BILLING/credits failures, however, exhaust the
@@ -174,7 +199,8 @@ export function recordLlmProviderFailure(input: {
         ...(input.status !== undefined ? { httpStatus: input.status } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.step ? { step: input.step } : {}),
-        ...(input.runId ? { runId: input.runId } : {})
+        ...(input.runId ? { runId: input.runId } : {}),
+        ...(providerDetail ? { providerDetail } : {})
       },
       input.userId ?? "local",
       input.connectedAccountId
@@ -251,6 +277,7 @@ export function planLlmProviderAttempts<T extends LlmAttemptLane>(
     if (live.length > 0) {
       // Skip only what's cooling; the rest of the chain runs in its configured order.
       for (const { attempt, record, remainingMs } of cooling) {
+        const providerDetail = cooldownProviderDetail(record);
         audit(
           "llm_provider_cooldown_skip",
           {
@@ -261,7 +288,10 @@ export function planLlmProviderAttempts<T extends LlmAttemptLane>(
             kind: record.kind,
             remainingMs,
             until: new Date(record.until).toISOString(),
-            ...(ctx.runId ? { runId: ctx.runId } : {})
+            ...(ctx.runId ? { runId: ctx.runId } : {}),
+            // W8: why this lane is cooling — the failure that set the cooldown, in the provider's
+            // words (that failure may have been another model on the same credential lane).
+            ...(providerDetail ? { providerDetail } : {})
           },
           userId,
           ctx.connectedAccountId
@@ -288,7 +318,12 @@ export function planLlmProviderAttempts<T extends LlmAttemptLane>(
         "llm_provider_cooldown_exhausted",
         {
           step: ctx.step,
-          providers,
+          // W8: each lane's provider detail rides on the AUDIT only; the notification payload
+          // below keeps the plain `providers` list it always had.
+          providers: cooling.map((c, i) => {
+            const providerDetail = cooldownProviderDetail(c.record);
+            return { ...providers[i]!, ...(providerDetail ? { providerDetail } : {}) };
+          }),
           earliestRetryAt: new Date(earliestExpiry).toISOString(),
           ...(ctx.runId ? { runId: ctx.runId } : {})
         },
@@ -319,4 +354,13 @@ export function planLlmProviderAttempts<T extends LlmAttemptLane>(
 export function resetLlmProviderCooldownsForTests(): void {
   cooldowns.clear();
   exhaustionAlerts.clear();
+}
+
+/** Test-only: store a cooldown record exactly as given, the way a record written before ST-4692 W8
+ *  (raw, unredacted `detail`, no `providerDetail`) still sits in the durable map until it expires. */
+export function seedLlmProviderCooldownRecordForTests(
+  lane: { provider: string; keySource?: string | null; userId?: string | null },
+  record: LlmProviderCooldownRecord
+): void {
+  cooldowns.set(laneKey(lane.provider, lane.keySource, lane.userId), record);
 }

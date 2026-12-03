@@ -10,21 +10,48 @@ import { fmtExact, fmtMoney, fmtPct, timeAgo, EM_DASH } from "../../lib/format";
 import { authorityLabel, decisionStatusLabel, evidenceKindLabel, feedStatusLabel, frameworkStatusLabel, thesisTagLabel } from "../../lib/labels";
 import { dissentItemsForDisplay } from "../../lib/dissent";
 import { CONSOLE_PAGE_WIDTH } from "../../lib/page-width";
-import { redTeamFailureMeta, redTeamVerdictLabel } from "../../lib/red-team";
+import { redTeamFailureMeta, redTeamHoldTextForDisplay, redTeamVerdictLabel, type RedTeamSeatUnavailable } from "../../lib/red-team";
+import { redSeatReceipt } from "../../lib/thesis";
+import { useConsoleSnapshotOptional } from "../../lib/useConsoleData";
+import { linkedProposalModelSelection } from "../../lib/model-notes";
+import { ModelNotesList } from "../../components/model-notes";
 import { Btn, Card, Chip, SignedText, TextArea } from "../../ui/primitives";
 import { ModelBadge } from "../../ui/provider-logo";
 import { SymbolButton } from "../../ui/symbol-drilldown";
 
+type SeatReceipt = NonNullable<RedTeamSeatUnavailable>;
+
+/**
+ * The trace payload, plus the linked proposal's Red seat receipt (`proposal.modelSelection.red
+ * .unavailable`) when the trace route sends it as `redSeatUnavailable`.  ST-4692 review (lead
+ * decisions D1 and D2): a decision case stores no receipt, so without it this page cannot tell a
+ * review held for want of an independent reviewer from a Red seat that really is not configured,
+ * and says "not configured".  Absent, every label stays as stored.
+ */
+type DecisionTracePayload = SocraticDecisionTrace & { redSeatUnavailable?: SeatReceipt | null };
+
 type LoadState =
   | { status: "loading" }
   | { status: "error"; message: string }
-  | { status: "ready"; decision: SocraticDecisionCase; framework: SocraticFrameworkProposal[]; run?: StrategyRunRow; scorecard?: ProposalScorecard };
+  | {
+      status: "ready";
+      decision: SocraticDecisionCase;
+      framework: SocraticFrameworkProposal[];
+      run?: StrategyRunRow;
+      scorecard?: ProposalScorecard;
+      redSeatUnavailable?: SeatReceipt;
+      /** ST-4692 repair (web-9): the linked proposal's receipts from the trace route (any account). */
+      modelSelection?: unknown;
+      /** The trace route said whether it found the linked proposal (absent from an older server). */
+      linkedProposalFound?: boolean;
+    };
 
 const SIDE_LABEL: Record<string, string> = { buy: "BUY", sell: "SELL", short: "SHORT", cover: "COVER" };
 
 export default function DecisionTracePage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
+  const snapshot = useConsoleSnapshotOptional();
   const decisionId = String(params.id ?? "");
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [note, setNote] = useState("");
@@ -40,15 +67,19 @@ export default function DecisionTracePage() {
           fetch("/api/socratic/framework?limit=100", { cache: "no-store" })
         ]);
         if (!decisionRes.ok) throw new Error(await decisionRes.text());
-        const payload = (await decisionRes.json()) as SocraticDecisionTrace;
+        const payload = (await decisionRes.json()) as DecisionTracePayload;
         const decision = payload.decision;
         const framework = frameworkRes.ok ? ((await frameworkRes.json()) as SocraticFrameworkProposal[]) : [];
+        const redSeatUnavailable = redSeatReceipt(payload.redSeatUnavailable);
         setState({
           status: "ready",
           decision,
           framework: framework.filter((proposal) => proposal.decisionId === decision.id),
           ...(payload.run ? { run: payload.run } : {}),
-          ...(payload.scorecard ? { scorecard: payload.scorecard } : {})
+          ...(payload.scorecard ? { scorecard: payload.scorecard } : {}),
+          ...(redSeatUnavailable ? { redSeatUnavailable } : {}),
+          ...(payload.modelSelection ? { modelSelection: payload.modelSelection } : {}),
+          ...(typeof payload.linkedProposalFound === "boolean" ? { linkedProposalFound: payload.linkedProposalFound } : {})
         });
       } catch (error) {
         setState({ status: "error", message: error instanceof Error ? error.message : "Could not load decision trace." });
@@ -148,8 +179,17 @@ export default function DecisionTracePage() {
     );
   }
 
-  const { decision, framework, run, scorecard } = state;
+  const { decision, framework, run, scorecard, redSeatUnavailable } = state;
   const outcome = decision.outcome;
+  // ST-4692: the linked proposal's model receipts.  ST-4692 repair (web-9): the trace route sends
+  // them for any account's decision; the console snapshot (operating account only) is the fallback
+  // for an older server.  When neither has them, the page says the notes are not loaded here,
+  // without guessing why.
+  const linkedProposalId = decision.proposalId;
+  const linked = linkedProposalModelSelection(snapshot, linkedProposalId);
+  const fromTrace = state.linkedProposalFound === true;
+  const modelSelection = fromTrace ? state.modelSelection : linked.modelSelection;
+  const modelNotesUnreadable = Boolean(linkedProposalId) && !fromTrace && snapshot !== null && !linked.found;
   const visibleDissent = dissentItemsForDisplay(decision);
 
   // Intentionally wider than CONSOLE_PAGE_WIDTH: this page reuses the
@@ -172,7 +212,7 @@ export default function DecisionTracePage() {
           <Chip tone="accent" title="Decision status persisted on the Socratic case file.">
             {decisionStatusLabel(decision.status)}
           </Chip>
-          <Chip tone="muted" title={authorityLabel(decision.authority).title || "Authority mode at decision time."}>
+          <Chip tone="muted" title={authorityLabel(decision.authority).title || "Authority at decision time."}>
             {authorityLabel(decision.authority).label}
           </Chip>
           {decision.updatedAt && (
@@ -189,7 +229,7 @@ export default function DecisionTracePage() {
             <Brain size={13} /> Decision trace
           </div>
           <h1>{decision.thesis || `${decision.symbol ?? "Portfolio"} decision`}</h1>
-          <p>{decision.rationale || "No rationale is attached to this case."}</p>
+          <p>{decision.rationale ? redTeamHoldTextForDisplay(decision.rationale, redSeatUnavailable) : "No rationale is attached to this case."}</p>
           <div className="mt-4 flex flex-wrap gap-2">
             {decision.symbol && (
               <Chip tone="accent">
@@ -284,13 +324,13 @@ export default function DecisionTracePage() {
                       title="The adversarial reviewer model that failed to produce a verdict"
                     />
                   </strong>
-                  <span title={redTeamFailureMeta(decision.redTeamVerdict.failureKind).title}>
+                  <span title={redTeamFailureMeta(decision.redTeamVerdict.failureKind, redSeatUnavailable).title}>
                     {redTeamVerdictLabel(
                       decision.redTeamVerdict,
                       decision.policyDecision?.socraticOverride?.applied,
                       decision.status
                     )}{" "}
-                    ({redTeamFailureMeta(decision.redTeamVerdict.failureKind).label})
+                    ({redTeamFailureMeta(decision.redTeamVerdict.failureKind, redSeatUnavailable).label})
                   </span>
                 </div>
                 <p>{decision.redTeamVerdict.reason}</p>
@@ -298,6 +338,15 @@ export default function DecisionTracePage() {
             )}
             <EvidenceList items={visibleDissent} empty={decision.redTeamVerdict ? "" : "No dissent items are attached to this case yet — no adversarial review was triggered."} />
           </TraceSection>
+
+          {/* ST-4692 (owner, Dec 2, 2026: never silently ignore anything): what each team's run
+              did not use, and why, from the linked proposal's receipts. */}
+          <ModelNotesList modelSelection={modelSelection} className="con-card p-4" />
+          {modelNotesUnreadable && (
+            <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+              Model notes for this decision are not loaded on this page.
+            </p>
+          )}
         </div>
 
         <aside className="flex flex-col gap-4">

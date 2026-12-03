@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   HARD_CONSTRAINT_PROMPT_CAP,
   listHardMemoryConstraints,
@@ -16,6 +16,14 @@ import type { TradeProposal } from "../src/lib/types";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { listStrategyOverlays } from "../src/lib/db-overlays";
 import { frameworkOverlayId } from "../src/lib/framework-applier";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-od9-seams-${randomUUID()}.db`)}`;
@@ -564,5 +572,63 @@ describe("recordRedVetoDecisionRow (D5c)", () => {
       reason: "Flawed entry."
     });
     expect(b).toBe(a);
+  });
+
+  it("dates a NEW row at decidedAt (ST-4692 F5) and never moves an existing row's date", async () => {
+    const { getDb, getSocraticDecisionCase, setPolicy, upsertSocraticDecisionCase } = await import("../src/lib/db");
+    const { recordRedVetoDecisionRow } = await import("../src/lib/red-veto-decision");
+    const user = `od9-veto4-${randomUUID()}`;
+    setPolicy({ ...DEFAULT_POLICY, accountNumber: "OD9VETO4", strategyAuthority: "decide" }, user);
+    const runId = `run-${randomUUID()}`;
+    const createdAtOf = (id: string) =>
+      (getDb().prepare("SELECT created_at, updated_at FROM socratic_decisions WHERE id = ? AND user_id = ?").get(id, user) as {
+        created_at: string;
+        updated_at: string;
+      });
+
+    const id = recordRedVetoDecisionRow({
+      userId: user,
+      runId,
+      proposalId: `p1-${randomUUID()}`,
+      accountNumber: "OD9VETO4",
+      authority: "decide",
+      proposal: makeProposal({}),
+      reason: "Flawed entry.",
+      decidedAt: "2026-09-10T14:00:00Z"
+    })!;
+    // Normalised to the app's ISO form; the row's own updated_at is the write time.
+    expect(createdAtOf(id).created_at).toBe("2026-09-10T14:00:00.000Z");
+    expect(getSocraticDecisionCase(id, user)!.createdAt).toBe("2026-09-10T14:00:00.000Z");
+    expect(Date.parse(createdAtOf(id).updated_at)).toBeGreaterThan(Date.parse("2026-11-01T00:00:00.000Z"));
+
+    // A re-veto of the same idea with a DIFFERENT decidedAt keeps the first date.
+    recordRedVetoDecisionRow({
+      userId: user,
+      runId,
+      proposalId: `p2-${randomUUID()}`,
+      accountNumber: "OD9VETO4",
+      authority: "decide",
+      proposal: makeProposal({}),
+      reason: "Flawed entry.",
+      decidedAt: "2026-09-12T09:00:00.000Z"
+    });
+    expect(createdAtOf(id).created_at).toBe("2026-09-10T14:00:00.000Z");
+
+    // The writer itself: createdAt binds the INSERT only, an upsert of an existing id never moves it.
+    upsertSocraticDecisionCase({ ...getSocraticDecisionCase(id, user)!, userId: user, createdAt: "2030-01-01T00:00:00.000Z" });
+    expect(createdAtOf(id).created_at).toBe("2026-09-10T14:00:00.000Z");
+
+    // A decidedAt that is not a time dates the row now (the backfill's instant check then refuses it).
+    const other = recordRedVetoDecisionRow({
+      userId: user,
+      runId,
+      proposalId: `p3-${randomUUID()}`,
+      accountNumber: "OD9VETO4",
+      authority: "decide",
+      proposal: makeProposal({ tradeThesisTag: "mean_reversion_oversold" }),
+      reason: "Flawed entry.",
+      decidedAt: "not a time"
+    })!;
+    expect(Date.parse(createdAtOf(other).created_at)).toBeGreaterThan(Date.parse("2026-11-01T00:00:00.000Z"));
   });
 });

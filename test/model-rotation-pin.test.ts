@@ -24,8 +24,16 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetDbForTesting } from "../src/lib/db";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   resetDbForTesting();
@@ -99,7 +107,8 @@ describe("weightOverrides on weightedRotationPick (the down-weight lever)", () =
       })!;
       // A zero weight is an EXCLUSION for the experiment window, and the pick receipt says so.
       expect(pick.model).not.toBe("gpt-5.5");
-      if (pick.model === "gpt-5.4-nano") expect(pick.weight).toBe(2);
+      // CHANGED (ST-4692): an untouched model with no history is thin-history weight 4 (was 2).
+      if (pick.model === "gpt-5.4-nano") expect(pick.weight).toBe(4);
       downweighted.add(pick.model);
     }
     expect([...downweighted].sort()).toEqual(["gpt-5.4-nano", "gpt-6-astra"]);

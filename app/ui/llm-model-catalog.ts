@@ -6,6 +6,7 @@ import {
   LLM_MODEL_CATALOG,
   type CatalogProviderId
 } from "@/lib/llm-model-catalog";
+import { MODEL_CLASS_PROVIDER_LABELS, MODEL_CLASS_PROVIDER_ORDER } from "@/lib/model-classes";
 
 export type PickerProviderId =
   | CatalogProviderId
@@ -30,45 +31,18 @@ export const CUSTOM_MODEL_ID_SEED = "custom-model-id";
  * Sentinel model id meaning "rotate through all eligible curated models — a different one each
  * run" (comparative-measurement option for accruing attributed history across models on any real
  * broker account). Persisted as-is on policy.llmModel / policy.redTeamLlmModel; the strategy
- * run substitutes a concrete representation-weighted pick at run start (src/lib/model-rotation.ts —
- * models with no resolvable provider key are skipped; models underrepresented in recent rotation
- * history are twice as likely to be picked). Keep the literal in sync with
+ * run substitutes a concrete pick at run start (src/lib/model-rotation.ts — models with no
+ * resolvable provider key are skipped; how the draw is weighted is the seat's rotation mode,
+ * TradingPolicy.llmRotationMode / redTeamRotationMode, ST-4692). Keep the literal in sync with
  * LLM_MODEL_ROTATION_SENTINEL in src/lib/llm-request.ts.
  */
 export const ROTATE_ALL_MODELS_ID = "__rotate__";
-export const ROTATE_ALL_MODELS_LABEL = "Rotate a model pool";
 
-const PROVIDER_LABEL: Record<CatalogProviderId, string> = {
-  openai: "OpenAI",
-  anthropic: "Anthropic",
-  xai: "xAI",
-  gemini: "Google",
-  mistral: "Mistral",
-  moonshot: "Moonshot AI (Kimi)",
-  minimax: "MiniMax",
-  deepseek: "DeepSeek",
-  // Was "Meta (via OpenRouter)" — every catalog model is served over OpenRouter whenever an
-  // OpenRouter credential is configured (src/lib/llm-provider.ts resolveLlmEndpoint), so
-  // singling out Meta implied a routing distinction that does not exist. See
-  // docs/rollouts/2026-09-18-model-catalog-cleanup.md.
-  meta: "Meta"
-};
-
-const PROVIDER_ORDER: CatalogProviderId[] = [
-  "openai",
-  "anthropic",
-  "xai",
-  "gemini",
-  "mistral",
-  "moonshot",
-  "minimax",
-  "deepseek",
-  "meta"
-];
-
-export const CURATED_LLM_MODEL_GROUPS: ModelGroup[] = PROVIDER_ORDER.map((provider) => ({
+// ST-4692: the provider order and labels live in src/lib/model-classes.ts (src/lib cannot import
+// from app/), so the picker and the class views can never drift into two different groupings.
+export const CURATED_LLM_MODEL_GROUPS: ModelGroup[] = MODEL_CLASS_PROVIDER_ORDER.map((provider) => ({
   provider,
-  label: PROVIDER_LABEL[provider],
+  label: MODEL_CLASS_PROVIDER_LABELS[provider],
   options: LLM_MODEL_CATALOG.filter((row) => row.provider === provider).map((row) => ({
     value: row.displaySlug,
     label: row.label,

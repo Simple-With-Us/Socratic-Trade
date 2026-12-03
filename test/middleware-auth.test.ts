@@ -703,7 +703,12 @@ describe("middleware — fail-closed arming (Phase-11 M6)", () => {
     "/api/ops/account-control",
     "/api/ops/fill-reconcile",
     "/api/ops/hwm/recompute",
+    // ST-4692: the read-only run and LLM inspection routes (each keeps its own read-token gate).
+    "/api/ops/llm-errors",
+    "/api/ops/llm-stats",
+    "/api/ops/model-stats",
     "/api/ops/performance",
+    "/api/ops/runs",
     "/api/ops/snapshot",
     "/api/webhooks/congress",
     "/api/webhooks/tradingview",
@@ -739,7 +744,9 @@ describe("middleware — fail-closed arming (Phase-11 M6)", () => {
       "/api/ops",
       "/api/webhooks",
       "/api/framework",
-      "/api/ops/snapshot/child"
+      "/api/ops/snapshot/child",
+      "/api/ops/runs/child",
+      "/api/ops/llm-errors-extra"
     ]) {
       const res = await middleware(makeRequest(path));
       expect(res.status, `${path} must require auth`).toBe(401);

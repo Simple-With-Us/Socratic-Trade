@@ -809,6 +809,14 @@ When investigating **live** strategy runs, multi-account behavior, or production
 bash scripts/fetch-prod-ops-snapshot.sh
 ```
 
+To open one run in full, list every LLM failure with the provider's own message, or read model
+performance, use `bash scripts/fetch-prod-ops-runs.sh` (`runs`, `run RUN_ID`, `errors`,
+`model-stats`, `llm-stats`).  Read `docs/runbooks/ops-run-inspection.md` first.  It says what each
+route returns, how to explain a bad run (errors, then timeline, then proposals), and what each audit
+and error kind means.  `bash scripts/fetch-prod-ops-performance.sh` gives the P&L rollup.  All three
+scripts take `OPS_READ_TOKEN`, else `OPS_DIAGNOSTIC_TOKEN`, from the environment and hand it to curl
+on standard input, never on a command line.
+
 When investigating **CI / Actions runner** health (queued jobs, missing labels), use the
 GitHub API directly (`gh run list`, `gh api repos/.../actions/runners`) — fleet CI is
 GitHub-hosted only. The old `scripts/monitor-coolify-runners.sh` was deleted 2026-07-31

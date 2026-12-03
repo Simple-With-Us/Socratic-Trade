@@ -1,114 +1,94 @@
-// LLM stats aggregator + alias resolver.
+// LLM stats aggregator for the admin page (/admin/llm-stats): every recorded LLM call rolled up
+// by MODEL CLASS.
 //
-// Owner rule 2026-09-23 (Jay, scope clarification): every LLM call is kept FOREVER.  The
-// console page must show TWO side-by-side windows — all-time and the rolling last 90 days —
-// because the long-window numbers are stable for trade-outcome correlation while the short
-// window catches a recent pricing-tier drop or a model swap.
+// Owner rule 2026-09-23 (Jay, scope clarification): every LLM call is kept FOREVER.  The page
+// shows side-by-side windows — all-time and the rolling last 90 days, plus the last 30 days
+// (ST-4692) — because the long-window numbers are stable for trade-outcome correlation while the
+// short windows catch a recent pricing-tier drop or a model swap.
 //
-// Owner rule 2026-09-23 (alias collapsing): single-generation model versions are statistically
-// thin on their own.  ALL opus versions (claude-opus-4-8, claude-opus-5, claude-opus-5.5 when
-// it lands, anthropic/claude-opus-latest, …) collapse into one `opus` bucket.  Same for
-// sonnet, haiku, gemini-hydrogen, grok-latest, deepseek-pro, mistral-large, gpt-5.x, etc.  The
-// pre-canonical `canonicalModelId` already does most of this — this module just exposes the
-// `aliasFamily` map for the console so the legend can name the bucket and the stats rows can
-// group by it.
+// Owner rule 2026-09-23 (collapsing): single-generation model versions are statistically thin
+// on their own, so all versions of one line collapse into one row.
+//
+// ST-4692: the grouping is the class registry (./model-classes), the SAME taxonomy the model
+// stats drawer and the decision ledger use.  This module used to carry its own `ALIAS_FAMILIES`
+// regex table, which disagreed with the catalog (one `gpt-5` bucket mixed Sol, Terra and Luna;
+// GPT-6, MiniMax and Muse had no family at all).  One taxonomy everywhere: a model that no class
+// rule can place keeps its own one-model row, it is never folded into a class.
 
 import { canonicalModelId } from "./model-identity";
 import { getDb } from "./db";
+import { isUnclassifiedModelClass, modelClassIdFor, modelClassInfo } from "./model-classes";
+import { ownModelId } from "./model-own-id";
 
-/** Public alias families the LLM stats console aggregates by.  One entry per "line" of model
- *  (e.g. all opus generations, all gemini hydrogen generations, etc.).  An LLM call whose model id
- *  matches one of these patterns rolls up into that family; everything else gets its own row. */
-export const ALIAS_FAMILIES = [
-  // Anthropic — every opus / sonnet / haiku / fable generation lands here.
-  "opus",
-  "sonnet",
-  "haiku",
-  "fable",
-  // OpenAI — gpt-5.x, gpt-4o, mini, nano
-  "gpt-5",
-  "gpt-4o",
-  "gpt-mini",
-  "gpt-nano",
-  // Google Gemini — flash, flash-lite, pro
-  "gemini-hydrogen",
-  "gemini-flash-lite",
-  "gemini-neon",
-  "gemini-argon",
-  // xAI Grok — every generation
-  "grok",
-  // DeepSeek — r1, pro, flash
-  "deepseek-pro",
-  "deepseek-flash",
-  "deepseek-r1",
-  // Mistral — large / medium / small
-  "mistral-large",
-  "mistral-medium",
-  "mistral-small",
-  // Moonshot / kimi.  (The "llama" family was removed with the Llama models, ST-4589: historical
-  // llama rows now show under their own model id.)
-  "kimi"
-] as const;
-export type AliasFamily = (typeof ALIAS_FAMILIES)[number];
+/** Which calls a stats window covers: every context, or one strategy seat. */
+export type LlmStatsRole = "all" | "green" | "red";
 
-/** Map every alias family to the set of substrings/regexes that identify it.  Match is
- *  case-insensitive.  The order matters — first match wins, so "opus" must come before
- *  "sonnet" (which would otherwise eat "claude-opus" via the "sonnet"-prefix risk; in practice
- *  the patterns here are distinct, but defensively keep opus first). */
-const ALIAS_PATTERNS: ReadonlyArray<readonly [AliasFamily, RegExp]> = [
-  ["opus", /opus/i],
-  ["sonnet", /sonnet/i],
-  ["haiku", /haiku/i],
-  ["fable", /fable/i],
-  // Order matters: gpt-mini + gpt-nano MUST come before gpt-5 because the bare "gpt-5" regex
-  // would otherwise swallow gpt-5.4-nano (the dash is optional and 5.4 starts with 5).  Same
-  // gpt-mini-before-gpt-4o trick.  sol/terra/luna are EXPLICIT patterns below so gpt-5.6-sol
-  // rolls into the gpt-5 family while gpt-5.4-nano stays separate.
-  ["gpt-mini", /\bgpt[-_ ]?(?:4o-mini|4\.1-mini|mini)\b/i],
-  ["gpt-nano", /\bgpt[-_ 0-9.]*nano\b/i],
-  ["gpt-4o", /\bgpt[-_ ]?4o\b/i],
-  // The whole gpt-5 family: bare "gpt-5", gpt-5.5, gpt-5.6-sol, gpt-5.6-luna, gpt-5.6-terra,
-  // and any future gpt-5 variant suffix (dated builds, new codenames, …).  nano/mini
-  // variants are still routed by the earlier gpt-nano / gpt-mini patterns, which win on
-  // order.
-  ["gpt-5", /\bgpt-5(?:[.\d-][^\s]*)?$/i],
-  ["gemini-flash-lite", /gemini[-_ ]?flash[-_ ]?lite/i],
-  ["gemini-hydrogen", /gemini.*hydrogen/i],
-  ["gemini-neon", /gemini.*neon/i],
-  ["gemini-argon", /gemini.*argon/i],
-  ["grok", /grok/i],
-  ["deepseek-r1", /deepseek[-_ ]?r1|deepseek[-_ ]?reasoner/i],
-  ["deepseek-pro", /deepseek[-_ ]?pro/i],
-  ["deepseek-flash", /deepseek[-_ ]?(?:flash|chat|v4-flash)/i],
-  ["mistral-large", /mistral[-_ ]?large/i],
-  ["mistral-medium", /mistral[-_ ]?medium/i],
-  ["mistral-small", /mistral[-_ ]?small/i],
-  ["kimi", /kimi|moonshot/i]
-];
+/**
+ * llm_usage contexts of each seat.  The `-late` contexts (a reply the run had given up on but
+ * the provider still billed) are included: this page is about calls and spend, and that spend
+ * belongs to the seat.
+ */
+export const LLM_STATS_ROLE_CONTEXTS: Readonly<Record<Exclude<LlmStatsRole, "all">, readonly string[]>> = {
+  green: ["strategy", "strategy-late"],
+  // "red-team-retry-late": a late reviewer reply to the owner's manual Red retry (ST-4692 V1).
+  red: ["red-team", "strategy-bear", "red-team-late", "red-team-retry-late"]
+};
 
-/** Resolve a model id (possibly route-qualified like `anthropic/claude-opus-5.5`) to one of the
- *  alias families.  Returns the canonical (catalog) id when no family matches, so the console
- *  still has a stable per-row label for the long tail.  Empty string for null/blank. */
-export function aliasForModel(model: string | null | undefined): { family: AliasFamily | null; label: string } {
-  const canonical = canonicalModelId(model);
-  if (!canonical) return { family: null, label: "" };
-  for (const [family, pattern] of ALIAS_PATTERNS) {
-    if (pattern.test(canonical)) return { family, label: family };
-  }
-  return { family: null, label: canonical };
+/** Normalise a `role` query value; anything unknown means every context. */
+export function parseLlmStatsRole(value: string | null | undefined): LlmStatsRole {
+  return value === "green" || value === "red" ? value : "all";
 }
 
-export interface AliasStatRow {
-  /** Either an alias family ("opus", "sonnet", "gemini-hydrogen") or a canonical id for the long
-   *  tail of models that don't roll up. */
-  alias: string;
-  family: AliasFamily | null;
-  /** Distinct model ids that contributed to this row (e.g. ["claude-opus-4-8", "claude-opus-5",
-   *  "anthropic/claude-opus-latest"] for the opus row).  Empty for empty models. */
-  sourceModels: string[];
-  /** Distinct providers that contributed. */
-  providers: string[];
+/** The `role` query value of GET /api/admin/llm-stats: absent or blank is "all"; otherwise exactly
+ *  "all", "green" or "red".  Anything else is null, which the route answers with 400
+ *  (ST-4692 review: a typo used to read silently as every context). */
+export function parseLlmStatsRoleParam(value: string | null | undefined): LlmStatsRole | null {
+  if (value === null || value === undefined || value.trim() === "") return "all";
+  const trimmed = value.trim();
+  return trimmed === "all" || trimmed === "green" || trimmed === "red" ? trimmed : null;
+}
+
+/** The optional `sinceIso` query value: absent or blank is no custom window; a parseable instant is
+ *  returned as canonical ISO-8601 (so it compares correctly with stored timestamps); anything
+ *  else is null, which the route answers with 400. */
+export function parseLlmStatsSinceIsoParam(value: string | null | undefined): { sinceIso: string | undefined } | null {
+  if (value === null || value === undefined || value.trim() === "") return { sinceIso: undefined };
+  const at = Date.parse(value.trim());
+  if (!Number.isFinite(at)) return null;
+  return { sinceIso: new Date(at).toISOString() };
+}
+
+/** One raw model id behind a class row and how many calls used it. */
+export interface LlmStatsSlugCount {
+  slug: string;
   calls: number;
+}
+
+export interface LlmClassStatRow {
+  /** Class id from the registry ("google-pro"), or "unclassified:<model>" for a model no class
+   *  rule can place, or "" for rows recorded without a model. */
+  classId: string;
+  /** "Gemini Pro", "GPT Sol", ...; the model's own id for an unclassified row. */
+  label: string;
+  provider: string;
+  providerLabel: string;
+  /** Models the class offers today (empty for a retired or unclassified class). */
+  currentModels: string[];
+  retiredClass: boolean;
+  unclassified: boolean;
+  /** The models requested, each under its own id (D7), with how many recorded rows (successful
+   *  calls and failed attempts) each has, most-used first. */
+  sourceModels: LlmStatsSlugCount[];
+  /** Concrete models the providers answered with (llm_usage.served_model, by own id), where recorded. */
+  servedModels: LlmStatsSlugCount[];
+  /** Distinct transports that carried the calls. */
+  providers: string[];
+  /** Successful calls: rows whose status is NULL or "success" (D8).  Failed attempts are in
+   *  failedCalls, never here. */
+  calls: number;
+  /** Rows recorded with a failed status (error, timeout, canceled, or any other non-success). */
+  failedCalls: number;
+  /** Tokens and cost cover every recorded row, failed attempts included: the provider billed them. */
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
@@ -117,32 +97,39 @@ export interface AliasStatRow {
   errorCalls: number;
   timeoutCalls: number;
   canceledCalls: number;
-  /** p50/p95/p99 over latency_ms WHERE latency_ms IS NOT NULL.  Null when no row had latency. */
+  /** p50/p95/p99 over latency_ms of successful calls (status NULL or "success", D8) that recorded
+   *  one.  Null when no such row had latency. */
   latencyP50: number | null;
   latencyP95: number | null;
   latencyP99: number | null;
   latencySamples: number;
 }
 
-export interface AliasStatsOptions {
+export interface LlmStatsOptions {
   /** ISO-8601 lower bound (inclusive).  undefined = no lower bound (all-time). */
   sinceIso?: string;
   /** Optional user_id filter (admin can scope to a single tenant). undefined = all users. */
   userId?: string;
+  /** Limit to one strategy seat's contexts.  undefined / "all" = every context. */
+  role?: LlmStatsRole;
 }
 
-/** Aggregate llm_usage rows into per-alias stat rows.  Two windows are produced by calling this
- *  once with no `sinceIso` (all-time) and once with `sinceIso = now - 90d` (rolling quarter).
+const UNKNOWN_MODEL_LABEL = "(unknown)";
+
+/** A successful call (D8): status NULL (a legacy row), blank, or "success".  Every other status is
+ *  a failed attempt.  The same rule as the model stats sheet (src/lib/model-stats-report.ts). */
+const SUCCESS_STATUS_SQL = "(status IS NULL OR TRIM(status) IN ('', 'success'))";
+
+/** Aggregate llm_usage rows into per-class stat rows for one window.
  *
- *  Implementation note: the sums aggregate per model in SQL (GROUP BY model, provider,
- *  cost_source) so the unbounded all-time window materializes O(distinct models) grouped rows
- *  instead of O(all LLM calls) raw rows — the ledger is kept forever, so raw-row
- *  materialization would grow without bound.  Alias buckets still merge in JS because
- *  `aliasForModel` is deterministic per model id; the merge is exact (sums, status counts,
- *  distinct source-model/provider sets).  Latency percentiles come from a second narrow
- *  query that only touches rows with a recorded latency, so the merged distributions are
- *  identical to a full-row scan. */
-export function aggregateLlmStats(opts: AliasStatsOptions = {}): AliasStatRow[] {
+ *  Implementation note: the sums aggregate per model in SQL (GROUP BY model, served_model,
+ *  provider, cost_source) so the unbounded all-time window materializes O(distinct models)
+ *  grouped rows instead of O(all LLM calls) raw rows — the ledger is kept forever, so raw-row
+ *  materialization would grow without bound.  Class buckets merge in JS because the class of a
+ *  model id is deterministic; the merge is exact (sums, status counts, per-id call counts).
+ *  Latency percentiles come from a second narrow query that only touches rows with a recorded
+ *  latency, so the merged distributions are identical to a full-row scan. */
+export function aggregateLlmStats(opts: LlmStatsOptions = {}): LlmClassStatRow[] {
   const db = getDb();
 
   const params: unknown[] = [];
@@ -155,12 +142,19 @@ export function aggregateLlmStats(opts: AliasStatsOptions = {}): AliasStatRow[] 
     where.push("user_id = ?");
     params.push(opts.userId);
   }
+  if (opts.role === "green" || opts.role === "red") {
+    const contexts = LLM_STATS_ROLE_CONTEXTS[opts.role];
+    where.push(`context IN (${contexts.map(() => "?").join(", ")})`);
+    params.push(...contexts);
+  }
   const filter = where.join(" AND ");
 
   interface GroupRow {
     model: string | null;
+    served_model: string | null;
     provider: string | null;
     cost_source: string | null;
+    recorded: number;
     calls: number;
     prompt_tokens: number;
     completion_tokens: number;
@@ -172,8 +166,9 @@ export function aggregateLlmStats(opts: AliasStatsOptions = {}): AliasStatRow[] 
   }
   const groups = db
     .prepare(
-      `SELECT model, provider, cost_source,
-              COUNT(*) AS calls,
+      `SELECT model, served_model, provider, cost_source,
+              COUNT(*) AS recorded,
+              SUM(CASE WHEN ${SUCCESS_STATUS_SQL} THEN 1 ELSE 0 END) AS calls,
               COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
               COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
               COALESCE(SUM(total_tokens), 0) AS total_tokens,
@@ -182,72 +177,103 @@ export function aggregateLlmStats(opts: AliasStatsOptions = {}): AliasStatRow[] 
               SUM(CASE WHEN status = 'timeout' THEN 1 ELSE 0 END) AS timeout_calls,
               SUM(CASE WHEN status = 'canceled' THEN 1 ELSE 0 END) AS canceled_calls
        FROM llm_usage WHERE ${filter}
-       GROUP BY model, provider, cost_source`
+       GROUP BY model, served_model, provider, cost_source`
     )
     .all(...params) as GroupRow[];
 
-  const buckets = new Map<string, AliasStatRow>();
-  const bucketFor = (model: string | null): AliasStatRow => {
-    const { family, label } = aliasForModel(model);
-    const key = label || "(unknown)";
-    let bucket = buckets.get(key);
+  interface Bucket {
+    row: LlmClassStatRow;
+    sourceCalls: Map<string, number>;
+    servedCalls: Map<string, number>;
+  }
+  const buckets = new Map<string, Bucket>();
+  const bucketFor = (model: string | null): Bucket => {
+    const classId = modelClassIdFor(model);
+    let bucket = buckets.get(classId);
     if (!bucket) {
+      const info = classId ? modelClassInfo(classId) : undefined;
       bucket = {
-        alias: key,
-        family,
-        sourceModels: [],
-        providers: [],
-        calls: 0,
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0,
-        billedCostUsd: 0,
-        estimatedCostUsd: 0,
-        errorCalls: 0,
-        timeoutCalls: 0,
-        canceledCalls: 0,
-        latencyP50: null,
-        latencyP95: null,
-        latencyP99: null,
-        latencySamples: 0
+        row: {
+          classId,
+          // An unplaced model is shown under its own (canonical) id, never a made-up family.
+          label: info ? info.label || canonicalModelId(model) || UNKNOWN_MODEL_LABEL : UNKNOWN_MODEL_LABEL,
+          provider: info?.provider ?? "other",
+          providerLabel: info?.providerLabel ?? "Other",
+          currentModels: info?.current ?? [],
+          retiredClass: info?.retiredClass ?? true,
+          unclassified: !classId || isUnclassifiedModelClass(classId),
+          sourceModels: [],
+          servedModels: [],
+          providers: [],
+          calls: 0,
+          failedCalls: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          billedCostUsd: 0,
+          estimatedCostUsd: 0,
+          errorCalls: 0,
+          timeoutCalls: 0,
+          canceledCalls: 0,
+          latencyP50: null,
+          latencyP95: null,
+          latencyP99: null,
+          latencySamples: 0
+        },
+        sourceCalls: new Map(),
+        servedCalls: new Map()
       };
-      buckets.set(key, bucket);
+      buckets.set(classId, bucket);
     }
     return bucket;
   };
 
   for (const g of groups) {
     const bucket = bucketFor(g.model);
-    bucket.calls += g.calls;
-    bucket.promptTokens += g.prompt_tokens;
-    bucket.completionTokens += g.completion_tokens;
-    bucket.totalTokens += g.total_tokens;
+    const row = bucket.row;
+    row.calls += g.calls;
+    row.failedCalls += g.recorded - g.calls;
+    row.promptTokens += g.prompt_tokens;
+    row.completionTokens += g.completion_tokens;
+    row.totalTokens += g.total_tokens;
     if (g.cost_source === "billed") {
-      bucket.billedCostUsd += g.cost_usd;
+      row.billedCostUsd += g.cost_usd;
     } else {
       // "estimated" or a legacy row without cost_source — estimated by default
       // (matches the legacy treatment of rows that predate cost provenance).
-      bucket.estimatedCostUsd += g.cost_usd;
+      row.estimatedCostUsd += g.cost_usd;
     }
-    bucket.errorCalls += g.error_calls;
-    bucket.timeoutCalls += g.timeout_calls;
-    bucket.canceledCalls += g.canceled_calls;
-    if (g.model && !bucket.sourceModels.includes(g.model)) bucket.sourceModels.push(g.model);
-    if (g.provider && !bucket.providers.includes(g.provider)) bucket.providers.push(g.provider);
+    row.errorCalls += g.error_calls;
+    row.timeoutCalls += g.timeout_calls;
+    row.canceledCalls += g.canceled_calls;
+    // Each model under its OWN id (lead decision D7): routing spellings of one model are one line
+    // ("~google/gemini-flash-latest" and "google/gemini-flash-latest"); an earlier model is never
+    // folded onto the current one.
+    // The composition counts every recorded row (successful calls and failed attempts), so a class
+    // made only of failed attempts still says which ids it is made of.
+    const source = ownModelId(g.model) || (g.model ?? "");
+    if (source) bucket.sourceCalls.set(source, (bucket.sourceCalls.get(source) ?? 0) + g.recorded);
+    const served = typeof g.served_model === "string" ? g.served_model.trim() : "";
+    if (served) {
+      const servedId = ownModelId(served) || served;
+      bucket.servedCalls.set(servedId, (bucket.servedCalls.get(servedId) ?? 0) + g.recorded);
+    }
+    if (g.provider && !row.providers.includes(g.provider)) row.providers.push(g.provider);
   }
 
-  // Latency percentiles: only rows that actually recorded a latency participate.  Merging
+  // Latency percentiles: only successful calls that recorded a latency participate (D8, cs-v2): a
+  // failed reply is not a response-time sample, the same rule as the model stats sheet.  Merging
   // the per-row samples in JS yields the exact same order statistics as a full scan.
   interface LatRow {
     model: string | null;
     latency_ms: number;
   }
   const latRows = db
-    .prepare(`SELECT model, latency_ms FROM llm_usage WHERE ${filter} AND latency_ms IS NOT NULL`)
+    .prepare(`SELECT model, latency_ms FROM llm_usage WHERE ${filter} AND latency_ms IS NOT NULL AND ${SUCCESS_STATUS_SQL}`)
     .all(...params) as LatRow[];
   const latencies = new Map<string, number[]>();
   for (const r of latRows) {
-    const key = aliasForModel(r.model).label || "(unknown)";
+    const key = modelClassIdFor(r.model);
     let list = latencies.get(key);
     if (!list) {
       list = [];
@@ -261,30 +287,41 @@ export function aggregateLlmStats(opts: AliasStatsOptions = {}): AliasStatRow[] 
     const bucket = buckets.get(key);
     if (!bucket) continue;
     list.sort((a, b) => a - b);
-    bucket.latencySamples = list.length;
-    bucket.latencyP50 = pctile(list, 0.5);
-    bucket.latencyP95 = pctile(list, 0.95);
-    bucket.latencyP99 = pctile(list, 0.99);
+    bucket.row.latencySamples = list.length;
+    bucket.row.latencyP50 = pctile(list, 0.5);
+    bucket.row.latencyP95 = pctile(list, 0.95);
+    bucket.row.latencyP99 = pctile(list, 0.99);
   }
 
+  const byCalls = (counts: Map<string, number>): LlmStatsSlugCount[] =>
+    [...counts.entries()].map(([slug, calls]) => ({ slug, calls })).sort((a, b) => b.calls - a.calls || a.slug.localeCompare(b.slug));
   // Sort by total cost descending so the priciest rows surface first.
-  const out = Array.from(buckets.values());
-  out.sort((a, b) => b.billedCostUsd + b.estimatedCostUsd - (a.billedCostUsd + a.estimatedCostUsd));
+  const out = Array.from(buckets.values()).map((bucket) => ({
+    ...bucket.row,
+    sourceModels: byCalls(bucket.sourceCalls),
+    servedModels: byCalls(bucket.servedCalls)
+  }));
+  out.sort((a, b) => b.billedCostUsd + b.estimatedCostUsd - (a.billedCostUsd + a.estimatedCostUsd) || b.calls - a.calls);
   return out;
 }
 
-/** Convenience: aggregate both all-time and last-90d windows in one call.  The console page
- *  uses this so a single network round-trip returns the two side-by-side windows the owner
- *  asked for ("all-time stats for opus, last 3 months stats for opus"). */
-export function aggregateLlmStatsDualWindow(opts: { userId?: string; now?: Date } = {}): {
-  allTime: AliasStatRow[];
-  last90d: AliasStatRow[];
-} {
+export interface LlmStatsWindows {
+  allTime: LlmClassStatRow[];
+  last90d: LlmClassStatRow[];
+  last30d: LlmClassStatRow[];
+}
+
+/** Aggregate the page's three windows in one call: all-time, last 90 days, last 30 days.  A
+ *  single network round-trip returns them side by side ("all-time stats for opus, last 3 months
+ *  stats for opus"). */
+export function aggregateLlmStatsWindows(opts: { userId?: string; role?: LlmStatsRole; now?: Date } = {}): LlmStatsWindows {
   const now = opts.now ?? new Date();
-  const sinceIso = new Date(now.getTime() - 90 * 24 * 3600 * 1000).toISOString();
+  const base: LlmStatsOptions = { ...(opts.userId ? { userId: opts.userId } : {}), ...(opts.role ? { role: opts.role } : {}) };
+  const since = (days: number) => new Date(now.getTime() - days * 24 * 3600 * 1000).toISOString();
   return {
-    allTime: aggregateLlmStats(opts.userId ? { userId: opts.userId } : {}),
-    last90d: aggregateLlmStats({ ...(opts.userId ? { userId: opts.userId } : {}), sinceIso })
+    allTime: aggregateLlmStats(base),
+    last90d: aggregateLlmStats({ ...base, sinceIso: since(90) }),
+    last30d: aggregateLlmStats({ ...base, sinceIso: since(30) })
   };
 }
 

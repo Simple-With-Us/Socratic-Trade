@@ -46,6 +46,7 @@ import { useDirtyActionGuard } from "../lib/useDirtyGuard";
 import type { ConsoleTheme } from "../lib/useConsoleTheme";
 import { sonnerToast } from "../lib/sonner-toast";
 import { BREAKER_FIRED_NOTE } from "@/lib/guardrail-copy";
+import { runSummaryWithoutNotes } from "@/lib/run-summary-notes";
 import { Btn, Chip, Dot, Meter, TextInput } from "../ui/primitives";
 import { Sheet } from "../ui/sheet";
 import { useAnchoredMenu, useMenuInitialFocus } from "../ui/use-anchored-menu";
@@ -642,17 +643,25 @@ export function deriveRunBlock(snapshot: DashboardSnapshot): RunBlock | null {
 
 /** Map a refusal from POST /api/strategy/run (412 LLM gate, 400 failed run)
  *  onto a reason + the screen that fixes it. Matching is on the server's own
- *  summary strings (src/lib/strategy.ts / llm-required.ts). */
-function classifyRunFailure(message: string, status?: number): RunBlock {
-  const m = message.toLowerCase();
+ *  summary strings (src/lib/strategy.ts / llm-required.ts).  Exported for tests. */
+/** The words of the run's 412 when no chosen Green model and no named fallback can start
+ *  ("No model in the Green Model(s) list can run: ...", src/lib/model-rotation.ts), lower case. */
+const GREEN_MODELS_CANNOT_RUN_MARKER = "no model in the green model(s) list can run";
+
+export function classifyRunFailure(message: string, status?: number): RunBlock {
+  // ST-4692 repair (web-1): the run's model notes ("Usage budget: ...", "Green Team: ...") are
+  // left out of the match, so a note never decides the title; the detail still shows them.
+  const m = runSummaryWithoutNotes(message).toLowerCase();
   // A 412 fires for two DIFFERENT reasons the sheet must not conflate: the team-model CHOICE is
   // missing (LLM_MODEL_REQUIRED_STRATEGY_MESSAGE — fix under the model pickers), or a provider KEY
   // is missing (everything else — fix under API keys). Titling a model-choice refusal "No LLM key
   // is configured" sent the owner hunting through API keys that were fine — match the choice
   // message FIRST, on the server's own string.
+  // ST-4692 (owner rulings 3 and 4, Dec 2, 2026): a Green Team drawing from several models is
+  // "Green Model(s)" on screen; the titles never say Model Set or the retired word "Rotation".
   if (m.includes(LLM_ROTATION_AVAILABILITY_UNAVAILABLE_STRATEGY_MESSAGE.toLowerCase())) {
     return {
-      title: "Rotation Couldn't Check Models",
+      title: "Green Model(s) Couldn't Be Checked",
       detail: message,
       fixHref: "/console/strategy#models",
       fixLabel: "Open Strategy → Models"
@@ -660,10 +669,21 @@ function classifyRunFailure(message: string, status?: number): RunBlock {
   }
   if (m.includes(LLM_ROTATION_EMPTY_POOL_STRATEGY_MESSAGE.toLowerCase())) {
     return {
-      title: "Rotation has no keyed model to serve",
+      title: "No Green Model Has a Key",
       detail: message,
       fixHref: "/console/connections#api-keys",
       fixLabel: "Open Connections → API keys"
+    };
+  }
+  // Owner ruling 7: the run's precheck names every chosen model and named fallback that cannot
+  // start, each with its reason (src/lib/model-rotation.ts), so the reason may be a key, a route
+  // or a model no longer offered: the title says no model can run, not that a key is missing.
+  if (m.includes(GREEN_MODELS_CANNOT_RUN_MARKER)) {
+    return {
+      title: "No Green Model Can Run",
+      detail: message,
+      fixHref: "/console/strategy#models",
+      fixLabel: "Open Strategy → Models"
     };
   }
   if (m.includes(LLM_MODEL_REQUIRED_STRATEGY_MESSAGE.toLowerCase())) {

@@ -2,11 +2,19 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import RawDatabase from "better-sqlite3";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { estimateReviewNotional } from "../src/lib/alpaca";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { evaluateTradeProposal } from "../src/lib/policy";
 import type { EquityPosition, Portfolio, TradeProposal, TradingPolicy } from "../src/lib/types";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-hardening-${randomUUID()}.db`)}`;
@@ -101,7 +109,8 @@ describe("runMigrations — versioned schema migrations", () => {
     } = await import("../src/lib/db");
     const db = getDb();
     // One concrete head expectation: a merge that drops or renumbers a migration must fail here.
-    expect(latestMigrationVersion()).toBe(109);
+    // 113 = main's 109 (audit_events_user_index) followed by ST-4692's 110-113.
+    expect(latestMigrationVersion()).toBe(113);
     expect(getSchemaVersion(db)).toBe(latestMigrationVersion());
 
     upsertConnectedAccount({

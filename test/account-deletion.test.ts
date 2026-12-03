@@ -1,8 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { userIdForEmail } from "../src/lib/auth/identity";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const originalEnv = { DATABASE_URL: process.env.DATABASE_URL, OPENROUTER_MANAGEMENT_KEY: process.env.OPENROUTER_MANAGEMENT_KEY };
+afterAll(() => {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 const vectorMocks = vi.hoisted(() => ({
   purgePrivateVectorRecordsForUser: vi.fn()
@@ -154,6 +164,127 @@ describe("account deletion", () => {
     const result = await deletion.confirmAndDeleteAccount({ userId, email, body: confirmation(email) });
     expect(result.ok).toBe(true);
     expect(count()).toBe(0); // the sweep deleted the reservation row
+  });
+
+  it("erases the user's scope-keyed OpenRouter usage rows and leaves every other scope (ST-4692)", async () => {
+    const db = await import("../src/lib/db");
+    const deletion = await import("../src/lib/account-deletion");
+    const email = "openrouter-records-delete@example.com";
+    const userId = userIdForEmail(email);
+    // openrouter_activity_daily has no user_id column: a user's rows carry scope 'user:<userId>',
+    // so the generic user_id loop cannot reach them.
+    const insert = db.getDb().prepare(
+      `INSERT INTO openrouter_activity_daily (scope, date, model, model_permaslug, endpoint_id, usage_usd, requests, fetched_at)
+       VALUES (?, ?, 'google/gemini-4-carbon', 'google/gemini-4-carbon-20261120', '', 1.5, 10, '2026-11-29T00:00:00.000Z')`
+    );
+    insert.run(`user:${userId}`, "2026-11-27");
+    insert.run(`user:${userId}`, "2026-11-28");
+    // Kept: another user, a user id that merely starts with this one, and a non-user scope.
+    insert.run("user:someone-else", "2026-11-28");
+    insert.run(`user:${userId}-2`, "2026-11-28");
+    insert.run("operator", "2026-11-28");
+    const scopes = () =>
+      (db.getDb().prepare("SELECT scope FROM openrouter_activity_daily ORDER BY scope, date").all() as Array<{ scope: string }>).map((row) => row.scope);
+    expect(scopes().filter((scope) => scope === `user:${userId}`)).toHaveLength(2);
+    // openrouter_model_hourly (migration 113) is keyed the same way: per-hour timing by scope.
+    const insertHour = db.getDb().prepare(
+      `INSERT INTO openrouter_model_hourly (scope, hour, model_permaslug, request_count, p50_generation_ms, fetched_at)
+       VALUES (?, ?, 'google/gemini-4-carbon-20261120', 3, 41000, '2026-11-29T00:00:00.000Z')`
+    );
+    insertHour.run(`user:${userId}`, "2026-11-28 14:00:00");
+    insertHour.run(`user:${userId}`, "2026-11-28 15:00:00");
+    insertHour.run(`user:${userId}`, "2026-11-28 16:00:00");
+    insertHour.run("user:someone-else", "2026-11-28 14:00:00");
+    insertHour.run(`user:${userId}-2`, "2026-11-28 14:00:00");
+    const hourScopes = () =>
+      (db.getDb().prepare("SELECT scope FROM openrouter_model_hourly ORDER BY scope, hour").all() as Array<{ scope: string }>).map((row) => row.scope);
+    expect(hourScopes().filter((scope) => scope === `user:${userId}`)).toHaveLength(3);
+
+    // The permanent decision ledger (migration 111) is keyed by user_id and goes with the account
+    // (ledger-engine-9a: the erasure itself is exercised here, not only the table list).
+    const insertDecision = db.getDb().prepare(
+      `INSERT INTO model_decision_ledger (id, user_id, decided_at, symbol, side, proposal_status, first_recorded_at, updated_at)
+       VALUES (?, ?, '2026-11-20T15:00:00.000Z', 'AAPL', 'buy', 'filled', '2026-11-20T15:00:00.000Z', '2026-11-20T15:00:00.000Z')`
+    );
+    insertDecision.run(`prop-${randomUUID()}`, userId);
+    insertDecision.run(`prop-${randomUUID()}`, "someone-else");
+    const decisionsOf = (owner: string) =>
+      (db.getDb().prepare("SELECT COUNT(*) AS c FROM model_decision_ledger WHERE user_id = ?").get(owner) as { c: number }).c;
+    expect(decisionsOf(userId)).toBe(1);
+
+    // The records sync keeps its progress in durable_state, keyed by the opaque account token.
+    const syncKey = db.accountSubjectToken(userId);
+    const otherSyncKey = db.accountSubjectToken("someone-else");
+    const insertSync = db.getDb().prepare(
+      "INSERT INTO durable_state (namespace, key, value, updated_at) VALUES (?, ?, '{}', '2026-11-29T00:00:00.000Z')"
+    );
+    insertSync.run("openrouter-records-sync", syncKey);
+    insertSync.run("openrouter-records-sync", otherSyncKey);
+    insertSync.run("some-other-namespace", syncKey);
+    const syncKeys = () =>
+      db.getDb().prepare("SELECT namespace, key FROM durable_state WHERE namespace IN ('openrouter-records-sync', 'some-other-namespace')").all() as Array<{ namespace: string; key: string }>;
+    expect(syncKeys()).toHaveLength(3);
+
+    const prepared = deletion.prepareAccountDeletion({ userId, email });
+    // The scope preview counts them, so the erasure audit records what was removed.
+    expect(prepared.counts.openrouter_activity_daily).toBe(2);
+    expect(prepared.counts.openrouter_model_hourly).toBe(3);
+    const result = await deletion.confirmAndDeleteAccount({ userId, email, body: confirmation(email) });
+    expect(result.ok).toBe(true);
+    expect(result.counts.openrouter_activity_daily).toBe(2);
+    expect(result.counts.openrouter_model_hourly).toBe(3);
+    expect(scopes()).toEqual(["operator", `user:${userId}-2`, "user:someone-else"].sort());
+    expect(hourScopes()).toEqual([`user:${userId}-2`, "user:someone-else"].sort());
+    expect(decisionsOf(userId)).toBe(0);
+    expect(decisionsOf("someone-else")).toBe(1);
+    // The sync-state row went with the account; another account's row and another namespace's
+    // row under the same key are untouched.
+    const remaining = syncKeys().map((row) => `${row.namespace}|${row.key}`).sort();
+    expect(remaining).toEqual(
+      [`openrouter-records-sync|${otherSyncKey}`, `some-other-namespace|${syncKey}`].sort()
+    );
+
+    // Erased rows stay erased: a records sync for the deleted account is refused by the permanent
+    // write fence before it contacts OpenRouter, so the user's scope is never refilled.  The fence
+    // is checked before the keys, so this is the fence answering, not the key the erasure removed.
+    const records = await import("../src/lib/openrouter-records");
+    process.env.OPENROUTER_MANAGEMENT_KEY = "test-management-key";
+    try {
+      let asked = 0;
+      const fetcher = (async () => {
+        asked += 1;
+        return { ok: true, status: 200, json: async () => ({ data: { data: [] } }) } as unknown as Response;
+      }) as unknown as typeof fetch;
+      const synced = await records.syncOpenRouterRecords(userId, { force: true, fetcher, requestDelayMs: 0 });
+      expect(synced.status).toBe("fenced");
+      expect(asked).toBe(0);
+      // Nothing was written for the account: no sync-state row came back either.
+      expect(syncKeys().filter((row) => row.key === syncKey && row.namespace === "openrouter-records-sync")).toEqual([]);
+      expect(scopes().filter((scope) => scope === `user:${userId}`)).toHaveLength(0);
+      expect(hourScopes().filter((scope) => scope === `user:${userId}`)).toHaveLength(0);
+    } finally {
+      delete process.env.OPENROUTER_MANAGEMENT_KEY;
+    }
+  });
+
+  it("lists every table keyed by a user scope instead of a user_id for erasure (ST-4692 review 13)", async () => {
+    // account-deletion-coverage.test.ts finds user tables by their user_id column, so a table that
+    // keys a user by `scope = 'user:<id>'` would escape erasure with every test green.  Derived from
+    // the migrated schema, not a pinned list.
+    const db = await import("../src/lib/db");
+    const deletion = await import("../src/lib/account-deletion");
+    const database = db.getDb();
+    const tables = (database.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Array<{ name: string }>).map(
+      (row) => row.name
+    );
+    const scopeKeyed = tables
+      .filter((table) => {
+        const columns = (database.prepare(`PRAGMA table_info(${JSON.stringify(table)})`).all() as Array<{ name: string }>).map((column) => column.name);
+        return columns.includes("scope") && !columns.includes("user_id");
+      })
+      .sort();
+    expect(scopeKeyed.length).toBeGreaterThan(0);
+    expect(scopeKeyed).toEqual([...deletion.DELETE_TABLES_BY_USER_SCOPE_FOR_TEST].sort());
   });
 
   it("keeps local data and the durable request retryable when provider purge fails", async () => {

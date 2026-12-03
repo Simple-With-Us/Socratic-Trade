@@ -27,6 +27,13 @@
  *     never enters the prompt. One COUNTEREXAMPLE slot is reserved from the over-ask set when
  *     any opposite-sign neighbor exists.
  *
+ *     ST-4692: a card now also says WHAT HAPPENED to the idea (executed, halved by Red, vetoed
+ *     by Red, blocked), the critic's one-line argument, the outcome with its horizon ladder, and
+ *     the proposer / reviewer model classes. Those facts are hydrated from SQLite at read time
+ *     (decision-memory-hydration.ts, one batched lookup per retrieval), so vectors written before
+ *     the change get the richer card with no re-embedding. COUNTEREXAMPLE now means "outcome sign
+ *     differs from the majority of the analogs shown", for decision cases as well as closed lots.
+ *
  *     ST-4539 added the missing same-symbol/strategy/setup weighting: because the pass is
  *     cross-symbol by design, the fetched set is re-ranked boost-only by
  *     `past-decision-cases.ts`'s `applyPastCaseAffinityWeighting` before the top-k slice.
@@ -37,7 +44,27 @@
  */
 import { envFlagOn } from "./rag/env-flag";
 import { normalizeSymbol } from "./money";
+import {
+  compactHorizonLadder,
+  decisionActionLabel,
+  decisionRedVerdict,
+  finalActionToken,
+  isAppRuleWrittenIdea,
+  isExitSide,
+  modelClassDisplayLabel,
+  modelIdentityMetadata,
+  parseDecisionRedVerdict,
+  PROPOSER_LABEL_APP_RULE,
+  PROPOSER_LABEL_OWNER,
+  redReviewFlags,
+  redReviewMetadata,
+  scrubRedReviewFailureText,
+  UNGRADED_FINAL_ACTIONS,
+  type DecisionRedVerdict,
+  type RedReviewFlags
+} from "./decision-memory-facts";
 import { enqueueMemoryWrite } from "./db-memory-outbox";
+import { isRecord } from "./is-record";
 import type { ContextDocument, RetrievalStatus, RetrievedChunk, StoreContextsResult } from "./vector-db";
 import type { FillEvent, FillSource, MarketFactorBreakdown, TradeProposal } from "./types";
 import { bumpVectorDocRetrieved } from "./db-memory-lifecycle";
@@ -133,6 +160,18 @@ export interface ClosedLotExperienceInput {
   riskExit: boolean;
   mae?: number;
   mfe?: number;
+  /**
+   * ST-4692: who proposed and who reviewed the ENTRY proposal, and Red's verdict on it, read from
+   * the entry fill's proposal snapshot. METADATA only, never embedded text (model identity in the
+   * text would pull analogs toward "same model" instead of "same situation").
+   */
+  entryProposedByModel?: string;
+  entryReviewedByModel?: string;
+  entryRedVerdict?: DecisionRedVerdict;
+  /** What the entry proposal's flags prove about how Red's verdict was handled (a half size that
+   *  went to the owner at full size, an override), so the card never claims a haircut or an owner
+   *  approval the record does not show. */
+  entryRedReviewFlags?: RedReviewFlags;
 }
 
 /**
@@ -193,6 +232,12 @@ export function buildClosedLotExperienceDocument(input: ClosedLotExperienceInput
       doc_type: "socratic-decision",
       memory_kind: "experience",
       memory_scope: "account",
+      // ST-4692: same identity keys as a decision case (socratic-memory.ts). A closed lot is by
+      // definition an executed idea; `red_verdict` is what lets a card say Red halved it.
+      ...modelIdentityMetadata({ greenModel: input.entryProposedByModel, redModel: input.entryReviewedByModel }),
+      ...(input.entryRedVerdict ? { red_verdict: input.entryRedVerdict } : {}),
+      ...(input.entryRedReviewFlags ? redReviewMetadata(input.entryRedReviewFlags) : {}),
+      executed: true,
       side: input.side,
       return_pct: round2(input.returnPct),
       pnl_usd: round2(input.pnl),
@@ -226,6 +271,35 @@ function proposalFromFillRaw(fill: FillEvent | undefined): (TradeProposal & Reco
   const proposal = (raw as Record<string, unknown>).proposal;
   if (!proposal || typeof proposal !== "object") return undefined;
   return proposal as TradeProposal & Record<string, unknown>;
+}
+
+/**
+ * Proposer / reviewer / Red verdict of the entry proposal (ST-4692). The fill snapshot holds the
+ * proposal as it stood at fill time, so the reviewer is the LAST one (a proposal can be re-reviewed
+ * and keeps only its last review). No snapshot means no claim: every field stays undefined.
+ */
+function entryModelFactsFromProposal(
+  proposal: (TradeProposal & Record<string, unknown>) | undefined
+): Pick<ClosedLotExperienceInput, "entryProposedByModel" | "entryReviewedByModel" | "entryRedVerdict" | "entryRedReviewFlags"> {
+  if (!proposal) return {};
+  const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+  const verdict =
+    proposal.redTeamVerdict && typeof proposal.redTeamVerdict === "object" ? proposal.redTeamVerdict : undefined;
+  const proposedBy = text(proposal.proposedByModel);
+  const reviewedBy = text(proposal.reviewedByModel) ?? text(verdict?.model);
+  const finalSizeReview =
+    proposal.finalSizeReview && typeof proposal.finalSizeReview === "object" ? proposal.finalSizeReview : undefined;
+  return {
+    ...(proposedBy ? { entryProposedByModel: proposedBy } : {}),
+    ...(reviewedBy ? { entryReviewedByModel: reviewedBy } : {}),
+    entryRedVerdict: decisionRedVerdict(verdict),
+    entryRedReviewFlags: redReviewFlags({
+      verdict,
+      rationale: typeof proposal.rationale === "string" ? proposal.rationale : undefined,
+      // The owner consented to the final broker-adjusted size (strategy-execution.ts).
+      ownerOverride: Boolean(text(finalSizeReview?.ownerOverrideAppliedAt))
+    })
+  };
 }
 
 function factorBreakdownFromFillRaw(fill: FillEvent | undefined): MarketFactorBreakdown | undefined {
@@ -376,7 +450,8 @@ export async function recordClosedLotExperienceCore(
             : undefined),
         riskExit,
         mae: lot.mae,
-        mfe: lot.mfe
+        mfe: lot.mfe,
+        ...entryModelFactsFromProposal(entryProposal)
       });
     });
 
@@ -483,7 +558,8 @@ export async function listClosedLotExperienceDocumentsForAccount(input: {
         exitRationale: exitProposal?.rationale,
         riskExit,
         mae: lot.mae,
-        mfe: lot.mfe
+        mfe: lot.mfe,
+        ...entryModelFactsFromProposal(entryProposal)
       });
     });
 }
@@ -594,7 +670,23 @@ function chunkMeta(chunk: RetrievedChunk, key: string): unknown {
 const ANALOG_CARD_MAX_CHARS = 1500;
 const ANALOG_CARD_MAX_LINES = 12;
 const ANALOG_CARD_CAP = 8;
-const ANALOG_BLOCK_MAX_CHARS = 6000;
+/**
+ * Size of the whole analog block (header plus cards).  Raised from 6,000 in ST-4692: the cards
+ * gained the action / outcome / critic / models lines, so a full card is about 1,040 characters
+ * where it was about 650, and the old cap dropped the block from eight analogs to five.  The
+ * owner asked for the models to make MORE use of past decisions, so the cap follows the card:
+ * eight full cards (8 x about 1,040), the header (about 650 since it states the sign convention
+ * and what is not graded), the separators and the COUNTEREXAMPLE labels (on at most half the
+ * cards) come to about 9,100.  The fit measures each candidate block with the labels it will
+ * really carry, so eight cards of up to about 1,100 characters with three labels still fit under
+ * 9,600.  Cards well over that size can still cost the block its eighth analog.
+ *
+ * Room for it: the block is one of four items in the prompt's "learning" evidence family
+ * (strategy.ts applyEvidenceBudget: 28,000 characters for the family, 48,000 with the filings
+ * family), ranked after owner coaching and learned context and ahead of the reflection summary.
+ * Nothing else shortens it on the way into the Green prompt or the in-run Red review.
+ */
+export const ANALOG_BLOCK_MAX_CHARS = 9600;
 
 function analogMeta(chunk: RetrievedChunk, keys: string[]): unknown {
   const md = chunk.metadata ?? {};
@@ -679,8 +771,15 @@ function analogSideLabel(raw?: string): string | undefined {
   const s = raw.replace(/\s+/g, " ").trim().toLowerCase();
   if (!s || s === "n/a") return undefined;
   if (s === "buy" || s === "long") return "long";
-  if (s === "short" || s === "cover") return "short";
+  // A cover CLOSES a short (ST-4692, D10): labelled "short" it read like an open short position.
+  // "sell" and "cover" stay as they are, so an exit card says it is an exit.
+  if (s === "short") return "short";
   return s;
+}
+
+/** The raw order side of an analog (decision cases: buy / sell / short / cover). */
+function analogRawSide(chunk: RetrievedChunk, text: string, parsed: Record<string, unknown> | undefined): string | undefined {
+  return analogStr(chunk, ["side"]) ?? analogTextField(text, "side") ?? caseString(parsed, ["side"]);
 }
 
 function analogTicker(raw?: string): string | undefined {
@@ -694,7 +793,7 @@ function analogTicker(raw?: string): string | undefined {
 const ANALOG_BOILERPLATE_LINE =
   /^(Experience memory:|Socratic institutional memory case|Durable lesson from a Socratic decision case)\b/i;
 const ANALOG_SKIP_LABELED_LINE =
-  /^(ticker|side|thesis_tag|entry_market_regime|sector|entry_factor_scores|macro_snapshot_at_entry|entry_confidence|exit_reason|realized_outcome|entry_at|exit_at|timestamp|final_action|authority|broker_argument|critic_counter_argument|policy_outcome|autonomy_override|rag_contribution|evidence|outcome|lessons|coach_notes|decision_id|entry_rationale|lesson):/i;
+  /^(ticker|side|thesis_tag|entry_market_regime|sector|entry_factor_scores|macro_snapshot_at_entry|entry_confidence|exit_reason|realized_outcome|entry_at|exit_at|timestamp|final_action|authority|red_verdict|broker_argument|critic_counter_argument|policy_outcome|autonomy_override|rag_contribution|evidence|outcome|lessons|coach_notes|decision_id|entry_rationale|lesson):/i;
 
 function unstructuredRationale(text: string): string | undefined {
   if (looksLikeJsonDump(text)) return undefined;
@@ -752,9 +851,186 @@ function analogBoolFromText(text: string, keys: string[]): boolean | undefined {
   return undefined;
 }
 
+const ANALOG_CRITIC_MAX_CHARS = 220;
+const ANALOG_OUTCOME_MAX_CHARS = 300;
+const ANALOG_RATIONALE_MAX_CHARS = 400;
+const ANALOG_RATIONALE_WITH_CRITIC_MAX_CHARS = 300;
+
+/** A closed-lot experience document, as opposed to a proposal-time decision case. */
+function isExperienceAnalog(chunk: RetrievedChunk, text: string): boolean {
+  return (
+    analogStr(chunk, ["memory_kind"]) === "experience" ||
+    /^(?:\[Published:[^\]]*\]\s*)?Experience memory:/i.test(text.trimStart())
+  );
+}
+
 /**
- * Retrieve-side analog card (~400–1500 chars, 6–12 lines max). Packs situation + realized
- * scalars + a short rationale. Never dumps a SocraticDecisionCase JSON blob into the prompt.
+ * Red's verdict on the idea: metadata first (written by the indexer since ST-4692, or hydrated
+ * from SQLite at read time), then the document text, then a legacy JSON case. An older Red-veto
+ * case names the veto only in its policy line, so that is read too.
+ */
+function analogRedVerdict(
+  chunk: RetrievedChunk,
+  text: string,
+  parsed: Record<string, unknown> | undefined
+): DecisionRedVerdict | undefined {
+  const direct =
+    parseDecisionRedVerdict(analogMeta(chunk, ["red_verdict"])) ??
+    parseDecisionRedVerdict(analogTextField(text, "red_verdict"));
+  if (direct) return direct;
+  const legacy = parsed?.redTeamVerdict;
+  // Stored JSON: decisionRedVerdict checks each field it reads, so the record goes in as it is.
+  if (isRecord(legacy)) return decisionRedVerdict(legacy);
+  if (/\bred_team_veto\b/i.test(analogTextField(text, "policy_outcome") ?? "")) return "reject";
+  return undefined;
+}
+
+/** The critic's one-line argument, or undefined when Red said nothing usable. */
+function analogCriticLine(
+  chunk: RetrievedChunk,
+  text: string,
+  parsed: Record<string, unknown> | undefined,
+  redVerdict: DecisionRedVerdict | undefined
+): string | undefined {
+  // An unavailable review carries a failure description in `reason`, not an argument.
+  if (redVerdict === "unavailable") return undefined;
+  const legacy = parsed?.redTeamVerdict;
+  const raw =
+    analogStr(chunk, ["critic_argument"]) ??
+    analogTextField(text, "critic_counter_argument") ??
+    (isRecord(legacy) ? caseString(legacy, ["reason"]) : undefined);
+  if (!raw || /^No explicit critic objection/i.test(raw)) return undefined;
+  // A vector written before decision-memory-8 can carry a failed review's text in its objections.
+  return `critic: ${compact(scrubRedReviewFailureText(raw), ANALOG_CRITIC_MAX_CHARS)}`;
+}
+
+/**
+ * The outcome line: status and basis, benchmark alpha, the horizon ladder with benchmark excess,
+ * and the 5-day would-have return for an untraded idea. The headline return is already in the card
+ * header. A closed lot's own realized numbers are in the header too, so its line adds only the
+ * excursion (MAE / MFE). Returns undefined when nothing has been measured yet.
+ *
+ * Every word is checked against what the record proves (ST-4692, D10 and decision-memory-1/x1):
+ *  - An executed EXIT (sell / cover) is never graded: the engine finds no lot the fill opened, so
+ *    its status stays "open" for good.  It reads "exit filled, not graded", never "position still
+ *    open"; its ladder is the move after the exit (side-adjusted, see the block header).
+ *  - "unresolvable" reads "not measurable", with no realized / counterfactual word.
+ *  - A placed or executed idea whose numbers were measured from its reference price (before the
+ *    order filled) says so instead of "realized" or "not traded".
+ *  - An idea that expired, was withdrawn or was never placed says "not graded".
+ */
+function analogOutcomeLine(
+  chunk: RetrievedChunk,
+  text: string,
+  facts: { experience: boolean; finalAction?: string; executed?: boolean; side?: string }
+): string | undefined {
+  if (facts.experience) {
+    const mae = analogNum(chunk, ["mae"]) ?? analogNumFromText(text, ["mae"]);
+    const mfe = analogNum(chunk, ["mfe"]) ?? analogNumFromText(text, ["mfe"]);
+    if (mae === undefined && mfe === undefined) return undefined;
+    return `outcome: realized${mae !== undefined ? ` | mae ${analogFmt(mae)}` : ""}${mfe !== undefined ? ` | mfe ${analogFmt(mfe)}` : ""}`;
+  }
+  const action = finalActionToken(facts.finalAction);
+  const traded = facts.executed === true || action === "FILLED" || action === "PLACED" || action === "PLACING";
+  const outcomeText = analogTextField(text, "outcome");
+  const textStatus = outcomeText?.split(";")[0]?.trim().toLowerCase();
+  const status = analogStr(chunk, ["outcome_status"])?.toLowerCase() ?? (textStatus && /^[a-z_-]+$/.test(textStatus) ? textStatus : undefined);
+  const basis =
+    analogStr(chunk, ["outcome_basis"])?.toLowerCase() ??
+    (outcomeText ? analogOutcomeScalar(outcomeText, "basis")?.toLowerCase() : undefined) ??
+    (facts.executed === true
+      ? "fill"
+      : facts.finalAction
+        ? /^(PLACED|FILLED)$/i.test(facts.finalAction.trim())
+          ? "fill"
+          : "counterfactual"
+        : undefined);
+  const alpha = analogNum(chunk, ["alpha_pct"]) ?? (outcomeText ? analogNumFromText(outcomeText, ["alpha_pct"]) : undefined);
+  const ladder =
+    analogStr(chunk, ["outcome_horizons"]) ??
+    compactHorizonLadder(outcomeText?.match(/\bhorizons:\s*(.+?)(?:;\s*note=|$)/i)?.[1]);
+  const wouldHave5d = basis === "counterfactual" ? analogNum(chunk, ["cf_return_5d"]) : undefined;
+
+  const measured = status !== undefined && status !== "pending";
+  if (!measured && !ladder && alpha === undefined && wouldHave5d === undefined) {
+    return UNGRADED_FINAL_ACTIONS.has(action) ? "outcome: not graded" : undefined;
+  }
+  const maturing = status === "open";
+  const exit = isExitSide(facts.side);
+  if (exit && basis === "fill" && (maturing || !measured)) {
+    const exitLabel = facts.executed === true || action === "FILLED" ? "exit filled, not graded" : "exit order sent, not graded";
+    const parts = [exitLabel, ...(ladder ? [`after the exit: ${ladder}`] : [])];
+    return `outcome: ${compact(parts.join(" | "), ANALOG_OUTCOME_MAX_CHARS)}`;
+  }
+  // "realized" is only ever said of a closed position: an open one is still maturing.
+  const basisLabel =
+    status === "unresolvable"
+      ? undefined
+      : basis === "fill"
+        ? maturing
+          ? "position still open"
+          : "realized"
+        : basis === "counterfactual"
+          ? traded
+            ? "counterfactual, measured from the reference price, not the fill"
+            : maturing
+              ? "counterfactual so far, not traded"
+              : "counterfactual, not traded"
+          : maturing
+            ? "still maturing"
+            : undefined;
+  const statusLabel = status === "unresolvable" ? "not measurable" : measured ? status : "partial";
+  const parts = [
+    `${statusLabel}${basisLabel ? ` (${basisLabel})` : ""}`,
+    ...(alpha !== undefined ? [`alpha_pct ${analogFmt(alpha)}`] : []),
+    ...(ladder ? [ladder] : []),
+    ...(wouldHave5d !== undefined ? [`5d would-have return ${wouldHave5d > 0 ? "+" : ""}${analogFmt(wouldHave5d)}%`] : [])
+  ];
+  return `outcome: ${compact(parts.join(" | "), ANALOG_OUTCOME_MAX_CHARS)}`;
+}
+
+/** Proposer / reviewer model CLASSES (never raw slugs) as a short provenance line. */
+function analogModelsLine(
+  chunk: RetrievedChunk,
+  idea: { thesis?: string; regime?: string },
+  redVerdict: DecisionRedVerdict | undefined
+): string | undefined {
+  // An owner-staged trade has no proposing model; say so instead of naming one (amendment A).
+  // Neither has an idea the app's own rules wrote (a protective exit, a funding sell, a synthetic
+  // stop): it is named as an app rule, never left looking like a model nobody recorded.  The
+  // ledger's verdict arrives through hydration; a card whose ledger row is not written yet is
+  // recognised by its own thesis tag and regime, with the same rule the ledger uses.
+  const attribution = analogStr(chunk, ["green_attribution"]);
+  const proposerClass = modelClassDisplayLabel(analogMeta(chunk, ["green_model_class"]));
+  const proposer =
+    attribution === "manual"
+      ? PROPOSER_LABEL_OWNER
+      : attribution === "system"
+        ? PROPOSER_LABEL_APP_RULE
+        : proposerClass ?? (isAppRuleWrittenIdea({ thesisTag: idea.thesis, regime: idea.regime }) ? PROPOSER_LABEL_APP_RULE : undefined);
+  // An unavailable review keeps the id of the model that FAILED (statistics count it), but no
+  // model reviewed the idea, so the card never names a reviewer class for it (decision-memory-3).
+  // An idea Red never reviewed names no reviewer at all.
+  const reviewer =
+    redVerdict === "unavailable"
+      ? "unavailable"
+      : redVerdict === "not-reviewed"
+        ? undefined
+        : modelClassDisplayLabel(analogMeta(chunk, ["red_model_class"]));
+  if (!proposer && !reviewer) return undefined;
+  return `models: ${[proposer ? `proposer ${proposer}` : undefined, reviewer ? `reviewer ${reviewer}` : undefined]
+    .filter(Boolean)
+    .join("; ")}`;
+}
+
+/**
+ * Retrieve-side analog card (~400–1500 chars, 6–12 lines max). Packs what happened to the idea,
+ * its outcome, the critic's argument, situation + realized scalars and a short rationale. Never
+ * dumps a SocraticDecisionCase JSON blob into the prompt.
+ *
+ * Reads ONLY the chunk (metadata first, then its text), so the strategy loop's own call renders
+ * exactly the card that went into the prompt block. Facts hydrated from SQLite arrive as extra
+ * metadata keys on the chunk (decision-memory-hydration.ts), not as a second argument.
  */
 export function formatAnalogCard(chunk: RetrievedChunk): string {
   const text = typeof chunk.text === "string" ? chunk.text : "";
@@ -764,6 +1040,7 @@ export function formatAnalogCard(chunk: RetrievedChunk): string {
     analogTicker(analogStr(chunk, ["symbol"])) ??
     analogTicker(analogTextField(text, "ticker")) ??
     analogTicker(caseString(parsed, ["symbol"]));
+  const rawSide = analogRawSide(chunk, text, parsed);
   const side =
     analogSideLabel(analogStr(chunk, ["side"])) ??
     analogSideLabel(analogTextField(text, "side")) ??
@@ -801,9 +1078,11 @@ export function formatAnalogCard(chunk: RetrievedChunk): string {
   if (factors) situationParts.push(factors);
   const macro = analogTextField(text, "macro_snapshot_at_entry");
   if (macro) situationParts.push(macro);
+  // Vectors written before decision-memory-8 can carry a failed Red review's provider text (model
+  // slugs, quota messages) in the evidence and rationale lines; the card never shows it.
   const evidence = analogTextField(text, "evidence");
   if (evidence && !/^No structured evidence/i.test(evidence)) {
-    situationParts.push(compact(evidence, 220));
+    situationParts.push(compact(scrubRedReviewFailureText(evidence), 220));
   }
   const situation = situationParts.length > 0 ? compact(situationParts.join("; "), 400) : undefined;
 
@@ -814,10 +1093,39 @@ export function formatAnalogCard(chunk: RetrievedChunk): string {
     analogTextField(text, "rationale") ??
     caseString(parsed, ["greenTeamRationale", "rationale", "thesis", "lesson"]) ??
     unstructuredRationale(text);
-  const rationale = rationaleSource ? compact(rationaleSource, 400) : undefined;
 
+  // ST-4692: what happened to the idea. Before this a vetoed case read exactly like an executed
+  // one and a half veto was invisible.
+  const experience = isExperienceAnalog(chunk, text);
+  const redVerdict = analogRedVerdict(chunk, text, parsed);
+  const finalAction =
+    analogStr(chunk, ["final_action"]) ?? analogTextField(text, "final_action") ?? caseString(parsed, ["status"]);
+  // A closed lot is an executed idea by definition, whatever its (older) metadata carries.
+  const executed = analogBool(chunk, ["executed"]) ?? (experience ? true : undefined);
+  const actionLabel = decisionActionLabel({
+    executed,
+    finalAction,
+    redVerdict,
+    // What the stored flags prove (written by the indexer, or hydrated from SQLite).
+    agentOverride: analogBool(chunk, ["red_agent_override"]) === true,
+    ownerOverride: analogBool(chunk, ["red_owner_override"]) === true,
+    halfNotApplied: analogBool(chunk, ["red_half_not_applied"]) === true
+  });
+  const criticLine = analogCriticLine(chunk, text, parsed, redVerdict);
+  // The block that holds the cards has a fixed size, so a card that now carries the critic's
+  // side gives the proposer's side a little less room: both arguments, about the same weight.
+  const rationale = rationaleSource
+    ? compact(scrubRedReviewFailureText(rationaleSource), criticLine ? ANALOG_RATIONALE_WITH_CRITIC_MAX_CHARS : ANALOG_RATIONALE_MAX_CHARS)
+    : undefined;
+
+  // Short structured lines first, long free text last: the overflow trim below works from the
+  // END, so a card that runs long gives up rationale characters, never the outcome.
   const lines = [
     headerBits.join(" | "),
+    actionLabel ? `action: ${actionLabel}` : undefined,
+    analogOutcomeLine(chunk, text, { experience, finalAction, executed, side: rawSide }),
+    criticLine,
+    analogModelsLine(chunk, { thesis, regime }, redVerdict),
     situation ? `situation: ${situation}` : undefined,
     rationale && rationale !== "n/a" ? `rationale: ${rationale}` : undefined
   ].filter((line): line is string => Boolean(line));
@@ -841,45 +1149,136 @@ export function formatAnalogCard(chunk: RetrievedChunk): string {
   return card;
 }
 
+/**
+ * Which of the analogs are COUNTEREXAMPLES: those whose outcome sign differs from the MAJORITY of
+ * the analogs shown (ST-4692). Before this the label meant "negative return_pct in metadata", so
+ * a set of all losers was labeled "opposite sign" card after card, and a decision case (which had
+ * no such metadata) was never labeled. With no dissent (all one sign, or nothing graded) nothing
+ * is labeled. On an exact tie the losers are the dissent: the block exists to break a winner reel.
+ */
+function counterexampleIdsFor(analogs: RetrievedChunk[]): Set<string> {
+  let positive = 0;
+  let negative = 0;
+  for (const chunk of analogs) {
+    const sign = realizedSign(chunk);
+    if (sign === 1) positive += 1;
+    else if (sign === -1) negative += 1;
+  }
+  const ids = new Set<string>();
+  if (positive === 0 || negative === 0) return ids;
+  const minoritySign = negative > positive ? 1 : -1;
+  for (const chunk of analogs) {
+    if (realizedSign(chunk) === minoritySign) ids.add(chunk.id);
+  }
+  return ids;
+}
+
+/**
+ * Top-k analogs with one dissenting slot reserved: when every graded analog in the window has
+ * the same outcome sign, the nearest opposite-sign neighbor from the over-ask set replaces the
+ * last card. Symmetric since ST-4692: an all-loser window reserves a winner. A window with no
+ * graded analog reserves nothing, because there is no sign to be opposite to.
+ */
 function selectAnalogChunks(ordered: RetrievedChunk[], window: RetrievedChunk[]): RetrievedChunk[] {
   const analogWindow = window.filter((chunk) => chunk.doc_type !== "coach-note").slice(0, ANALOG_CARD_CAP);
   const analogPool = ordered.filter((chunk) => chunk.doc_type !== "coach-note");
-  if (analogWindow.some((chunk) => realizedSign(chunk) === -1)) return analogWindow;
-  const reserved = analogPool.find((chunk) => realizedSign(chunk) === -1);
+  const hasPositive = analogWindow.some((chunk) => realizedSign(chunk) === 1);
+  const hasNegative = analogWindow.some((chunk) => realizedSign(chunk) === -1);
+  if (hasPositive === hasNegative) return analogWindow;
+  const wantedSign = hasPositive ? -1 : 1;
+  const reserved = analogPool.find((chunk) => realizedSign(chunk) === wantedSign);
   if (!reserved) return analogWindow;
   if (analogWindow.some((chunk) => chunk.id === reserved.id)) return analogWindow;
   if (analogWindow.length === 0) return [reserved];
   return [...analogWindow.slice(0, -1), reserved];
 }
 
-function packAnalogsBlock(
-  asOf: string,
-  topAnalogSimilarity: number | undefined,
-  analogChunks: RetrievedChunk[]
-): string | undefined {
-  if (analogChunks.length === 0) return undefined;
-  const header = `CLOSEST HISTORICAL ANALOGS (episodic memory, advisory; as of ${asOf}${
+/**
+ * The label on a dissenting card.  "outcome sign", not "realized sign": a vetoed or blocked idea's
+ * outcome is a counterfactual, and the card's own outcome line says so (decision-memory-7).
+ */
+export const COUNTEREXAMPLE_LABEL = "[COUNTEREXAMPLE — opposite outcome sign]";
+
+function analogsBlockHeader(asOf: string, topAnalogSimilarity: number | undefined): string {
+  // Model-facing text.  The sign convention is stated once here (and once in the system prompt):
+  // without it a sell's +0.6% reads as "the price rose after the sale" when it fell (D10).
+  return `CLOSEST HISTORICAL ANALOGS (episodic memory, advisory; as of ${asOf}${
     typeof topAnalogSimilarity === "number" ? `; top-analog similarity ${topAnalogSimilarity.toFixed(2)}` : ""
-  }). Entries labeled COUNTEREXAMPLE had the OPPOSITE realized sign — weigh them as dissent, not noise.`;
-  const cards = analogChunks.map((chunk) => {
-    const formatted = formatAnalogCard(chunk);
-    return realizedSign(chunk) === -1 ? `[COUNTEREXAMPLE — opposite realized sign]\n${formatted}` : formatted;
-  });
-  const kept: string[] = [];
-  for (const card of cards) {
-    const next = [header, ...kept, card].join("\n\n");
-    if (kept.length > 0 && next.length > ANALOG_BLOCK_MAX_CHARS) break;
-    kept.push(card);
-    if (kept.length >= ANALOG_CARD_CAP) break;
-  }
-  const counter = cards.find((card) => card.startsWith("[COUNTEREXAMPLE"));
-  if (counter && !kept.some((card) => card.startsWith("[COUNTEREXAMPLE"))) {
-    if (kept.length === 0) kept.push(counter);
-    else kept[kept.length - 1] = counter;
-  }
-  return [header, ...kept].join("\n\n");
+  }). Each card says what happened to the idea (action) and how it turned out (outcome); a counterfactual outcome is what an idea that was NOT traded would have returned. Returns are side-adjusted: positive means the decided direction worked (for a sell or a short, the price fell). Filled exits, and ideas that expired, were withdrawn or were never placed, are not graded. Entries labeled COUNTEREXAMPLE had the OPPOSITE outcome sign from most analogs shown (on an even split, the ones that lost) — weigh them as dissent, not noise.`;
 }
 
+function maxSimilarity(chunks: RetrievedChunk[]): number | undefined {
+  let top: number | undefined;
+  for (const chunk of chunks) {
+    const similarity =
+      typeof chunk.relevanceScore === "number" ? chunk.relevanceScore : typeof chunk.score === "number" ? chunk.score : undefined;
+    if (similarity !== undefined && (top === undefined || similarity > top)) top = similarity;
+  }
+  return top;
+}
+
+interface PackedAnalogsBlock {
+  block?: string;
+  /** The analogs whose cards are IN the block, in block order (the only ones injected). */
+  kept: RetrievedChunk[];
+  /** Labels computed over `kept`, so "most analogs shown" is about the cards actually shown. */
+  counterexampleIds: Set<string>;
+  topAnalogSimilarity?: number;
+}
+
+/**
+ * Fit the cards to ANALOG_BLOCK_MAX_CHARS, with the dissent labelled among the cards that fit
+ * (decision-memory-7).  Labelling first and dropping cards after could leave the labelled cards
+ * as the majority of what was shown.  Each candidate set is measured as the block it would really
+ * be: its own header and the labels its own minority carries (at most half the cards), so a block
+ * never gives up an analog for label room it would not use.  Dropping a card never adds a label,
+ * so every cut makes the block shorter.
+ *
+ * When the block runs long it drops cards from the END, but never the last card of an outcome
+ * sign: a reserved dissent card (selectAnalogChunks puts it last) survives the cut, which is what
+ * the block exists to show.
+ */
+function packAnalogsBlock(asOf: string, analogChunks: RetrievedChunk[]): PackedAnalogsBlock {
+  const candidates = analogChunks.slice(0, ANALOG_CARD_CAP);
+  if (candidates.length === 0) return { kept: [], counterexampleIds: new Set() };
+  const cards = new Map(candidates.map((chunk) => [chunk.id, formatAnalogCard(chunk)]));
+  const render = (chunks: RetrievedChunk[]) => {
+    const counterexampleIds = counterexampleIdsFor(chunks);
+    const topAnalogSimilarity = maxSimilarity(chunks);
+    const block = [
+      analogsBlockHeader(asOf, topAnalogSimilarity),
+      ...chunks.map((chunk) => {
+        const card = cards.get(chunk.id) ?? "";
+        return counterexampleIds.has(chunk.id) ? `${COUNTEREXAMPLE_LABEL}\n${card}` : card;
+      })
+    ].join("\n\n");
+    return { block, counterexampleIds, topAnalogSimilarity };
+  };
+  let kept = candidates;
+  let rendered = render(kept);
+  while (kept.length > 1 && rendered.block.length > ANALOG_BLOCK_MAX_CHARS) {
+    const signCount = (sign: number) => kept.filter((chunk) => realizedSign(chunk) === sign).length;
+    let drop = kept.length - 1;
+    for (let index = kept.length - 1; index >= 0; index -= 1) {
+      const sign = realizedSign(kept[index]!);
+      if (sign === undefined || signCount(sign) > 1) {
+        drop = index;
+        break;
+      }
+    }
+    kept = kept.filter((_, index) => index !== drop);
+    rendered = render(kept);
+  }
+  const { block, counterexampleIds, topAnalogSimilarity } = rendered;
+  return { block, kept, counterexampleIds, ...(topAnalogSimilarity !== undefined ? { topAnalogSimilarity } : {}) };
+}
+
+/**
+ * Outcome sign of one analog, from metadata `return_pct`. A closed lot always carried it; a
+ * decision case carries it since ST-4692 (written by the indexer, and hydrated from SQLite for
+ * vectors written earlier). The return is side-adjusted, so for an idea that was not traded a
+ * positive sign means "it would have made money".
+ */
 function realizedSign(chunk: RetrievedChunk): number | undefined {
   const value = analogNum(chunk, ["return_pct", "realizedReturnPct"]);
   if (typeof value !== "number" || !Number.isFinite(value) || value === 0) return undefined;
@@ -1026,17 +1425,44 @@ export async function retrieveDecisionExperiences(
     } catch {
       // Fail open to the incoming order — `ordered` is already the affinity-weighted order.
     }
+    // Read-time hydration (ST-4692, amendment F). Memory vectors already carry `decision_id` /
+    // `proposal_id`, so the Red verdict, final action, outcome and model classes are filled in
+    // from SQLite (decision ledger first, then socratic_decisions) as extra metadata keys. Every
+    // HISTORICAL vector gets the richer card at once, with no re-embedding. One batched lookup for
+    // the whole fetched set (never one per card), AFTER every re-rank so ordering is untouched and
+    // BEFORE the counterexample pick, which needs a decision case's outcome sign. Fail-open: any
+    // error leaves the chunks exactly as retrieved.
+    try {
+      const { hydrateDecisionMemoryChunks } = await import("./decision-memory-hydration");
+      ordered = hydrateDecisionMemoryChunks(ordered, { userId: input.userId, asOf });
+    } catch (err) {
+      console.warn(
+        "[experience-memory] decision-memory hydration unavailable, using vector metadata only:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
     chunks = ordered.slice(0, k);
 
     const coachingChunks = chunks.filter((chunk) => chunk.doc_type === "coach-note");
-    const analogChunks = selectAnalogChunks(ordered, chunks);
+    // Only the analogs whose cards fit the block are returned and recorded as injected, and the
+    // COUNTEREXAMPLE labels are computed over exactly those (decision-memory-7): the persisted
+    // `experience_retrieval` ids then name what really entered the prompt, and the strategy loop's
+    // re-render of each returned chunk finds its card in the block.
+    // "Top-analog similarity" is the CLOSEST shown analog's similarity, not the first card's: the
+    // usefulness and ST-4539 affinity re-ranks (and the reserved COUNTEREXAMPLE slot) can place a
+    // lower-similarity chunk first, so it is the maximum across the analogs actually shown.
+    const packed = packAnalogsBlock(asOf, selectAnalogChunks(ordered, chunks));
+    const analogChunks = packed.kept;
+    const counterexampleIds = packed.counterexampleIds;
+    const topAnalogSimilarity = packed.topAnalogSimilarity;
+    const analogsBlock = packed.block;
 
     const injected: InjectedMemoryRef[] = [
       ...analogChunks.map((chunk) => ({
         id: chunk.id,
         docType: chunk.doc_type,
         kind: "analog" as const,
-        ...(realizedSign(chunk) === -1 ? { counterexample: true } : {}),
+        ...(counterexampleIds.has(chunk.id) ? { counterexample: true } : {}),
         ...(typeof chunk.score === "number" ? { score: chunk.score } : {}),
         ...(typeof chunk.relevanceScore === "number" ? { relevanceScore: chunk.relevanceScore } : {})
       })),
@@ -1048,24 +1474,6 @@ export async function retrieveDecisionExperiences(
         ...(typeof chunk.relevanceScore === "number" ? { relevanceScore: chunk.relevanceScore } : {})
       }))
     ];
-
-    // "Top-analog similarity" is the CLOSEST shown analog's similarity, not the first card's: the
-    // usefulness and ST-4539 affinity re-ranks (and the reserved COUNTEREXAMPLE slot) can place a
-    // lower-similarity chunk first, so read the maximum across the analogs actually shown.
-    let topAnalogSimilarity: number | undefined;
-    for (const chunk of analogChunks) {
-      const similarity =
-        typeof chunk.relevanceScore === "number"
-          ? chunk.relevanceScore
-          : typeof chunk.score === "number"
-            ? chunk.score
-            : undefined;
-      if (similarity !== undefined && (topAnalogSimilarity === undefined || similarity > topAnalogSimilarity)) {
-        topAnalogSimilarity = similarity;
-      }
-    }
-
-    const analogsBlock = packAnalogsBlock(asOf, topAnalogSimilarity, analogChunks);
 
     const coachingBlock =
       coachingChunks.length > 0

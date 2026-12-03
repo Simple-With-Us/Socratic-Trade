@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonicalModelId } from "../src/lib/model-identity";
+import { canonicalModelId, isSameModelLine } from "../src/lib/model-identity";
 
 describe("canonicalModelId — family identity for Results / price benchmarking / history", () => {
   it("collapses every Gemini Flash version onto gemini-4-hydrogen", () => {
@@ -48,6 +48,14 @@ describe("canonicalModelId — family identity for Results / price benchmarking 
     expect(canonicalModelId("gemini-3.7-flash")).not.toBe(canonicalModelId("gemini-3.1-pro-preview"));
     expect(canonicalModelId("gemini-4-argon")).toBe("gemini-4-argon");
     expect(canonicalModelId("gemini-4-argon")).not.toBe(canonicalModelId("gemini-3.1-pro-preview"));
+    // ST-4692: Carbon and Neon share the Pro CLASS but stay two model identities, so each
+    // per-model row keeps strictly its own numbers.
+    expect(canonicalModelId("gemini-4-carbon")).toBe("gemini-4-carbon");
+    expect(canonicalModelId("google/gemini-4-carbon")).toBe("gemini-4-carbon");
+    expect(canonicalModelId("openrouter/google/gemini-4-carbon:batch")).toBe("gemini-4-carbon");
+    expect(canonicalModelId("google/gemini-4-carbon-20261120")).toBe("gemini-4-carbon");
+    expect(canonicalModelId("gemini-4-carbon")).not.toBe(canonicalModelId("gemini-4-neon"));
+    expect(canonicalModelId("gemini-4-carbon")).not.toBe(canonicalModelId("gemini-4-argon"));
     expect(canonicalModelId("gpt-5.6-terra")).toBe("gpt-5.6-terra");
     expect(canonicalModelId("gpt-5.6-luna")).toBe("gpt-5.6-luna");
     expect(canonicalModelId("gpt-5.6-sol")).toBe("gpt-5.6-sol");
@@ -64,6 +72,15 @@ describe("canonicalModelId — family identity for Results / price benchmarking 
     expect(canonicalModelId("openai/gpt-6.1-sol-pro")).toBe("gpt-6.1-sol-pro");
     // Llama ids are no longer collapsed onto a llama catalog id.
     expect(canonicalModelId("meta-llama/llama-4-maverick")).toBe("llama-4-maverick");
+  });
+
+  it("treats two models of one class as different model lines (ST-4692)", () => {
+    // The Red Team must be a different MODEL than Green, not a different class: Carbon may
+    // review a Neon proposal, but Neon may never review its own.
+    expect(isSameModelLine("gemini-4-carbon", "gemini-4-neon")).toBe(false);
+    expect(isSameModelLine("gemini-4-carbon", "google/gemini-4-carbon")).toBe(true);
+    expect(isSameModelLine("gemini-4-neon", "gemini-pro-latest")).toBe(true);
+    expect(isSameModelLine("", "gemini-4-carbon")).toBe(false);
   });
 });
 

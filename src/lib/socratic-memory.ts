@@ -1,4 +1,18 @@
 import { createHash } from "crypto";
+import {
+  decisionOutcomeBasis,
+  decisionRedVerdict,
+  finalActionToken,
+  formatHorizonLadder,
+  isExecutedAction,
+  isExitSide,
+  modelIdentityMetadata,
+  RED_REVIEW_UNAVAILABLE_TEXT,
+  redReviewFailureTexts,
+  redReviewFlags,
+  redReviewMetadata,
+  scrubRedReviewFailureText
+} from "./decision-memory-facts";
 import type { ContextDocument, StoreContextsResult } from "./vector-db";
 import type { SocraticDecisionCase, SocraticEvidenceItem, SocraticRagAttribution } from "./types";
 
@@ -8,15 +22,101 @@ import type { SocraticDecisionCase, SocraticEvidenceItem, SocraticRagAttribution
 // placing/placed/outcome updates onto the newest SQLite truth.
 const decisionIndexQueues = new Map<string, Promise<StoreContextsResult>>();
 
+// ── Store text limit (ST-4692) ──────────────────────────────────────────────────────────────────
+// storeContexts keeps the HEAD of a document and cuts the rest at VECTOR_CONTEXT_MAX_CHARS
+// (vector-db.ts `contextMaxChars()`, default 2400), and its content-hash dedup runs on the cut
+// text.  The old layout put `outcome:` near the end, so a long rationale silently dropped the
+// outcome and the re-index after maturity was byte-identical and skipped as "unchanged".  The
+// document is now built to FIT the limit with the outcome ahead of every long field.  These three
+// constants mirror vector-db.ts (not exported there); test/decision-memory-outcome.test.ts pins
+// them against that file's source so a change there cannot drift silently.
+const STORE_CONTEXT_MAX_CHARS_DEFAULT = 2400;
+const STORE_CONTEXT_MAX_CHARS_FLOOR = 256;
+/** storeContexts prepends "[Published: YYYY-MM-DD] " to a dated document BEFORE it trims. */
+const STORE_PUBLISHED_PREFIX_CHARS = "[Published: 0000-00-00] ".length;
+/** Slack so a one-character drift in the mirror never costs the tail of the document. */
+const STORE_TEXT_SAFETY_MARGIN_CHARS = 8;
+/** Free text inside the otherwise structured outcome line. */
+const OUTCOME_NOTE_MAX_CHARS = 140;
+
+/** The store's per-document character limit (same env knob, same clamp as vector-db.ts). */
+export function socraticMemoryStoreLimit(): number {
+  const parsed = Number(process.env.VECTOR_CONTEXT_MAX_CHARS ?? STORE_CONTEXT_MAX_CHARS_DEFAULT);
+  if (!Number.isFinite(parsed)) return STORE_CONTEXT_MAX_CHARS_DEFAULT;
+  return Math.floor(Math.max(STORE_CONTEXT_MAX_CHARS_FLOOR, parsed));
+}
+
+/** Characters a decision-case document may use so the stored text is never cut. */
+export function socraticMemoryTextBudget(): number {
+  return socraticMemoryStoreLimit() - STORE_PUBLISHED_PREFIX_CHARS - STORE_TEXT_SAFETY_MARGIN_CHARS;
+}
+
 function compact(value: string | undefined, fallback: string = "n/a"): string {
   const trimmed = value?.replace(/\s+/g, " ").trim();
   return trimmed && trimmed.length > 0 ? trimmed : fallback;
 }
 
-function summarizeEvidence(items: SocraticEvidenceItem[], fallback: string): string {
+function clip(value: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (value.length <= maxChars) return value;
+  return `${value.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+/**
+ * One capped free-text line.  `cap` is the normal allowance, `max` what the line may grow to
+ * when the document has room to spare, `floor` what it keeps when the document is over budget.
+ */
+interface FreeTextField {
+  label: string;
+  value: string;
+  cap: number;
+  max: number;
+  floor: number;
+}
+
+/**
+ * Fit the document to `budget` characters.  `head` (identity, Red verdict, outcome) is never
+ * touched.  `fields` are in VALUE order, highest first, which is also their order in the text:
+ * spare room goes to the most valuable field first, and an over-budget document gives up its
+ * tail first (shortened to the floor, then dropped), so the outcome can never be the casualty.
+ */
+function fitDecisionMemoryText(head: string[], fields: FreeTextField[], budget: number): string {
+  const lines = fields.map((field) => ({ ...field, shown: clip(field.value, field.cap) }));
+  const render = () => [...head, ...lines.map((line) => `${line.label}: ${line.shown}`)].join("\n");
+  let text = render();
+  for (const line of lines) {
+    const room = budget - text.length;
+    if (room <= 0) break;
+    if (line.shown.length >= line.value.length) continue;
+    const target = Math.min(line.max, line.shown.length + room);
+    if (target > line.shown.length) {
+      line.shown = clip(line.value, target);
+      text = render();
+    }
+  }
+  for (let index = lines.length - 1; index >= 0 && text.length > budget; index -= 1) {
+    const line = lines[index]!;
+    const target = Math.max(line.floor, line.shown.length - (text.length - budget));
+    if (target < line.shown.length) {
+      line.shown = clip(line.shown, target);
+      text = render();
+    }
+  }
+  while (text.length > budget && lines.length > 0) {
+    lines.pop();
+    text = render();
+  }
+  return text;
+}
+
+/**
+ * `scrub` replaces a Red review's failure text in each summary (decision-memory-8); the title is
+ * the app's own label and never carries it.
+ */
+function summarizeEvidence(items: SocraticEvidenceItem[], fallback: string, scrub: (text: string) => string = (text) => text): string {
   const summaries = items
     .slice(0, 5)
-    .map((item) => `${compact(item.title)}: ${compact(item.summary)}`)
+    .map((item) => `${compact(item.title)}: ${compact(scrub(item.summary ?? ""))}`)
     .filter(Boolean);
   return summaries.length > 0 ? summaries.join(" | ") : fallback;
 }
@@ -34,9 +134,90 @@ function summarizeRag(items: SocraticRagAttribution[]): string {
 }
 
 function finalAction(decision: SocraticDecisionCase): string {
-  return decision.status.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+  return finalActionToken(decision.status);
 }
 
+function finiteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * The compact outcome line.  Everything structured comes first and the only free text (the
+ * engine's note) is capped and last, so the line stays short and is never cut by the fit.
+ * `basis` says whether the numbers are a real position's (`fill`) or what an idea would have done
+ * from its reference price (`counterfactual`: blocked, expired and Red-vetoed decisions, and a
+ * decision measured before its order filled).  It comes from the outcome's own measurement, not
+ * from the decision's current status (ST-4692, decision-memory-x1).
+ * `measuredAt` is deliberately NOT in the text: it moves on every maturation pass, and putting it
+ * here would re-embed an unchanged outcome each time (it rides in metadata instead).
+ */
+function outcomeLine(decision: SocraticDecisionCase): string {
+  const outcome = decision.outcome;
+  if (!outcome) return "pending";
+  // Multi-horizon ladder (15m/1h/1d/1w).  Each row is either a measured, benchmark-relative return
+  // or an HONEST 'unresolvable(reason)', so retrieval-time readers see coverage, not just the
+  // survivors.  Re-indexed by the outcome engine on every lifecycle update.
+  const ladder = formatHorizonLadder(outcome.outcomes);
+  const basis = decisionOutcomeBasis(decision.status, outcome);
+  // An executed exit is never graded (lead decision D10): the engine looks for a lot the fill
+  // OPENED, a sell or cover opens none, so the status stays "open" and its note claims the
+  // position is still open.  The position was closed by that very fill; say what is true.
+  const ungradedExit = basis === "fill" && outcome.status === "open" && isExitSide(decision.side);
+  const note = ungradedExit
+    ? `Exit ${isExecutedAction(decision.status) ? "filled" : "order sent"}; not graded; horizons are the move after the exit (positive = the exit was right).`
+    : outcome.note;
+  return [
+    outcome.status,
+    `basis=${basis}`,
+    ...(finiteNumber(outcome.returnPct) ? [`return_pct=${outcome.returnPct}`] : []),
+    ...(finiteNumber(outcome.alphaPct) ? [`alpha_pct=${outcome.alphaPct}`] : []),
+    ...(finiteNumber(outcome.pnlUsd) ? [`pnl_usd=${outcome.pnlUsd}`] : []),
+    ...(ladder ? [`horizons: ${ladder}`] : []),
+    ...(note ? [`note=${clip(compact(note), OUTCOME_NOTE_MAX_CHARS)}`] : [])
+  ].join("; ");
+}
+
+/**
+ * The note strategy.ts appends to a proposal's rationale when the Red review could not run
+ * (red-team-routing.ts: "⚠ RED TEAM FAILED (...): ... unavailable (<provider failure>); routed to
+ * human approval.").  It carries the provider's failure text, model slugs included, so it is cut
+ * from the legacy rationale before it becomes the embedded `broker_argument` (decision-memory-8).
+ * Newer proposals keep the clean Green text in `greenTeamRationale` and never reach this.
+ */
+const RED_TEAM_FAILED_NOTE = /⚠\s*RED TEAM FAILED\b[\s\S]*?(?=\n\s*\n|$)/g;
+
+function greenArgumentText(decision: SocraticDecisionCase): string | undefined {
+  if (decision.greenTeamRationale) return decision.greenTeamRationale;
+  return decision.rationale?.replace(RED_TEAM_FAILED_NOTE, " ");
+}
+
+/**
+ * The exact text storeContexts will hash and store for a document: it prepends the published
+ * date and trims.  Mirrors vector-db.ts so a dry-run can tell, with no network call, whether a
+ * re-index would be skipped by the content-hash dedup (scripts/ops/reindex-decision-memory.ts).
+ */
+export function storedSocraticMemoryText(document: ContextDocument): string {
+  let text = document.text;
+  const date = String(document.metadata.timestamp ?? "").trim().match(/^(\d{4}-\d{2}-\d{2})/)?.[1];
+  if (date && !text.startsWith("[Published:")) text = `[Published: ${date}] ${text}`;
+  const trimmed = text.trim();
+  const limit = socraticMemoryStoreLimit();
+  return trimmed.length <= limit ? trimmed : `${trimmed.slice(0, limit).trimEnd()}\n[truncated for vector memory]`;
+}
+
+/**
+ * Decision-case memory document (ST-4692 layout).
+ *
+ * TEXT (embedded): the header and identity lines, then `red_verdict` and the compact `outcome`,
+ * and only then the long free-text fields, each capped, in value order.  The whole document fits
+ * the store's limit (see the constants above), so the outcome always survives and the text
+ * changes whenever the outcome does, which is what makes the content-hash dedup re-embed.
+ *
+ * METADATA (not embedded): proposer / reviewer model and class, the Red verdict, whether it
+ * executed, and the outcome headline.  Model identity is metadata ONLY: in the embedded text it
+ * would pull analogs toward "same model" instead of "same situation".  A decision keeps only its
+ * LAST Red review, so `red_model` / `red_verdict` describe that one.
+ */
 export function buildSocraticMemoryDocument(
   decision: SocraticDecisionCase,
   accountEnvironment?: "paper" | "live",
@@ -48,32 +229,32 @@ export function buildSocraticMemoryDocument(
     throw new Error("FMP-derived Socratic memory requires both rights generation and provider vector ID.");
   }
   const symbol = decision.symbol ?? "PORTFOLIO";
+  const redVerdict = decisionRedVerdict(decision.redTeamVerdict);
+  // A Red review that could not run leaves the provider's failure text (quota messages, "Tried 3
+  // reviewer models: <slugs>") in the verdict's `reason` AND in the policy reasons strategy.ts
+  // appends on every insert path, which also become dissent rows and the evidence summary.  It is
+  // not a critic's argument: embedded, it would put an outage and model ids into the similarity
+  // signal (decision-memory-8).  Every text field below says "Red Team review unavailable" instead.
+  const failureTexts = redReviewFailureTexts({ verdict: decision.redTeamVerdict, policyDecision: decision.policyDecision });
+  const scrub = (text: string) => scrubRedReviewFailureText(text, failureTexts);
+  // A dissent row that only says the review did not run is not an objection.
+  const objections = decision.dissent.filter((item) => compact(scrub(item.summary ?? "")) !== RED_REVIEW_UNAVAILABLE_TEXT);
+  const dissentSummary = summarizeEvidence(objections, "No explicit critic objection was recorded.", scrub);
+  // Say the review did not happen, and keep any other recorded objection.
   const criticCounterArgument =
-    decision.redTeamVerdict?.reason ??
-    summarizeEvidence(decision.dissent, "No explicit critic objection was recorded.");
-  const policyOutcome = decision.policyDecision?.approved
-    ? "approved"
-    : `blocked: ${(decision.policyDecision?.reasons ?? []).join(" | ") || "n/a"}`;
+    redVerdict === "unavailable"
+      ? objections.length > 0
+        ? `Red review unavailable (no reviewer argument). Other objections: ${dissentSummary}`
+        : "Red review unavailable (no reviewer argument)."
+      : decision.redTeamVerdict?.reason ?? dissentSummary;
+  const policyReasons = [...new Set((decision.policyDecision?.reasons ?? []).map((reason) => scrub(reason)))];
+  const policyOutcome = decision.policyDecision?.approved ? "approved" : `blocked: ${policyReasons.join(" | ") || "n/a"}`;
   const override = decision.autonomyOverride
     ? `requested=${decision.autonomyOverride.requested === true}; applied=${decision.autonomyOverride.applied}; thesis=${compact(decision.autonomyOverride.thesis)}; conflicts=${decision.autonomyOverride.conflicts.join(" | ") || "n/a"}`
     : "none";
-  // Multi-horizon outcome ladder (15m/1h/1d/1w). Each row is either a measured, SPY-relative
-  // return or an HONEST 'unresolvable(reason)' — rendered so retrieval-time readers see coverage,
-  // not just the survivors. Re-indexed by the outcome engine on every lifecycle update.
-  const horizonText = (decision.outcome?.outcomes ?? [])
-    .map((row) =>
-      row.resolution === "ok"
-        ? `${row.horizon} ${typeof row.returnPct === "number" ? `${row.returnPct >= 0 ? "+" : ""}${row.returnPct}%` : "n/a"}${
-            typeof row.spyExcessPct === "number" ? ` (vs SPY ${row.spyExcessPct >= 0 ? "+" : ""}${row.spyExcessPct}%)` : ""
-          }`
-        : `${row.horizon} unresolvable(${row.reason ?? "unknown"})`
-    )
-    .join(", ");
-  const outcome = decision.outcome
-    ? `${decision.outcome.status}${typeof decision.outcome.returnPct === "number" ? `; return_pct=${decision.outcome.returnPct}` : ""}${typeof decision.outcome.pnlUsd === "number" ? `; pnl_usd=${decision.outcome.pnlUsd}` : ""}${horizonText ? `; horizons: ${horizonText}` : ""}${decision.outcome.note ? `; note=${compact(decision.outcome.note)}` : ""}`
-    : "pending";
 
-  const text = [
+  // Never touched by the fit: identity, the Red verdict and the outcome.
+  const head = [
     "Socratic institutional memory case",
     `ticker: ${symbol}`,
     `timestamp: ${decision.createdAt}`,
@@ -82,19 +263,55 @@ export function buildSocraticMemoryDocument(
     `authority: ${decision.authority}`,
     `thesis_tag: ${decision.thesisTag ?? "n/a"}`,
     `entry_market_regime: ${decision.regime ?? "n/a"}`,
-    // Legacy rationale strings may contain an appended Red critique. Keep the institutional-memory
-    // Green argument clean whenever the structured Green text exists; Red has its own field below.
-    `broker_argument: ${compact(decision.thesis)} -- ${compact(decision.greenTeamRationale ?? decision.rationale)}`,
-    `critic_counter_argument: ${compact(criticCounterArgument)}`,
-    `policy_outcome: ${policyOutcome}`,
-    `autonomy_override: ${override}`,
-    `rag_contribution: ${summarizeRag(decision.ragAttributions)}`,
-    `evidence: ${summarizeEvidence(decision.evidence, "No structured evidence was attached.")}`,
-    `outcome: ${outcome}`,
-    `lessons: ${decision.lessons.length > 0 ? decision.lessons.map((lesson) => compact(lesson)).join(" | ") : "pending"}`,
-    `coach_notes: ${decision.coachNotes.length > 0 ? decision.coachNotes.map((note) => compact(note)).join(" | ") : "none"}`
-  ].join("\n");
+    `red_verdict: ${redVerdict}`,
+    `outcome: ${outcomeLine(decision)}`
+  ];
+  // Value order, highest first (see fitDecisionMemoryText).  Coach notes and lessons also have
+  // their own vectors (doc types coach-note / lesson), so losing their tail here loses nothing.
+  const fields: FreeTextField[] = [
+    {
+      label: "broker_argument",
+      // Legacy rationale strings may contain an appended Red critique. Keep the institutional-memory
+      // Green argument clean whenever the structured Green text exists; Red has its own field below.
+      value: `${compact(decision.thesis)} -- ${compact(scrub(greenArgumentText(decision) ?? ""))}`,
+      cap: 560,
+      max: 1100,
+      floor: 240
+    },
+    { label: "critic_counter_argument", value: compact(criticCounterArgument), cap: 360, max: 640, floor: 160 },
+    {
+      label: "lessons",
+      value: decision.lessons.length > 0 ? decision.lessons.map((lesson) => compact(lesson)).join(" | ") : "pending",
+      cap: 300,
+      max: 420,
+      floor: 120
+    },
+    { label: "policy_outcome", value: compact(policyOutcome), cap: 200, max: 200, floor: 80 },
+    { label: "autonomy_override", value: compact(override), cap: 180, max: 180, floor: 60 },
+    {
+      label: "evidence",
+      value: summarizeEvidence(decision.evidence, "No structured evidence was attached.", scrub),
+      cap: 240,
+      max: 420,
+      floor: 60
+    },
+    { label: "rag_contribution", value: summarizeRag(decision.ragAttributions), cap: 240, max: 420, floor: 60 },
+    {
+      label: "coach_notes",
+      // Newest first: the line is capped, and the note the owner just added must not be the one
+      // that falls off the end (every note also has its own coach-note vector).
+      value:
+        decision.coachNotes.length > 0
+          ? [...decision.coachNotes].reverse().map((note) => compact(note)).join(" | ")
+          : "none",
+      cap: 200,
+      max: 320,
+      floor: 40
+    }
+  ];
+  const text = fitDecisionMemoryText(head, fields, socraticMemoryTextBudget());
 
+  const outcome = decision.outcome;
   return {
     text,
     metadata: {
@@ -106,6 +323,25 @@ export function buildSocraticMemoryDocument(
       memory_scope: "account",
       decision_id: decision.id,
       final_action: finalAction(decision),
+      // ST-4692: who proposed and who reviewed (canonical id + stable class id), what Red said,
+      // whether it executed, and the outcome headline.  Readers also hydrate these from SQLite
+      // (decision-memory-hydration.ts), which is how vectors written before this change get them.
+      // red_model stays even for an unavailable review (statistics count the failed reviewer);
+      // the analog card reads red_verdict and never names a class for a review that did not run.
+      ...modelIdentityMetadata({ greenModel: decision.model, redModel: decision.redTeamVerdict?.model }),
+      red_verdict: redVerdict,
+      // What the stored flags prove about how the verdict was handled (decision-memory-2).
+      ...redReviewMetadata(redReviewFlags({ verdict: decision.redTeamVerdict, rationale: decision.rationale })),
+      executed: isExecutedAction(decision.status),
+      ...(outcome
+        ? {
+            outcome_status: outcome.status,
+            outcome_basis: decisionOutcomeBasis(decision.status, outcome),
+            ...(finiteNumber(outcome.returnPct) ? { return_pct: outcome.returnPct } : {}),
+            ...(finiteNumber(outcome.alphaPct) ? { alpha_pct: outcome.alphaPct } : {}),
+            ...(outcome.measuredAt ? { outcome_measured_at: outcome.measuredAt } : {})
+          }
+        : {}),
       ...(hasFmpRightsGeneration ? {
         vector_id: options!.fmpProviderVectorId!,
         fmp_derived: true,

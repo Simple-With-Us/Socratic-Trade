@@ -79,6 +79,19 @@ export function redTeamSizingFromSnapshot(snapshot: ProposalSizingSnapshot): Red
   };
 }
 
+/** Who reviewed a proposal before its final-size re-review copy was made (ST-4692), and whether
+ *  that review ran.  Kept OFF the copy on purpose: the copy is serialized into the reviewer's
+ *  prompt, and the prior critic's identity is not Green evidence.  A WeakMap entry dies with the
+ *  copy.  Pinned on `globalThis` so every copy of this module in a Next.js bundle shares one map:
+ *  the copy is made where the run sizes it (./strategy, ./strategy-execution) and read by the
+ *  review (./red-team), and a map per module copy would make the reader miss what the writer set. */
+declare global {
+  // eslint-disable-next-line no-var
+  var __st4692PriorReviewerByReviewCopy: WeakMap<TradeProposal, { model: string; available: boolean }> | undefined;
+}
+const priorReviewerByReviewCopy: WeakMap<TradeProposal, { model: string; available: boolean }> =
+  (globalThis.__st4692PriorReviewerByReviewCopy ??= new WeakMap());
+
 /** A final-size rerun must not feed the prior critic's prose/verdict back as if it were Green
  * evidence. The current deterministic sizing snapshot remains attached separately.
  * Also strips any prior `red_team_veto:` preVetoReasons so the fresh Red Team judge sees only
@@ -87,7 +100,7 @@ export function proposalForFinalSizeRedReview(proposal: TradeProposal): TradePro
   const cleanPreVetoReasons = proposal.preVetoReasons?.filter(
     (r) => !r.startsWith("red_team_veto:")
   );
-  return {
+  const reviewCopy: TradeProposal = {
     ...proposal,
     rationale: proposal.greenTeamRationale?.trim() || proposal.rationale,
     redTeamVerdict: undefined,
@@ -97,6 +110,37 @@ export function proposalForFinalSizeRedReview(proposal: TradeProposal): TradePro
       ? { preVetoReasons: cleanPreVetoReasons.length > 0 ? cleanPreVetoReasons : undefined }
       : {})
   };
+  const priorReviewer = proposal.reviewedByModel?.trim() || proposal.redTeamVerdict?.model?.trim();
+  if (priorReviewer) {
+    priorReviewerByReviewCopy.set(reviewCopy, {
+      model: priorReviewer,
+      // An unavailable result also names the last reviewer it tried (finding sets-runtime-9).
+      available: proposal.redTeamVerdict?.available !== false
+    });
+  }
+  return reviewCopy;
+}
+
+/**
+ * The reviewer that already reviewed this proposal, for a copy made by
+ * `proposalForFinalSizeRedReview` (ST-4692).  A Red seat that draws from a model set uses it so the
+ * final-size re-review is the same reviewer looking at the final size rather than a fresh draw.
+ * Only a review that RAN counts: a reviewer whose review was unavailable is not preferred again.
+ * Undefined for any other proposal object.
+ */
+export function priorReviewerForFinalSizeReview(proposal: TradeProposal): string | undefined {
+  const prior = priorReviewerByReviewCopy.get(proposal);
+  return prior?.available ? prior.model : undefined;
+}
+
+/**
+ * The last reviewer tried by an earlier review of this proposal that could NOT run, for a copy made
+ * by `proposalForFinalSizeRedReview` (finding sets-runtime-9).  The re-review puts it last in its
+ * chain instead of waiting out the same failure first.  Undefined for any other proposal object.
+ */
+export function priorUnavailableReviewerForFinalSizeReview(proposal: TradeProposal): string | undefined {
+  const prior = priorReviewerByReviewCopy.get(proposal);
+  return prior && !prior.available ? prior.model : undefined;
 }
 
 export function stampRedTeamResult(proposal: TradeProposal, result: RedTeamDebateResult): void {
@@ -110,4 +154,11 @@ export function stampRedTeamResult(proposal: TradeProposal, result: RedTeamDebat
     ...(result.failureKind ? { failureKind: result.failureKind } : {})
   };
   proposal.reviewedByModel = result.model;
+  // ST-4692: how THIS reviewer was chosen.  Like `reviewedByModel`, a proposal keeps only its
+  // last review (a final-size re-review or a manual retry replaces the earlier one), so the Red
+  // receipt is replaced, or removed when this result carries none; Green's is left alone.
+  const green = proposal.modelSelection?.green;
+  if (result.selection) proposal.modelSelection = { ...(green ? { green } : {}), red: result.selection };
+  else if (green) proposal.modelSelection = { green };
+  else delete proposal.modelSelection;
 }

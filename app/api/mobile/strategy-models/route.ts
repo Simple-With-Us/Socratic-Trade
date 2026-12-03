@@ -5,10 +5,15 @@ import { peekPolicy, writeAccountModelSettings } from "@/lib/db-profiles";
 import { DEFAULT_POLICY } from "@/lib/defaults";
 import { LLM_MODEL_CATALOG } from "@/lib/llm-model-catalog";
 import { codeCliOnlyModelServable, modelCredentialService } from "@/lib/llm-provider";
-import { MobileStrategyModelUpdate, mobileStrategyModelSettings } from "@/lib/mobile-strategy-model-contract";
+import { MobileStrategyModelUpdate, mobileStrategyModelReceipt, mobileStrategyModelSettings } from "@/lib/mobile-strategy-model-contract";
 import { stripNullsDeep } from "@/lib/policy-null-stripping";
 import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
-import { normalizeStrategyModelPools, validateStrategyModelSettings } from "@/lib/strategy-model-settings";
+import {
+  droppedEntriesResponseFields,
+  normalizeStrategyModelPools,
+  recordDroppedModelEntries,
+  validateStrategyModelSettings
+} from "@/lib/strategy-model-settings";
 import type { TradingPolicy } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -48,8 +53,10 @@ export async function PUT(request: Request) {
       return jsonError(409, "stale_model_settings", "These model settings changed. Reload before saving again.");
     }
     const next = { ...current, ...patch } as TradingPolicy;
-    const poolError = normalizeStrategyModelPools(patch, next);
-    if (poolError) return jsonError(400, "invalid_model_pool", poolError);
+    // Every entry the save leaves out comes back in the receipt's `droppedEntries` and goes to the
+    // audit log once the save is valid (owner rule, Dec 2: never drop anything silently).
+    const pools = normalizeStrategyModelPools(patch, next, current);
+    if (pools.error) return jsonError(400, "invalid_model_pool", pools.error);
     // Only clean nulls among explicitly patched fields; don't mutate nested references in the current policy.
     const patchRecord = Object.fromEntries(Object.keys(patch).map((key) => [key, next[key as keyof TradingPolicy]]));
     stripNullsDeep(patchRecord);
@@ -67,7 +74,10 @@ export async function PUT(request: Request) {
     if (error) return jsonError(400, "invalid_model_settings", error);
     const receipt = mobileStrategyModelSettings(accountId, next);
     if (receipt.revision !== before.revision) writeAccountModelSettings(userId, accountId, current, next);
-    return NextResponse.json(mobileStrategyModelSettings(accountId, peekPolicy(userId, accountId)), {
+    // Recorded also when nothing changed (a sent list whose only difference was a repeat): the
+    // phone sent it, and the save left it out.
+    recordDroppedModelEntries(userId, accountId, pools);
+    return NextResponse.json(mobileStrategyModelReceipt(accountId, peekPolicy(userId, accountId), droppedEntriesResponseFields(pools)), {
       headers: { "Cache-Control": "private, no-store" }
     });
   })();

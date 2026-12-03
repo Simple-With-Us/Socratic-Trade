@@ -2,6 +2,7 @@
 import "server-only";
 import crypto from "crypto";
 import { audit, getDb } from "./db";
+import { runSummaryWithoutNotes } from "./run-summary-notes";
 import type {
   NotificationEvent,
   NotificationEventType,
@@ -37,8 +38,20 @@ function normalizeRunFailedSignature(title: string, payload: unknown): string {
   // "AAPL order placement uncertain — verify with broker" vs "TSLA order placement uncertain —
   // verify with broker"). A generic error/summary ("fetch failed") is identical across symbols, so
   // basing the signature on summary/error alone collapsed unrelated per-symbol alerts into one.
-  const detail = record.summary ?? record.error;
-  const raw = detail != null ? `${title} ${String(detail)}` : String(title ?? "");
+  // ST-4692 final review (receipts-1): a failed run's summary carries its run-level model notes
+  // ("Usage budget: ...", "Green Team: ..."), which can name the model drawn for that run, so the
+  // same failure would get a new signature on every draw.  Split them off first, as every summary
+  // reader must (./run-summary-notes), and BEFORE the whitespace collapse below: the split keys on
+  // the U+00A0 sentence gap, which the collapse turns into a plain space.  A summary that is ALL
+  // notes (its own text happens to start like one) keeps its full text, so two different failures
+  // are never keyed on the title alone and merged.
+  const withoutNotes = typeof record.summary === "string" ? runSummaryWithoutNotes(record.summary) : "";
+  const detail = typeof record.summary === "string" ? (withoutNotes.trim() ? withoutNotes : record.summary) : (record.summary ?? record.error);
+  // ST-4692 final repair (S-F): a run that appends notes first ends a bare base with "." (strategy.ts
+  // appendModelNotes), so one failure reads "fetch failed" on a run with no note and "fetch failed."
+  // on a run with one.  End punctuation is never what tells two failures apart, so it is dropped
+  // from whichever detail was chosen (summary, error, or an all-notes summary) before keying.
+  const raw = detail != null ? `${title} ${String(detail).trimEnd().replace(/[.!?]+$/, "")}` : String(title ?? "");
   return raw
     // Strip run/proposal-specific UUIDs so the same recurring failure (e.g. the same provider/model
     // error text) normalizes to one signature across runs instead of a fresh one every time.

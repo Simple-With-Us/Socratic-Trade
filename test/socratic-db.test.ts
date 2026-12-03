@@ -1,8 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { SocraticDecisionCase } from "../src/lib/types";
+
+// Put back every environment variable this file changes once it finishes (Kody rule: restore
+// mutated test configuration).  Captured here, before anything in this file changes it.
+const originalEnv = {
+  DATABASE_URL: process.env.DATABASE_URL,
+  FMP_TRANSCRIPT_STORAGE_RIGHTS_CONFIRMED: process.env.FMP_TRANSCRIPT_STORAGE_RIGHTS_CONFIRMED
+};
+afterAll(() => {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-socratic-${randomUUID()}.db`)}`;
@@ -539,6 +552,66 @@ describe("Socratic decision persistence", () => {
     expect(missing.status).toBe(404);
   });
 
+  it("sends the linked proposal's Red seat receipt with the trace, and nothing when it has none (ST-4692 D1, D2)", async () => {
+    const { insertProposal, upsertSocraticDecisionCase } = await import("../src/lib/db");
+    const { GET } = await import("../app/api/socratic/decisions/[id]/route");
+    const message = "No Red model other than the proposer's line could review this proposal.";
+    const base = {
+      symbol: "EXE",
+      side: "buy" as const,
+      type: "market" as const,
+      dollarAmount: 4,
+      timeInForce: "gfd" as const,
+      marketHours: "regular_hours" as const,
+      rationale: "Green thesis.",
+      tradeThesisTag: "Value-Quality",
+      entryMarketRegime: "Neutral"
+    };
+    const held = { approved: false, reasons: ["Red Team unavailable: held for a human."] };
+    const traceOf = async (withReceipt: boolean) => {
+      const proposalId = `prop-trace-${randomUUID()}`;
+      insertProposal({
+        id: proposalId,
+        userId: "local",
+        runId: `run-${randomUUID()}`,
+        accountNumber: "IRA-1",
+        proposal: {
+          ...base,
+          redTeamVerdict: { available: false, rejected: false, failureKind: "not_configured", reason: message },
+          ...(withReceipt ? { modelSelection: { red: { mode: "set" as const, unavailable: { reason: "only_proposer" as const, message } } } } : {})
+        },
+        decision: held,
+        estimatedNotional: 4,
+        status: "proposed"
+      });
+      upsertSocraticDecisionCase({
+        id: proposalId,
+        proposalId,
+        accountNumber: "IRA-1",
+        symbol: "EXE",
+        side: "buy",
+        status: "proposed",
+        authority: "decide",
+        thesis: "Value-Quality",
+        rationale: base.rationale,
+        action: "BUY EXE $4",
+        policyDecision: held,
+        evidence: [],
+        ragAttributions: [],
+        dissent: []
+      });
+      const response = await GET(new Request(`http://localhost/api/socratic/decisions/${proposalId}`), { params: Promise.resolve({ id: proposalId }) });
+      expect(response.status).toBe(200);
+      return (await response.json()) as Record<string, unknown>;
+    };
+
+    const receipted = await traceOf(true);
+    expect(receipted.redSeatUnavailable).toEqual({ reason: "only_proposer", message });
+
+    const plain = await traceOf(false);
+    expect("redSeatUnavailable" in plain).toBe(false);
+  });
+
   it("promotes coach notes and validates framework rewrite semantics through the API routes", async () => {
     const { createSocraticFrameworkProposal, upsertSocraticDecisionCase } = await import("../src/lib/db");
     const { POST } = await import("../app/api/socratic/decisions/[id]/coach/route");
@@ -723,5 +796,100 @@ describe("Socratic decision persistence", () => {
     expect(listSocraticDecisionCasesNeedingLessons(userId, { limit: 3 }).map((c) => c.id)).toEqual([templateId, emptyId, exoticId]);
     expect(listSocraticDecisionCasesNeedingLessons(userId, { limit: 1 }).map((c) => c.id)).toEqual([templateId]);
     expect(listSocraticDecisionCasesNeedingLessons(userId, { limit: 200 }).map((c) => c.id)).toEqual([templateId, emptyId, exoticId]);
+  });
+
+  // ST-4692 review, ledger-engine-3: a keyset cursor on the lesson retry query.
+  async function seedOwed(userId: string, suffix: string, opts: { createdAt?: string; lessons?: string[]; connectedAccountId?: string } = {}) {
+    const { getDb, upsertSocraticDecisionCase } = await import("../src/lib/db");
+    const id = upsertSocraticDecisionCase({
+      id: `${userId}-${suffix}`,
+      userId,
+      ...(opts.connectedAccountId ? { connectedAccountId: opts.connectedAccountId } : {}),
+      runId: `run-${suffix}`,
+      proposalId: `${userId}-${suffix}`,
+      symbol: "MSFT",
+      side: "buy",
+      status: "blocked",
+      authority: "decide",
+      thesis: "Value",
+      rationale: "Seeded for the needing-lessons cursor.",
+      action: "BUY MSFT $100",
+      outcome: { status: "won", outcomes: [{ horizon: "1d", returnPct: 1, resolution: "ok" }] },
+      lessons: opts.lessons ?? []
+    });
+    // A fixture timestamp, so rows that share created_at are certain, not a millisecond accident.
+    if (opts.createdAt) getDb().prepare("UPDATE socratic_decisions SET created_at = ? WHERE id = ?").run(opts.createdAt, id);
+    return id;
+  }
+
+  it("needing-lessons without a cursor returns the same rows in the same order as before: created_at, then insertion order", async () => {
+    const { listSocraticDecisionCasesNeedingLessons } = await import("../src/lib/db");
+    const userId = `needs-lessons-order-${randomUUID()}`;
+    const same = "2026-06-01T10:00:00.000Z";
+    // Inserted z, y, x, w: their ids sort the other way, so an id tie-break would reverse them.
+    const z = await seedOwed(userId, "z", { createdAt: same });
+    const y = await seedOwed(userId, "y", { createdAt: same });
+    const x = await seedOwed(userId, "x", { createdAt: same });
+    const older = await seedOwed(userId, "older", { createdAt: "2026-05-01T10:00:00.000Z" });
+    const newer = await seedOwed(userId, "a-newer", { createdAt: "2026-07-01T10:00:00.000Z" });
+    await seedOwed(userId, "w-done", { createdAt: same, lessons: ["Belief verdict: right."] });
+    expect(listSocraticDecisionCasesNeedingLessons(userId, { limit: 200 }).map((c) => c.id)).toEqual([older, z, y, x, newer]);
+    expect(listSocraticDecisionCasesNeedingLessons(userId, { limit: 3 }).map((c) => c.id)).toEqual([older, z, y]);
+    expect(listSocraticDecisionCasesNeedingLessons(userId).map((c) => c.id)).toEqual([older, z, y, x, newer]);
+  });
+
+  it("needing-lessons pages from a keyset cursor: the pages add up to the unpaged list, with no row twice", async () => {
+    const { listSocraticDecisionCasesNeedingLessons } = await import("../src/lib/db");
+    const userId = `needs-lessons-cursor-${randomUUID()}`;
+    const tie = "2026-06-01T10:00:00.000Z";
+    await seedOwed(userId, "a", { createdAt: "2026-05-01T10:00:00.000Z" });
+    await seedOwed(userId, "ineligible-1", { createdAt: "2026-05-02T10:00:00.000Z", lessons: ["(repeat) Already done."] });
+    // A tie group of three that a page of two must split.
+    await seedOwed(userId, "t3", { createdAt: tie });
+    await seedOwed(userId, "t1", { createdAt: tie });
+    await seedOwed(userId, "t2", { createdAt: tie });
+    await seedOwed(userId, "b", { createdAt: "2026-06-02T10:00:00.000Z" });
+    await seedOwed(userId, "ineligible-2", { createdAt: "2026-06-03T10:00:00.000Z", lessons: ["Belief verdict: wrong."] });
+    await seedOwed(userId, "c", { createdAt: "2026-06-04T10:00:00.000Z" });
+    const unpaged = listSocraticDecisionCasesNeedingLessons(userId, { limit: 200 }).map((c) => c.id);
+    expect(unpaged).toHaveLength(6);
+
+    for (const pageSize of [1, 2, 4]) {
+      const paged: string[] = [];
+      let after: { createdAt: string; id: string } | undefined;
+      for (let guard = 0; guard < 20; guard += 1) {
+        const page = listSocraticDecisionCasesNeedingLessons(userId, { limit: pageSize, ...(after ? { after } : {}) });
+        paged.push(...page.map((c) => c.id));
+        if (page.length < pageSize) break;
+        const last = page[page.length - 1]!;
+        after = { createdAt: last.createdAt, id: last.id };
+      }
+      expect(paged).toEqual(unpaged);
+    }
+
+    // The cursor is this user's own: another user's row of the same id-space never moves it, and
+    // a cursor whose row is gone returns only what is strictly after its time (the tied rows wait
+    // for the next read from the head).
+    const tied = unpaged.slice(1, 4);
+    expect(listSocraticDecisionCasesNeedingLessons(userId, { limit: 200, after: { createdAt: tie, id: tied[0]! } }).map((c) => c.id)).toEqual(unpaged.slice(2));
+    expect(listSocraticDecisionCasesNeedingLessons(userId, { limit: 200, after: { createdAt: tie, id: "no-such-row" } }).map((c) => c.id)).toEqual(unpaged.slice(4));
+    const otherUser = `needs-lessons-cursor-other-${randomUUID()}`;
+    const foreign = await seedOwed(otherUser, "t0", { createdAt: tie });
+    expect(listSocraticDecisionCasesNeedingLessons(userId, { limit: 200, after: { createdAt: tie, id: foreign } }).map((c) => c.id)).toEqual(unpaged.slice(4));
+    expect(listSocraticDecisionCasesNeedingLessons(otherUser, { limit: 200, after: { createdAt: tie, id: tied[2]! } })).toEqual([]);
+    // The end of the queue: a cursor on the last row returns nothing.
+    const lastId = unpaged[unpaged.length - 1]!;
+    expect(listSocraticDecisionCasesNeedingLessons(userId, { limit: 200, after: { createdAt: "2026-06-04T10:00:00.000Z", id: lastId } })).toEqual([]);
+  });
+
+  it("needing-lessons keeps its account filter on a cursor page", async () => {
+    const { listSocraticDecisionCasesNeedingLessons } = await import("../src/lib/db");
+    const userId = `needs-lessons-cursor-acct-${randomUUID()}`;
+    const first = await seedOwed(userId, "one", { createdAt: "2026-06-01T10:00:00.000Z", connectedAccountId: "acct-a" });
+    await seedOwed(userId, "two", { createdAt: "2026-06-02T10:00:00.000Z", connectedAccountId: "acct-b" });
+    const third = await seedOwed(userId, "three", { createdAt: "2026-06-03T10:00:00.000Z", connectedAccountId: "acct-a" });
+    expect(
+      listSocraticDecisionCasesNeedingLessons(userId, { limit: 200, connectedAccountId: "acct-a", after: { createdAt: "2026-06-01T10:00:00.000Z", id: first } }).map((c) => c.id)
+    ).toEqual([third]);
   });
 });
