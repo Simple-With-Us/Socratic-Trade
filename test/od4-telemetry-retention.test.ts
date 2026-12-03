@@ -1,7 +1,8 @@
 // ST-4681 (OD-4): bounded FIFO retention for operational telemetry —
 // provider_dispatch_attempts (30d), provider_usage_outbox (14d, settled AND delivered only),
-// sec_ingest_task_attempts (30d, finished attempts only).  notification_events is NOT swept
-// (user-visible state; the delivery split is not provable — see the rollout note).
+// sec_ingest_task_attempts (30d, finished attempts only).  notification_events is NOT swept on a
+// standing schedule (user-visible state; the delivery split is not provable) — ST-4721 adds a
+// MEASURED trigger for it, and the sweep then touches ACKNOWLEDGED rows only.
 //
 // Same hard constraint as the api_health_log template (ST-4635): bounded batches, never one big
 // DELETE.  Temp SQLite per run via DATABASE_URL (repo test convention), seeded with direct INSERTs.
@@ -19,18 +20,28 @@ import {
   PROVIDER_DISPATCH_ATTEMPTS_RETENTION_DAYS_DEFAULT,
   PROVIDER_USAGE_OUTBOX_RETENTION_DAYS_DEFAULT,
   SEC_INGEST_TASK_ATTEMPTS_RETENTION_DAYS_DEFAULT,
+  NOTIFICATION_EVENTS_SWEEP_DAYS_DEFAULT,
+  NOTIFICATION_EVENTS_TRIGGER_BYTES_DEFAULT,
+  NOTIFICATION_EVENTS_TRIGGER_ROWS_DEFAULT,
   PROVIDER_USAGE_OUTBOX_REPLAY_WATERMARK_KEY,
   providerDispatchAttemptsRetentionCutoff,
   providerDispatchAttemptsRetentionDays,
   providerUsageOutboxDeliveredThrough,
   providerUsageOutboxEffectiveCutoff,
   providerUsageOutboxRetentionDays,
+  notificationEventsFootprint,
+  notificationEventsSweepDays,
+  notificationEventsTriggerBytes,
+  notificationEventsTriggerRows,
+  notificationEventsTriggerState,
   runOd4TelemetryRetentionIfDue,
+  runNotificationEventsRetentionIfDue,
   runProviderDispatchAttemptsRetentionIfDue,
   runProviderUsageOutboxRetentionIfDue,
   runSecIngestTaskAttemptsRetentionIfDue,
   secIngestTaskAttemptsRetentionCutoff,
   secIngestTaskAttemptsRetentionDays,
+  sweepNotificationEventsBatch,
   sweepProviderDispatchAttemptsBatch,
   sweepProviderDispatchAttemptsRetention,
   telemetryRetentionCutoff,
@@ -45,7 +56,10 @@ const NOW = Date.parse("2026-11-24T12:00:00.000Z");
 const RETENTION_ENVS = [
   "PROVIDER_DISPATCH_ATTEMPTS_RETENTION_DAYS",
   "PROVIDER_USAGE_OUTBOX_RETENTION_DAYS",
-  "SEC_INGEST_TASK_ATTEMPTS_RETENTION_DAYS"
+  "SEC_INGEST_TASK_ATTEMPTS_RETENTION_DAYS",
+  "NOTIFICATION_EVENTS_SWEEP_DAYS",
+  "NOTIFICATION_EVENTS_TRIGGER_ROWS",
+  "NOTIFICATION_EVENTS_TRIGGER_BYTES"
 ] as const;
 
 function insertDispatchAttempt(id: string, createdAt: string, status = "succeeded", outcomeCode: string | null = null): void {
@@ -126,6 +140,25 @@ function countIngestAttempts(): number {
   return (getDb().prepare("SELECT COUNT(*) AS cnt FROM sec_ingest_task_attempts").get() as { cnt: number }).cnt;
 }
 
+/** A notification_events row: `acknowledgedAt` null means the user has NOT seen it. */
+function insertNotificationEvent(
+  id: string,
+  createdAt: string,
+  acknowledgedAt: string | null = null
+): void {
+  getDb()
+    .prepare(
+      `INSERT INTO notification_events (
+        id, created_at, type, title, status, webhook_url, payload, error, user_id, acknowledged_at
+      ) VALUES (?, ?, 'alert', 'Alert', 'sent', NULL, '{}', NULL, 'local', ?)`
+    )
+    .run(id, createdAt, acknowledgedAt);
+}
+
+function countNotificationEvents(): number {
+  return (getDb().prepare("SELECT COUNT(*) AS cnt FROM notification_events").get() as { cnt: number }).cnt;
+}
+
 beforeEach(() => {
   const db = getDb();
   db.prepare("DELETE FROM provider_dispatch_attempts").run();
@@ -133,10 +166,12 @@ beforeEach(() => {
   db.prepare("DELETE FROM sec_ingest_task_attempts").run();
   db.prepare("DELETE FROM sec_ingest_tasks").run();
   db.prepare("DELETE FROM sec_ingest_jobs").run();
+  db.prepare("DELETE FROM notification_events").run();
   for (const key of [
     "providerdispatchattempts:lastRunAt",
     "providerusageoutbox:lastRunAt",
-    "secingesttaskattempts:lastRunAt"
+    "secingesttaskattempts:lastRunAt",
+    "notificationevents:lastRunAt"
   ]) {
     getDb().prepare("DELETE FROM settings WHERE key = ?").run(key);
   }
@@ -388,6 +423,109 @@ describe("sec_ingest_task_attempts sweep", () => {
     const detail = plan.map((row) => row.detail).join(" | ");
     expect(detail).toContain("idx_sita_finished_at");
     expect(detail).not.toContain("SCAN sec_ingest_task_attempts");
+  });
+});
+
+describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-4721)", () => {
+  it("defaults: 250,000 rows, 300,000,000 bytes, a 90d window", () => {
+    expect(NOTIFICATION_EVENTS_TRIGGER_ROWS_DEFAULT).toBe(250_000);
+    expect(NOTIFICATION_EVENTS_TRIGGER_BYTES_DEFAULT).toBe(300_000_000);
+    expect(NOTIFICATION_EVENTS_SWEEP_DAYS_DEFAULT).toBe(90);
+    expect(notificationEventsTriggerRows()).toBe(250_000);
+    expect(notificationEventsTriggerBytes()).toBe(300_000_000);
+    expect(notificationEventsSweepDays()).toBe(90);
+  });
+
+  it("the trigger is measured: below it the table is left alone, even for ancient acknowledged rows", async () => {
+    insertNotificationEvent("ancient-acked", "2020-01-01T00:00:00.000Z", "2020-01-02T00:00:00.000Z");
+    insertNotificationEvent("ancient-unacked", "2020-01-01T00:00:00.000Z");
+    const footprint = notificationEventsFootprint();
+    expect(footprint.rows).toBe(2);
+    expect(footprint.bytes).toBeGreaterThan(0);
+    expect(notificationEventsTriggerState(footprint).armed).toBe(false);
+    expect(notificationEventsTriggerState(footprint).reason).toBeNull();
+    expect(await runNotificationEventsRetentionIfDue(NOW)).toBe(0);
+    expect(countNotificationEvents()).toBe(2);
+  });
+
+  it("the row trigger arms the sweep: acknowledged old rows go, unread and recent rows stay", async () => {
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "3";
+    process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "999999999";
+    insertNotificationEvent("old-acked", "2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z");
+    insertNotificationEvent("old-unacked", "2026-01-01T00:00:00.000Z");
+    insertNotificationEvent("recent-acked", "2026-11-20T00:00:00.000Z", "2026-11-21T00:00:00.000Z");
+    insertNotificationEvent("older-acked", "2026-02-01T00:00:00.000Z", "2026-02-02T00:00:00.000Z");
+    const state = notificationEventsTriggerState();
+    expect(state.armed).toBe(true);
+    expect(state.reason).toBe("rows");
+    const deleted = await runNotificationEventsRetentionIfDue(NOW);
+    expect(deleted).toBe(2); // old-acked and older-acked: both acknowledged, both past 90d
+    expect(countNotificationEvents()).toBe(2);
+    const remaining = getDb()
+      .prepare("SELECT id FROM notification_events ORDER BY id")
+      .all() as { id: string }[];
+    expect(remaining.map((r) => r.id)).toEqual(["old-unacked", "recent-acked"]);
+  });
+
+  it("the size trigger arms the sweep on its own", async () => {
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "999999999";
+    process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "1";
+    insertNotificationEvent("old-acked", "2020-01-01T00:00:00.000Z", "2020-01-02T00:00:00.000Z");
+    const state = notificationEventsTriggerState();
+    expect(state.armed).toBe(true);
+    expect(state.reason).toBe("bytes");
+    expect(await runNotificationEventsRetentionIfDue(NOW)).toBe(1);
+    expect(countNotificationEvents()).toBe(0);
+  });
+
+  it("0 disables the window and both triggers", async () => {
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "1";
+    insertNotificationEvent("old-acked", "2020-01-01T00:00:00.000Z", "2020-01-02T00:00:00.000Z");
+    process.env.NOTIFICATION_EVENTS_SWEEP_DAYS = "0";
+    expect(notificationEventsSweepDays()).toBe(0);
+    expect(await runNotificationEventsRetentionIfDue(NOW)).toBe(0);
+    expect(countNotificationEvents()).toBe(1);
+    // 0 on a trigger disarms it rather than arming everything.
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "0";
+    process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "0";
+    expect(notificationEventsTriggerState().armed).toBe(false);
+    // The batch primitive itself is env-blind — the sweep wrapper gates on the window.
+    expect(sweepNotificationEventsBatch("2020-06-01T00:00:00.000Z")).toBe(1);
+  });
+
+  it("env overrides are respected; junk falls back to the default", () => {
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "10";
+    expect(notificationEventsTriggerRows()).toBe(10);
+    process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "1024";
+    expect(notificationEventsTriggerBytes()).toBe(1024);
+    process.env.NOTIFICATION_EVENTS_SWEEP_DAYS = "7";
+    expect(notificationEventsSweepDays()).toBe(7);
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "not-a-number";
+    expect(notificationEventsTriggerRows()).toBe(250_000);
+    process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "-5";
+    expect(notificationEventsTriggerBytes()).toBe(300_000_000);
+  });
+
+  it("watermark makes the sweep due once per interval", async () => {
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "1";
+    insertNotificationEvent("old-acked", "2020-01-01T00:00:00.000Z", "2020-01-02T00:00:00.000Z");
+    expect(await runNotificationEventsRetentionIfDue(NOW)).toBe(1);
+    expect(await runNotificationEventsRetentionIfDue(NOW)).toBeNull(); // not due
+  });
+
+  it("serves the oldest-N subquery from the created_at index (no table scan)", () => {
+    const plan = getDb()
+      .prepare(
+        `EXPLAIN QUERY PLAN DELETE FROM notification_events WHERE rowid IN (
+           SELECT rowid FROM notification_events
+           WHERE acknowledged_at IS NOT NULL AND created_at IS NOT NULL AND created_at < ?
+           ORDER BY created_at ASC LIMIT ?
+         )`
+      )
+      .all("2026-06-01T00:00:00.000Z", 100) as Array<{ detail: string }>;
+    const detail = plan.map((row) => row.detail).join(" | ");
+    expect(detail).toContain("idx_notification_events_created");
+    expect(detail).not.toContain("SCAN notification_events");
   });
 });
 

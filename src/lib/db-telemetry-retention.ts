@@ -8,10 +8,13 @@
 //
 // Keep-forever tables this module MUST NEVER touch: audit_events, llm_usage, rag_usage,
 // strategy_runs, portfolio_snapshots, headline_first_seen, task_journal, and all learning
-// tables.  notification_events is deliberately NOT swept: every row is a user-visible
-// alert-center / Activity Notifications row that doubles as its own delivery ledger entry —
-// the delivery-telemetry-vs-user-visible split is not provable.  Evidence + reasoning:
-// docs/rollouts/2026-11-24-zc-od4-telemetry-retention.md (Zero-Code Finding).
+// tables.  notification_events is NOT swept on a standing schedule: every row is a user-visible
+// alert-center / Activity Notifications row that doubles as its own delivery ledger entry, and
+// the delivery-telemetry-vs-user-visible split is not provable.  It IS swept under a MEASURED
+// trigger, and only for rows the user has acknowledged (ST-4721, owner ruling of Dec 2, 2026) —
+// see section 4.  Evidence + reasoning:
+// docs/rollouts/2026-11-24-zc-od4-telemetry-retention.md (Zero-Code Finding) and
+// docs/rollouts/2026-12-03-zc-notification-events-trigger.md.
 //
 // Every sweep mirrors the api_health_log template (db-health-retention.ts, ST-4644) exactly:
 // a due-watermark (10 min), an env knob where 0 disables, 2,000-row bounded batches served by
@@ -384,6 +387,160 @@ export async function runSecIngestTaskAttemptsRetentionIfDue(
 }
 
 // ---------------------------------------------------------------------------
+// 4. notification_events — a TRIGGERED sweep, acknowledged rows only (ST-4721).
+// ---------------------------------------------------------------------------
+// The owner ruling of Dec 2, 2026 on ST-4681's decision package: notification_events is NOT
+// swept on a standing schedule.  Every row is user-visible state (the Alert Center's timeline)
+// that doubles as its own delivery ledger entry, and the delivery-telemetry-vs-user-visible
+// split is not provable, so an unconditional sweep would reach into a user's own history.  The
+// table is swept only when it has actually become a problem:
+//
+//   - the trigger is MEASURED, never assumed: the row count, and the table's own on-disk size
+//     (SQLite's dbstat, whose name constraint walks only this table's b-tree);
+//   - only ACKNOWLEDGED rows older than the window go.  An unacknowledged row is the user's
+//     unread state and is never swept, whatever its age;
+//   - both triggers and the window are env knobs, and 0 disables the sweep.
+//
+// Measured on production (Dec 2, 2026): 7,244 rows, 873 acknowledged, 8.17 MB of text, growing
+// about 1,400 rows a month.  The trigger is therefore years away and this lane is quiet by
+// design: a standing sweep would be work with nothing to remove.
+
+export const NOTIFICATION_EVENTS_TRIGGER_ROWS_DEFAULT = 250_000;
+export const NOTIFICATION_EVENTS_TRIGGER_BYTES_DEFAULT = 300_000_000;
+export const NOTIFICATION_EVENTS_SWEEP_DAYS_DEFAULT = 90;
+const NOTIFICATION_EVENTS_LAST_RUN_KEY = "notificationevents:lastRunAt";
+
+/**
+ * A non-negative integer env knob.  `0` means "disabled"; junk falls back to the default.
+ * Same shape as the days knob, but a count rather than a window, so it is not clamped to the
+ * retention-days maximum.
+ */
+function telemetryRetentionCountFromEnv(envName: string, fallback: number): number {
+  const raw = process.env[envName];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return Math.floor(parsed);
+}
+
+export function notificationEventsTriggerRows(): number {
+  return telemetryRetentionCountFromEnv(
+    "NOTIFICATION_EVENTS_TRIGGER_ROWS",
+    NOTIFICATION_EVENTS_TRIGGER_ROWS_DEFAULT
+  );
+}
+
+export function notificationEventsTriggerBytes(): number {
+  return telemetryRetentionCountFromEnv(
+    "NOTIFICATION_EVENTS_TRIGGER_BYTES",
+    NOTIFICATION_EVENTS_TRIGGER_BYTES_DEFAULT
+  );
+}
+
+export function notificationEventsSweepDays(): number {
+  return telemetryRetentionDaysFromEnv(
+    "NOTIFICATION_EVENTS_SWEEP_DAYS",
+    NOTIFICATION_EVENTS_SWEEP_DAYS_DEFAULT
+  );
+}
+
+export interface NotificationEventsFootprint {
+  /** Rows in the table. */
+  rows: number;
+  /** The table's on-disk size in bytes (0 when it cannot be measured). */
+  bytes: number;
+}
+
+/**
+ * The table's measured footprint: the row count, and its own on-disk size.  dbstat is an optional
+ * SQLite extension, so the size is measured in a try/catch: when it is unavailable the size
+ * reports 0 and the ROW trigger carries the guard on its own (fail closed on the size side —
+ * an unmeasurable size never arms the sweep).
+ */
+export function notificationEventsFootprint(): NotificationEventsFootprint {
+  const db = getDb();
+  const rows = (db.prepare("SELECT COUNT(*) AS n FROM notification_events").get() as { n: number }).n;
+  let bytes = 0;
+  try {
+    const stat = db
+      .prepare("SELECT SUM(pgsize) AS b FROM dbstat WHERE name = 'notification_events'")
+      .get() as { b: number | null } | undefined;
+    bytes = stat?.b ?? 0;
+  } catch {
+    bytes = 0;
+  }
+  return { rows, bytes };
+}
+
+export interface NotificationEventsTriggerState extends NotificationEventsFootprint {
+  /** True when the table has passed the row or the size trigger. */
+  armed: boolean;
+  /** Which trigger fired; the row trigger wins when both have. */
+  reason: "rows" | "bytes" | null;
+}
+
+/** Whether the table has crossed a trigger, and which one.  Pure: the footprint is a parameter. */
+export function notificationEventsTriggerState(
+  footprint: NotificationEventsFootprint = notificationEventsFootprint(),
+  triggerRows: number = notificationEventsTriggerRows(),
+  triggerBytes: number = notificationEventsTriggerBytes()
+): NotificationEventsTriggerState {
+  const armedByRows = triggerRows > 0 && footprint.rows >= triggerRows;
+  const armedByBytes = triggerBytes > 0 && footprint.bytes >= triggerBytes;
+  return {
+    ...footprint,
+    armed: armedByRows || armedByBytes,
+    reason: armedByRows ? "rows" : armedByBytes ? "bytes" : null
+  };
+}
+
+/**
+ * DELETE ONE bounded batch of the oldest ACKNOWLEDGED rows older than `cutoffIso`.  The age
+ * column is created_at (indexed by idx_notification_events_created, so the oldest-N subquery
+ * needs no sort and no table scan); the acknowledgement is the guard that keeps the user's own
+ * unread state out of the sweep.
+ */
+export function sweepNotificationEventsBatch(
+  cutoffIso: string,
+  batchLimit = TELEMETRY_SWEEP_BATCH_LIMIT
+): number {
+  const result = getDb()
+    .prepare(
+      `DELETE FROM notification_events WHERE rowid IN (
+         SELECT rowid FROM notification_events
+         WHERE acknowledged_at IS NOT NULL AND created_at IS NOT NULL AND created_at < ?
+         ORDER BY created_at ASC LIMIT ?
+       )`
+    )
+    .run(cutoffIso, batchLimit);
+  return result.changes;
+}
+
+/** Sweep the acknowledged rows older than the window, but only once the trigger has fired. */
+export async function sweepNotificationEventsRetention(
+  now: number = Date.now(),
+  days = notificationEventsSweepDays()
+): Promise<number> {
+  if (days <= 0) return 0; // window disabled by configuration
+  const trigger = notificationEventsTriggerState();
+  if (!trigger.armed) return 0; // the table has not become a problem yet
+  console.log(
+    `[notification-events-retention] armed by ${trigger.reason}: rows=${trigger.rows} bytes=${trigger.bytes}`
+  );
+  const cutoffIso = telemetryRetentionCutoff(now, days);
+  return sweepBatches((limit) => sweepNotificationEventsBatch(cutoffIso, limit));
+}
+
+export async function runNotificationEventsRetentionIfDue(now: number = Date.now()): Promise<number | null> {
+  return runDueSweep(
+    "notification-events-retention",
+    NOTIFICATION_EVENTS_LAST_RUN_KEY,
+    now,
+    () => sweepNotificationEventsRetention(now)
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Aggregate entry — called from runApiHealthLogRetentionIfDue (db-health-retention.ts) so the
 // scheduler's single periodic "api-health-log-retention" lane drives all of it.  Each sweep is
 // independently due-gated (own watermark) and error-isolated; this function never throws.
@@ -393,4 +550,5 @@ export async function runOd4TelemetryRetentionIfDue(now: number = Date.now()): P
   await runProviderDispatchAttemptsRetentionIfDue(now);
   await runProviderUsageOutboxRetentionIfDue(now);
   await runSecIngestTaskAttemptsRetentionIfDue(now);
+  await runNotificationEventsRetentionIfDue(now);
 }
