@@ -32,6 +32,7 @@
 // with a mocked embed path and no network.
 
 import { audit, getDb, getInternalSetting, setInternalSetting } from "../db";
+import { normalizeSymbol } from "../money";
 import { isSqliteBusy } from "../sqlite-event-loop";
 import {
   activeEmbeddingModel,
@@ -92,6 +93,10 @@ export interface EmbedRevPlan {
   tokensPerRow: number;
 }
 
+/** Conservative average embed-input tokens per chunk row (header + body capped by
+ *  DEFAULT_CONTEXT_MAX_CHARS ≈ 2400 chars ≈ 600 tokens at 4 chars/token). */
+export const DEFAULT_EMBED_REV_TOKENS_PER_ROW = 600;
+
 export interface PlanEmbedRevBackfillOptions {
   /** Extra/overriding set of source tags the runner covers (defaults to the sec-edgar +
    *  earningscalls-dev live-scan pair; pass a superset to account for `insider-form4` runs). */
@@ -116,7 +121,7 @@ export function planEmbedRevBackfill(options: PlanEmbedRevBackfillOptions = {}):
     ...DEFAULT_BACKFILL_COVERED_SOURCES,
     ...(options.coveredSources ?? [])
   ]);
-  const tokensPerRow = Math.max(1, Math.floor(options.tokensPerRow ?? 600));
+  const tokensPerRow = Math.max(1, Math.floor(options.tokensPerRow ?? DEFAULT_EMBED_REV_TOKENS_PER_ROW));
 
   const rows = getDb().prepare(`
     SELECT vector_namespace AS vector_namespace, source AS source,
@@ -166,6 +171,125 @@ export function planEmbedRevBackfill(options: PlanEmbedRevBackfillOptions = {}):
   };
 }
 
+// ── Symbol scope semantics (ST-4682, OD-6) ─────────────────────────────────────
+
+/** ST-4682 (OD-6): what a SYMBOL-SCOPED corpus re-embed means, in one tested place.
+ *
+ * A scoped run is a STATELESS top-up.  Under a symbol filter the corpus re-embed neither reads
+ * nor writes the per-docType watermark (`isScopedPersist` in src/lib/rag/corpus-reembed.ts): a
+ * watermark advanced by a scoped scan would leave the symbols that scan never visited permanently
+ * skipped by a later full scan, and a completion stamp would let the purge gate believe the whole
+ * docType was covered.  Two consequences the operator has to know:
+ *
+ *  1. The corpus watermark is NOT advanced by a scoped run, so a later FULL-corpus run resumes
+ *     from its own cursor and needs no watermark cleared.
+ *  2. A scoped run RESCANS the scope from the start on every invocation.  Idempotency comes from
+ *     the embed path's committed-receipt reuse, not from a cursor: rows a previous invocation
+ *     already embedded are re-visited and reused, and they still consume the invocation's row and
+ *     token budget.  One invocation's caps must therefore cover the WHOLE scope, or the
+ *     invocation ends having re-scanned the scope head and embedded nothing.
+ */
+export interface EmbedRevScopePlan {
+  /** The scope, normalized (uppercase, unique, sorted). */
+  symbols: string[];
+  /** The docTypes the scoped run covers. */
+  docTypes: string[];
+  /** The covered docTypes whose watermark a scoped run DOES advance: the ones that ignore the
+   *  symbol filter (`experience-memory` scans every account of every user, so it keeps its own
+   *  per-docType cursor even under a scope). */
+  watermarkDocTypes: string[];
+  /** Rows one invocation visits under this scope (measured by a scoped dry run). */
+  scopeRows: number;
+  /** Rows under the scope that would still need an embed (the dry run's own count). */
+  scopeEmbeds: number;
+  /** True when AT LEAST ONE corpus watermark advances under this run: the covered docTypes that
+   *  ignore the symbol filter keep their own cursor even under a scope.  False means the run
+   *  advances no watermark at all. */
+  advancesAnyCorpusWatermark: boolean;
+  /** Every invocation restarts the scope scan at the beginning. */
+  rescansFromStart: true;
+  /** Row cap that lets ONE invocation cover the scope. */
+  requiredMaxRows: number;
+  /** Token cap that lets one invocation cover the scope (the driver charges tokens per row). */
+  requiredMaxTokens: number;
+  /** True when this invocation's caps cover the whole scope in one pass. */
+  capsCoverScope: boolean;
+  /** Operator-facing statements about the scope's semantics. */
+  notes: string[];
+}
+
+export function planEmbedRevScope(input: {
+  symbols: readonly string[];
+  /** The docTypes the scoped run covers. */
+  docTypes: readonly string[];
+  /** The docTypes that IGNORE the symbol filter (they scan every account of every user, so they
+   *  keep their own per-docType cursor even under a scope).  A covered docType from this list
+   *  advances a watermark the scope never asked about. */
+  unfilteredDocTypes?: readonly string[];
+  /** Rows one invocation visits under the scope (a scoped dry run's candidate count). */
+  scopeRows: number;
+  /** Rows under the scope that still need an embed (defaults to every scope row). */
+  scopeEmbeds?: number;
+  /** This invocation's row cap. */
+  maxRows: number;
+  /** This invocation's token cap. */
+  maxEstimatedTokens: number;
+  tokensPerRow?: number;
+}): EmbedRevScopePlan {
+  const symbols = [...new Set(input.symbols.map((s) => s.trim().toUpperCase()).filter(Boolean))].sort();
+  const docTypes = [...input.docTypes];
+  const unfiltered = new Set(input.unfilteredDocTypes ?? []);
+  const watermarkDocTypes = docTypes.filter((docType) => unfiltered.has(docType));
+  const scopeRows = Math.max(0, Math.floor(input.scopeRows));
+  const scopeEmbeds = Math.max(0, Math.floor(input.scopeEmbeds ?? scopeRows));
+  const tokensPerRow = Math.max(1, Math.floor(input.tokensPerRow ?? DEFAULT_EMBED_REV_TOKENS_PER_ROW));
+  // One row of slack: live ingestion commits filings continuously, so the candidate set can grow
+  // by a row between the measurement and the run.  Without the slack the corpus re-embed would
+  // abort one candidate short of the scope and the campaign would report INCOMPLETE, costing the
+  // operator the whole scope again (Kody's finding on #5545).
+  const requiredMaxRows = Math.max(1, scopeRows + 1);
+  const requiredMaxTokens = Math.max(1, scopeRows * tokensPerRow + tokensPerRow);
+  const capsCoverScope =
+    scopeRows === 0 || (input.maxRows >= requiredMaxRows && input.maxEstimatedTokens >= requiredMaxTokens);
+  const notes = [
+    watermarkDocTypes.length === 0
+      ? "a scoped run over these docTypes is a stateless top-up: it neither reads nor writes the corpus watermark, so a later full-corpus run resumes from its own cursor and needs no watermark cleared"
+      : `a scoped run over these docTypes DOES advance the watermark of the docTypes that ignore the symbol filter (${watermarkDocTypes.join(", ")}): they scan every account of every user, so they keep their own cursor even under a scope`,
+    "a scoped run rescans the scope from the start on every invocation (idempotency comes from the embed path's committed-receipt reuse), and the rows it re-visits still consume the invocation's row and token budget",
+    `one invocation must therefore cover the whole scope, with one row of slack for a filing committed while the run is starting: BACKFILL_EMBED_REV_MAX_ROWS >= ${requiredMaxRows} and BACKFILL_EMBED_REV_MAX_TOKENS >= ${requiredMaxTokens} (${scopeRows} rows x ${tokensPerRow} tokens per row)`
+  ];
+  return {
+    symbols,
+    docTypes,
+    watermarkDocTypes,
+    scopeRows,
+    scopeEmbeds,
+    advancesAnyCorpusWatermark: watermarkDocTypes.length > 0,
+    rescansFromStart: true,
+    requiredMaxRows,
+    requiredMaxTokens,
+    capsCoverScope,
+    notes
+  };
+}
+
+/**
+ * Whether a scoped run finished its scope.  An EMPTY scope is not a finished campaign: it matched
+ * no corpus rows at all, so nothing was embedded and nothing was covered (Kody's finding on #5548).
+ *
+ * The verdict is the run's VISITED candidates, not the pre-run embed count: the run's own count of
+ * embedded plus reused rows is what it actually covered, and the pre-run count can be stale (a
+ * filing committed after the measurement) and cannot distinguish a scope that was already in the
+ * embedding space from one that was genuinely embedded (Kody's finding on #5545).
+ */
+export function embedRevScopeCompleted(
+  plan: EmbedRevScopePlan,
+  embedded: number,
+  reused: number
+): boolean {
+  return plan.scopeRows > 0 && embedded + reused >= plan.scopeRows;
+}
+
 // ── Watermark (settings table, durable across restarts) ─────────────────────────
 
 export interface EmbedRevWatermark {
@@ -191,6 +315,25 @@ export function readEmbedRevWatermark(targetEmbedRevision: string): EmbedRevWate
     typeof stored.estimatedTokensConsumed !== "number"
   ) return undefined;
   return stored;
+}
+
+/**
+ * The corpus scope for a backfill invocation, as a symbol list.
+ *
+ * ST-4682: the SEC filing corpus holds 2.57M chunks across 764 issuers and 99.6% of them
+ * have no filing-date row, so a date bound cannot select a slice; the issuer is the only value
+ * signal the corpus carries.  A CSV of symbols therefore scopes a campaign to the names an
+ * account holds or watches.  Empty means the whole corpus, as before.
+ */
+export function parseEmbedRevSymbolScope(raw: string | undefined | null): string[] {
+  const seen = new Set<string>();
+  for (const part of String(raw ?? "").split(",")) {
+    // The corpus's own symbol normalizer, not a second copy of it: a scope that normalizes
+    // differently from the corpus would match no rows at all (Kody's finding on #5545).
+    const symbol = normalizeSymbol(part);
+    if (symbol) seen.add(symbol);
+  }
+  return [...seen].sort();
 }
 
 export function clearEmbedRevBackfillWatermark(): void {
