@@ -22,7 +22,13 @@ test("dashboard loads the core trading workspace", async ({ page }) => {
   await expect(page.getByText("Socratic Trade").first()).toBeVisible({ timeout: 30_000 });
   await acceptConsentIfShown(page);
   await expect(page.getByText("Portfolio").first()).toBeVisible();
-  await expect(page.getByText("Decision").first()).toBeVisible();
+  // Decision-loop content on Home itself.  getByText("Decision").first() used to match the
+  // old dashboard's always-visible "Decision" tab (da4974ca); after the console rewrite its
+  // first match became the desktop rail's <span class="flex-1">Decisions</span>, which is
+  // hidden at phone width, so mobile-chrome failed (ST-4718).  "Outcome Learning Loop" is an
+  // unconditional Home card (app/console/page.tsx), unlike "Autonomous Actions", which is the
+  // empty-state branch and gives way to "Latest Strategy Run" once a trace exists.
+  await expect(page.getByRole("main").getByRole("heading", { name: "Outcome Learning Loop" })).toBeVisible();
 
   // Default mobile pins are Home / Proposals / Activity / Orders (MOBILE_TABS_MAX=4).
   // Scan lives in the More sheet. getByText("Scan").first() used to match the desktop

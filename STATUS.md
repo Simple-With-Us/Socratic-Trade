@@ -3,6 +3,21 @@
 **What.**  ST-4667 item 5, taken after the owner's Dec 2 ruling.  The console's STOP / START / RESUME control is icon-only on the phone web, and an icon alone does not say what it does.  From 390px the control now carries a one-frame word above the icon, absolutely positioned so it costs height and not width: the account scope gains room instead of losing it, and the icon stays centred with the 44px touch target.  Below 390px nothing changes (the accessibility spec allows an icon-only STOP there, 5.2 rule 2), and from 640px the full "Stop Agent" label already shows.  The word is aria-hidden, so the button's accessible name is still "Stop Agent".  Test: test/console-stop-microlabel.test.tsx.  Rollout: docs/rollouts/2026-12-03-zc-stop-microlabel.md.
 
 **Next.**  PR (this one) goes through review and merge, then deploys.  The console's Playwright baseline is a desktop screenshot and does not move.
+## 2026-12-02 [CLAUDE] ST-4718 Playwright Smoke green again: login baseline and mobile dashboard assertion
+
+**What.**  Smoke failed on every `main` push since at least Nov 30 on two tests.  The login baseline is refreshed from the workflow's own CI regeneration:  the 3% diff was only the intended ST-4627 login copy, and ST-4671's Nov 25 regeneration never landed.  The mobile dashboard smoke test asserted `getByText("Decision").first()`, which now hits the desktop rail's hidden "Decisions" label;  it asserts the unconditional Home heading "Outcome Learning Loop" instead.  Test and baseline only, no product code.  Rollout: `docs/rollouts/2026-12-02-st-4718-smoke-login-dashboard.md`.
+
+**Next.**  Merge the PR (`Fixes ST-4718`) once `smoke` is green on its head, then confirm the next `main` push runs Smoke green.
+
+## 2026-12-02 [CLAUDE] ST-4712: OPS_READ_TOKEN set in Infisical
+
+**What.**  At the owner's request, `OPS_READ_TOKEN` is now a shared secret in Infisical (`socratic-trade`, `prod`, path `/`), generated and written without the value ever being shown, so agents can read the ops routes without the diagnostic token once production has it.  No code changed; the runbook says where the token is.  Rollout: `docs/rollouts/2026-12-02-st-4712-ops-read-token.md`.
+
+**Next.**  The app accepts it from the next deploy (production reads Infisical at container start).  Check one read route with it after that deploy.  How agents read the value is the owner's call (ST-4712).
+
+## 2026-12-02 [CLAUDE] ST-4719: cross-spawn 7.1.2 (Dependabot alert 84)
+
+Lockfile-only bump of the dev-only `cross-spawn` (under eslint) from 7.0.6 to 7.1.2, for Dependabot alert 84 (Windows command injection).  7.1.2 rather than the alert's 7.1.0, because 7.1.0 still has a second high-severity Windows injection.  Dependabot had already bumped it on Dec 1 (#5519); Renovate lock file maintenance (#5521) undid that the same day.  No app behavior change.  **Next:** review, `verify` and `gitleaks`, merge, then confirm the alert reads fixed and the deploy landed.  See [rollout](docs/rollouts/2026-12-02-st-4719-cross-spawn-7-1-2.md).
 
 ## 2026-11-29 [CLAUDE] ST-4692 model classes, model sets, permanent decision ledger, decision memory and OpenRouter records
 
