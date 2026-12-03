@@ -1,3 +1,9 @@
+## 2026-12-02 [CLAUDE] ST-4718 Playwright Smoke green again: login baseline and mobile dashboard assertion
+
+**What.**  Smoke failed on every `main` push since at least Nov 30 on two tests.  The login baseline is refreshed from the workflow's own CI regeneration:  the 3% diff was only the intended ST-4627 login copy, and ST-4671's Nov 25 regeneration never landed.  The mobile dashboard smoke test asserted `getByText("Decision").first()`, which now hits the desktop rail's hidden "Decisions" label;  it asserts the unconditional Home heading "Outcome Learning Loop" instead.  Test and baseline only, no product code.  Rollout: `docs/rollouts/2026-12-02-st-4718-smoke-login-dashboard.md`.
+
+**Next.**  Merge the PR (`Fixes ST-4718`) once `smoke` is green on its head, then confirm the next `main` push runs Smoke green.
+
 ## 2026-12-02 [CLAUDE] ST-4712: OPS_READ_TOKEN set in Infisical
 
 **What.**  At the owner's request, `OPS_READ_TOKEN` is now a shared secret in Infisical (`socratic-trade`, `prod`, path `/`), generated and written without the value ever being shown, so agents can read the ops routes without the diagnostic token once production has it.  No code changed; the runbook says where the token is.  Rollout: `docs/rollouts/2026-12-02-st-4712-ops-read-token.md`.
