@@ -18,26 +18,39 @@ enum SentryTelemetry {
     private static var started = false
 
     /// Sentry environment for this build, resolved at startup — never hardcoded
-    /// (ST-3118):  DEBUG builds report as `development`, a release build carrying
-    /// the sandbox receipt is a TestFlight install and reports as `testflight`,
-    /// and anything else is `production`.  Hardcoding `production` filed
-    /// simulator and internal-beta crashes as production incidents.
+    /// (ST-3118):  DEBUG and simulator builds report as `development`, a release
+    /// build carrying the sandbox receipt is a TestFlight install and reports
+    /// as `testflight`, and a release build with a real store receipt reports
+    /// as `production`.  Hardcoding `production` filed simulator and
+    /// internal-beta crashes as production incidents.
     static var currentEnvironment: String {
         #if DEBUG
         let isDebug = true
         #else
         let isDebug = false
         #endif
-        return environment(isDebug: isDebug, receiptFilename: Bundle.main.appStoreReceiptURL?.lastPathComponent)
+        #if targetEnvironment(simulator)
+        let isSimulator = true
+        #else
+        let isSimulator = false
+        #endif
+        let receiptURL = Bundle.main.appStoreReceiptURL
+        let receiptExists = receiptURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        return environment(isDebug: isDebug, isSimulator: isSimulator,
+                           receiptFilename: receiptURL?.lastPathComponent, receiptExists: receiptExists)
     }
 
     /// Pure resolution behind `currentEnvironment`, split out so tests can cover
-    /// every branch without a real receipt on disk.  The receipt check mirrors
-    /// `AppUpdatePrompt.receiptChannel`.
-    static func environment(isDebug: Bool, receiptFilename: String?) -> String {
-        if isDebug { return "development" }
+    /// every branch without a real receipt on disk.  The simulator input follows
+    /// `APNSEnvironment.resolve` in PushNotifications.swift, and the receipt
+    /// existence gate mirrors `AppUpdatePrompt.receiptChannel`:  a store install
+    /// always carries a receipt file, so a release build with no receipt on disk
+    /// is an unsigned or ad-hoc install and must not be filed as production.
+    static func environment(isDebug: Bool, isSimulator: Bool, receiptFilename: String?, receiptExists: Bool) -> String {
+        if isDebug || isSimulator { return "development" }
         if receiptFilename == "sandboxReceipt" { return "testflight" }
-        return "production"
+        if receiptExists { return "production" }
+        return "development"
     }
 
     static func start() {
