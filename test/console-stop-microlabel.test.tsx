@@ -81,8 +81,14 @@ describe("ST-4720 — the console's run-state micro-label", () => {
     expect(band).toContain("display: block");
     // Out of flow: the word adds height and never width, so the account scope keeps its room.
     expect(band).toContain("position: absolute");
-    // The control keeps its 44px touch target in the band.
-    expect(band).toContain("min-height: 44px");
+    // The button grows so the word's line box and the icon have a real gap (the word needs
+    // ~13.7px with its descender, the icon 15px, plus a gap) - Kody's finding on #5547.
+    expect(band).toContain("min-height: 50px");
+    // The longest word ("Resume") fits inside the button instead of painting over the border
+    // into the neighbouring control - Kody's second finding on #5547.
+    expect(band).toContain("min-width: 46px");
+    expect(band).toContain("width: max-content");
+    expect(band).toContain("white-space: nowrap");
     // The word uses the design system's smallest type token, never a hardcoded size.
     expect(band).toContain("font-size: var(--con-fs-2xs)");
     expect(band).not.toMatch(/font-size:\s*\d+px/);
