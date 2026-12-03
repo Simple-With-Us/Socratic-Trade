@@ -343,6 +343,13 @@ export function RunStateButton({ snapshot }: { snapshot: DashboardSnapshot }) {
   const isStartDirection = state === "halted" || state === "close_only";
   const info = withHaltCause(deriveStateInfo(snapshot.policy), snapshot.haltCause);
   const label = state === "halted" ? "Start Agent" : state === "close_only" ? "Resume Agent" : "Stop Agent";
+  // ST-4720 (ST-4667 item 5): the phone web console shows this control icon-only below 640px,
+  // and an icon alone does not say what it does.  From 390px it carries this one-frame word
+  // above the icon — height, not width, so the account scope keeps its readable width in the
+  // phone bar.  It is decorative for assistive technology: the button's accessible name stays
+  // the aria-label ("Stop Agent"), and the visible word is aria-hidden so it is not announced
+  // twice.
+  const microLabel = state === "halted" ? "Start" : state === "close_only" ? "Resume" : "Stop";
   const title =
     info.word === "Paused · market closed"
       ? "The agent is on.  Scheduled runs wait for the next open.  Open this to stop it or change run state."
@@ -360,6 +367,9 @@ export function RunStateButton({ snapshot }: { snapshot: DashboardSnapshot }) {
         title={title}
         aria-label={label}
       >
+        <span className="con-run-state-microlabel" aria-hidden="true">
+          {microLabel}
+        </span>
         {isStartDirection ? <Play size={15} /> : <OctagonMinus size={15} />}
         <span className="con-run-state-label">{label}</span>
       </button>
