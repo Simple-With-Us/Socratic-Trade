@@ -83,6 +83,9 @@ describe("ST-4720 — the console's run-state micro-label", () => {
     expect(band).toContain("position: absolute");
     // The control keeps its 44px touch target in the band.
     expect(band).toContain("min-height: 44px");
+    // The word uses the design system's smallest type token, never a hardcoded size.
+    expect(band).toContain("font-size: var(--con-fs-2xs)");
+    expect(band).not.toMatch(/font-size:\s*\d+px/);
 
     // The full label still takes over at 640px.
     expect(CONSOLE_CSS).toMatch(

@@ -538,12 +538,12 @@ html[data-theme="dark"] .console-root,
   .con-run-state-microlabel {
     display: block;
     position: absolute;
-    top: 3px;
+    top: 1px;
     left: 0;
     right: 0;
     text-align: center;
-    font-size: 9px;
-    line-height: 10px;
+    font-size: var(--con-fs-2xs);
+    line-height: 1.15;
     font-weight: 700;
     letter-spacing: 0.04em;
     pointer-events: none;
