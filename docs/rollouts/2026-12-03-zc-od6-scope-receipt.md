@@ -8,7 +8,8 @@
 - `src/lib/operation-lease.ts` — the lease heartbeat no longer mistakes a BUSY database for lost ownership.  `renewOperationLease` caught every error and reported `false`, which the heartbeat read as "the lease is no longer mine" and turned into a lost claim.  The serving process holds SQLite's write lock in bursts, so an operator run against the live database lost its `rag-reindex` lease mid-measurement, and the campaign died with `Operation lease ownership was lost` before it embedded anything.  The renewal now distinguishes three outcomes: `renewed`, `busy` (the write never landed, the row still names this holder, so the next tick retries) and `lost` (the row names someone else, or the TTL lapsed — which still fails closed).  A renewal that cannot land is not a theft, and the TTL still has to expire before the claim is dropped.
 - `src/lib/rag/corpus-reembed.ts` — the three candidate-scan loops yield the event loop every 25 rows.  The scan walks a batch of rows and does a SQL probe per row without awaiting, so the whole scan was one synchronous stretch.  A stretch that never turns the event loop starves the lease heartbeat, which renews the claim from a timer: the campaign lost its `rag-reindex` lease mid-measurement and died before it embedded anything.  The same stretch also starves every request the serving process owes, which is what the repo's slow-sync guard exists for.  The yield uses the repo's existing `yieldEventLoop` helper and keeps each stretch well under the slow-sync warning threshold.
 - `scripts/backfill-embed-rev.ts` — the driver times the invocation and the embedding run and prints its scope receipt through the new formatter.  The verdict, the exit code and the printed line now come from the same boolean (`embedRevScopeCompleted`), so the receipt cannot disagree with the exit code.
-- `test/embed-rev-backfill.test.ts` — three cases: the receipt names its scope and counts; the rate is computed over the embedding run and the invocation time is reported separately; a run with no measurable time reports `textsPerMinute=0` and never `Infinity`/`NaN`.
+- `src/lib/rag/embed-rev-backfill.ts`, `scripts/backfill-embed-rev.ts` — the receipt's verdict is the run's own CLEANLINESS, not only the scope's coverage: a run whose terminal record (the watermark and the run audit) could not be persisted is not a clean run, whatever it covered, so the receipt prints INCOMPLETE and names the terminal record's state (Sentry's finding on #5549).  Before the fix the receipt could print `scope COMPLETE` while the process exited 1, because the terminal-record check sat after the receipt line.
+- `test/embed-rev-backfill.test.ts` — four cases: the receipt names its scope and counts; the rate is computed over the embedding run and the invocation time is reported separately; a run with no measurable time reports `textsPerMinute=0` and never `Infinity`/`NaN`; and a covered scope whose terminal record did not land is not reported as a clean run.
 - `test/operation-lease.test.ts` — one case: a heartbeat renewal blocked by another writer (a second connection holding the write lock) must not lose the claim, and the next tick renews the lease once the lock frees.
 
 ## Decisions & Trade-offs
@@ -17,11 +18,12 @@
 - The rate is derived from the run's own counters and its own wall clock.  It is NOT read from the embed provider's usage meter, which counts the whole fleet's traffic, not this run's.
 - No change to the scoping semantics themselves: the scope still rescans from the start, still refuses a cap set that cannot cover it in one invocation, and still advances no corpus watermark for the docTypes that honour the symbol filter.
 - The lease fix keeps the TTL rule intact: an expired lease is never resurrected, so a paused holder cannot stomp a successor.  Only the BUSY case changes, and it changes from "drop the claim" to "retry on the next tick".
+- The receipt's COMPLETE/INCOMPLETE verdict is the run's cleanliness, so it and the exit code cannot disagree: the exit code is 0 only when the scope was covered AND the terminal record landed, and the receipt now says exactly that (and names the terminal record's state).
 
 ## Verification State
 
 ```
-npx vitest run test/embed-rev-backfill.test.ts     # 26 passed
+npx vitest run test/embed-rev-backfill.test.ts     # 27 passed
 npx vitest run test/operation-lease.test.ts         # 8 passed (7 existing + the new case)
 npx tsc --noEmit                                    # (see the PR's verify run)
 npm run lint                                        # (see the PR's verify run)

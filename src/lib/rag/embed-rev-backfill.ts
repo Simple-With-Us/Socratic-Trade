@@ -319,6 +319,10 @@ export function formatEmbedRevScopeReceipt(input: {
   invocationMs?: number;
   /** Whether the run covered the whole scope. */
   complete: boolean;
+  /** Whether the run's terminal record (the watermark and the run audit) was persisted.  A run
+   *  whose terminal record could not land is NOT a clean run, so its receipt must not claim to
+   *  be one however completely it covered the scope (Sentry's finding on #5549). */
+  terminalRecordPersisted?: boolean;
   /** Why the run stopped (the driver's own reason). */
   reason?: string;
 }): string {
@@ -326,8 +330,12 @@ export function formatEmbedRevScopeReceipt(input: {
   const minutes = elapsedMs / 60_000;
   // A run with no measurable time has no rate to report: zero is honest, Infinity is not.
   const textsPerMinute = minutes > 0 ? Math.round(input.embedded / minutes) : 0;
+  // The receipt and the exit code must agree: the exit code is 0 only when the scope was
+  // covered AND the terminal record landed, so the verdict is exactly that.
+  const terminalRecordPersisted = input.terminalRecordPersisted ?? true;
+  const clean = input.complete && terminalRecordPersisted;
   const parts = [
-    `scope ${input.complete ? "COMPLETE" : "INCOMPLETE"}`,
+    `scope ${clean ? "COMPLETE" : "INCOMPLETE"}`,
     `symbols=${input.plan.symbols.join(",")}`,
     `docTypes=${input.plan.docTypes.join(",")}`,
     `visited=${input.visited}`,
@@ -341,6 +349,7 @@ export function formatEmbedRevScopeReceipt(input: {
   if (input.invocationMs !== undefined) {
     parts.push(`invocationMs=${Math.max(0, Math.floor(input.invocationMs))}`);
   }
+  parts.push(`terminalRecord=${terminalRecordPersisted ? "persisted" : "missing"}`);
   if (input.reason !== undefined) parts.push(`reason=${input.reason}`);
   return parts.join(" ");
 }

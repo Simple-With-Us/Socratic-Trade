@@ -362,6 +362,25 @@ describe("formatEmbedRevScopeReceipt (ST-4682 OD-6)", () => {
     expect(receipt).not.toContain("Infinity");
     expect(receipt).not.toContain("NaN");
   });
+
+  it("does not call a run clean when its terminal record did not land", async () => {
+    const { formatEmbedRevScopeReceipt } = await import("../src/lib/rag/embed-rev-backfill");
+    const receipt = formatEmbedRevScopeReceipt({
+      plan: await scopePlan(),
+      visited: 18_463,
+      embedded: 18_463,
+      reused: 0,
+      elapsedMs: 60_000,
+      complete: true,
+      terminalRecordPersisted: false
+    });
+    // The scope WAS covered, but the run's terminal record (the watermark and the run audit) did
+    // not land, so the receipt must not claim a clean run — the exit code says 1, and the two
+    // must not disagree (Sentry's finding on #5549).
+    expect(receipt).toContain("scope INCOMPLETE");
+    expect(receipt).toContain("terminalRecord=missing");
+    expect(receipt).toContain("embedded=18463");
+  });
 });
 
 describe("runEmbedRevBackfill driver", () => {

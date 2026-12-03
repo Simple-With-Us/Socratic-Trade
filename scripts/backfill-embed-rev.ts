@@ -353,7 +353,9 @@ if (execute && scopePlan) {
   // embedded (Kody's finding on #5545).
   const scopeCovered = embedRevScopeCompleted(scopePlan, outcome.embedded, outcome.reused);
   // The receipt names the scope it covered and the rate it worked at, so the run can be read
-  // back without the operator holding the invocation's arguments.
+  // back without the operator holding the invocation's arguments.  The verdict it prints is the
+  // run's own cleanliness: a run whose terminal record did not land is not a clean run, whatever
+  // it covered, and the exit code says the same thing (Sentry's finding on #5549).
   console.log(
     `[backfill-embed-rev] ${formatEmbedRevScopeReceipt({
       plan: scopePlan,
@@ -363,6 +365,7 @@ if (execute && scopePlan) {
       elapsedMs: Date.now() - runStartedAt,
       invocationMs: Date.now() - invocationStartedAt,
       complete: scopeCovered,
+      terminalRecordPersisted: outcome.terminalRecordPersisted,
       reason: outcome.reason
     })}`
   );
