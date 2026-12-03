@@ -481,15 +481,21 @@ export function notificationEventsFootprint(cutoffIso: string): NotificationEven
   ).n;
   let bytes = 0;
   try {
-    // dbstat's name is the table's name for its own pages and each index's name for the index's
-    // pages, so the table's real footprint is the table plus its indexes (Kody's finding on #5548).
-    const stat = db
-      .prepare(
-        `SELECT SUM(pgsize) AS b FROM dbstat
-         WHERE name = 'notification_events' OR name LIKE 'idx_notification_events_%'`
-      )
-      .get() as { b: number | null } | undefined;
-    bytes = stat?.b ?? 0;
+    // dbstat pushes a NAME EQUALITY down to that object's b-tree; an OR/LIKE predicate would make
+    // it walk every page of every object in the database instead, so the table and each of its
+    // indexes are measured one at a time — the pattern sqlite-storage-hygiene.ts uses (Kody's
+    // finding on #5548).  The table's own pages plus its index pages are its real footprint.
+    const indexNames = (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'notification_events'")
+        .all() as { name: string }[]
+    ).map((row) => row.name);
+    for (const name of ["notification_events", ...indexNames]) {
+      const stat = db
+        .prepare("SELECT COALESCE(SUM(pgsize), 0) AS bytes FROM dbstat WHERE name = ?")
+        .get(name) as { bytes: number } | undefined;
+      bytes += Number(stat?.bytes) || 0;
+    }
   } catch {
     bytes = 0;
   }
