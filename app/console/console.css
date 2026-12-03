@@ -518,6 +518,37 @@ html[data-theme="dark"] .console-root,
     display: inline;
   }
 }
+/* ST-4720 (ST-4667 item 5): from 390px the run-state control also carries a one-frame word
+   ABOVE the icon.  The word is absolutely positioned, so it costs height and not width: the
+   account scope keeps the width the audit's width ledger gives it, and the icon stays centred in
+   the bar's control row with the control's 44px touch target intact.  Below 390px nothing
+   changes - the control stays icon-only, which the accessibility spec allows at the smallest
+   breakpoint (docs/settings-navigation-redesign/spec/11-accessibility-responsive-mobile.md,
+   5.2 rule 2: an icon-only STOP keeps its aria-label and a 44x44 target). */
+.con-run-state-microlabel {
+  display: none;
+}
+@media (min-width: 390px) and (max-width: 639px) {
+  .con-stop-btn,
+  .con-start-btn {
+    position: relative;
+    min-height: 44px;
+    padding: 4px 12px;
+  }
+  .con-run-state-microlabel {
+    display: block;
+    position: absolute;
+    top: 3px;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font-size: 9px;
+    line-height: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    pointer-events: none;
+  }
+}
 /* Narrow phones (≤360px): the single control row (ST-4637) drops the state
    chip's words and keeps its tone dot, so scope + bell + overflow + STOP fit
    without wrapping. The full "Autopilot · market closed" wording stays in the
