@@ -161,6 +161,17 @@ describe("planEmbedRevBackfill", () => {
   });
 });
 
+describe("parseEmbedRevSymbolScope (ST-4682 OD-6)", () => {
+  it("reads a CSV scope into unique uppercase symbols; an empty scope means the whole corpus", async () => {
+    const { parseEmbedRevSymbolScope } = await import("../src/lib/rag/embed-rev-backfill");
+    expect(parseEmbedRevSymbolScope("cvx, EOG ,, vzx")).toEqual(["CVX", "EOG", "VZX"]);
+    expect(parseEmbedRevSymbolScope("cvx,CVX")).toEqual(["CVX"]);
+    expect(parseEmbedRevSymbolScope("")).toEqual([]);
+    expect(parseEmbedRevSymbolScope(undefined)).toEqual([]);
+    expect(parseEmbedRevSymbolScope(null)).toEqual([]);
+  });
+});
+
 describe("runEmbedRevBackfill driver", () => {
   it("dry-run reports the plan and touches neither the runner nor the watermark", async () => {
     await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 3 });

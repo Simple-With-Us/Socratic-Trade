@@ -193,6 +193,23 @@ export function readEmbedRevWatermark(targetEmbedRevision: string): EmbedRevWate
   return stored;
 }
 
+/**
+ * The corpus scope for a backfill invocation, as a symbol list.
+ *
+ * ST-4682: the SEC filing corpus holds 2.57M chunks across 764 issuers and 99.6% of them
+ * have no filing-date row, so a date bound cannot select a slice; the issuer is the only value
+ * signal the corpus carries.  A CSV of symbols therefore scopes a campaign to the names an
+ * account holds or watches.  Empty means the whole corpus, as before.
+ */
+export function parseEmbedRevSymbolScope(raw: string | undefined | null): string[] {
+  const seen = new Set<string>();
+  for (const part of String(raw ?? "").split(",")) {
+    const symbol = part.trim().toUpperCase();
+    if (symbol) seen.add(symbol);
+  }
+  return [...seen].sort();
+}
+
 export function clearEmbedRevBackfillWatermark(): void {
   getDb().prepare("DELETE FROM settings WHERE key = ?").run(EMBED_REV_BACKFILL_WATERMARK_KEY);
 }

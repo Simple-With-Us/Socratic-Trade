@@ -94,7 +94,7 @@ const coveredExtra = (process.env.BACKFILL_EMBED_REV_COVER ?? "")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget } =
+const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget, parseEmbedRevSymbolScope } =
   await import("../src/lib/rag/embed-rev-backfill");
 const { vectorWriteBackendOrNull } = await import("../src/lib/vector-store/qdrant-write");
 
@@ -120,6 +120,17 @@ const budget = {
   batchDocs: envInt("BACKFILL_EMBED_REV_BATCH_DOCS", defaultEmbedRevBudget().batchDocs)
 };
 
+// ST-4682: the corpus scope, as a symbol list.  The SEC filing corpus holds 2.57M chunks across
+// 764 issuers and 99.6% of them have no filing-date row at all, so a date bound cannot select a
+// slice; the issuer is the only value signal the corpus carries.  A symbol list therefore scopes
+// the campaign to the names the account actually holds or watches, which is the slice whose
+// retrieval the account can feel.  Unset means the whole corpus, as before.
+//
+// The scope is NOT a watermark reset: the corpus re-embed resumes from its durable per-docType
+// cursor, so a scoped run advances that cursor over the whole corpus and a later full run must
+// clear it to start over.  The script prints that on every scoped run.
+const symbols = parseEmbedRevSymbolScope(process.env.BACKFILL_EMBED_REV_SYMBOLS);
+
 console.log(
   `[backfill-embed-rev] ${execute ? "EXECUTE (bounded, resumable)" : "DRY RUN (no writes, no network)"} ` +
     `db=${resolvedDb} user=${userId} backend=${backend ?? "qdrant-misconfigured"}`
@@ -127,6 +138,12 @@ console.log(
 console.log(
   `[backfill-embed-rev] budgets: maxRows=${budget.maxRows} maxEstimatedTokens=${budget.maxEstimatedTokens} ` +
     `maxErrors=${budget.maxEmbedErrors} batchDocs=${budget.batchDocs}`
+);
+console.log(
+  `[backfill-embed-rev] scope: ${symbols.length > 0 ? `symbols=${symbols.join(",")}` : "whole corpus"}` +
+    (symbols.length > 0
+      ? "  (scoped run advances the corpus cursor over the whole corpus; a later full run needs the watermark cleared)"
+      : "")
 );
 
 function printPlan(plan: Awaited<ReturnType<typeof planEmbedRevBackfill>>): void {
@@ -168,7 +185,8 @@ const outcome = await runEmbedRevBackfill({
         // the work resumable, so one call may now carry the whole invocation.
         const out = await runCorpusReembedAwaited({
           userId,
-          maxTexts: Math.max(1, remainingDocs)
+          maxTexts: Math.max(1, remainingDocs),
+          ...(symbols.length > 0 ? { symbols } : {})
         });
         if (!out.acquired || !out.result) return null;
         const result = out.result;
