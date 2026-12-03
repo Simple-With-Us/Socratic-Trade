@@ -6,21 +6,21 @@ ST-4681's decision package left notification_events unswept on purpose, and the 
 
 ## 2. Changes Made
 
-- `src/lib/db-telemetry-retention.ts`: a fourth sweep in the OD-4 lane.  The trigger is measured (the row count, and the table's own on-disk size through SQLite's dbstat, whose name constraint walks only this table's b-tree), the sweep removes ACKNOWLEDGED rows older than 90 days, the batch primitive keeps the lane's bounded-batch shape and its created_at index, and three env knobs carry the thresholds.
-- `test/od4-telemetry-retention.test.ts`: the trigger's measurement (below it nothing is touched, the row trigger, the size trigger), the sweep's acknowledged-only rule, the 0-disables paths, the watermark, and the query plan.
+- `src/lib/db-telemetry-retention.ts`: a fourth sweep in the OD-4 lane.  The trigger is measured (the rows the sweep could actually remove, and the table's own on-disk size including its index pages, through SQLite's dbstat, whose name constraint walks only this table's b-tree), the sweep removes ACKNOWLEDGED rows older than 90 days and never the permanent option-alert dedupe rows, the batch primitive keeps the lane's bounded-batch shape and its created_at index, and three env knobs carry the thresholds.
+- `test/od4-telemetry-retention.test.ts`: the trigger's measurement (below it nothing is touched, the row trigger over the ELIGIBLE rows, the size trigger), the sweep's acknowledged-only rule, the option-alert exclusion, the armed-but-nothing-to-do case, the 0-disables paths, the watermark, and the query plan.
 - `docs/rollouts/2026-12-03-zc-notification-events-trigger.md`: this note.
 
 ## 3. Decisions & Trade-offs
 
 - The age column is created_at, not acknowledged_at.  The sweep removes rows that are old AND acknowledged, so a row the user acknowledged today is still swept when it is old enough, because it is no longer unread state.  created_at is the indexed column (idx_notification_events_created), so the oldest-N subquery needs no sort and no table scan.
-- An unacknowledged row is the user's own unread state and is never swept, whatever its age.
-- The trigger is measured, never assumed.  dbstat is an optional SQLite extension, so the size is read in a try/catch and reports 0 when it cannot be measured: fail closed on the size side, with the row trigger carrying the guard on its own.
+- An unacknowledged row is the user's own unread state and is never swept, whatever its age.  `option_alert` rows are never swept either: they are the PERMANENT option-alert dedupe ledger (read with no time window), so deleting one would let the same alert be delivered again once the reservation TTL lapses.
+- The trigger is measured, never assumed.  It counts the rows the sweep could actually REMOVE (the acknowledged ones), not the table's row count: a table full of unread user state must not arm a sweep that cannot touch it, and an armed sweep with nothing eligible would run every pass and delete nothing.  The size trigger reads the table's pages AND its index pages through dbstat.  dbstat is an optional SQLite extension, so the size is read in a try/catch and reports 0 when it cannot be measured: fail closed on the size side, with the row trigger carrying the guard on its own.
 - The sweep keeps the lane's shape: a 10-minute due watermark, 2,000-row bounded batches, a yield between batches, and one log line per run.  No scheduler.ts edit — runOd4TelemetryRetentionIfDue, which the existing api-health-log lane already calls, now drives it too.
 - The lane is quiet by design.  Measured on production (Dec 2, 2026): 7,244 rows, 873 acknowledged, 8.17 MB of text, growing about 1,400 rows a month, so the trigger is about twelve years away.  That is the point of the decision: a standing sweep would be work with nothing to remove.
 
 ## 4. Verification State
 
-- `npx vitest run test/od4-telemetry-retention.test.ts` — 33 tests passed.
+- `npx vitest run test/od4-telemetry-retention.test.ts` — 36 tests passed.
 - `npx tsc --noEmit` — clean.
 - `npx eslint src/lib/db-telemetry-retention.ts test/od4-telemetry-retention.test.ts` — 0 errors.
 
@@ -32,4 +32,4 @@ ST-4681's decision package left notification_events unswept on purpose, and the 
 ## 6. Zero-Code Findings
 
 - SQLite's dbstat virtual table pushes its `name` constraint down: measuring one table's on-disk size walks only that table's b-tree, so a per-table size trigger costs about a millisecond on a multi-gigabyte database instead of a full page walk.
-- A standing sweep on a table that grows about 1,400 rows a month would have been pure overhead: the row threshold is about twelve years away, and the measured footprint (8.17 MB against a 300 MB threshold) says the same about the size threshold.
+- A standing sweep on a table that grows about 1,400 rows a month would have been pure overhead: the row threshold is about twelve years away, and the measured footprint (8.17 MB against a 300 MB threshold) says the same about the size threshold.  Every acknowledged row in production is one the SYSTEM acknowledged: the 873 acknowledged rows are 622 run_failed and 252 pending_approval rows, which the auto-ack sweep clears because the proposal left "proposed" or the account later succeeded.  So a sweep gated on a USER-acknowledgement marker would have nothing to remove in production, and the lane would be decorative; the rows the auto-ack clears are provably resolved, and removing them is the point.

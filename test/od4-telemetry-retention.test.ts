@@ -144,15 +144,16 @@ function countIngestAttempts(): number {
 function insertNotificationEvent(
   id: string,
   createdAt: string,
-  acknowledgedAt: string | null = null
+  acknowledgedAt: string | null = null,
+  type = "alert"
 ): void {
   getDb()
     .prepare(
       `INSERT INTO notification_events (
         id, created_at, type, title, status, webhook_url, payload, error, user_id, acknowledged_at
-      ) VALUES (?, ?, 'alert', 'Alert', 'sent', NULL, '{}', NULL, 'local', ?)`
+      ) VALUES (?, ?, ?, 'Alert', 'sent', NULL, '{}', NULL, 'local', ?)`
     )
-    .run(id, createdAt, acknowledgedAt);
+    .run(id, createdAt, type, acknowledgedAt);
 }
 
 function countNotificationEvents(): number {
@@ -465,6 +466,47 @@ describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-47
       .prepare("SELECT id FROM notification_events ORDER BY id")
       .all() as { id: string }[];
     expect(remaining.map((r) => r.id)).toEqual(["old-unacked", "recent-acked"]);
+  });
+
+  it("the row trigger counts what the sweep could remove, not the unread rows", async () => {
+    // Three unread rows: the table is not empty, but nothing in it is sweepable, so the sweep
+    // must not arm (Sentry's finding on #5548).
+    insertNotificationEvent("unread-1", "2020-01-01T00:00:00.000Z");
+    insertNotificationEvent("unread-2", "2020-01-01T00:00:00.000Z");
+    insertNotificationEvent("unread-3", "2020-01-01T00:00:00.000Z");
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "1";
+    process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "999999999";
+    const state = notificationEventsTriggerState();
+    expect(state.rows).toBe(3);
+    expect(state.eligibleRows).toBe(0);
+    expect(state.armed).toBe(false);
+    expect(await runNotificationEventsRetentionIfDue(NOW)).toBe(0);
+    expect(countNotificationEvents()).toBe(3);
+  });
+
+  it("never sweeps the permanent option-alert dedupe rows", async () => {
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "1";
+    insertNotificationEvent(
+      "option-alert",
+      "2020-01-01T00:00:00.000Z",
+      "2020-01-02T00:00:00.000Z",
+      "option_alert"
+    );
+    // The dedupe ledger is read with no time window, so an acknowledged option alert must
+    // survive the sweep (Kody's finding on #5548).
+    expect(sweepNotificationEventsBatch("2030-01-01T00:00:00.000Z")).toBe(0);
+    expect(countNotificationEvents()).toBe(1);
+    // And it does not count as eligible work for the trigger.
+    expect(notificationEventsTriggerState().eligibleRows).toBe(0);
+  });
+
+  it("an armed sweep with nothing eligible to remove does nothing", async () => {
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "1";
+    // An acknowledged row inside the window: the trigger is armed, the sweep has no work.
+    insertNotificationEvent("recent-acked", "2026-11-20T00:00:00.000Z", "2026-11-21T00:00:00.000Z");
+    expect(notificationEventsTriggerState().armed).toBe(true);
+    expect(await runNotificationEventsRetentionIfDue(NOW)).toBe(0);
+    expect(countNotificationEvents()).toBe(1);
   });
 
   it("the size trigger arms the sweep on its own", async () => {
