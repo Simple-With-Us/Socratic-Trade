@@ -451,28 +451,33 @@ export function notificationEventsSweepDays(): number {
 export interface NotificationEventsFootprint {
   /** Rows in the table. */
   rows: number;
-  /** Rows the sweep may actually remove: the acknowledged ones, minus the permanent dedupe rows. */
+  /** Rows the sweep could actually remove right now: acknowledged, older than the window, and
+   *  not a permanent dedupe row — the SAME predicate the batch delete uses. */
   eligibleRows: number;
   /** The table's on-disk size in bytes, table pages plus its index pages (0 when unmeasurable). */
   bytes: number;
 }
 
 /**
- * The table's measured footprint: the row count, how many rows the sweep could actually remove,
- * and its own on-disk size.  dbstat is an optional SQLite extension, so the size is measured in a
- * try/catch: when it is unavailable the size reports 0 and the ROW trigger carries the guard on
- * its own (fail closed on the size side — an unmeasurable size never arms the sweep).
+ * The table's measured footprint: the row count, how many rows the sweep could actually remove
+ * under the window, and its own on-disk size.  The eligible count uses the batch delete's own
+ * predicate (including the age bound), so a table holding acknowledged rows that are still inside
+ * the window cannot arm a sweep with provably nothing to remove (Kody's findings on #5548).
+ * dbstat is an optional SQLite extension, so the size is measured in a try/catch: when it is
+ * unavailable the size reports 0 and the ROW trigger carries the guard on its own (fail closed on
+ * the size side — an unmeasurable size never arms the sweep).
  */
-export function notificationEventsFootprint(): NotificationEventsFootprint {
+export function notificationEventsFootprint(cutoffIso: string): NotificationEventsFootprint {
   const db = getDb();
   const rows = (db.prepare("SELECT COUNT(*) AS n FROM notification_events").get() as { n: number }).n;
   const eligibleRows = (
     db
       .prepare(
         `SELECT COUNT(*) AS n FROM notification_events
-         WHERE acknowledged_at IS NOT NULL AND type != 'option_alert'`
+         WHERE acknowledged_at IS NOT NULL AND created_at IS NOT NULL AND created_at < ?
+           AND type != 'option_alert'`
       )
-      .get() as { n: number }
+      .get(cutoffIso) as { n: number }
   ).n;
   let bytes = 0;
   try {
@@ -500,7 +505,7 @@ export interface NotificationEventsTriggerState extends NotificationEventsFootpr
 
 /** Whether the table has crossed a trigger, and which one.  Pure: the footprint is a parameter. */
 export function notificationEventsTriggerState(
-  footprint: NotificationEventsFootprint = notificationEventsFootprint(),
+  footprint: NotificationEventsFootprint,
   triggerRows: number = notificationEventsTriggerRows(),
   triggerBytes: number = notificationEventsTriggerBytes()
 ): NotificationEventsTriggerState {
@@ -509,7 +514,12 @@ export function notificationEventsTriggerState(
   // armed sweep with nothing eligible would run every pass and delete nothing (Sentry's finding
   // on #5548).
   const armedByRows = triggerRows > 0 && footprint.eligibleRows >= triggerRows;
-  const armedByBytes = triggerBytes > 0 && footprint.bytes >= triggerBytes;
+  // The byte trigger also needs removable work: a table whose bytes are mostly unread or
+  // permanent dedupe rows can never come back under the threshold, so latching on its size
+  // alone would leave the lane re-measuring and re-attempting a sweep it cannot perform
+  // (Kody's finding on #5548).
+  const armedByBytes =
+    triggerBytes > 0 && footprint.bytes >= triggerBytes && footprint.eligibleRows > 0;
   return {
     ...footprint,
     armed: armedByRows || armedByBytes,
@@ -545,30 +555,17 @@ export function sweepNotificationEventsBatch(
   return result.changes;
 }
 
-/** True when at least one acknowledged, sweepable row is older than the cutoff. */
-export function hasSweepableNotificationEvents(cutoffIso: string): boolean {
-  const row = getDb()
-    .prepare(
-      `SELECT 1 FROM notification_events
-       WHERE acknowledged_at IS NOT NULL AND created_at IS NOT NULL AND created_at < ?
-         AND type != 'option_alert'
-       LIMIT 1`
-    )
-    .get(cutoffIso);
-  return row !== undefined;
-}
-
 /** Sweep the acknowledged rows older than the window, but only once the trigger has fired. */
 export async function sweepNotificationEventsRetention(
   now: number = Date.now(),
   days = notificationEventsSweepDays()
 ): Promise<number> {
   if (days <= 0) return 0; // window disabled by configuration
-  const trigger = notificationEventsTriggerState();
-  if (!trigger.armed) return 0; // the table has not become a problem yet
   const cutoffIso = telemetryRetentionCutoff(now, days);
-  // Armed but with nothing eligible to remove would log every pass and delete nothing.
-  if (!hasSweepableNotificationEvents(cutoffIso)) return 0;
+  // The footprint's eligible count uses the batch delete's own predicate, so an armed sweep
+  // always has at least one removable row: the lane cannot sit armed with nothing to do.
+  const trigger = notificationEventsTriggerState(notificationEventsFootprint(cutoffIso));
+  if (!trigger.armed) return 0; // the table has not become a problem the sweep can act on
   console.log(
     `[notification-events-retention] armed by ${trigger.reason}: rows=${trigger.rows} ` +
       `eligible=${trigger.eligibleRows} bytes=${trigger.bytes}`

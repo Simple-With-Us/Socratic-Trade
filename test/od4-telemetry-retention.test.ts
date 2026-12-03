@@ -52,6 +52,8 @@ import { USAGE_MONITOR_REPLAY_WATERMARK_KEYS } from "../src/lib/usage-monitor-re
 import { runApiHealthLogRetentionIfDue } from "../src/lib/db-health-retention";
 
 const NOW = Date.parse("2026-11-24T12:00:00.000Z");
+// The 90-day window cutoff for NOW (the sweep window default).
+const NOW_CUTOFF = "2026-08-26T12:00:00.000Z";
 
 const RETENTION_ENVS = [
   "PROVIDER_DISPATCH_ATTEMPTS_RETENTION_DAYS",
@@ -440,7 +442,7 @@ describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-47
   it("the trigger is measured: below it the table is left alone, even for ancient acknowledged rows", async () => {
     insertNotificationEvent("ancient-acked", "2020-01-01T00:00:00.000Z", "2020-01-02T00:00:00.000Z");
     insertNotificationEvent("ancient-unacked", "2020-01-01T00:00:00.000Z");
-    const footprint = notificationEventsFootprint();
+    const footprint = notificationEventsFootprint(NOW_CUTOFF);
     expect(footprint.rows).toBe(2);
     expect(footprint.bytes).toBeGreaterThan(0);
     expect(notificationEventsTriggerState(footprint).armed).toBe(false);
@@ -450,13 +452,15 @@ describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-47
   });
 
   it("the row trigger arms the sweep: acknowledged old rows go, unread and recent rows stay", async () => {
-    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "3";
+    // The trigger counts the rows the sweep could actually REMOVE (acknowledged, past the window,
+    // not a dedupe row): two of the four rows below qualify.
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "2";
     process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "999999999";
     insertNotificationEvent("old-acked", "2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z");
     insertNotificationEvent("old-unacked", "2026-01-01T00:00:00.000Z");
     insertNotificationEvent("recent-acked", "2026-11-20T00:00:00.000Z", "2026-11-21T00:00:00.000Z");
     insertNotificationEvent("older-acked", "2026-02-01T00:00:00.000Z", "2026-02-02T00:00:00.000Z");
-    const state = notificationEventsTriggerState();
+    const state = notificationEventsTriggerState(notificationEventsFootprint(NOW_CUTOFF));
     expect(state.armed).toBe(true);
     expect(state.reason).toBe("rows");
     const deleted = await runNotificationEventsRetentionIfDue(NOW);
@@ -476,7 +480,7 @@ describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-47
     insertNotificationEvent("unread-3", "2020-01-01T00:00:00.000Z");
     process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "1";
     process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "999999999";
-    const state = notificationEventsTriggerState();
+    const state = notificationEventsTriggerState(notificationEventsFootprint(NOW_CUTOFF));
     expect(state.rows).toBe(3);
     expect(state.eligibleRows).toBe(0);
     expect(state.armed).toBe(false);
@@ -497,14 +501,18 @@ describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-47
     expect(sweepNotificationEventsBatch("2030-01-01T00:00:00.000Z")).toBe(0);
     expect(countNotificationEvents()).toBe(1);
     // And it does not count as eligible work for the trigger.
-    expect(notificationEventsTriggerState().eligibleRows).toBe(0);
+    expect(notificationEventsTriggerState(notificationEventsFootprint(NOW_CUTOFF)).eligibleRows).toBe(0);
   });
 
-  it("an armed sweep with nothing eligible to remove does nothing", async () => {
+  it("an acknowledged row inside the window does not arm the sweep", async () => {
     process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "1";
-    // An acknowledged row inside the window: the trigger is armed, the sweep has no work.
+    // Acknowledged, but still inside the 90-day window: the batch delete's own predicate would
+    // not touch it, so the sweep must not arm on it (Kody's finding on #5548).
     insertNotificationEvent("recent-acked", "2026-11-20T00:00:00.000Z", "2026-11-21T00:00:00.000Z");
-    expect(notificationEventsTriggerState().armed).toBe(true);
+    const state = notificationEventsTriggerState(notificationEventsFootprint(NOW_CUTOFF));
+    expect(state.rows).toBe(1);
+    expect(state.eligibleRows).toBe(0);
+    expect(state.armed).toBe(false);
     expect(await runNotificationEventsRetentionIfDue(NOW)).toBe(0);
     expect(countNotificationEvents()).toBe(1);
   });
@@ -513,7 +521,7 @@ describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-47
     process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "999999999";
     process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "1";
     insertNotificationEvent("old-acked", "2020-01-01T00:00:00.000Z", "2020-01-02T00:00:00.000Z");
-    const state = notificationEventsTriggerState();
+    const state = notificationEventsTriggerState(notificationEventsFootprint(NOW_CUTOFF));
     expect(state.armed).toBe(true);
     expect(state.reason).toBe("bytes");
     expect(await runNotificationEventsRetentionIfDue(NOW)).toBe(1);
@@ -530,7 +538,7 @@ describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-47
     // 0 on a trigger disarms it rather than arming everything.
     process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "0";
     process.env.NOTIFICATION_EVENTS_TRIGGER_BYTES = "0";
-    expect(notificationEventsTriggerState().armed).toBe(false);
+    expect(notificationEventsTriggerState(notificationEventsFootprint(NOW_CUTOFF)).armed).toBe(false);
     // The batch primitive itself is env-blind — the sweep wrapper gates on the window.
     expect(sweepNotificationEventsBatch("2020-06-01T00:00:00.000Z")).toBe(1);
   });
@@ -572,15 +580,20 @@ describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-47
 });
 
 describe("aggregate entry wired into the existing scheduler lane", () => {
-  it("runOd4TelemetryRetentionIfDue sweeps all three tables in one call", async () => {
+  it("runOd4TelemetryRetentionIfDue sweeps all four tables in one call", async () => {
     setOutboxWatermark("2026-11-23T00:00:00.000Z");
     insertDispatchAttempt("old", "2026-01-01T00:00:00.000Z");
     insertOutboxRow("old", "2026-01-01T00:00:00.000Z");
     insertIngestAttempt(1, "2026-01-01T00:00:00.000Z");
+    // The notification_events sweep is the fourth one, and the aggregate entry must drive it too
+    // (Kody's finding on #5548): without this the lane could be omitted or miswired silently.
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "1";
+    insertNotificationEvent("old-acked", "2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z");
     await runOd4TelemetryRetentionIfDue(NOW);
     expect(countDispatchAttempts()).toBe(0);
     expect(countOutboxRows()).toBe(0);
     expect(countIngestAttempts()).toBe(0);
+    expect(countNotificationEvents()).toBe(0);
   });
 
   it("the scheduler's single entry (runApiHealthLogRetentionIfDue) drives the OD-4 sweeps too, and still returns api_health_log-only", async () => {
@@ -588,6 +601,8 @@ describe("aggregate entry wired into the existing scheduler lane", () => {
     insertDispatchAttempt("old", "2026-01-01T00:00:00.000Z");
     insertOutboxRow("old", "2026-01-01T00:00:00.000Z");
     insertIngestAttempt(1, "2026-01-01T00:00:00.000Z");
+    process.env.NOTIFICATION_EVENTS_TRIGGER_ROWS = "1";
+    insertNotificationEvent("old-acked", "2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z");
     getDb()
       .prepare(
         "INSERT INTO api_health_log (id, service, ts, ok, latency_ms, error_text, key_source, user_id) VALUES ('old','svc','2026-01-01T00:00:00.000Z',1,5,NULL,NULL,'local')"
@@ -598,6 +613,7 @@ describe("aggregate entry wired into the existing scheduler lane", () => {
     expect(countDispatchAttempts()).toBe(0);
     expect(countOutboxRows()).toBe(0);
     expect(countIngestAttempts()).toBe(0);
+    expect(countNotificationEvents()).toBe(0);
     // Each sweep keeps its own watermark: a second call right after is not due anywhere.
     expect(await runApiHealthLogRetentionIfDue(NOW)).toBeNull();
     expect(getInternalSetting<string>("providerdispatchattempts:lastRunAt")).toBe(
