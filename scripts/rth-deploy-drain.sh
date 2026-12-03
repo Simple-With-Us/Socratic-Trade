@@ -22,7 +22,7 @@
 # COOLIFY_DEPLOY_WEBHOOK_URL (repo secret unset or rotated away), and lever 1
 # needs a GH_PAT with admin:repo_hooks that the Actions token does not carry.
 # A runtime-tree push (scripts/** is inside watch_paths) re-fires the webhook
-# the sanctioned way — which is exactly what this commit rides.  Restore or
+# the sanctioned way -- which is exactly what this commit rides.  Restore or
 # reset the COOLIFY_DEPLOY_WEBHOOK_URL repo secret before the next RTH window,
 # or lever 3's COOLIFY_DEPLOY token must live in repo secrets instead.
 #
@@ -53,10 +53,13 @@ if [ "$LATCH_RC" -eq 2 ]; then
   exit 0
 fi
 if [ "$LATCH_RC" -eq 3 ]; then
-  log "HEAD is image-noop / docs-only; not nudging Coolify"
-  exit 0
-fi
-if [ "$LATCH_RC" -ne 0 ]; then
+  # A docs-only HEAD is NOT a reason to skip: the latch resolves the changed files of ONE
+  # commit when CHANGED_FILES is unset, so a docs-only head on top of a queued runtime change
+  # would skip the drain and report success while the runtime change sat undeployed.  The
+  # PENDING RANGE (serving revision -> origin/main) is what decides, and that is evaluated
+  # below against the live sha.  (Jet's finding on the 2026-12-03 drain.)
+  log "HEAD is image-noop / docs-only; deciding on the pending range instead"
+elif [ "$LATCH_RC" -ne 0 ]; then
   log "error: latch evaluator exited $LATCH_RC"
   exit 1
 fi
