@@ -20,17 +20,18 @@ import type { DashboardSnapshot } from "../app/dashboard-types";
 import { RunStateButton } from "../app/console/components/chrome";
 import { ConsoleStore, initialConsoleState } from "../app/console/lib/console-store";
 import { ConsoleStoreContext } from "../app/console/lib/useConsoleData";
+import type { TradingPolicy } from "../src/lib/types";
+import { strategyPageSnapshot } from "./helpers/strategy-page-snapshot";
 
 const CONSOLE_CSS = readFileSync(resolve(process.cwd(), "app/console/console.css"), "utf8");
 
-function snapshot(systemState: string): DashboardSnapshot {
-  return {
-    policy: { systemState, strategyAuthority: "decide" },
-    connectedAccounts: []
-  } as unknown as DashboardSnapshot;
+function snapshot(systemState: TradingPolicy["systemState"]): DashboardSnapshot {
+  // The shared typed snapshot helper, not a force-cast (Kody's "no silent type escapes" rule):
+  // a field the snapshot gains, loses or changes is a tsc error here.
+  return strategyPageSnapshot({ systemState });
 }
 
-function render(systemState: string): string {
+function render(systemState: TradingPolicy["systemState"]): string {
   const store = new ConsoleStore({ ...initialConsoleState(), snapshot: snapshot(systemState) });
   return renderToStaticMarkup(
     <ConsoleStoreContext.Provider value={store}>
