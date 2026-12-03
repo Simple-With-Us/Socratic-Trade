@@ -2,7 +2,7 @@
 
 ## 1. Context & Objective
 
-ST-4682's live re-embed measured out as a multi-week job (63 documents in 91 seconds, one provider call per chunk, so 2,011,644 coverable rows is about 34 days of continuous running), and its recommendation was to narrow the campaign rather than run all of it.  The runner could already filter candidates by symbol, but the operator script could not ask for it, so a narrowed campaign had no way to be started.  This change gives the script a symbol scope.
+ST-4682's live re-embed measured out as a multi-week job (63 documents in 91 seconds, one provider call per chunk, so 2,011,644 coverable rows is about 34 days of continuous running), and its recommendation was to narrow the campaign rather than run all of it.  The runner could already filter candidates by symbol, and the July corpus CLI (scripts/reindex-all.ts --ticker) could scope a run to a single ticker, but the OD-6 drain driver — the one this campaign runs through, with the bounded row and token budget — could not ask for a scope, so a narrowed campaign had no way to start.  This change gives the script a symbol scope.
 
 ## 2. Changes Made
 
