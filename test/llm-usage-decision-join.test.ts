@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { ModelDecisionLedgerRow } from "../src/lib/model-decision-ledger";
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -745,57 +746,58 @@ describe("migration 112: openrouter_activity_daily", () => {
   });
 });
 
-/** A minimal valid ledger row; override any field. */
-function sampleRow(overrides: Record<string, unknown> = {}) {
-  return {
+/** A minimal valid ledger row; override any field.  The base is typed as the row itself and the
+ *  overrides as a partial row, so tsc checks every field (no cast). */
+function sampleRow(overrides: Partial<ModelDecisionLedgerRow> = {}): ModelDecisionLedgerRow {
+  const base: ModelDecisionLedgerRow = {
     id: "proposal-1",
     userId: "u1",
-    connectedAccountId: null as string | null,
-    accountEnvironment: "paper" as string | null,
-    runId: "run-1" as string | null,
+    connectedAccountId: null,
+    accountEnvironment: "paper",
+    runId: "run-1",
     decidedAt: "2026-11-01T15:00:00.000Z",
     symbol: "ACME",
     side: "buy",
     instrument: "equity",
-    orderType: "limit" as string | null,
-    thesisTag: "momentum" as string | null,
-    proposedThesisTag: null as string | null,
-    regime: "risk-on" as string | null,
-    confidence: 0.7 as number | null,
-    notional: 500 as number | null,
-    promptVersion: "v-test" as string | null,
-    greenModel: "gemini-4-carbon" as string | null,
-    greenModelCanonical: "gemini-4-carbon" as string | null,
-    greenClass: "google-pro" as string | null,
-    greenEffort: "medium" as string | null,
+    orderType: "limit",
+    thesisTag: "momentum",
+    proposedThesisTag: null,
+    regime: "risk-on",
+    confidence: 0.7,
+    notional: 500,
+    promptVersion: "v-test",
+    greenModel: "gemini-4-carbon",
+    greenModelCanonical: "gemini-4-carbon",
+    greenClass: "google-pro",
+    greenEffort: "medium",
     greenSelection: null,
-    redModel: "claude-sonnet-latest" as string | null,
-    redModelCanonical: "claude-sonnet-latest" as string | null,
-    redClass: "anthropic-sonnet" as string | null,
-    redEffort: null as string | null,
+    redModel: "claude-sonnet-latest",
+    redModelCanonical: "claude-sonnet-latest",
+    redClass: "anthropic-sonnet",
+    redEffort: null,
     redSelection: null,
-    redVerdict: "reject" as const,
-    redTrigger: null as string | null,
+    redVerdict: "reject",
+    redTrigger: null,
     humanOverride: false,
     proposalStatus: "rejected_by_red_team",
     executed: false,
-    outcomeBasis: "counterfactual" as const,
-    outcomeStatus: null as string | null,
-    returnPct: null as number | null,
-    alphaPct: null as number | null,
-    pnlUsd: null as number | null,
-    ret15m: null as number | null,
-    ret1h: null as number | null,
-    ret1d: null as number | null,
-    ret1w: null as number | null,
-    excess1d: null as number | null,
-    excess1w: null as number | null,
-    cfReturn5d: -2.5 as number | null,
-    cfStatus: "matured" as string | null,
-    outcomeMeasuredAt: null as string | null,
-    attribution: "recorded" as const,
+    outcomeBasis: "counterfactual",
+    outcomeStatus: null,
+    returnPct: null,
+    alphaPct: null,
+    pnlUsd: null,
+    ret15m: null,
+    ret1h: null,
+    ret1d: null,
+    ret1w: null,
+    excess1d: null,
+    excess1w: null,
+    cfReturn5d: -2.5,
+    cfStatus: "matured",
+    outcomeMeasuredAt: null,
+    attribution: "recorded",
     firstRecordedAt: "2026-11-01T15:00:05.000Z",
-    updatedAt: "2026-11-01T15:00:05.000Z",
-    ...overrides
-  } as import("../src/lib/model-decision-ledger").ModelDecisionLedgerRow;
+    updatedAt: "2026-11-01T15:00:05.000Z"
+  };
+  return { ...base, ...overrides };
 }

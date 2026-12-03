@@ -21,6 +21,7 @@
 //     latency audit (capped) and OpenRouter's hourly records.
 import "server-only";
 import { getDb, listAuditByKind, listConnectedAccounts, listFillEvents } from "./db";
+import { isRecord } from "./is-record";
 import { CATALOG_DISPLAY_SLUGS } from "./llm-model-catalog";
 import { attachServedModels } from "./llm-served-model";
 import {
@@ -398,9 +399,11 @@ export function listLatencyAuditEvents(userId: string, sinceIso?: string): { eve
 export function listRedTeamVetoDates(userId: string, auditLimit: number): Map<string, string> {
   const dates = new Map<string, string>();
   for (const event of listAuditByKind("proposal_rejected_by_red_team", auditLimit, userId)) {
-    const payload = event.payload as { runId?: unknown; symbol?: unknown } | null | undefined;
-    if (!payload || typeof payload.runId !== "string" || typeof payload.symbol !== "string" || !payload.runId || !payload.symbol) continue;
-    const key = `${payload.runId}:${normalizeSymbol(payload.symbol)}`;
+    // A stored audit payload: checked field by field, and a payload that is not an object is skipped.
+    if (!isRecord(event.payload)) continue;
+    const { runId, symbol } = event.payload;
+    if (typeof runId !== "string" || typeof symbol !== "string" || !runId || !symbol) continue;
+    const key = `${runId}:${normalizeSymbol(symbol)}`;
     const prior = dates.get(key);
     if (prior === undefined || event.createdAt < prior) dates.set(key, event.createdAt);
   }

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { DashboardSnapshot } from "../app/dashboard-types";
+import type { TradingPolicy } from "../src/lib/types";
 import { strategyPageSnapshot } from "./helpers/strategy-page-snapshot";
 import StrategyPage from "../app/console/strategy/page";
 import { ConsoleStore, initialConsoleState } from "../app/console/lib/console-store";
@@ -30,12 +31,12 @@ const SENTINEL = "__rotate__";
 const RETIRED = "muse-spark-1.3";
 const FORBIDDEN = /\b(seat|seats|mode|modes|thin history|thin-history|sentinel|rotation|rotating|rotate|model set|single model)\b/i;
 
-function snapshotWith(policy: Record<string, unknown>): DashboardSnapshot {
+function snapshotWith(policy: Partial<TradingPolicy>): DashboardSnapshot {
   return strategyPageSnapshot(policy);
 }
 
 /** The Models card as visible text plus its aria-label, title and placeholder attributes. */
-function modelsCardText(policy: Record<string, unknown>): string {
+function modelsCardText(policy: Partial<TradingPolicy>): string {
   const store = new ConsoleStore({ ...initialConsoleState(), snapshot: snapshotWith(policy) });
   const html = renderToStaticMarkup(
     <ConsoleStoreContext.Provider value={store}>

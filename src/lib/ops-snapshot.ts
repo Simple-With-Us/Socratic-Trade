@@ -35,6 +35,7 @@ import { summarizeRoicArchiveCoverage } from "./web-sources/roic-transcripts";
 import { peekRoicArtifactFileCount, refreshRoicArtifactFileCount } from "./roic-archive-artifacts";
 import { readCachedStorageHygieneReport, type StorageHygieneReport } from "./sqlite-storage-hygiene";
 import { redactProviderText } from "./llm-errors";
+import { isRecord } from "./is-record";
 
 const LITESTREAM_AGE_CACHE_MS = 60_000;
 let litestreamAgeCache: { ageSeconds: number | null; expiresAt: number } | undefined;
@@ -694,8 +695,9 @@ function runIdSuffix(p: Record<string, unknown>): string {
  * and capped at 500 characters, then the run id.  The whole line is capped at 2,000 characters.
  */
 export function formatOpsLlmAuditDetail(kind: string, payload: unknown): string {
-  if (!payload || typeof payload !== "object") return "";
-  const p = payload as Record<string, unknown>;
+  // A stored audit payload: only an object is read (each field is checked where it is used).
+  if (!isRecord(payload)) return "";
+  const p = payload;
   const { head, used } = llmAuditHeadline(kind, p);
   const skip = new Set(used);
   const parts = [head];
@@ -758,8 +760,9 @@ export function formatOpsAuditDetail(kind: string, payload: unknown): string {
 }
 
 function sanitizeAuditDetail(kind: string, payload: unknown): string {
-  if (!payload || typeof payload !== "object") return "";
-  const p = payload as Record<string, unknown>;
+  // A stored audit payload: only an object is read (each field is checked where it is used).
+  if (!isRecord(payload)) return "";
+  const p = payload;
   if (kind === "strategy_run") {
     const status = typeof p.status === "string" ? opsText(p.status, 60) || "unknown" : "unknown";
     const summary = typeof p.summary === "string" ? opsText(p.summary, OPS_RUN_SUMMARY_MAX) : "";

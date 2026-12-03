@@ -11,9 +11,11 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { openRouterSlugFor } from "../src/lib/llm-model-catalog";
 import type { TradingPolicy } from "../src/lib/types";
+import { parseJsonWith } from "./helpers/checked-json";
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -154,10 +156,14 @@ async function maxAuditRowid(): Promise<number> {
 
 async function auditsAfter(rowid: number): Promise<Array<{ kind: string; payload: Record<string, unknown> }>> {
   const { getDb } = await import("../src/lib/db");
-  return (getDb().prepare("SELECT kind, payload FROM audit_events WHERE rowid > ? ORDER BY rowid").all(rowid) as Array<{ kind: string; payload: string }>).map(
-    (row) => ({ kind: row.kind, payload: JSON.parse(row.payload) as Record<string, unknown> })
-  );
+  // Stored rows and their JSON are checked, not cast: a row or payload of another shape fails
+  // here with what was wrong.
+  const rows = AuditRows.parse(getDb().prepare("SELECT kind, payload FROM audit_events WHERE rowid > ? ORDER BY rowid").all(rowid));
+  return rows.map((row) => ({ kind: row.kind, payload: parseJsonWith(AuditPayload, row.payload, `a ${row.kind} audit payload`) }));
 }
+
+const AuditRows = z.array(z.object({ kind: z.string(), payload: z.string() }));
+const AuditPayload = z.record(z.string(), z.unknown());
 
 /** Kinds other groups add in the same change (G-B transport, G-C side jobs).  Excluded by name so
  *  this proof is about the Green and Red loops only. */

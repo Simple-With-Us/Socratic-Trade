@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { DashboardSnapshot } from "../app/dashboard-types";
+import type { TradingPolicy } from "../src/lib/types";
 import { strategyPageSnapshot } from "./helpers/strategy-page-snapshot";
 import StrategyPage from "../app/console/strategy/page";
 import { ConsoleStore, initialConsoleState } from "../app/console/lib/console-store";
@@ -29,7 +30,7 @@ const LONG = `lab/${"m".repeat(61)}`;
 const CUT = `${LONG.slice(0, 61)}...`;
 const FORBIDDEN = /\b(seat|seats|mode|modes|thin history|thin-history|sentinel|rotation|rotating|rotate|model set|single model)\b/i;
 
-function snapshotWith(policy: Record<string, unknown>): DashboardSnapshot {
+function snapshotWith(policy: Partial<TradingPolicy>): DashboardSnapshot {
   return strategyPageSnapshot(policy);
 }
 
@@ -45,7 +46,7 @@ function visibleText(html: string): string {
 }
 
 /** The Strategy page's Models card as visible text. */
-function modelsCardText(policy: Record<string, unknown>): string {
+function modelsCardText(policy: Partial<TradingPolicy>): string {
   const store = new ConsoleStore({ ...initialConsoleState(), snapshot: snapshotWith(policy) });
   const html = render(
     <ConsoleStoreContext.Provider value={store}>

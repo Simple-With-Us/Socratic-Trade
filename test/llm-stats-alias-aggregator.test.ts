@@ -11,6 +11,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { llmStatsCompositionText, type LlmStatsPayload } from "../app/admin/llm-stats/llm-stats-client";
 import { aggregateLlmStats, aggregateLlmStatsWindows, LLM_STATS_ROLE_CONTEXTS, parseLlmStatsRole, type LlmClassStatRow } from "../src/lib/llm-stats";
 import { getDb } from "../src/lib/db";
+import { isRecord } from "../src/lib/is-record";
 import { recordLlmUsage, type LlmUsageEntry } from "../src/lib/llm-usage";
 import { present } from "./helpers/checked-json";
 
@@ -202,6 +203,41 @@ describe("admin LLM stats query values (ST-4692 review, class-stats-10)", () => 
       const ok = await get("?role=red");
       expect(ok.status).toBe(200);
       expect((await ok.json()).role).toBe("red");
+    } finally {
+      if (previous === undefined) delete process.env.ADMIN_REINDEX_TOKEN;
+      else process.env.ADMIN_REINDEX_TOKEN = previous;
+    }
+  });
+
+  // ST-4692 Kody review: the page checks the reply instead of casting it.  The route's own reply
+  // (with its optional custom window and a class with no latency) must pass, and junk must not.
+  it("the page accepts the route's real reply and rejects a malformed one", async () => {
+    const previous = process.env.ADMIN_REINDEX_TOKEN;
+    process.env.ADMIN_REINDEX_TOKEN = "test-admin-token-for-llm-stats";
+    try {
+      record({ model: "anthropic/claude-opus-5", servedModel: "claude-opus-5-20261001", billedCostUsd: 0.01, latencyMs: 1200, status: "success" });
+      record({ model: "some-random-7b", status: "error" });
+      const { GET } = await import("../app/api/admin/llm-stats/route");
+      const { parseLlmStatsPayload } = await import("../app/admin/llm-stats/llm-stats-client");
+      const res = await GET(
+        new Request("http://localhost/api/admin/llm-stats?role=all&sinceIso=2020-01-01", { headers: { "x-admin-token": "test-admin-token-for-llm-stats" } })
+      );
+      expect(res.status).toBe(200);
+      const reply: unknown = await res.json();
+      expect(reply).toHaveProperty("custom");
+      const parsed = present(parseLlmStatsPayload(reply), "the parsed llm-stats reply");
+      expect(parsed.role).toBe("all");
+      expect(rowFor(parsed.allTime, "anthropic-opus").latencyP50).toBe(1200);
+      expect(rowFor(parsed.allTime, "unclassified:some-random-7b").latencyP50).toBeNull();
+      // The key the page does not read is dropped; the rest is the reply as sent.
+      expect(parsed).not.toHaveProperty("custom");
+      expect(parsed.allTime).toEqual(isRecord(reply) ? reply.allTime : undefined);
+
+      expect(parseLlmStatsPayload(null)).toBeUndefined();
+      expect(parseLlmStatsPayload([])).toBeUndefined();
+      expect(parseLlmStatsPayload({ ...parsed, role: "purple" })).toBeUndefined();
+      expect(parseLlmStatsPayload({ ...parsed, allTime: [{ classId: "x" }] })).toBeUndefined();
+      expect(parseLlmStatsPayload({ ...parsed, last90d: undefined })).toBeUndefined();
     } finally {
       if (previous === undefined) delete process.env.ADMIN_REINDEX_TOKEN;
       else process.env.ADMIN_REINDEX_TOKEN = previous;

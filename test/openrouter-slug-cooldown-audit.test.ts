@@ -7,6 +7,8 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { z } from "zod";
+import { parseJsonWith } from "./helpers/checked-json";
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -27,11 +29,17 @@ afterEach(async () => {
   clearOpenRouterModelCooldowns();
 });
 
+const AuditRows = z.array(z.object({ payload: z.string() }));
+const AuditPayload = z.record(z.string(), z.unknown());
+
 async function slugAudits(userId: string): Promise<Array<Record<string, unknown>>> {
   const { getDb } = await import("../src/lib/db");
-  return (
-    getDb().prepare("SELECT payload FROM audit_events WHERE kind = 'openrouter_slug_cooldown_set' AND user_id = ? ORDER BY rowid ASC").all(userId) as Array<{ payload: string }>
-  ).map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+  // Stored rows and their JSON are checked, not cast: a row or payload of another shape fails
+  // here with what was wrong.
+  const rows = AuditRows.parse(
+    getDb().prepare("SELECT payload FROM audit_events WHERE kind = 'openrouter_slug_cooldown_set' AND user_id = ? ORDER BY rowid ASC").all(userId)
+  );
+  return rows.map((row) => parseJsonWith(AuditPayload, row.payload, "an openrouter_slug_cooldown_set audit payload"));
 }
 
 describe("openrouter_slug_cooldown_set (W9)", () => {

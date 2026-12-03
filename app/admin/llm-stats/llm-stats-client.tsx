@@ -23,6 +23,7 @@
  *  split in 2026-09-23 feedback so estimated calls don't blend into billed spend). */
 
 import { useCallback, useEffect, useReducer, useRef } from "react";
+import { z } from "zod";
 import type { LlmClassStatRow, LlmStatsRole, LlmStatsSlugCount } from "@/lib/llm-stats";
 import { SENTENCE_GAP } from "../../console/lib/format";
 import { Card, Segmented, Stat, Tooltip } from "../../console/ui/primitives";
@@ -35,6 +36,54 @@ export interface LlmStatsPayload {
   allTime: LlmClassStatRow[];
   last90d: LlmClassStatRow[];
   last30d: LlmClassStatRow[];
+}
+
+// The response of GET /api/admin/llm-stats, checked at the boundary instead of cast (ST-4692 Kody
+// review: no unchecked casts of outside data).  Every field the page reads is checked; keys the
+// page does not read (the route's optional `custom` window) are dropped.  parseLlmStatsPayload's
+// return type makes tsc prove the schema matches LlmStatsPayload, so the two cannot drift.
+const LlmStatsSlugCountSchema = z.object({ slug: z.string(), calls: z.number() });
+
+const LlmClassStatRowSchema = z.object({
+  classId: z.string(),
+  label: z.string(),
+  provider: z.string(),
+  providerLabel: z.string(),
+  currentModels: z.array(z.string()),
+  retiredClass: z.boolean(),
+  unclassified: z.boolean(),
+  sourceModels: z.array(LlmStatsSlugCountSchema),
+  servedModels: z.array(LlmStatsSlugCountSchema),
+  providers: z.array(z.string()),
+  calls: z.number(),
+  failedCalls: z.number(),
+  promptTokens: z.number(),
+  completionTokens: z.number(),
+  totalTokens: z.number(),
+  billedCostUsd: z.number(),
+  estimatedCostUsd: z.number(),
+  errorCalls: z.number(),
+  timeoutCalls: z.number(),
+  canceledCalls: z.number(),
+  latencyP50: z.number().nullable(),
+  latencyP95: z.number().nullable(),
+  latencyP99: z.number().nullable(),
+  latencySamples: z.number()
+});
+
+const LlmStatsPayloadSchema = z.object({
+  generatedAt: z.string(),
+  userId: z.string().nullable(),
+  role: z.enum(["all", "green", "red"]),
+  allTime: z.array(LlmClassStatRowSchema),
+  last90d: z.array(LlmClassStatRowSchema),
+  last30d: z.array(LlmClassStatRowSchema)
+});
+
+/** The route's JSON as a typed payload, or undefined when it is not in the expected shape. */
+export function parseLlmStatsPayload(value: unknown): LlmStatsPayload | undefined {
+  const parsed = LlmStatsPayloadSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
 }
 
 // ---- seat fetch state (ui-copy-intent-8, -18) ---------------------------------------------------
@@ -294,7 +343,10 @@ export function LlmStatsClient() {
     fetch(`/api/admin/llm-stats${query}`, { cache: "no-store", signal: ac.signal })
       .then(async (res) => {
         if (!res.ok) throw new Error(`LLM stats unavailable (HTTP ${res.status}).`);
-        dispatch({ type: "success", gen, payload: (await res.json()) as LlmStatsPayload });
+        const payload = parseLlmStatsPayload(await res.json());
+        // Shown as the page's error by the catch below, with no figures under it.
+        if (!payload) throw new Error("LLM stats unavailable (the server's reply was not in the expected shape).");
+        dispatch({ type: "success", gen, payload });
       })
       .catch((err) => {
         // A request this page aborted was replaced by a newer one.

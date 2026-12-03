@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { DashboardSnapshot } from "../app/dashboard-types";
+import type { TradingPolicy } from "../src/lib/types";
 import { strategyPageSnapshot } from "./helpers/strategy-page-snapshot";
 import StrategyPage from "../app/console/strategy/page";
 import { ConsoleStore, initialConsoleState } from "../app/console/lib/console-store";
@@ -19,12 +20,12 @@ const SENTINEL = "__rotate__";
 const REPEATED = "mistral-small-latest";
 const FALLBACKS = [REPEATED, REPEATED, "claude-haiku-latest"];
 
-function snapshotWith(policy: Record<string, unknown>): DashboardSnapshot {
+function snapshotWith(policy: Partial<TradingPolicy>): DashboardSnapshot {
   return strategyPageSnapshot(policy);
 }
 
 /** The Strategy page's Models card as visible text (apostrophe entity decoded). */
-function modelsCardText(policy: Record<string, unknown>): string {
+function modelsCardText(policy: Partial<TradingPolicy>): string {
   const store = new ConsoleStore({ ...initialConsoleState(), snapshot: snapshotWith(policy) });
   const html = renderToStaticMarkup(
     <ConsoleStoreContext.Provider value={store}>

@@ -2,16 +2,17 @@
 //
 // Typed through its fields, not force-cast (Kody rule "no silent type escapes", PR 5537): a field
 // the snapshot gains, loses or changes is a tsc error here, once, for every test that uses it.
-// The one deliberate partial is the policy: the page is rendered with only the policy fields a test
-// sets, so a test sees exactly the state it describes.  That one field is cast on its own.
+// The policy is the app's defaults (which name no model for either team) with the fields a test
+// sets on top, typed as a partial policy, so tsc checks every field a test passes and the page
+// sees a whole policy, as it does in production.
 import type { DashboardSnapshot } from "../../app/dashboard-types";
+import { DEFAULT_POLICY } from "../../src/lib/defaults";
 import type { TradingPolicy } from "../../src/lib/types";
 
-export function strategyPageSnapshot(policy: Record<string, unknown> = {}): DashboardSnapshot {
-  // Deliberately sparse (see the header): the page reads only the fields the test sets.
-  const sparsePolicy = { connectedAccountId: "acct-1", systemState: "active", llmReasoningEffort: "medium", ...policy } as unknown as TradingPolicy;
+export function strategyPageSnapshot(policy: Partial<TradingPolicy> = {}): DashboardSnapshot {
+  const fullPolicy: TradingPolicy = { ...DEFAULT_POLICY, connectedAccountId: "acct-1", systemState: "active", llmReasoningEffort: "medium", ...policy };
   return {
-    policy: sparsePolicy,
+    policy: fullPolicy,
     strategyPrompt: "Trade carefully.",
     accounts: [],
     connectedAccounts: [],

@@ -210,7 +210,7 @@ async function recordUsage(userId: string, context: string, model: string, agoMs
     completionTokens: 20,
     ...(connectedAccountId ? { connectedAccountId } : {}),
     createdAtOverride: isoAgo(agoMs)
-  } as never);
+  });
 }
 
 async function rowById(userId: string, id: string) {

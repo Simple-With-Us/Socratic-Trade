@@ -61,8 +61,13 @@ export function isAppRuleWrittenIdea(input: { thesisTag?: string | null; regime?
 export const PROPOSER_LABEL_OWNER = "owner (manual trade)";
 export const PROPOSER_LABEL_APP_RULE = "app rule (no model)";
 
-/** The Red verdict a proposal or decision case carries (the LAST review; earlier ones are not kept). */
-export function decisionRedVerdict(verdict: TradeProposal["redTeamVerdict"] | null | undefined): DecisionRedVerdict {
+/** The Red verdict a proposal or decision case carries (the LAST review; earlier ones are not kept).
+ *  It reads only `available`, `verdict` and `rejected`, each compared with an exact value, so a
+ *  proposal's typed verdict and a verdict read back from stored JSON (a record of unknown fields)
+ *  are both passed in as they are, with no cast. */
+export function decisionRedVerdict(
+  verdict: { available?: unknown; verdict?: unknown; rejected?: unknown } | null | undefined
+): DecisionRedVerdict {
   if (!verdict || typeof verdict !== "object") return "not-reviewed";
   if (verdict.available === false) return "unavailable";
   if (verdict.verdict === "approve" || verdict.verdict === "approve-at-half" || verdict.verdict === "reject") {

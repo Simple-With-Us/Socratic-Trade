@@ -64,6 +64,7 @@ import {
   type RedReviewFlags
 } from "./decision-memory-facts";
 import { enqueueMemoryWrite } from "./db-memory-outbox";
+import { isRecord } from "./is-record";
 import type { ContextDocument, RetrievalStatus, RetrievedChunk, StoreContextsResult } from "./vector-db";
 import type { FillEvent, FillSource, MarketFactorBreakdown, TradeProposal } from "./types";
 import { bumpVectorDocRetrieved } from "./db-memory-lifecycle";
@@ -878,9 +879,8 @@ function analogRedVerdict(
     parseDecisionRedVerdict(analogTextField(text, "red_verdict"));
   if (direct) return direct;
   const legacy = parsed?.redTeamVerdict;
-  if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) {
-    return decisionRedVerdict(legacy as TradeProposal["redTeamVerdict"]);
-  }
+  // Stored JSON: decisionRedVerdict checks each field it reads, so the record goes in as it is.
+  if (isRecord(legacy)) return decisionRedVerdict(legacy);
   if (/\bred_team_veto\b/i.test(analogTextField(text, "policy_outcome") ?? "")) return "reject";
   return undefined;
 }
@@ -898,9 +898,7 @@ function analogCriticLine(
   const raw =
     analogStr(chunk, ["critic_argument"]) ??
     analogTextField(text, "critic_counter_argument") ??
-    (legacy && typeof legacy === "object" && !Array.isArray(legacy)
-      ? caseString(legacy as Record<string, unknown>, ["reason"])
-      : undefined);
+    (isRecord(legacy) ? caseString(legacy, ["reason"]) : undefined);
   if (!raw || /^No explicit critic objection/i.test(raw)) return undefined;
   // A vector written before decision-memory-8 can carry a failed review's text in its objections.
   return `critic: ${compact(scrubRedReviewFailureText(raw), ANALOG_CRITIC_MAX_CHARS)}`;

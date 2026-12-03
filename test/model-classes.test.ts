@@ -193,7 +193,7 @@ describe("model class registry (ST-4692)", () => {
     expected.delete("");
     expect(new Set(ids)).toEqual(expected);
     // Provider order never goes backwards.
-    const ranks = classes.map((c) => MODEL_CLASS_PROVIDER_ORDER.indexOf(c.provider as (typeof MODEL_CLASS_PROVIDER_ORDER)[number]));
+    const ranks = classes.map((c) => MODEL_CLASS_PROVIDER_ORDER.findIndex((provider) => provider === c.provider));
     expect(ranks.every((rank) => rank >= 0)).toBe(true);
     expect([...ranks].sort((a, b) => a - b)).toEqual(ranks);
     // Within a provider the catalog order holds.
