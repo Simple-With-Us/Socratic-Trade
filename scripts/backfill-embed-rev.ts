@@ -343,11 +343,16 @@ console.log(
 // The scope is done when the run embedded at least as many rows as the scoped dry run said the
 // scope needed, so that is what decides the exit code for a scoped run.
 if (execute && scopePlan) {
-  const scopeCovered = embedRevScopeCompleted(scopePlan, outcome.embedded);
+  // The verdict is the run's VISITED scope candidates (embedded plus reused), not the pre-run
+  // embed count: the pre-run count can be stale (a filing committed after the measurement), and
+  // it cannot tell a scope that was already in the embedding space from one that was genuinely
+  // embedded (Kody's finding on #5545).
+  const scopeCovered = embedRevScopeCompleted(scopePlan, outcome.embedded, outcome.reused);
   console.log(
     `[backfill-embed-rev] scope ${scopeCovered ? "COMPLETE" : "INCOMPLETE"}: ` +
-      `embedded=${outcome.embedded} scope-needed=${scopePlan.scopeEmbeds} ` +
-      `scope-rows=${scopePlan.scopeRows} reason=${outcome.reason}`
+      `visited=${outcome.embedded + outcome.reused} embedded=${outcome.embedded} ` +
+      `reused=${outcome.reused} scope-rows=${scopePlan.scopeRows} ` +
+      `scope-needed-an-embed=${scopePlan.scopeEmbeds} reason=${outcome.reason}`
   );
   if (!scopeCovered) process.exitCode = 1;
 } else if (execute && outcome.reason !== "exhausted") {

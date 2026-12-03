@@ -275,10 +275,19 @@ export function planEmbedRevScope(input: {
 
 /**
  * Whether a scoped run finished its scope.  An EMPTY scope is not a finished campaign: it matched
- * no corpus rows at all, so nothing was embedded and nothing was covered (Kody's finding on #5545).
+ * no corpus rows at all, so nothing was embedded and nothing was covered (Kody's finding on #5548).
+ *
+ * The verdict is the run's VISITED candidates, not the pre-run embed count: the run's own count of
+ * embedded plus reused rows is what it actually covered, and the pre-run count can be stale (a
+ * filing committed after the measurement) and cannot distinguish a scope that was already in the
+ * embedding space from one that was genuinely embedded (Kody's finding on #5545).
  */
-export function embedRevScopeCompleted(plan: EmbedRevScopePlan, embedded: number): boolean {
-  return plan.scopeRows > 0 && embedded >= plan.scopeEmbeds;
+export function embedRevScopeCompleted(
+  plan: EmbedRevScopePlan,
+  embedded: number,
+  reused: number
+): boolean {
+  return plan.scopeRows > 0 && embedded + reused >= plan.scopeRows;
 }
 
 // ── Watermark (settings table, durable across restarts) ─────────────────────────

@@ -243,8 +243,8 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
       maxRows: 1_000,
       maxEstimatedTokens: 1_000_000
     });
-    // Nothing matched, so nothing was embedded — and that is not a finished scope.
-    expect(embedRevScopeCompleted(empty, 0)).toBe(false);
+    // Nothing matched, so nothing was visited — and that is not a finished scope.
+    expect(embedRevScopeCompleted(empty, 0, 0)).toBe(false);
     const covered = planEmbedRevScope({
       symbols: ["CVX"],
       docTypes: ["sec-filings"],
@@ -253,8 +253,12 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
       maxRows: 1_000,
       maxEstimatedTokens: 1_000_000
     });
-    expect(embedRevScopeCompleted(covered, 40)).toBe(true);
-    expect(embedRevScopeCompleted(covered, 39)).toBe(false);
+    // The verdict is the VISITED candidates (embedded plus reused): a scope that was already in
+    // the embedding space counts as covered even though nothing was embedded.
+    expect(embedRevScopeCompleted(covered, 40, 60)).toBe(true);
+    expect(embedRevScopeCompleted(covered, 40, 0)).toBe(false);
+    // One candidate short is not covered.
+    expect(embedRevScopeCompleted(covered, 39, 60)).toBe(false);
   });
 
   it("names the docTypes whose watermark a scoped run DOES advance", async () => {
