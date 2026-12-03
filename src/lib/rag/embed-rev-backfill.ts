@@ -243,8 +243,12 @@ export function planEmbedRevScope(input: {
   const scopeRows = Math.max(0, Math.floor(input.scopeRows));
   const scopeEmbeds = Math.max(0, Math.floor(input.scopeEmbeds ?? scopeRows));
   const tokensPerRow = Math.max(1, Math.floor(input.tokensPerRow ?? DEFAULT_EMBED_REV_TOKENS_PER_ROW));
-  const requiredMaxRows = Math.max(1, scopeRows);
-  const requiredMaxTokens = Math.max(1, scopeRows * tokensPerRow);
+  // One row of slack: live ingestion commits filings continuously, so the candidate set can grow
+  // by a row between the measurement and the run.  Without the slack the corpus re-embed would
+  // abort one candidate short of the scope and the campaign would report INCOMPLETE, costing the
+  // operator the whole scope again (Kody's finding on #5545).
+  const requiredMaxRows = Math.max(1, scopeRows + 1);
+  const requiredMaxTokens = Math.max(1, scopeRows * tokensPerRow + tokensPerRow);
   const capsCoverScope =
     scopeRows === 0 || (input.maxRows >= requiredMaxRows && input.maxEstimatedTokens >= requiredMaxTokens);
   const notes = [
@@ -252,7 +256,7 @@ export function planEmbedRevScope(input: {
       ? "a scoped run over these docTypes is a stateless top-up: it neither reads nor writes the corpus watermark, so a later full-corpus run resumes from its own cursor and needs no watermark cleared"
       : `a scoped run over these docTypes DOES advance the watermark of the docTypes that ignore the symbol filter (${watermarkDocTypes.join(", ")}): they scan every account of every user, so they keep their own cursor even under a scope`,
     "a scoped run rescans the scope from the start on every invocation (idempotency comes from the embed path's committed-receipt reuse), and the rows it re-visits still consume the invocation's row and token budget",
-    `one invocation must therefore cover the whole scope: BACKFILL_EMBED_REV_MAX_ROWS >= ${requiredMaxRows} and BACKFILL_EMBED_REV_MAX_TOKENS >= ${requiredMaxTokens} (${scopeRows} rows x ${tokensPerRow} tokens per row)`
+    `one invocation must therefore cover the whole scope, with one row of slack for a filing committed while the run is starting: BACKFILL_EMBED_REV_MAX_ROWS >= ${requiredMaxRows} and BACKFILL_EMBED_REV_MAX_TOKENS >= ${requiredMaxTokens} (${scopeRows} rows x ${tokensPerRow} tokens per row)`
   ];
   return {
     symbols,

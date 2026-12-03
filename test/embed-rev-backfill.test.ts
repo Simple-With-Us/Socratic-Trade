@@ -191,8 +191,10 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
     expect(plan.symbols).toEqual(["CVX", "DIS"]);
     expect(plan.scopeRows).toBe(18_463);
     expect(plan.scopeEmbeds).toBe(12_000);
-    expect(plan.requiredMaxRows).toBe(18_463);
-    expect(plan.requiredMaxTokens).toBe(18_463 * 600);
+    // One row of slack, so a filing committed while the run starts cannot leave the scope one
+    // candidate short (Kody's finding on #5545).
+    expect(plan.requiredMaxRows).toBe(18_464);
+    expect(plan.requiredMaxTokens).toBe((18_463 + 1) * 600);
     expect(plan.capsCoverScope).toBe(true);
     expect(plan.notes.join(" ")).toContain("stateless top-up");
     expect(plan.notes.join(" ")).toContain("rescans the scope from the start");
