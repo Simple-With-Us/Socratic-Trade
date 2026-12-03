@@ -292,6 +292,78 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
   });
 });
 
+describe("formatEmbedRevScopeReceipt (ST-4682 OD-6)", () => {
+  async function scopePlan() {
+    const { planEmbedRevScope } = await import("../src/lib/rag/embed-rev-backfill");
+    return planEmbedRevScope({
+      symbols: ["CVX", "DIS"],
+      docTypes: ["sec-filings", "earningscalls-transcripts"],
+      unfilteredDocTypes: ["experience-memory"],
+      scopeRows: 18_463,
+      scopeEmbeds: 12_000,
+      maxRows: 25_000,
+      maxEstimatedTokens: 12_000_000
+    });
+  }
+
+  it("names the scope it covered, so the receipt can be read back on its own", async () => {
+    const { formatEmbedRevScopeReceipt } = await import("../src/lib/rag/embed-rev-backfill");
+    const receipt = formatEmbedRevScopeReceipt({
+      plan: await scopePlan(),
+      visited: 18_463,
+      embedded: 12_000,
+      reused: 6_463,
+      elapsedMs: 600_000,
+      complete: true,
+      reason: "exhausted"
+    });
+    expect(receipt).toContain("scope COMPLETE");
+    expect(receipt).toContain("symbols=CVX,DIS");
+    expect(receipt).toContain("docTypes=sec-filings,earningscalls-transcripts");
+    expect(receipt).toContain("visited=18463");
+    expect(receipt).toContain("embedded=12000");
+    expect(receipt).toContain("reused=6463");
+    expect(receipt).toContain("scope-rows=18463");
+    expect(receipt).toContain("scope-needed-an-embed=12000");
+    expect(receipt).toContain("reason=exhausted");
+  });
+
+  it("reports the rate the run worked at, over the embedding run itself", async () => {
+    const { formatEmbedRevScopeReceipt } = await import("../src/lib/rag/embed-rev-backfill");
+    const receipt = formatEmbedRevScopeReceipt({
+      plan: await scopePlan(),
+      visited: 18_463,
+      embedded: 12_000,
+      reused: 6_463,
+      elapsedMs: 600_000,
+      invocationMs: 900_000,
+      complete: true
+    });
+    // 12000 texts in 10 minutes.
+    expect(receipt).toContain("elapsedMs=600000");
+    expect(receipt).toContain("textsPerMinute=1200");
+    // The scope measurement in front of the run is reported separately, so the operator can see
+    // what the whole invocation cost without it distorting the rate.
+    expect(receipt).toContain("invocationMs=900000");
+  });
+
+  it("reports no rate rather than an infinite one when the run took no measurable time", async () => {
+    const { formatEmbedRevScopeReceipt } = await import("../src/lib/rag/embed-rev-backfill");
+    const receipt = formatEmbedRevScopeReceipt({
+      plan: await scopePlan(),
+      visited: 0,
+      embedded: 0,
+      reused: 0,
+      elapsedMs: 0,
+      complete: false
+    });
+    expect(receipt).toContain("scope INCOMPLETE");
+    expect(receipt).toContain("textsPerMinute=0");
+    expect(receipt).not.toContain("Infinity");
+    expect(receipt).not.toContain("NaN");
+  });
+});
+
 describe("runEmbedRevBackfill driver", () => {
   it("dry-run reports the plan and touches neither the runner nor the watermark", async () => {
     await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 3 });
