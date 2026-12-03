@@ -472,6 +472,22 @@ describe("notification_events sweep — triggered, ACKNOWLEDGED rows only (ST-47
     expect(remaining.map((r) => r.id)).toEqual(["old-unacked", "recent-acked"]);
   });
 
+  it("does not pay for the eligible-row scan while the table is far from the thresholds", async () => {
+    // The filtered count needs the row data and no index covers it, so it is a full table scan.
+    // It is measured only when a cheap counter is within reach of a threshold (Kody's finding on
+    // #5548): below both thresholds neither trigger can fire.
+    insertNotificationEvent("unread-1", "2026-11-20T00:00:00.000Z");
+    const far = notificationEventsFootprint(NOW_CUTOFF, 250_000, 300_000_000);
+    expect(far.rows).toBeGreaterThan(0);
+    expect(far.eligibleRowsMeasured).toBe(false);
+    expect(far.eligibleRows).toBe(0);
+    expect(notificationEventsTriggerState(far).armed).toBe(false);
+
+    // Near the row threshold, the count IS measured.
+    const near = notificationEventsFootprint(NOW_CUTOFF, 1, 300_000_000);
+    expect(near.eligibleRowsMeasured).toBe(true);
+  });
+
   it("the row trigger counts what the sweep could remove, not the unread rows", async () => {
     // Three unread rows: the table is not empty, but nothing in it is sweepable, so the sweep
     // must not arm (Sentry's finding on #5548).

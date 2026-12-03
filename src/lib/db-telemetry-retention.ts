@@ -449,11 +449,14 @@ export function notificationEventsSweepDays(): number {
 }
 
 export interface NotificationEventsFootprint {
-  /** Rows in the table. */
+  /** Rows in the table (a cheap count: an index b-tree walk). */
   rows: number;
   /** Rows the sweep could actually remove right now: acknowledged, older than the window, and
-   *  not a permanent dedupe row — the SAME predicate the batch delete uses. */
+   *  not a permanent dedupe row — the SAME predicate the batch delete uses.  Measured ONLY when
+   *  a cheap counter is within reach of a threshold; 0 with `eligibleRowsMeasured: false`. */
   eligibleRows: number;
+  /** True when the eligible count was actually measured this pass. */
+  eligibleRowsMeasured: boolean;
   /** The table's on-disk size in bytes, table pages plus its index pages (0 when unmeasurable). */
   bytes: number;
 }
@@ -467,18 +470,13 @@ export interface NotificationEventsFootprint {
  * unavailable the size reports 0 and the ROW trigger carries the guard on its own (fail closed on
  * the size side — an unmeasurable size never arms the sweep).
  */
-export function notificationEventsFootprint(cutoffIso: string): NotificationEventsFootprint {
+export function notificationEventsFootprint(
+  cutoffIso: string,
+  triggerRows: number = notificationEventsTriggerRows(),
+  triggerBytes: number = notificationEventsTriggerBytes()
+): NotificationEventsFootprint {
   const db = getDb();
   const rows = (db.prepare("SELECT COUNT(*) AS n FROM notification_events").get() as { n: number }).n;
-  const eligibleRows = (
-    db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM notification_events
-         WHERE acknowledged_at IS NOT NULL AND created_at IS NOT NULL AND created_at < ?
-           AND type != 'option_alert'`
-      )
-      .get(cutoffIso) as { n: number }
-  ).n;
   let bytes = 0;
   try {
     // dbstat pushes a NAME EQUALITY down to that object's b-tree; an OR/LIKE predicate would make
@@ -499,7 +497,27 @@ export function notificationEventsFootprint(cutoffIso: string): NotificationEven
   } catch {
     bytes = 0;
   }
-  return { rows, eligibleRows, bytes };
+  // The eligible count needs the ROW data (acknowledged_at, created_at and type), and no index
+  // covers them, so it degrades to a full table scan — two of them per 10-minute tick, for a
+  // trigger that is years away (Kody's finding on #5548).  It is therefore measured only when a
+  // CHEAP counter is within reach of a threshold: the eligible count can never exceed the row
+  // count, and the byte trigger needs the bytes, so below both thresholds neither trigger can
+  // fire and the measurement is not worth its scan.
+  const nearReach =
+    (triggerRows > 0 && rows >= triggerRows) || (triggerBytes > 0 && bytes >= triggerBytes);
+  let eligibleRows = 0;
+  if (nearReach) {
+    eligibleRows = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM notification_events
+           WHERE acknowledged_at IS NOT NULL AND created_at IS NOT NULL AND created_at < ?
+             AND type != 'option_alert'`
+        )
+        .get(cutoffIso) as { n: number }
+    ).n;
+  }
+  return { rows, eligibleRows, eligibleRowsMeasured: nearReach, bytes };
 }
 
 export interface NotificationEventsTriggerState extends NotificationEventsFootprint {
@@ -570,7 +588,9 @@ export async function sweepNotificationEventsRetention(
   const cutoffIso = telemetryRetentionCutoff(now, days);
   // The footprint's eligible count uses the batch delete's own predicate, so an armed sweep
   // always has at least one removable row: the lane cannot sit armed with nothing to do.
-  const trigger = notificationEventsTriggerState(notificationEventsFootprint(cutoffIso));
+  const trigger = notificationEventsTriggerState(
+    notificationEventsFootprint(cutoffIso, notificationEventsTriggerRows(), notificationEventsTriggerBytes())
+  );
   if (!trigger.armed) return 0; // the table has not become a problem the sweep can act on
   console.log(
     `[notification-events-retention] armed by ${trigger.reason}: rows=${trigger.rows} ` +
