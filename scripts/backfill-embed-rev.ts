@@ -41,6 +41,12 @@
 //   BACKFILL_EMBED_REV_TOKENS_PER_ROW  token estimate per stale chunk (default 600)
 //   BACKFILL_EMBED_REV_USER            userId (default "local")
 //   BACKFILL_EMBED_REV_COVER           extra source tags the runner covers (CSV, e.g. "insider-filing")
+//   BACKFILL_EMBED_REV_SYMBOLS         symbol scope (CSV, e.g. "CVX,DIS").  A scoped run is a stateless
+//                                       top-up: it never advances the corpus watermark, and it rescans the
+//                                       scope from the start on every invocation, so the caps above must
+//                                       cover the whole scope in ONE invocation.  The script measures the
+//                                       scope with a scoped dry run and refuses an execute whose caps
+//                                       cannot cover it.
 //
 // Guards: refuses without --db (no default database path); refuses --execute on a Pinecone write
 // backend (the retired Pinecone-only lane must never be touched); never reads or writes secrets.
@@ -94,7 +100,7 @@ const coveredExtra = (process.env.BACKFILL_EMBED_REV_COVER ?? "")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget, parseEmbedRevSymbolScope } =
+const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget, parseEmbedRevSymbolScope, planEmbedRevScope, DEFAULT_EMBED_REV_TOKENS_PER_ROW } =
   await import("../src/lib/rag/embed-rev-backfill");
 const { vectorWriteBackendOrNull } = await import("../src/lib/vector-store/qdrant-write");
 
@@ -126,9 +132,15 @@ const budget = {
 // the campaign to the names the account actually holds or watches, which is the slice whose
 // retrieval the account can feel.  Unset means the whole corpus, as before.
 //
-// The scope is NOT a watermark reset: the corpus re-embed resumes from its durable per-docType
-// cursor, so a scoped run advances that cursor over the whole corpus and a later full run must
-// clear it to start over.  The script prints that on every scoped run.
+// What a scope DOES to the run (src/lib/rag/corpus-reembed.ts, `isScopedPersist`): a scoped run
+// is a STATELESS top-up.  It neither reads nor writes the corpus watermark, so a later
+// full-corpus run resumes from its own cursor and needs no watermark cleared.  And it RESCANS
+// the scope from the start on every invocation, because idempotency comes from the embed path's
+// committed-receipt reuse rather than from a cursor.  The rows a previous invocation already
+// embedded are re-visited and still consume this invocation's row and token budget, so one
+// invocation's caps have to cover the WHOLE scope — otherwise the run ends having re-scanned the
+// scope head and embedded nothing.  The scoped dry run below measures the scope, and an execute
+// run whose caps cannot cover it is refused rather than silently wasted.
 const symbols = parseEmbedRevSymbolScope(process.env.BACKFILL_EMBED_REV_SYMBOLS);
 
 console.log(
@@ -140,11 +152,46 @@ console.log(
     `maxErrors=${budget.maxEmbedErrors} batchDocs=${budget.batchDocs}`
 );
 console.log(
-  `[backfill-embed-rev] scope: ${symbols.length > 0 ? `symbols=${symbols.join(",")}` : "whole corpus"}` +
-    (symbols.length > 0
-      ? "  (scoped run advances the corpus cursor over the whole corpus; a later full run needs the watermark cleared)"
-      : "")
+  `[backfill-embed-rev] scope: ${symbols.length > 0 ? `symbols=${symbols.join(",")}` : "whole corpus"}`
 );
+
+if (symbols.length > 0) {
+  const { runCorpusReembedDryRun } = await import("../src/lib/rag/corpus-reembed");
+  console.log(`[backfill-embed-rev] measuring the scope with a scoped dry run (no writes, no provider calls)...`);
+  const dry = await runCorpusReembedDryRun({ userId, symbols });
+  if (!dry.acquired || !dry.result) {
+    console.error(
+      "[backfill-embed-rev] REFUSED: the scoped dry run could not take the RAG_REINDEX lease " +
+        "(another corpus re-embed holds it).  Rerun when the lease is free."
+    );
+    process.exit(2);
+  }
+  const scopeRows = dry.result.docTypes.reduce((sum, d) => sum + d.candidatesSeen, 0);
+  const scopeEmbeds = dry.result.docTypes.reduce((sum, d) => sum + d.embedded, 0);
+  const scopePlan = planEmbedRevScope({
+    symbols,
+    scopeRows,
+    scopeEmbeds,
+    maxRows: budget.maxRows,
+    maxEstimatedTokens: budget.maxEstimatedTokens,
+    tokensPerRow: DEFAULT_EMBED_REV_TOKENS_PER_ROW
+  });
+  console.log(
+    `[backfill-embed-rev] scope measured: rows=${scopePlan.scopeRows} needing-an-embed=${scopePlan.scopeEmbeds} ` +
+      `reused-in-space=${scopeRows - scopeEmbeds}`
+  );
+  for (const note of scopePlan.notes) console.log(`[backfill-embed-rev] scope note: ${note}`);
+  if (execute && !scopePlan.capsCoverScope) {
+    console.error(
+      `[backfill-embed-rev] REFUSED: this invocation's caps do not cover the scope of ${scopePlan.scopeRows} rows. ` +
+        `BACKFILL_EMBED_REV_MAX_ROWS=${budget.maxRows} (needs >= ${scopePlan.requiredMaxRows}), ` +
+        `BACKFILL_EMBED_REV_MAX_TOKENS=${budget.maxEstimatedTokens} (needs >= ${scopePlan.requiredMaxTokens}). ` +
+        "A scoped run rescans the scope from the start, so a smaller cap would re-visit rows that are " +
+        "already embedded and embed nothing."
+    );
+    process.exit(2);
+  }
+}
 
 function printPlan(plan: Awaited<ReturnType<typeof planEmbedRevBackfill>>): void {
   console.log(

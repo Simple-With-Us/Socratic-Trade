@@ -172,6 +172,61 @@ describe("parseEmbedRevSymbolScope (ST-4682 OD-6)", () => {
   });
 });
 
+describe("planEmbedRevScope (ST-4682 OD-6)", () => {
+  it("states the scoped-run semantics: a stateless top-up that rescans the scope from the start", async () => {
+    const { planEmbedRevScope } = await import("../src/lib/rag/embed-rev-backfill");
+    const plan = planEmbedRevScope({
+      symbols: ["CVX", "DIS"],
+      scopeRows: 18_463,
+      scopeEmbeds: 12_000,
+      maxRows: 25_000,
+      maxEstimatedTokens: 12_000_000
+    });
+    // A scoped run neither reads nor writes the corpus watermark, so a later full-corpus run
+    // resumes from its own cursor: the scope is NOT a watermark reset.
+    expect(plan.advancesCorpusWatermark).toBe(false);
+    expect(plan.rescansFromStart).toBe(true);
+    expect(plan.symbols).toEqual(["CVX", "DIS"]);
+    expect(plan.scopeRows).toBe(18_463);
+    expect(plan.scopeEmbeds).toBe(12_000);
+    expect(plan.requiredMaxRows).toBe(18_463);
+    expect(plan.requiredMaxTokens).toBe(18_463 * 600);
+    expect(plan.capsCoverScope).toBe(true);
+    expect(plan.notes.join(" ")).toContain("stateless top-up");
+    expect(plan.notes.join(" ")).toContain("rescans the scope from the start");
+  });
+
+  it("refuses a cap set that cannot cover the scope in one invocation", async () => {
+    const { planEmbedRevScope } = await import("../src/lib/rag/embed-rev-backfill");
+    // A smaller row cap than the scope would re-visit rows an earlier invocation already
+    // embedded and embed nothing.
+    const tooFewRows = planEmbedRevScope({
+      symbols: ["CVX"],
+      scopeRows: 18_463,
+      maxRows: 5_000,
+      maxEstimatedTokens: 12_000_000
+    });
+    expect(tooFewRows.capsCoverScope).toBe(false);
+    // A token cap that cannot pay for the scope's rows fails the same way.
+    const tooFewTokens = planEmbedRevScope({
+      symbols: ["CVX"],
+      scopeRows: 18_463,
+      maxRows: 25_000,
+      maxEstimatedTokens: 2_000_000
+    });
+    expect(tooFewTokens.capsCoverScope).toBe(false);
+    // An empty scope has nothing to cover.
+    const empty = planEmbedRevScope({
+      symbols: [],
+      scopeRows: 0,
+      maxRows: 5_000,
+      maxEstimatedTokens: 2_000_000
+    });
+    expect(empty.capsCoverScope).toBe(true);
+    expect(empty.requiredMaxRows).toBe(1);
+  });
+});
+
 describe("runEmbedRevBackfill driver", () => {
   it("dry-run reports the plan and touches neither the runner nor the watermark", async () => {
     await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 3 });

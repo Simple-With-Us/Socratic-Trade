@@ -92,6 +92,10 @@ export interface EmbedRevPlan {
   tokensPerRow: number;
 }
 
+/** Conservative average embed-input tokens per chunk row (header + body capped by
+ *  DEFAULT_CONTEXT_MAX_CHARS ≈ 2400 chars ≈ 600 tokens at 4 chars/token). */
+export const DEFAULT_EMBED_REV_TOKENS_PER_ROW = 600;
+
 export interface PlanEmbedRevBackfillOptions {
   /** Extra/overriding set of source tags the runner covers (defaults to the sec-edgar +
    *  earningscalls-dev live-scan pair; pass a superset to account for `insider-form4` runs). */
@@ -116,7 +120,7 @@ export function planEmbedRevBackfill(options: PlanEmbedRevBackfillOptions = {}):
     ...DEFAULT_BACKFILL_COVERED_SOURCES,
     ...(options.coveredSources ?? [])
   ]);
-  const tokensPerRow = Math.max(1, Math.floor(options.tokensPerRow ?? 600));
+  const tokensPerRow = Math.max(1, Math.floor(options.tokensPerRow ?? DEFAULT_EMBED_REV_TOKENS_PER_ROW));
 
   const rows = getDb().prepare(`
     SELECT vector_namespace AS vector_namespace, source AS source,
@@ -163,6 +167,82 @@ export function planEmbedRevBackfill(options: PlanEmbedRevBackfillOptions = {}):
     estimatedEmbedCalls: coverableStaleRows,
     estimatedTokens: coverableStaleRows * tokensPerRow,
     tokensPerRow
+  };
+}
+
+// ── Symbol scope semantics (ST-4682, OD-6) ─────────────────────────────────────
+
+/** ST-4682 (OD-6): what a SYMBOL-SCOPED corpus re-embed means, in one tested place.
+ *
+ * A scoped run is a STATELESS top-up.  Under a symbol filter the corpus re-embed neither reads
+ * nor writes the per-docType watermark (`isScopedPersist` in src/lib/rag/corpus-reembed.ts): a
+ * watermark advanced by a scoped scan would leave the symbols that scan never visited permanently
+ * skipped by a later full scan, and a completion stamp would let the purge gate believe the whole
+ * docType was covered.  Two consequences the operator has to know:
+ *
+ *  1. The corpus watermark is NOT advanced by a scoped run, so a later FULL-corpus run resumes
+ *     from its own cursor and needs no watermark cleared.
+ *  2. A scoped run RESCANS the scope from the start on every invocation.  Idempotency comes from
+ *     the embed path's committed-receipt reuse, not from a cursor: rows a previous invocation
+ *     already embedded are re-visited and reused, and they still consume the invocation's row and
+ *     token budget.  One invocation's caps must therefore cover the WHOLE scope, or the
+ *     invocation ends having re-scanned the scope head and embedded nothing.
+ */
+export interface EmbedRevScopePlan {
+  /** The scope, normalized (uppercase, unique, sorted). */
+  symbols: string[];
+  /** Rows one invocation visits under this scope (measured by a scoped dry run). */
+  scopeRows: number;
+  /** Rows under the scope that would still need an embed (the dry run's own count). */
+  scopeEmbeds: number;
+  /** A scoped run never advances the corpus watermark. */
+  advancesCorpusWatermark: false;
+  /** Every invocation restarts the scope scan at the beginning. */
+  rescansFromStart: true;
+  /** Row cap that lets ONE invocation cover the scope. */
+  requiredMaxRows: number;
+  /** Token cap that lets one invocation cover the scope (the driver charges tokens per row). */
+  requiredMaxTokens: number;
+  /** True when this invocation's caps cover the whole scope in one pass. */
+  capsCoverScope: boolean;
+  /** Operator-facing statements about the scope's semantics. */
+  notes: string[];
+}
+
+export function planEmbedRevScope(input: {
+  symbols: readonly string[];
+  /** Rows one invocation visits under the scope (a scoped dry run's candidate count). */
+  scopeRows: number;
+  /** Rows under the scope that still need an embed (defaults to every scope row). */
+  scopeEmbeds?: number;
+  /** This invocation's row cap. */
+  maxRows: number;
+  /** This invocation's token cap. */
+  maxEstimatedTokens: number;
+  tokensPerRow?: number;
+}): EmbedRevScopePlan {
+  const symbols = [...new Set(input.symbols.map((s) => s.trim().toUpperCase()).filter(Boolean))].sort();
+  const scopeRows = Math.max(0, Math.floor(input.scopeRows));
+  const scopeEmbeds = Math.max(0, Math.floor(input.scopeEmbeds ?? scopeRows));
+  const tokensPerRow = Math.max(1, Math.floor(input.tokensPerRow ?? DEFAULT_EMBED_REV_TOKENS_PER_ROW));
+  const requiredMaxRows = Math.max(1, scopeRows);
+  const requiredMaxTokens = Math.max(1, scopeRows * tokensPerRow);
+  const capsCoverScope =
+    scopeRows === 0 || (input.maxRows >= requiredMaxRows && input.maxEstimatedTokens >= requiredMaxTokens);
+  return {
+    symbols,
+    scopeRows,
+    scopeEmbeds,
+    advancesCorpusWatermark: false,
+    rescansFromStart: true,
+    requiredMaxRows,
+    requiredMaxTokens,
+    capsCoverScope,
+    notes: [
+      "a scoped run is a stateless top-up: it neither reads nor writes the corpus watermark, so a later full-corpus run resumes from its own cursor and needs no watermark cleared",
+      "a scoped run rescans the scope from the start on every invocation (idempotency comes from the embed path's committed-receipt reuse), and the rows it re-visits still consume the invocation's row and token budget",
+      `one invocation must therefore cover the whole scope: BACKFILL_EMBED_REV_MAX_ROWS >= ${requiredMaxRows} and BACKFILL_EMBED_REV_MAX_TOKENS >= ${requiredMaxTokens} (${scopeRows} rows x ${tokensPerRow} tokens per row)`
+    ]
   };
 }
 
