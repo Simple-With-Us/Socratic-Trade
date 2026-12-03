@@ -1,6 +1,11 @@
 ## 2026-12-02 [CLAUDE] ST-4719: cross-spawn 7.1.2 (Dependabot alert 84)
 
 Lockfile-only bump of the dev-only `cross-spawn` (under eslint) from 7.0.6 to 7.1.2, for Dependabot alert 84 (Windows command injection).  7.1.2 rather than the alert's 7.1.0, because 7.1.0 still has a second high-severity Windows injection.  Dependabot had already bumped it on Dec 1 (#5519); Renovate lock file maintenance (#5521) undid that the same day.  No app behavior change.  **Next:** review, `verify` and `gitleaks`, merge, then confirm the alert reads fixed and the deploy landed.  See [rollout](docs/rollouts/2026-12-02-st-4719-cross-spawn-7-1-2.md).
+## 2026-12-02 [CLAUDE] ST-4712: OPS_READ_TOKEN set in Infisical
+
+**What.**  At the owner's request, `OPS_READ_TOKEN` is now a shared secret in Infisical (`socratic-trade`, `prod`, path `/`), generated and written without the value ever being shown, so agents can read the ops routes without the diagnostic token once production has it.  No code changed; the runbook says where the token is.  Rollout: `docs/rollouts/2026-12-02-st-4712-ops-read-token.md`.
+
+**Next.**  The app accepts it from the next deploy (production reads Infisical at container start).  Check one read route with it after that deploy.  How agents read the value is the owner's call (ST-4712).
 
 ## 2026-11-29 [CLAUDE] ST-4692 model classes, model sets, permanent decision ledger, decision memory and OpenRouter records
 
