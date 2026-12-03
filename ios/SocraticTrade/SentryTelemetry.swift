@@ -17,6 +17,29 @@ import Sentry
 enum SentryTelemetry {
     private static var started = false
 
+    /// Sentry environment for this build, resolved at startup — never hardcoded
+    /// (ST-3118):  DEBUG builds report as `development`, a release build carrying
+    /// the sandbox receipt is a TestFlight install and reports as `testflight`,
+    /// and anything else is `production`.  Hardcoding `production` filed
+    /// simulator and internal-beta crashes as production incidents.
+    static var currentEnvironment: String {
+        #if DEBUG
+        let isDebug = true
+        #else
+        let isDebug = false
+        #endif
+        return environment(isDebug: isDebug, receiptFilename: Bundle.main.appStoreReceiptURL?.lastPathComponent)
+    }
+
+    /// Pure resolution behind `currentEnvironment`, split out so tests can cover
+    /// every branch without a real receipt on disk.  The receipt check mirrors
+    /// `AppUpdatePrompt.receiptChannel`.
+    static func environment(isDebug: Bool, receiptFilename: String?) -> String {
+        if isDebug { return "development" }
+        if receiptFilename == "sandboxReceipt" { return "testflight" }
+        return "production"
+    }
+
     static func start() {
         guard !SocraticTradeApp.isScreenshotMode else { return }
 
@@ -27,7 +50,7 @@ enum SentryTelemetry {
 
         SentrySDK.start { options in
             options.dsn = dsn
-            options.environment = "production"
+            options.environment = SentryTelemetry.currentEnvironment
             if let version, !version.isEmpty {
                 if let dist, !dist.isEmpty {
                     options.releaseName = "com.socratictrade.ios@\(version)+\(dist)"
