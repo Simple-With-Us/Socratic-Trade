@@ -177,6 +177,8 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
     const { planEmbedRevScope } = await import("../src/lib/rag/embed-rev-backfill");
     const plan = planEmbedRevScope({
       symbols: ["CVX", "DIS"],
+      docTypes: ["sec-filings", "earningscalls-transcripts"],
+      unfilteredDocTypes: ["experience-memory"],
       scopeRows: 18_463,
       scopeEmbeds: 12_000,
       maxRows: 25_000,
@@ -202,6 +204,7 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
     // embedded and embed nothing.
     const tooFewRows = planEmbedRevScope({
       symbols: ["CVX"],
+      docTypes: ["sec-filings"],
       scopeRows: 18_463,
       maxRows: 5_000,
       maxEstimatedTokens: 12_000_000
@@ -210,6 +213,7 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
     // A token cap that cannot pay for the scope's rows fails the same way.
     const tooFewTokens = planEmbedRevScope({
       symbols: ["CVX"],
+      docTypes: ["sec-filings"],
       scopeRows: 18_463,
       maxRows: 25_000,
       maxEstimatedTokens: 2_000_000
@@ -218,12 +222,43 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
     // An empty scope has nothing to cover.
     const empty = planEmbedRevScope({
       symbols: [],
+      docTypes: ["sec-filings"],
       scopeRows: 0,
       maxRows: 5_000,
       maxEstimatedTokens: 2_000_000
     });
     expect(empty.capsCoverScope).toBe(true);
     expect(empty.requiredMaxRows).toBe(1);
+  });
+
+  it("names the docTypes whose watermark a scoped run DOES advance", async () => {
+    const { planEmbedRevScope } = await import("../src/lib/rag/embed-rev-backfill");
+    // The symbol-honoring set advances no watermark at all.
+    const honoring = planEmbedRevScope({
+      symbols: ["CVX"],
+      docTypes: ["sec-filings", "earningscalls-transcripts"],
+      unfilteredDocTypes: ["experience-memory"],
+      scopeRows: 100,
+      maxRows: 1_000,
+      maxEstimatedTokens: 1_000_000
+    });
+    expect(honoring.advancesCorpusWatermark).toBe(false);
+    expect(honoring.watermarkDocTypes).toEqual([]);
+
+    // A docType that IGNORES the symbol filter keeps its own cursor even under a scope, and the
+    // note says so instead of claiming otherwise (Kody's finding on #5545).
+    const unfiltered = planEmbedRevScope({
+      symbols: ["CVX"],
+      docTypes: ["sec-filings", "experience-memory"],
+      unfilteredDocTypes: ["experience-memory"],
+      scopeRows: 100,
+      maxRows: 1_000,
+      maxEstimatedTokens: 1_000_000
+    });
+    expect(unfiltered.advancesCorpusWatermark).toBe(true);
+    expect(unfiltered.watermarkDocTypes).toEqual(["experience-memory"]);
+    expect(unfiltered.notes.join(" ")).toContain("experience-memory");
+    expect(unfiltered.notes.join(" ")).not.toContain("it neither reads nor writes the corpus watermark");
   });
 });
 

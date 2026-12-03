@@ -191,12 +191,18 @@ export function planEmbedRevBackfill(options: PlanEmbedRevBackfillOptions = {}):
 export interface EmbedRevScopePlan {
   /** The scope, normalized (uppercase, unique, sorted). */
   symbols: string[];
+  /** The docTypes the scoped run covers. */
+  docTypes: string[];
+  /** The covered docTypes whose watermark a scoped run DOES advance: the ones that ignore the
+   *  symbol filter (`experience-memory` scans every account of every user, so it keeps its own
+   *  per-docType cursor even under a scope). */
+  watermarkDocTypes: string[];
   /** Rows one invocation visits under this scope (measured by a scoped dry run). */
   scopeRows: number;
   /** Rows under the scope that would still need an embed (the dry run's own count). */
   scopeEmbeds: number;
-  /** A scoped run never advances the corpus watermark. */
-  advancesCorpusWatermark: false;
+  /** True when the run advances NO watermark at all (every covered docType honours the filter). */
+  advancesCorpusWatermark: boolean;
   /** Every invocation restarts the scope scan at the beginning. */
   rescansFromStart: true;
   /** Row cap that lets ONE invocation cover the scope. */
@@ -211,6 +217,12 @@ export interface EmbedRevScopePlan {
 
 export function planEmbedRevScope(input: {
   symbols: readonly string[];
+  /** The docTypes the scoped run covers. */
+  docTypes: readonly string[];
+  /** The docTypes that IGNORE the symbol filter (they scan every account of every user, so they
+   *  keep their own per-docType cursor even under a scope).  A covered docType from this list
+   *  advances a watermark the scope never asked about. */
+  unfilteredDocTypes?: readonly string[];
   /** Rows one invocation visits under the scope (a scoped dry run's candidate count). */
   scopeRows: number;
   /** Rows under the scope that still need an embed (defaults to every scope row). */
@@ -222,6 +234,9 @@ export function planEmbedRevScope(input: {
   tokensPerRow?: number;
 }): EmbedRevScopePlan {
   const symbols = [...new Set(input.symbols.map((s) => s.trim().toUpperCase()).filter(Boolean))].sort();
+  const docTypes = [...input.docTypes];
+  const unfiltered = new Set(input.unfilteredDocTypes ?? []);
+  const watermarkDocTypes = docTypes.filter((docType) => unfiltered.has(docType));
   const scopeRows = Math.max(0, Math.floor(input.scopeRows));
   const scopeEmbeds = Math.max(0, Math.floor(input.scopeEmbeds ?? scopeRows));
   const tokensPerRow = Math.max(1, Math.floor(input.tokensPerRow ?? DEFAULT_EMBED_REV_TOKENS_PER_ROW));
@@ -229,20 +244,25 @@ export function planEmbedRevScope(input: {
   const requiredMaxTokens = Math.max(1, scopeRows * tokensPerRow);
   const capsCoverScope =
     scopeRows === 0 || (input.maxRows >= requiredMaxRows && input.maxEstimatedTokens >= requiredMaxTokens);
+  const notes = [
+    watermarkDocTypes.length === 0
+      ? "a scoped run over these docTypes is a stateless top-up: it neither reads nor writes the corpus watermark, so a later full-corpus run resumes from its own cursor and needs no watermark cleared"
+      : `a scoped run over these docTypes DOES advance the watermark of the docTypes that ignore the symbol filter (${watermarkDocTypes.join(", ")}): they scan every account of every user, so they keep their own cursor even under a scope`,
+    "a scoped run rescans the scope from the start on every invocation (idempotency comes from the embed path's committed-receipt reuse), and the rows it re-visits still consume the invocation's row and token budget",
+    `one invocation must therefore cover the whole scope: BACKFILL_EMBED_REV_MAX_ROWS >= ${requiredMaxRows} and BACKFILL_EMBED_REV_MAX_TOKENS >= ${requiredMaxTokens} (${scopeRows} rows x ${tokensPerRow} tokens per row)`
+  ];
   return {
     symbols,
+    docTypes,
+    watermarkDocTypes,
     scopeRows,
     scopeEmbeds,
-    advancesCorpusWatermark: false,
+    advancesCorpusWatermark: watermarkDocTypes.length > 0,
     rescansFromStart: true,
     requiredMaxRows,
     requiredMaxTokens,
     capsCoverScope,
-    notes: [
-      "a scoped run is a stateless top-up: it neither reads nor writes the corpus watermark, so a later full-corpus run resumes from its own cursor and needs no watermark cleared",
-      "a scoped run rescans the scope from the start on every invocation (idempotency comes from the embed path's committed-receipt reuse), and the rows it re-visits still consume the invocation's row and token budget",
-      `one invocation must therefore cover the whole scope: BACKFILL_EMBED_REV_MAX_ROWS >= ${requiredMaxRows} and BACKFILL_EMBED_REV_MAX_TOKENS >= ${requiredMaxTokens} (${scopeRows} rows x ${tokensPerRow} tokens per row)`
-    ]
+    notes
   };
 }
 

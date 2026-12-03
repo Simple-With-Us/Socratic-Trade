@@ -108,6 +108,17 @@ export const DEFAULT_CORPUS_REEMBED_DOC_TYPES: CorpusReembedDocType[] = [
   "experience-memory"
 ];
 
+/**
+ * True when a docType narrows its candidate scan by the request's symbol filter.  A docType that
+ * does NOT honour the filter (experience-memory: it scans every connected account of every user)
+ * keeps its own per-docType watermark even under a scoped run, so a scoped run that includes it
+ * advances a watermark AND visits rows the scope never asked for.  A scoped campaign therefore
+ * runs the symbol-honoring docTypes only.
+ */
+export function corpusReembedDocTypeHonorsSymbolFilter(docType: CorpusReembedDocType): boolean {
+  return docType !== "experience-memory";
+}
+
 function isCorpusReembedDocType(value: unknown): value is CorpusReembedDocType {
   return typeof value === "string" && (CORPUS_REEMBED_DOC_TYPES as readonly string[]).includes(value);
 }
@@ -1099,8 +1110,7 @@ async function runCorpusReembedLocked(
   // (2026-07-22 review P2). Symbol-honoring docTypes still skip all persistence under symbols.
   const requestHasSymbols = Boolean(symbols && symbols.length > 0);
   /** True when this docType actually narrows its candidate scan by `symbols`. */
-  const docTypeHonorsSymbolFilter = (docType: CorpusReembedDocType): boolean =>
-    docType !== "experience-memory";
+  const docTypeHonorsSymbolFilter = corpusReembedDocTypeHonorsSymbolFilter;
   /** True when persistence (watermark / completion) must be skipped for this docType. */
   const isScopedPersist = (docType: CorpusReembedDocType): boolean =>
     requestHasSymbols && docTypeHonorsSymbolFilter(docType);

@@ -55,6 +55,7 @@
 // embedding budget and is gated on that coordination.
 import fs from "node:fs";
 import path from "node:path";
+import type { CorpusReembedDocType } from "../src/lib/rag/corpus-reembed";
 
 function envInt(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
@@ -155,10 +156,29 @@ console.log(
   `[backfill-embed-rev] scope: ${symbols.length > 0 ? `symbols=${symbols.join(",")}` : "whole corpus"}`
 );
 
+// The scope plan, when a scope is set: it carries the scope's own completion rule and the
+// caps the invocation must cover.  The docTypes the scoped run covers are the ones that honour
+// the symbol filter; `experience-memory` ignores it, so it is excluded (it would both visit rows
+// the scope never asked for and advance a watermark the scope never asked about).
+let scopePlan: ReturnType<typeof planEmbedRevScope> | undefined;
+let scopedDocTypes: CorpusReembedDocType[] | undefined;
 if (symbols.length > 0) {
-  const { runCorpusReembedDryRun } = await import("../src/lib/rag/corpus-reembed");
+  const {
+    runCorpusReembedDryRun,
+    DEFAULT_CORPUS_REEMBED_DOC_TYPES,
+    corpusReembedDocTypeHonorsSymbolFilter
+  } = await import("../src/lib/rag/corpus-reembed");
+  // A scoped run covers ONLY the docTypes that honour the symbol filter.  `experience-memory`
+  // ignores the filter (it scans every connected account of every user), so including it would
+  // both visit rows the scope never asked for and advance a watermark the scope never asked
+  // about (Kody's findings on #5545).  The dry run and the runner use the SAME docTypes, so the
+  // measurement is exactly what the run will visit.
+  scopedDocTypes = DEFAULT_CORPUS_REEMBED_DOC_TYPES.filter(corpusReembedDocTypeHonorsSymbolFilter);
+  const unfilteredDocTypes = DEFAULT_CORPUS_REEMBED_DOC_TYPES.filter(
+    (docType) => !corpusReembedDocTypeHonorsSymbolFilter(docType)
+  );
   console.log(`[backfill-embed-rev] measuring the scope with a scoped dry run (no writes, no provider calls)...`);
-  const dry = await runCorpusReembedDryRun({ userId, symbols });
+  const dry = await runCorpusReembedDryRun({ userId, symbols, docTypes: scopedDocTypes });
   if (!dry.acquired || !dry.result) {
     console.error(
       "[backfill-embed-rev] REFUSED: the scoped dry run could not take the RAG_REINDEX lease " +
@@ -168,8 +188,10 @@ if (symbols.length > 0) {
   }
   const scopeRows = dry.result.docTypes.reduce((sum, d) => sum + d.candidatesSeen, 0);
   const scopeEmbeds = dry.result.docTypes.reduce((sum, d) => sum + d.embedded, 0);
-  const scopePlan = planEmbedRevScope({
+  scopePlan = planEmbedRevScope({
     symbols,
+    docTypes: scopedDocTypes,
+    unfilteredDocTypes,
     scopeRows,
     scopeEmbeds,
     maxRows: budget.maxRows,
@@ -233,7 +255,7 @@ const outcome = await runEmbedRevBackfill({
         const out = await runCorpusReembedAwaited({
           userId,
           maxTexts: Math.max(1, remainingDocs),
-          ...(symbols.length > 0 ? { symbols } : {})
+          ...(symbols.length > 0 && scopedDocTypes ? { symbols, docTypes: scopedDocTypes } : {})
         });
         if (!out.acquired || !out.result) return null;
         const result = out.result;
@@ -266,7 +288,21 @@ console.log(
     `rowsConsumed=${outcome.rowsConsumed} estTokensConsumed=${outcome.estimatedTokensConsumed} ` +
     `remainingCoverableStaleRows=${outcome.finalPlan.coverableStaleRows}`
 );
-if (execute && outcome.reason !== "exhausted") process.exitCode = 1;
+// A scoped run's completion is the SCOPE's, not the whole corpus's: the driver's "exhausted"
+// reason means the full-corpus plan has no stale rows left, which a scoped run never reaches.
+// The scope is done when the run embedded at least as many rows as the scoped dry run said the
+// scope needed, so that is what decides the exit code for a scoped run.
+if (execute && scopePlan) {
+  const scopeCovered = outcome.embedded >= scopePlan.scopeEmbeds;
+  console.log(
+    `[backfill-embed-rev] scope ${scopeCovered ? "COMPLETE" : "INCOMPLETE"}: ` +
+      `embedded=${outcome.embedded} scope-needed=${scopePlan.scopeEmbeds} ` +
+      `scope-rows=${scopePlan.scopeRows} reason=${outcome.reason}`
+  );
+  if (!scopeCovered) process.exitCode = 1;
+} else if (execute && outcome.reason !== "exhausted") {
+  process.exitCode = 1;
+}
 // The receipt IS the terminal watermark plus the run audit. A run whose terminal record could
 // not land is not a clean run, whatever its reason says.
 if (execute && !outcome.terminalRecordPersisted) process.exitCode = 1;
