@@ -286,7 +286,8 @@ export async function reviewPendingFrameworkProposals(
           console.warn("[framework-review] LLM call failed:", humanizeLlmError(errorBody, { provider, status: response.status }));
           return { text: undefined };
         }
-        const payload = await response.json();
+        // Outside data: `unknown`, never `any`; each reader below checks the fields it uses.
+        const payload: unknown = await response.json();
         recordLlmUsage({ userId, provider, model, context: "framework-review", keySource, keyRef, providerRequestId: providerRequestIdFromPayload(provider, payload), ...extractLlmUsage(payload) });
         const text = extractLlmText(payload);
         return { text: typeof text === "string" ? text : undefined };

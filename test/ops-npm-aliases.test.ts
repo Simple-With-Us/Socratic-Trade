@@ -4,8 +4,12 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 
-const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { scripts: Record<string, string> };
+// A file read at run time: parsed against the shape this test reads, never cast.
+const pkg = z
+  .looseObject({ scripts: z.record(z.string(), z.string()) })
+  .parse(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")));
 
 describe("ops npm aliases", () => {
   it("names ops:snapshot, ops:performance and ops:runs, each running an existing bash script", () => {

@@ -63,6 +63,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+// Pure, no imports of its own: safe to load before the database module is.
+import { isRecord } from "../../src/lib/is-record";
 import type { TradeProposal } from "../../src/lib/types";
 
 type RecordRedVetoDecisionRow = typeof import("../../src/lib/red-veto-decision").recordRedVetoDecisionRow;
@@ -169,7 +171,8 @@ function text(value: unknown): string | undefined {
 
 /** The Red rationale the live path recorded (`red_team_veto: <reason>` on the policy decision). */
 function vetoReason(decision: unknown, proposal: TradeProposal): string {
-  const reasons = decision && typeof decision === "object" ? (decision as { reasons?: unknown }).reasons : undefined;
+  // The stored policy decision is JSON: a runtime guard, never a cast.
+  const reasons = isRecord(decision) ? decision.reasons : undefined;
   const recorded = Array.isArray(reasons)
     ? reasons.find((reason): reason is string => typeof reason === "string" && reason.startsWith(RED_TEAM_VETO_PREFIX))
     : undefined;

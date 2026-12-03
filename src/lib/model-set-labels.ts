@@ -68,6 +68,15 @@ export const MODEL_ENTRY_FIELD_LABELS = {
   redTeamFallbackModels: "Red Team Fallback Models"
 } as const;
 
+/**
+ * A left-out entry as a client reads it from a save's response: the server's `DroppedModelEntry`,
+ * except that `reason` is any code the server sent, a known `DroppedModelEntryReason` or a newer
+ * one this build does not know.  Such an item is kept and shown, never dropped (owner rule: never
+ * silently ignore anything): `droppedModelEntrySentence` gives an unknown code its generic
+ * sentence.  The server's own `DroppedModelEntry` stays the strict write contract.
+ */
+export type ReadDroppedModelEntry = Omit<DroppedModelEntry, "reason"> & { reason: string };
+
 /** The label for a `DroppedModelEntry.field`; the field name itself for a field this file does not
  *  know (never blank). */
 export function modelEntryFieldLabel(field: string): string {
@@ -100,7 +109,7 @@ export function droppedEntryDisplayName(entry: string): string {
  * Without it (the contract item carries no `sameAs`; the iOS save sheet, a named fallback field,
  * or an entry the stored list cannot place), the sentence says "another entry".
  */
-export function droppedModelEntrySentence(item: DroppedModelEntry, sameAs?: string): string {
+export function droppedModelEntrySentence(item: ReadDroppedModelEntry, sameAs?: string): string {
   const label = modelEntryFieldLabel(item.field);
   const name = droppedEntryDisplayName(item.entry);
   const reason: string = item.reason;
@@ -144,7 +153,7 @@ const CHOSEN_MODEL_LIST_FIELDS: readonly string[] = ["llmRotationModels", "redTe
  * with no list, or an entry no stored entry stands for (an unmarked retired tick, which a run
  * never serves and `sameModelRepeats` therefore skips).
  */
-export function droppedDuplicateKeptEntry(item: DroppedModelEntry, storedList: unknown, sentList?: unknown): string | undefined {
+export function droppedDuplicateKeptEntry(item: ReadDroppedModelEntry, storedList: unknown, sentList?: unknown): string | undefined {
   if (item.reason !== "duplicate" || !CHOSEN_MODEL_LIST_FIELDS.includes(item.field) || !Array.isArray(storedList)) return undefined;
   const entry = typeof item.entry === "string" ? item.entry.trim() : "";
   if (!entry) return undefined;

@@ -324,6 +324,7 @@ describe("S-D: sameModelRepeats names each repeat and the entry served in its pl
     // An ignored entry is never a repeat, nor served in another's place.
     expect(sameModelRepeats(["gpt-5.6-sol", "gpt-5-6-sol", "gpt-5.6-sol"])).toEqual([]);
     expect(sameModelRepeats(["gpt-6-luna", "gemini-4-hydrogen"])).toEqual([]);
+    // Deliberately malformed stored data (no list at all): the cast is the point, sameModelRepeats must tolerate it.
     expect(sameModelRepeats(undefined as unknown as string[])).toEqual([]);
   });
 

@@ -17,6 +17,7 @@ import {
   type ModelClassLedgerRowLike,
   type ModelClassRoleStats
 } from "../src/lib/model-class-stats";
+import type { LlmUsageEntry } from "../src/lib/llm-usage";
 import type { ModelDecisionLedgerRow } from "../src/lib/model-decision-ledger";
 import { resolveLatencySamples, type UsageRowLike } from "../src/lib/model-stats";
 import type { OpenRouterSeatLatencyRow } from "../src/lib/openrouter-records";
@@ -635,9 +636,11 @@ describe("ST-4692 review: class figures", () => {
 const NOW = new Date("2026-11-29T12:00:00.000Z");
 const daysAgo = (days: number) => new Date(NOW.getTime() - days * 24 * 60 * 60_000).toISOString();
 
-async function seedUsage(entry: Record<string, unknown>): Promise<void> {
+/** One usage row: `userId` given, the other required fields defaulted, the rest typed (tsc checks
+ *  every field passed). */
+async function seedUsage(entry: Partial<LlmUsageEntry> & Pick<LlmUsageEntry, "userId">): Promise<void> {
   const { recordLlmUsage } = await import("../src/lib/llm-usage");
-  recordLlmUsage({ provider: "openrouter", keySource: "user", promptTokens: 100, completionTokens: 50, ...entry } as never);
+  recordLlmUsage({ provider: "openrouter", keySource: "user", promptTokens: 100, completionTokens: 50, ...entry });
 }
 
 async function seedLatencyAudit(userId: string, createdAt: string, payload: unknown): Promise<void> {

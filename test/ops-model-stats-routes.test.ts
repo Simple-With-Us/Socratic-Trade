@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -35,11 +36,16 @@ let sessionModelStats: typeof import("../app/api/llm-usage/model-stats/route");
 let adminLlmStats: typeof import("../app/api/admin/llm-stats/route");
 let resetModelStatsCache: () => void;
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- untyped JSON route body, read by the assertions
-type JsonBody = Record<string, any>;
+// A route body is JSON from outside the test: kept `unknown`, and each field an assertion reads is
+// parsed against its shape first (never cast).  Loose objects keep every other key.
+const JsonRecord = z.record(z.string(), z.unknown());
+const StatsBody = z.looseObject({ stats: z.array(z.unknown()) });
+const UserIdsBody = z.looseObject({ userIds: z.array(z.string()) });
+const AllTimeBody = z.looseObject({ allTime: z.array(z.unknown()) });
 
-async function json(response: Response): Promise<{ status: number; body: JsonBody }> {
-  return { status: response.status, body: (await response.json()) as JsonBody };
+async function json(response: Response): Promise<{ status: number; body: unknown }> {
+  const body: unknown = await response.json();
+  return { status: response.status, body };
 }
 
 const opsGet = (route: { GET: (r: Request) => Promise<Response> }, path: string, token: string | null = TOKEN) =>
@@ -82,10 +88,10 @@ beforeAll(async () => {
   }
 }, 300_000);
 
+// The tokens set in beforeEach are put back to their captured values (or removed when they were
+// unset) by the afterAll at the top of this file, never deleted here (Kody: restore, not delete).
 afterAll(() => {
   vi.useRealTimers();
-  delete process.env.OPS_DIAGNOSTIC_TOKEN;
-  delete process.env.ADMIN_REINDEX_TOKEN;
 });
 
 beforeEach(() => {
@@ -110,7 +116,7 @@ describe("GET /api/ops/model-stats", () => {
       expect(mirror.body).toEqual(session.body);
     }
     const mirror = await opsGet(opsModelStats, "/api/ops/model-stats");
-    expect(mirror.body.stats.length).toBeGreaterThan(0);
+    expect(StatsBody.parse(mirror.body).stats.length).toBeGreaterThan(0);
   });
 
   it("answers an unsupported window with 400, as the session route does", async () => {
@@ -125,7 +131,7 @@ describe("GET /api/ops/model-stats", () => {
     db.upsertConnectedAccount({ id: `acct-other-${randomUUID()}`, userId: "u_0123456789abcdef01234567", broker: "alpaca", environment: "paper", accountNumber: "O-1", label: "Other", isActive: true });
     const ambiguous = await opsGet(opsModelStats, "/api/ops/model-stats");
     expect(ambiguous.status).toBe(400);
-    expect([...ambiguous.body.userIds].sort()).toEqual(["local", "u_0123456789abcdef01234567"]);
+    expect([...UserIdsBody.parse(ambiguous.body).userIds].sort()).toEqual(["local", "u_0123456789abcdef01234567"]);
     const chosen = await opsGet(opsModelStats, "/api/ops/model-stats?userId=local");
     const session = await json(await sessionModelStats.GET(new Request("http://localhost/api/llm-usage/model-stats")));
     expect(chosen.status).toBe(200);
@@ -137,8 +143,8 @@ describe("GET /api/ops/model-stats", () => {
 describe("GET /api/ops/llm-stats", () => {
   const admin = (query: string) =>
     adminLlmStats.GET(new Request(`http://localhost/api/admin/llm-stats${query}`, { headers: { "x-admin-token": ADMIN } })).then(json);
-  const withoutTime = (body: Record<string, unknown>) => {
-    const rest = { ...body };
+  const withoutTime = (body: unknown) => {
+    const rest = { ...JsonRecord.parse(body) };
     delete rest.generatedAt;
     return rest;
   };
@@ -156,7 +162,7 @@ describe("GET /api/ops/llm-stats", () => {
       expect(withoutTime(mirror.body), query).toEqual(withoutTime(source.body));
     }
     const green = await opsGet(opsLlmStats, "/api/ops/llm-stats?role=green");
-    expect(green.body.allTime.length).toBeGreaterThan(0);
+    expect(AllTimeBody.parse(green.body).allTime.length).toBeGreaterThan(0);
   });
 
   it("answers a bad role or sinceIso with 400, as the admin route does", async () => {

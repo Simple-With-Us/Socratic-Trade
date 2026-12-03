@@ -11,7 +11,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { llmStatsCompositionText, type LlmStatsPayload } from "../app/admin/llm-stats/llm-stats-client";
 import { aggregateLlmStats, aggregateLlmStatsWindows, LLM_STATS_ROLE_CONTEXTS, parseLlmStatsRole, type LlmClassStatRow } from "../src/lib/llm-stats";
 import { getDb } from "../src/lib/db";
-import { recordLlmUsage } from "../src/lib/llm-usage";
+import { recordLlmUsage, type LlmUsageEntry } from "../src/lib/llm-usage";
+import { present } from "./helpers/checked-json";
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -29,14 +30,16 @@ beforeEach(() => {
   getDb().prepare("DELETE FROM llm_usage").run();
 });
 
-function record(entry: Record<string, unknown>): void {
-  recordLlmUsage({ userId: "local", provider: "openrouter", context: "test", keySource: "user", promptTokens: 100, completionTokens: 50, ...entry } as never);
+/** One usage row: the required fields defaulted, the rest typed (tsc checks every field passed). */
+function record(entry: Partial<LlmUsageEntry>): void {
+  recordLlmUsage({ userId: "local", provider: "openrouter", context: "test", keySource: "user", promptTokens: 100, completionTokens: 50, ...entry });
 }
 
 function rowFor(rows: LlmClassStatRow[], classId: string): LlmClassStatRow {
-  const hit = rows.find((row) => row.classId === classId);
-  expect(hit, `expected a row for class ${classId}`).toBeDefined();
-  return hit!;
+  return present(
+    rows.find((row) => row.classId === classId),
+    `a row for class ${classId}`
+  );
 }
 
 describe("aggregateLlmStats — grouped by the class registry", () => {

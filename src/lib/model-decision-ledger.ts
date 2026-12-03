@@ -19,6 +19,7 @@
 import "server-only";
 import { getDb, getMaturedSkippedCounterfactualByRunSymbol, getSkippedCounterfactualByRunSymbol } from "./db";
 import { isAppRuleWrittenIdea } from "./decision-memory-facts";
+import { isRecord } from "./is-record";
 import { isModelRotationSentinel } from "./llm-reasoning";
 import { modelClassIdFor } from "./model-classes";
 import { canonicalModelId } from "./model-identity";
@@ -681,6 +682,9 @@ const EMPTY_OUTCOME_FACTS: OutcomeFacts = {
   outcomeMeasuredAt: null
 };
 
+/** Every horizon a stored outcome row can name (SocraticOutcomeHorizon). */
+const OUTCOME_HORIZONS: readonly SocraticOutcomeHorizonRow["horizon"][] = ["15m", "1h", "1d", "1w"];
+
 /** The decision's graded outcome (socratic_decisions.outcome JSON), or undefined when none is
  *  written yet.  `fillBasis`: the horizons were measured from a real fill, so the trade executed.
  *  `referenceBasis`: some horizon was measured from a reference price (the idea's hindsight). */
@@ -692,21 +696,30 @@ function outcomeFactsOf(raw: string | null): (OutcomeFacts & { fillBasis: boolea
   } catch {
     return undefined;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  const outcome = parsed as Record<string, unknown>;
+  // Kody (ST#5537): checked at run time, never cast.  Every field below is read as `unknown` and
+  // type-checked where it is used (textOrNull, numberOrNull, typeof).
+  if (!isRecord(parsed)) return undefined;
+  const outcome = parsed;
   const status = textOrNull(outcome.status);
   if (!status) return undefined;
-  const rows = (Array.isArray(outcome.outcomes) ? outcome.outcomes : []).filter(
-    (row): row is SocraticOutcomeHorizonRow => Boolean(row) && typeof row === "object"
-  );
+  const rows = (Array.isArray(outcome.outcomes) ? outcome.outcomes : []).filter(isRecord);
   const measured = (horizon: SocraticOutcomeHorizonRow["horizon"]) => rows.find((row) => row.horizon === horizon && row.resolution === "ok");
+  // The rows the engine's headline picker can choose: a known horizon, resolution "ok" and a
+  // finite excess (it requires all three), rebuilt as typed rows so no stored object is cast.
+  const alphaRows: SocraticOutcomeHorizonRow[] = rows.flatMap((row) => {
+    const horizon = OUTCOME_HORIZONS.find((known) => known === row.horizon);
+    const excess = row.spyExcessPct;
+    return horizon && row.resolution === "ok" && typeof excess === "number" && Number.isFinite(excess)
+      ? [{ horizon, resolution: "ok" as const, spyExcessPct: excess }]
+      : [];
+  });
   const graded = status === "won" || status === "lost" || status === "flat";
   return {
     outcomeStatus: status,
     returnPct: numberOrNull(outcome.returnPct),
     // The engine stores alphaPct only in alpha grading mode; in raw mode the same headline excess
     // is still on the horizon rows, so read it with the engine's own picker (never recomputed).
-    alphaPct: numberOrNull(outcome.alphaPct) ?? (graded ? numberOrNull(pickHeadlineAlpha(rows)?.spyExcessPct) : null),
+    alphaPct: numberOrNull(outcome.alphaPct) ?? (graded ? numberOrNull(pickHeadlineAlpha(alphaRows)?.spyExcessPct) : null),
     pnlUsd: numberOrNull(outcome.pnlUsd),
     ret15m: numberOrNull(measured("15m")?.returnPct),
     ret1h: numberOrNull(measured("1h")?.returnPct),

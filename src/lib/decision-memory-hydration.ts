@@ -23,6 +23,7 @@
  *  - A closed-lot experience keeps its OWN realized outcome; only identity facts (verdict, model
  *    classes, critic) are added to it, because one entry can close as several lots.
  */
+import { z } from "zod";
 import { getDb } from "./db";
 import {
   decisionOutcomeBasis,
@@ -109,14 +110,104 @@ function memoryRefFor(chunk: HydratableMemoryChunk): MemoryRef | undefined {
   return { kind: experience ? "experience" : "decision", ...(proposalId ? { proposalId } : {}), ...(decisionId ? { decisionId } : {}) };
 }
 
-function parseJson<T>(value: unknown): T | undefined {
+/** The JSON value of a stored text column; undefined for an empty, non-text or malformed value. */
+function parseStoredJson(value: unknown): unknown {
   if (typeof value !== "string" || !value) return undefined;
   try {
-    const parsed = JSON.parse(value) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as T) : undefined;
+    return JSON.parse(value);
   } catch {
     return undefined;
   }
+}
+
+type StoredRedTeamVerdict = NonNullable<TradeProposal["redTeamVerdict"]>;
+type StoredDecisionOutcome = NonNullable<SocraticDecisionCase["outcome"]>;
+
+/**
+ * `socratic_decisions.red_team`, read field by field (ST-4692 Kody review: stored JSON is never cast
+ * to its type).  Every field of the type is listed, so none is stripped.  Any JSON object is still
+ * a verdict, as before: the readers here (`decisionRedVerdict`, `redReviewFlags`, the critic
+ * argument and the reviewer model) already treat a missing or wrong-typed field as absent, so each
+ * required field falls back to exactly that reading (`rejected` false, `available` true because only
+ * an explicit false means the review was unavailable, `reason` empty), and an optional one is left
+ * out.  Anything that is not a JSON object is no verdict.
+ */
+const StoredRedTeamVerdictSchema = z.object({
+  verdict: z.enum(["approve", "approve-at-half", "reject"]).optional().catch(undefined),
+  rejected: z.boolean().catch(false),
+  available: z.boolean().catch(true),
+  reason: z.string().catch(""),
+  model: z.string().optional().catch(undefined),
+  trigger: z
+    .enum(["all_openings", "confidence", "notional", "live_opening", "override_requested", "escalation_regime"])
+    .optional()
+    .catch(undefined),
+  overridden: z.boolean().optional().catch(undefined),
+  humanOverrideApplied: z.boolean().optional().catch(undefined),
+  failureKind: z.enum(["not_configured", "timeout", "provider_error", "rate_limited", "malformed_response"]).optional().catch(undefined)
+});
+
+/** One stored horizon row.  `horizon` and `resolution` identify the row, so a row without valid
+ *  ones is dropped on its own (the other rows still form the ladder); any other field of the wrong
+ *  type is left out. */
+const StoredHorizonRowSchema = z.object({
+  horizon: z.enum(["15m", "1h", "1d", "1w"]),
+  resolution: z.enum(["ok", "unresolvable"]),
+  returnPct: z.number().optional().catch(undefined),
+  spyExcessPct: z.number().optional().catch(undefined),
+  benchmarkBasis: z.string().optional().catch(undefined),
+  altReturnPct: z.number().optional().catch(undefined),
+  maturedAt: z.string().optional().catch(undefined),
+  priceBasis: z.string().optional().catch(undefined),
+  reason: z.string().optional().catch(undefined)
+});
+
+/**
+ * `socratic_decisions.outcome`, read field by field like the verdict.  `status` must be one of the
+ * six in the type: both writers of the column (`upsertSocraticDecisionCase` and
+ * `writeSocraticDecisionOutcome`, src/lib/db-socratic.ts) take the typed outcome, and the outcome
+ * engine sets no other.  An outcome without one of them is no outcome, as one without a text
+ * status already was.  The same holds for a row's `horizon` and `resolution`
+ * (src/lib/outcome-horizons.ts).  `outcomes` missing or not a list reads as no horizon rows, as
+ * before.
+ */
+const StoredDecisionOutcomeSchema = z.object({
+  status: z.enum(["open", "won", "lost", "flat", "unknown", "unresolvable"]),
+  returnPct: z.number().optional().catch(undefined),
+  pnlUsd: z.number().optional().catch(undefined),
+  alphaStatus: z.enum(["won", "lost", "flat"]).optional().catch(undefined),
+  alphaPct: z.number().optional().catch(undefined),
+  sniperAccuracy: z
+    .object({
+      stopHit: z.boolean().optional().catch(undefined),
+      takeProfitHit: z.boolean().optional().catch(undefined),
+      priceBasis: z.string().optional().catch(undefined)
+    })
+    .optional()
+    .catch(undefined),
+  note: z.string().optional().catch(undefined),
+  measuredAt: z.string().optional().catch(undefined),
+  outcomes: z
+    .array(z.unknown())
+    .catch([])
+    .transform((rows) =>
+      rows.flatMap((row) => {
+        const parsed = StoredHorizonRowSchema.safeParse(row);
+        return parsed.success ? [parsed.data] : [];
+      })
+    )
+});
+
+/** A stored Red verdict column as a typed verdict, or undefined when it holds none.  Never throws. */
+export function readStoredRedTeamVerdict(value: unknown): StoredRedTeamVerdict | undefined {
+  const parsed = StoredRedTeamVerdictSchema.safeParse(parseStoredJson(value));
+  return parsed.success ? parsed.data : undefined;
+}
+
+/** A stored decision outcome column as a typed outcome, or undefined when it holds none.  Never throws. */
+export function readStoredDecisionOutcome(value: unknown): StoredDecisionOutcome | undefined {
+  const parsed = StoredDecisionOutcomeSchema.safeParse(parseStoredJson(value));
+  return parsed.success ? parsed.data : undefined;
 }
 
 function loadLedgerRows(userId: string, ids: string[]): Map<string, ModelDecisionLedgerRow> {
@@ -165,8 +256,8 @@ function loadDecisionRows(userId: string, ids: string[], proposalIds: string[]):
     return rows
       .filter((row) => typeof row.id === "string" && row.id)
       .map((row) => {
-        const redTeamVerdict = parseJson<NonNullable<TradeProposal["redTeamVerdict"]>>(row.red_team);
-        const outcome = parseJson<NonNullable<SocraticDecisionCase["outcome"]>>(row.outcome);
+        const redTeamVerdict = readStoredRedTeamVerdict(row.red_team);
+        const outcome = readStoredDecisionOutcome(row.outcome);
         return {
           id: String(row.id),
           ...(typeof row.proposal_id === "string" && row.proposal_id ? { proposalId: row.proposal_id } : {}),
@@ -174,7 +265,7 @@ function loadDecisionRows(userId: string, ids: string[], proposalIds: string[]):
           status: typeof row.status === "string" ? row.status : "",
           ...(typeof row.model === "string" && row.model ? { model: row.model } : {}),
           ...(redTeamVerdict ? { redTeamVerdict } : {}),
-          ...(outcome && typeof outcome.status === "string" ? { outcome } : {}),
+          ...(outcome ? { outcome } : {}),
           ...(typeof row.updated_at === "string" && row.updated_at ? { updatedAt: row.updated_at } : {}),
           ...(row.half_unplaceable === 1 || row.half_unplaceable === true ? { halfUnplaceable: true } : {})
         };

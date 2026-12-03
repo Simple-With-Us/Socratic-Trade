@@ -8,7 +8,13 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import type { OHLCBar } from "../src/lib/indicators";
+import { parseJsonWith, present } from "./helpers/checked-json";
+
+// The lesson prompt's JSON, as far as these tests read it.  Loose rows keep every other key, so the
+// whole-row `toEqual` below still fails on an extra one.
+const LessonPromptPayload = z.looseObject({ dissent: z.array(z.looseObject({ title: z.string(), summary: z.string() })) });
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -102,7 +108,7 @@ describe("post-mortem lesson prompt: a failed Red review's provider text is scru
     expect(result.closed).toBe(1);
     expect(result.lessonsWritten).toBe(1);
     expect(prompts).toHaveLength(1);
-    const prompt = prompts[0]!;
+    const prompt = present(prompts[0], "the lesson prompt");
 
     // No provider failure text and no reviewer slug anywhere in what the lesson LLM reads.
     for (const leaked of ["anthropic/claude-sonnet-4.5", "openai/gpt-5.1", "x-ai/grok-4", "insufficient credits", "quota exceeded", "rate limited", "RED TEAM FAILED", "Tried 3 reviewer models"]) {
@@ -112,7 +118,7 @@ describe("post-mortem lesson prompt: a failed Red review's provider text is scru
     expect(prompt).toContain("Red Team review unavailable");
     expect(prompt).toContain(REAL_OBJECTION);
     expect(prompt).toContain("Cheap on FCF.");
-    const payload = JSON.parse(prompt) as { dissent: Array<{ title: string; summary: string }> };
+    const payload = parseJsonWith(LessonPromptPayload, prompt, "the lesson prompt");
     expect(payload.dissent.filter((row) => row.summary.startsWith("Red Team review unavailable"))).toHaveLength(1);
     expect(payload.dissent.some((row) => row.summary === REAL_OBJECTION)).toBe(true);
   });
@@ -134,7 +140,7 @@ describe("post-mortem lesson prompt: a failed Red review's provider text is scru
       thesis: "Value",
       rationale: "Cheap on FCF.",
       action: "BUY MSFT $500",
-      redTeamVerdict: { verdict: "reject", rejected: true, available: true, reason: critique, model: "anthropic/claude-sonnet-4.5" } as never,
+      redTeamVerdict: { verdict: "reject", rejected: true, available: true, reason: critique, model: "anthropic/claude-sonnet-4.5" },
       policyDecision: { approved: false, reasons: [`red_team_veto: ${critique}`] },
       dissent: [{ kind: "red_team", title: "Red Team rejection", summary: critique, tone: "negative" }]
     });
@@ -149,7 +155,7 @@ describe("post-mortem lesson prompt: a failed Red review's provider text is scru
         return undefined;
       }
     });
-    const payload = JSON.parse(prompts[0]!) as { dissent: Array<{ title: string; summary: string }> };
+    const payload = parseJsonWith(LessonPromptPayload, present(prompts[0], "the lesson prompt"), "the lesson prompt");
     expect(payload.dissent).toEqual([{ title: "Red Team rejection", summary: critique }]);
     expect(prompts[0]).not.toContain("Red Team review unavailable");
   });

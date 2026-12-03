@@ -32,6 +32,7 @@ const SENTINEL = "__rotate__";
 
 /** Stored data that bypassed the route: the helpers must tolerate it without a cast at the call site. */
 function junk(value: unknown): StoredSeatModelPolicy {
+  // Deliberately malformed stored data: this cast is the helper's whole purpose (the readers under test must tolerate it).
   return value as StoredSeatModelPolicy;
 }
 

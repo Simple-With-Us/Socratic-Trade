@@ -1817,7 +1817,8 @@ async function requestLessonText(
         console.warn("[outcome-engine] post-mortem LLM call failed:", humanizeLlmError(errorBody, { provider, status: response.status }));
         return { text: undefined, failure: { ...describeLlmHttpFailure(errorBody, { status: response.status, model }), model, provider } };
       }
-      const payload = await response.json();
+      // Outside data: `unknown`, never `any`; each reader below checks the fields it uses.
+      const payload: unknown = await response.json();
       const latencyMs = Date.now() - startedAt;
       const raw = extractLlmText(payload);
       const text = typeof raw === "string" ? raw : undefined;

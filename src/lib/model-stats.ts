@@ -63,6 +63,7 @@
 import { ownModelId as cleanModelId, isCatalogPrimaryId } from "./model-own-id";
 import { catalogEntryFor, getPredecessorModelIds } from "./llm-model-catalog";
 import { isUnclassifiedModelClass, modelClassIdFor, modelClassInfo } from "./model-classes";
+import { isRecord } from "./is-record";
 
 /**
  * Slack added to the cutover pairing window (ms).  The audit of a call is written when the fetch
@@ -487,8 +488,9 @@ export function resolveLatencySamples(input: {
   const out: ResolvedLatencySample[] = [];
 
   for (const event of input.latencyEvents) {
-    const p = event.payload as { step?: unknown; model?: unknown; durationMs?: unknown; ok?: unknown; late?: unknown } | null | undefined;
-    if (!p || typeof p !== "object") continue;
+    // A stored audit payload (JSON): a runtime guard, never a cast; each field is checked below.
+    const p = event.payload;
+    if (!isRecord(p)) continue;
     const role = roleForLatencyStep(typeof p.step === "string" ? p.step : undefined);
     const model = typeof p.model === "string" && p.model ? p.model : undefined;
     const durationMs = typeof p.durationMs === "number" && Number.isFinite(p.durationMs) && p.durationMs > 0 ? p.durationMs : undefined;

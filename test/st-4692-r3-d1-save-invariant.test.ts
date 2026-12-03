@@ -126,6 +126,7 @@ describe("W1: storedSeatModelLines counts what a save keeps", () => {
     // Entries a save drops when stored: never counted.
     expect(red(["gpt-6.1-sol", "foo bar", LLM_MODEL_ROTATION_SENTINEL, `lab/${"m".repeat(61)}`, "", "custom:"])).toEqual(["gpt-6.1-sol"]);
     expect(red(["foo bar"])).toEqual([]);
+    // Deliberately malformed stored data (a string where the list belongs): the cast is the point, the reader must tolerate it.
     expect(red("gpt-6.1-sol" as unknown as unknown[])).toEqual([]);
   });
 

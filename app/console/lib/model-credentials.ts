@@ -15,6 +15,7 @@
  *  skips, with why.  Pure except the hook. */
 
 import { useEffect, useState } from "react";
+import { isRecord } from "@/lib/is-record";
 import { catalogEntryFor } from "@/lib/llm-model-catalog";
 import { setMemberModelId } from "@/lib/model-rotation-selection";
 import { knownProviderForModel } from "./models";
@@ -47,11 +48,11 @@ export function modelHasNoKey(model: string, providers: LlmProviderKeyStatus | n
 
 /** Narrow an unknown /api/chat/providers body to its booleans; null when it is not that shape. */
 export function parseProviderKeyStatus(body: unknown): LlmProviderKeyStatus | null {
-  if (!body || typeof body !== "object") return null;
-  const providers = (body as { providers?: unknown }).providers;
-  if (!providers || typeof providers !== "object" || Array.isArray(providers)) return null;
+  // A response body: runtime guards, never a cast.
+  const providers = isRecord(body) ? body.providers : undefined;
+  if (!isRecord(providers)) return null;
   const out: LlmProviderKeyStatus = {};
-  for (const [service, value] of Object.entries(providers as Record<string, unknown>)) {
+  for (const [service, value] of Object.entries(providers)) {
     if (typeof value === "boolean") out[service] = value;
   }
   return Object.keys(out).length > 0 ? out : null;

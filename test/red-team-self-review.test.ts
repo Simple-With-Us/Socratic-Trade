@@ -20,9 +20,16 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { openRouterSlugFor } from "../src/lib/llm-model-catalog";
 import type { TradeProposal, TradingPolicy } from "../src/lib/types";
+import { parseJsonWith } from "./helpers/checked-json";
+
+/** The request body the stub reads (the app's own JSON): parsed, never cast. */
+const ReviewerRequestBody = z.looseObject({ model: z.string().optional() });
+/** An audit row's JSON payload: an object whose fields each test then checks. */
+const AuditPayload = z.record(z.string(), z.unknown());
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -110,7 +117,7 @@ const APPROVE = { choices: [{ message: { content: JSON.stringify({ verdict: "app
 function stubReviewer(respond: (model: string, call: number) => Response): { models: string[] } {
   const seen = { models: [] as string[] };
   vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+    const body = parseJsonWith(ReviewerRequestBody, String(init?.body ?? "{}"), "the reviewer request body");
     seen.models.push(body.model ?? "");
     return respond(body.model ?? "", seen.models.length);
   });
@@ -128,10 +135,10 @@ async function usageRows(userId: string): Promise<Array<Record<string, unknown>>
 
 async function auditsOfKind(userId: string, kind: string): Promise<Array<Record<string, unknown>>> {
   const { getDb } = await import("../src/lib/db");
-  const rows = getDb()
-    .prepare("SELECT payload FROM audit_events WHERE kind = ? AND user_id = ? ORDER BY rowid ASC")
-    .all(kind, userId) as Array<{ payload: string }>;
-  return rows.map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+  const rows = z
+    .array(z.object({ payload: z.string() }))
+    .parse(getDb().prepare("SELECT payload FROM audit_events WHERE kind = ? AND user_id = ? ORDER BY rowid ASC").all(kind, userId));
+  return rows.map((row) => parseJsonWith(AuditPayload, row.payload, `a ${kind} audit payload`));
 }
 
 describe("D17: today's production shape (two Single Model seats with named fallback lists)", () => {

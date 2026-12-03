@@ -10,6 +10,7 @@ import type { RunModelUsageReceipt } from "./strategy-run-model-receipts";
 import crypto from "crypto";
 import { audit, getDb } from "./db";
 import { apiKeyEnvVarForService, DELETED_KEY_TOMBSTONE, getUserApiKey, keyFingerprint, LOCAL_USER, maskApiKeyPreview, type LlmKeySource } from "./db-api-keys";
+import { recordOrEmpty } from "./is-record";
 import { isCodeCliOnlyModel } from "./llm-model-catalog";
 import { canonicalModelId } from "./model-identity";
 import { setGenAiUsageOnActiveSpan } from "./sentry-gen-ai";
@@ -362,20 +363,24 @@ export function estimateLlmCostUsd(
  *  prompt on every provider: OpenAI/DeepSeek report it that way natively, while Anthropic's
  *  `input_tokens` EXCLUDES cache read/creation tokens — those are added back here. */
 export function extractLlmUsage(responseJson: unknown): LlmTokenUsage {
-  const u = (responseJson as { usage?: Record<string, unknown> } | undefined)?.usage;
-  if (!u || typeof u !== "object") return {};
+  // The provider's response is outside data: every level is read through a runtime guard, so a
+  // field of the wrong type reads as absent (ST-4692 Kody review, no unchecked casts).
+  const root = recordOrEmpty(responseJson);
+  const usage = root.usage;
+  if (!usage || typeof usage !== "object") return {};
+  const u = recordOrEmpty(usage);
   const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
-  const details = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
+  const details = recordOrEmpty(u.prompt_tokens_details);
   // Cache reads: OpenAI/Gemini-compat nest under prompt_tokens_details; DeepSeek and Anthropic are top-level.
   const cachedPromptTokens = num(details.cached_tokens) ?? num(u.prompt_cache_hit_tokens) ?? num(u.cache_read_input_tokens);
   // Anthropic reports cache writes top-level; OpenRouter nests them under prompt_tokens_details.
   const cacheCreationTokens = num(u.cache_creation_input_tokens) ?? num(details.cache_write_tokens);
-  const creationBreakdown = (u.cache_creation ?? {}) as Record<string, unknown>;
+  const creationBreakdown = recordOrEmpty(u.cache_creation);
   const cacheCreation1hTokens = num(creationBreakdown.ephemeral_1h_input_tokens);
   const reasoningTokens =
-    num(((u.completion_tokens_details ?? {}) as Record<string, unknown>).reasoning_tokens) ??
-    num(((u.output_tokens_details ?? {}) as Record<string, unknown>).reasoning_tokens);
-  const rawModel = (responseJson as { model?: unknown }).model;
+    num(recordOrEmpty(u.completion_tokens_details).reasoning_tokens) ??
+    num(recordOrEmpty(u.output_tokens_details).reasoning_tokens);
+  const rawModel = root.model;
   const servedModel = typeof rawModel === "string" && rawModel.trim() ? rawModel.trim().slice(0, 160) : undefined;
   const anthropicIn = num(u.input_tokens);
   const promptTokens =
@@ -394,7 +399,7 @@ export function extractLlmUsage(responseJson: unknown): LlmTokenUsage {
   // alone recorded those calls at or near $0, so the charge is the sum of the two.  Without the
   // BYOK flag the upstream figure is OpenRouter's own cost of serving the call (already inside
   // `usage.cost`), so adding it there would double count: it is left alone.
-  const upstreamCostUsd = num(((u.cost_details ?? {}) as Record<string, unknown>).upstream_inference_cost);
+  const upstreamCostUsd = num(recordOrEmpty(u.cost_details).upstream_inference_cost);
   const byokUpstreamCostUsd = u.is_byok === true && upstreamCostUsd !== undefined && upstreamCostUsd >= 0 ? upstreamCostUsd : undefined;
   const billedCostUsd = byokUpstreamCostUsd !== undefined ? (openRouterCostUsd ?? 0) + byokUpstreamCostUsd : openRouterCostUsd;
   return {
@@ -420,7 +425,7 @@ export function extractLlmUsage(responseJson: unknown): LlmTokenUsage {
  */
 export function providerRequestIdFromPayload(provider: string, payload: unknown): string | undefined {
   if (provider !== "openrouter") return undefined;
-  const id = (payload as { id?: unknown } | null | undefined)?.id;
+  const id = recordOrEmpty(payload).id;
   return typeof id === "string" && id.length > 0 ? id : undefined;
 }
 

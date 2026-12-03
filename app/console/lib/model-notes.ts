@@ -11,6 +11,7 @@
  *  rather than shown as a broken line.  No jargon on screen: no "seat", "mode", "rotation", "thin
  *  history" or "Model Set" (owner ruling 3). */
 
+import { isRecord } from "@/lib/is-record";
 import { seatModelNoteLines } from "@/lib/model-note-lines";
 import { splitRunSummaryNotes } from "@/lib/run-summary-notes";
 
@@ -31,11 +32,11 @@ const TEAM_LABELS: Record<ModelNotesTeam, string> = { green: "Green Team", red: 
 
 /** Both teams' notes from a proposal's `modelSelection`, only the teams with something to say. */
 export function proposalModelNotes(modelSelection: unknown): TeamModelNotes[] {
-  if (!modelSelection || typeof modelSelection !== "object") return [];
-  const receipts = modelSelection as { green?: unknown; red?: unknown };
+  // Stored JSON: a runtime guard, never a cast; each team's receipt is checked by the line builder.
+  if (!isRecord(modelSelection)) return [];
   const teams: TeamModelNotes[] = [];
   for (const team of ["green", "red"] as const) {
-    const lines = seatModelNoteLines(receipts[team]);
+    const lines = seatModelNoteLines(modelSelection[team]);
     if (lines.length > 0) teams.push({ team, label: TEAM_LABELS[team], lines });
   }
   return teams;

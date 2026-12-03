@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -43,13 +44,14 @@ function auditAt(at: string, kind: string, payload: Record<string, unknown>, use
   db.audit(kind, payload, userId);
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- untyped JSON route body, read by the assertions
-type JsonBody = Record<string, any>;
-
-async function get(query: string, token: string | null = TOKEN): Promise<{ status: number; body: JsonBody }> {
+// A route body is JSON from outside the test: kept `unknown` until `getOk` parses it against the
+// fields the assertions read (never cast).  Loose objects keep every other key, so a `toEqual`
+// still sees the whole object.
+async function get(query: string, token: string | null = TOKEN): Promise<{ status: number; body: unknown }> {
   const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
   const response = await route.GET(new Request(`http://localhost/api/ops/llm-errors${query}`, { headers }));
-  return { status: response.status, body: (await response.json()) as JsonBody };
+  const body: unknown = await response.json();
+  return { status: response.status, body };
 }
 
 beforeAll(async () => {
@@ -99,7 +101,7 @@ beforeAll(async () => {
   auditAt("2026-11-30T16:00:00.000Z", "llm_provider_cooldown_set", { provider: "openrouter", kind: "billing", ttlMs: 3_600_000, httpStatus: 402, model: "mistralai/mistral-small", step: "bull", runId: "run-b" }, USER_B);
 
   const record = (at: string, entry: Partial<Parameters<Usage["recordLlmUsage"]>[0]>) =>
-    usage.recordLlmUsage({ userId: USER_A, provider: "openrouter", keySource: "user", createdAtOverride: at, ...entry } as Parameters<Usage["recordLlmUsage"]>[0]);
+    usage.recordLlmUsage({ userId: USER_A, provider: "openrouter", keySource: "user", createdAtOverride: at, ...entry });
   record("2026-11-30T16:10:00.000Z", { model: "anthropic/claude-opus", context: "red-team", seat: "red", status: "error", runId: "run-1" });
   record("2026-11-30T16:11:00.000Z", { model: "anthropic/claude-opus", context: "red-team", seat: "red", status: "success", runId: "run-1" });
   record("2026-11-30T16:12:00.000Z", { model: "anthropic/claude-opus", context: "red-team", seat: "red", runId: "run-1" });
@@ -133,9 +135,10 @@ beforeAll(async () => {
   vi.setSystemTime(new Date(NOW));
 }, 300_000);
 
+// The token set in beforeEach is put back to its captured value (or removed when it was unset) by
+// the afterAll at the top of this file, never deleted here (Kody: restore, not delete).
 afterAll(() => {
   vi.useRealTimers();
-  delete process.env.OPS_DIAGNOSTIC_TOKEN;
 });
 
 beforeEach(() => {
@@ -144,8 +147,48 @@ beforeEach(() => {
   process.env.OPS_DIAGNOSTIC_TOKEN = TOKEN;
 });
 
-type Group = { context: string; model: string | null; errorKind: string; httpStatus: number | null; count: number; sources: Record<string, number>; sampleRunIds: string[]; messages: string[]; firstAt: string; lastAt: string };
-const find = (groups: Group[], match: Partial<Group>) => groups.find((g) => Object.entries(match).every(([k, v]) => (g as Record<string, unknown>)[k] === v));
+const GroupSchema = z.looseObject({
+  context: z.string(),
+  model: z.string().nullable(),
+  errorKind: z.string(),
+  httpStatus: z.number().nullable(),
+  count: z.number(),
+  sources: z.record(z.string(), z.number()),
+  sampleRunIds: z.array(z.string()),
+  messages: z.array(z.string()),
+  firstAt: z.string(),
+  lastAt: z.string()
+});
+type Group = z.infer<typeof GroupSchema>;
+const LlmErrorsBody = z.looseObject({
+  window: z.looseObject({ since: z.string(), until: z.string(), clamped: z.boolean() }),
+  groups: z.array(GroupSchema),
+  totals: z.looseObject({ receipts: z.number(), byContext: z.record(z.string(), z.number()) }),
+  rowsRead: z.number(),
+  truncated: z.boolean(),
+  truncatedSources: z.array(z.string()),
+  buildMeta: z.looseObject({ cacheHit: z.boolean() })
+});
+type LlmErrorsBody = z.infer<typeof LlmErrorsBody>;
+
+/** GET a query the route answers with 200, and its body parsed against what the assertions read. */
+async function getOk(query: string): Promise<LlmErrorsBody> {
+  const { status, body } = await get(query);
+  expect(status, query).toBe(200);
+  return LlmErrorsBody.parse(body);
+}
+
+const find = (groups: Group[], match: Partial<Group>) =>
+  groups.find((g) => {
+    const fields: Record<string, unknown> = g;
+    return Object.entries(match).every(([k, v]) => fields[k] === v);
+  });
+/** The group that matches, or a failure that names the match (instead of a non-null assertion). */
+const findOne = (groups: Group[], match: Partial<Group>): Group => {
+  const group = find(groups, match);
+  if (!group) throw new Error(`no group matches ${JSON.stringify(match)}`);
+  return group;
+};
 
 describe("GET /api/ops/llm-errors", () => {
   it("refuses a caller without the token", async () => {
@@ -153,11 +196,10 @@ describe("GET /api/ops/llm-errors", () => {
   });
 
   it("groups every failure of the last 24 hours, redacted", async () => {
-    const { status, body } = await get(`?userId=${USER_A}`);
-    expect(status).toBe(200);
+    const body = await getOk(`?userId=${USER_A}`);
     expect(body.window).toEqual({ since: "2026-11-29T18:00:00.000Z", until: NOW, clamped: false });
-    const groups = body.groups as Group[];
-    const credits = find(groups, { context: "strategy", model: "openai/gpt-5.5", errorKind: "http_error", httpStatus: 402 })!;
+    const groups = body.groups;
+    const credits = findOne(groups, { context: "strategy", model: "openai/gpt-5.5", errorKind: "http_error", httpStatus: 402 });
     expect(credits).toMatchObject({ count: 8, sources: { strategy_llm_failover: 7, llm_call_latency: 1 }, firstAt: "2026-11-30T15:00:00.000Z", lastAt: "2026-11-30T15:07:00.000Z" });
     expect(credits.sampleRunIds).toHaveLength(5);
     expect(credits.messages).toHaveLength(5);
@@ -189,37 +231,37 @@ describe("GET /api/ops/llm-errors", () => {
   });
 
   it("isolates users when userId is given, and covers every user without it", async () => {
-    const b = await get(`?userId=${USER_B}`);
-    expect((b.body.groups as Group[]).map((g) => `${g.context}|${g.model}|${g.errorKind}`).sort()).toEqual([
+    const b = await getOk(`?userId=${USER_B}`);
+    expect(b.groups.map((g) => `${g.context}|${g.model}|${g.errorKind}`).sort()).toEqual([
       "strategy|google/gemini-pro|timeout",
       "strategy|mistralai/mistral-small|cooldown_billing"
     ]);
-    const all = await get("");
-    expect(all.body.totals.receipts).toBe(19);
+    const all = await getOk("");
+    expect(all.totals.receipts).toBe(19);
   });
 
   it("filters by context or seat, model and kind", async () => {
-    const red = await get(`?userId=${USER_A}&context=red`);
-    expect((red.body.groups as Group[]).every((g) => g.context === "red-team")).toBe(true);
-    expect(red.body.totals.receipts).toBe(3);
-    const model = await get(`?userId=${USER_A}&model=OPENAI/GPT-5.5`);
-    expect(model.body.totals.receipts).toBe(8);
-    const kind = await get(`?kind=cooldown_billing`);
-    expect(kind.body.totals.receipts).toBe(1);
-    const source = await get(`?userId=${USER_A}&kind=strategy_llm_failover`);
-    expect(source.body.totals.receipts).toBe(7);
+    const red = await getOk(`?userId=${USER_A}&context=red`);
+    expect(red.groups.every((g) => g.context === "red-team")).toBe(true);
+    expect(red.totals.receipts).toBe(3);
+    const model = await getOk(`?userId=${USER_A}&model=OPENAI/GPT-5.5`);
+    expect(model.totals.receipts).toBe(8);
+    const kind = await getOk(`?kind=cooldown_billing`);
+    expect(kind.totals.receipts).toBe(1);
+    const source = await getOk(`?userId=${USER_A}&kind=strategy_llm_failover`);
+    expect(source.totals.receipts).toBe(7);
   });
 
   it("reaches older failures with since and caps the span at 31 days", async () => {
-    const older = await get(`?userId=${USER_A}&since=2026-11-27T00:00:00Z`);
-    expect(find(older.body.groups, { model: "old/model" })).toMatchObject({ count: 1, httpStatus: 500 });
-    const long = await get(`?userId=${USER_A}&since=2026-01-01T00:00:00Z`);
-    expect(long.body.window.clamped).toBe(true);
+    const older = await getOk(`?userId=${USER_A}&since=2026-11-27T00:00:00Z`);
+    expect(find(older.groups, { model: "old/model" })).toMatchObject({ count: 1, httpStatus: 500 });
+    const long = await getOk(`?userId=${USER_A}&since=2026-01-01T00:00:00Z`);
+    expect(long.window.clamped).toBe(true);
     expect((await get("?until=garbage")).status).toBe(400);
   });
 
   it("stops at 20,000 rows read, says which source was cut, and a latency flood never hides a rare failure", async () => {
-    const { body } = await get(`?userId=${USER_C}&since=2026-11-28T00:00:00Z&until=2026-11-29T00:00:00Z`);
+    const body = await getOk(`?userId=${USER_C}&since=2026-11-28T00:00:00Z&until=2026-11-29T00:00:00Z`);
     expect(body.rowsRead).toBe(20_000);
     expect(body.truncated).toBe(true);
     expect(body.truncatedSources).toEqual(["llm_call_latency"]);
@@ -227,7 +269,7 @@ describe("GET /api/ops/llm-errors", () => {
     expect(find(body.groups, { context: "strategy", model: "c/model", errorKind: "cooldown_rate_limit" })).toMatchObject({ count: 1, httpStatus: 429, sampleRunIds: ["c-cool"] });
     expect(find(body.groups, { context: "strategy", model: "c/model", errorKind: "error" })).toMatchObject({ count: 1, sources: { llm_usage: 1 }, sampleRunIds: ["c-usage"] });
     // The latency read gets the 19,998 rows left; its last row only proves there were more.
-    const latency = find(body.groups, { context: "strategy", model: "c/model", httpStatus: 503 })!;
+    const latency = findOne(body.groups, { context: "strategy", model: "c/model", httpStatus: 503 });
     expect(latency.count).toBe(19_997);
     // Newest first: the oldest eight latency rows are the ones left out.
     expect(latency.firstAt).toBe(new Date(Date.parse("2026-11-28T00:00:00.000Z") + 8_000).toISOString());
@@ -235,20 +277,20 @@ describe("GET /api/ops/llm-errors", () => {
 
   it("counts the rows examined toward the cap, not only the failures among them", async () => {
     // 20,005 successful receipts are newer than the one failure: the cap is spent on them.
-    const hidden = await get(`?userId=${USER_D}&since=2026-11-26T00:00:00Z&until=2026-11-27T00:00:00Z`);
-    expect(hidden.body.rowsRead).toBe(20_000);
-    expect(hidden.body.truncated).toBe(true);
-    expect(hidden.body.truncatedSources).toEqual(["llm_call_latency"]);
-    expect(hidden.body.groups).toEqual([]);
+    const hidden = await getOk(`?userId=${USER_D}&since=2026-11-26T00:00:00Z&until=2026-11-27T00:00:00Z`);
+    expect(hidden.rowsRead).toBe(20_000);
+    expect(hidden.truncated).toBe(true);
+    expect(hidden.truncatedSources).toEqual(["llm_call_latency"]);
+    expect(hidden.groups).toEqual([]);
     // The failure is newer than 20,005 successes: it is read, and the cut is still reported.
-    const found = await get(`?userId=${USER_D}&since=2026-11-25T00:00:00Z&until=2026-11-26T00:00:00Z`);
-    expect(found.body.rowsRead).toBe(20_000);
-    expect(found.body.truncatedSources).toEqual(["llm_call_latency"]);
-    expect(found.body.groups).toEqual([expect.objectContaining({ model: "e/model", httpStatus: 502, count: 1, sampleRunIds: ["e-new"] })]);
+    const found = await getOk(`?userId=${USER_D}&since=2026-11-25T00:00:00Z&until=2026-11-26T00:00:00Z`);
+    expect(found.rowsRead).toBe(20_000);
+    expect(found.truncatedSources).toEqual(["llm_call_latency"]);
+    expect(found.groups).toEqual([expect.objectContaining({ model: "e/model", httpStatus: 502, count: 1, sampleRunIds: ["e-new"] })]);
   });
 
   it("caches a parameter set for 30 seconds", async () => {
-    expect((await get(`?userId=${USER_B}`)).body.buildMeta).toEqual({ cacheHit: false, cacheTtlSeconds: 30 });
-    expect((await get(`?userId=${USER_B}`)).body.buildMeta.cacheHit).toBe(true);
+    expect((await getOk(`?userId=${USER_B}`)).buildMeta).toEqual({ cacheHit: false, cacheTtlSeconds: 30 });
+    expect((await getOk(`?userId=${USER_B}`)).buildMeta.cacheHit).toBe(true);
   });
 });

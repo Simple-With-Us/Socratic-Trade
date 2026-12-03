@@ -20,6 +20,7 @@ import { appendFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -91,16 +92,18 @@ function usageAt(at: string, entry: Partial<Parameters<Usage["recordLlmUsage"]>[
     completionTokens: 50,
     createdAtOverride: at,
     ...entry
-  } as Parameters<Usage["recordLlmUsage"]>[0]);
+  });
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- untyped JSON route body, read by the assertions
-type JsonBody = Record<string, any>;
+// A route body is JSON from outside the test: checked to be an object at run time (never cast).
+// Its deep run-detail fields are left open for the assertions below, which fail on any missing one.
+const JsonBody = z.record(z.string(), z.any());
+type JsonBody = z.infer<typeof JsonBody>;
 
 async function get(query: string, token: string | null = TOKEN): Promise<{ status: number; body: JsonBody }> {
   const headers: Record<string, string> = token ? { "x-ops-token": token } : {};
   const response = await route.GET(new Request(`http://localhost/api/ops/runs${query}`, { headers }));
-  return { status: response.status, body: (await response.json()) as JsonBody };
+  return { status: response.status, body: JsonBody.parse(await response.json()) };
 }
 
 const P1 = randomUUID();
@@ -276,9 +279,10 @@ beforeAll(async () => {
   process.env.OPS_DIAGNOSTIC_TOKEN = TOKEN;
 }, 300_000);
 
+// The token set above is put back to its captured value (or removed when it was unset) by the
+// afterAll at the top of this file, never deleted here (Kody: restore, not delete).
 afterAll(() => {
   vi.useRealTimers();
-  delete process.env.OPS_DIAGNOSTIC_TOKEN;
 });
 
 beforeEach(() => {

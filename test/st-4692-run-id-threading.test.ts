@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
+import { isRecord } from "../src/lib/is-record";
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -116,8 +117,9 @@ function nasdaqRow(): Response {
 
 function requestedModel(init?: RequestInit): string {
   try {
-    const parsed = JSON.parse(init?.body ? String(init.body) : "{}") as { model?: unknown };
-    return typeof parsed.model === "string" ? parsed.model : "";
+    // The request body is JSON: checked at run time, never cast.
+    const parsed: unknown = JSON.parse(init?.body ? String(init.body) : "{}");
+    return isRecord(parsed) && typeof parsed.model === "string" ? parsed.model : "";
   } catch {
     return "";
   }

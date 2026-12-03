@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetDbForTesting } from "../src/lib/db";
+import type { ModelRotationPin } from "../src/lib/model-rotation";
 
 // Put back every environment variable this file changes once it finishes (Kody rule: restore
 // mutated test configuration).  Captured here, before anything in this file changes it.
@@ -1346,7 +1347,7 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
       llmRotationMode: "random" as const,
       redTeamRotationMode: "random" as const
     };
-    const shapes: Array<[string, unknown]> = [
+    const shapes: Array<[string, ModelRotationPin | undefined]> = [
       ["no pin", undefined],
       ["a Red-only pin", { red: shared, label: "red experiment" }],
       ["a weights-only pin", { weights: { [other]: 1 }, label: "weights" }],
@@ -1358,7 +1359,7 @@ describe("owner rotation selection (ST-4589: llmRotationModels / redTeamRotation
         userId,
         accountId: "acct-pin-scope",
         runId: randomUUID(),
-        policy: pin === undefined ? base : { ...base, rotationPin: pin as never },
+        policy: pin === undefined ? base : { ...base, rotationPin: pin },
         random: () => 0
       });
       expect(out.llmModel, name).toBe(other);

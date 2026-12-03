@@ -18,9 +18,11 @@ const settle = (outcomes: LlmCallOutcome[]) => vi.waitFor(() => expect(outcomes)
 describe("llmFetchCapturing: a thrown request", () => {
   it("keeps the cause code and the error name, redacted", async () => {
     const cause = Object.assign(new Error(`getaddrinfo ENOTFOUND openrouter.ai (key ${FAKE_KEY})`), { code: "ENOTFOUND" });
-    vi.stubGlobal("fetch", (async () => {
+    // Each stub is typed as `fetch` itself (no cast), so tsc checks its signature.
+    const throws: typeof fetch = async () => {
       throw new TypeError("fetch failed", { cause });
-    }) as unknown as typeof fetch);
+    };
+    vi.stubGlobal("fetch", throws);
     const outcomes: LlmCallOutcome[] = [];
     await expect(llmFetchCapturing("https://x/llm", { method: "POST" }, { softTimeoutMs: 1000, onOutcome: (o) => outcomes.push(o) })).rejects.toThrow("fetch failed");
     await settle(outcomes);
@@ -31,10 +33,13 @@ describe("llmFetchCapturing: a thrown request", () => {
   });
 
   it("marks a request cut by its own hard cap as timedOut 'hard'", async () => {
-    vi.stubGlobal("fetch", ((_url: string, init: RequestInit) =>
-      new Promise((_, reject) => {
-        init.signal?.addEventListener("abort", () => reject(init.signal!.reason));
-      })) as unknown as typeof fetch);
+    const hangsUntilAborted: typeof fetch = (_input, init) =>
+      new Promise<Response>((_, reject) => {
+        const signal = init?.signal;
+        if (!signal) return;
+        signal.addEventListener("abort", () => reject(signal.reason));
+      });
+    vi.stubGlobal("fetch", hangsUntilAborted);
     const outcomes: LlmCallOutcome[] = [];
     await expect(
       llmFetchCapturing("https://x/llm", { method: "POST" }, { softTimeoutMs: 10, hardCapMs: 40, onOutcome: (o) => outcomes.push(o) })
@@ -46,11 +51,14 @@ describe("llmFetchCapturing: a thrown request", () => {
 
   it("does not claim the hard cap when the caller passed its own signal", async () => {
     const controller = new AbortController();
-    vi.stubGlobal("fetch", ((_url: string, init: RequestInit) =>
-      new Promise((_, reject) => {
-        if (init.signal?.aborted) reject(init.signal.reason);
-        init.signal?.addEventListener("abort", () => reject(init.signal!.reason));
-      })) as unknown as typeof fetch);
+    const hangsUntilAborted: typeof fetch = (_input, init) =>
+      new Promise<Response>((_, reject) => {
+        const signal = init?.signal;
+        if (!signal) return;
+        if (signal.aborted) reject(signal.reason);
+        signal.addEventListener("abort", () => reject(signal.reason));
+      });
+    vi.stubGlobal("fetch", hangsUntilAborted);
     const outcomes: LlmCallOutcome[] = [];
     const call = llmFetchCapturing("https://x/llm", { method: "POST", signal: controller.signal }, { softTimeoutMs: 1000, onOutcome: (o) => outcomes.push(o) });
     controller.abort();
@@ -63,8 +71,9 @@ describe("llmFetchCapturing: a thrown request", () => {
 
 describe("llmFetchCapturing: a failed response", () => {
   it("reports Retry-After and the request id from headers, and leaves the body unread", async () => {
-    vi.stubGlobal("fetch", (async () =>
-      new Response('{"error":{"message":"slow down"}}', { status: 429, headers: { "retry-after": "17", "x-request-id": "req_TestOnly123" } })) as unknown as typeof fetch);
+    const slowDown: typeof fetch = async () =>
+      new Response('{"error":{"message":"slow down"}}', { status: 429, headers: { "retry-after": "17", "x-request-id": "req_TestOnly123" } });
+    vi.stubGlobal("fetch", slowDown);
     const outcomes: LlmCallOutcome[] = [];
     const response = await llmFetchCapturing("https://x/llm", { method: "POST" }, { softTimeoutMs: 1000, onOutcome: (o) => outcomes.push(o) });
     expect(outcomes).toHaveLength(1);
@@ -81,7 +90,8 @@ describe("llmFetchCapturing: a failed response", () => {
   });
 
   it("reads no header facts for an OK response", async () => {
-    vi.stubGlobal("fetch", (async () => new Response("ok", { status: 200, headers: { "x-request-id": "req_TestOnly123" } })) as unknown as typeof fetch);
+    const ok: typeof fetch = async () => new Response("ok", { status: 200, headers: { "x-request-id": "req_TestOnly123" } });
+    vi.stubGlobal("fetch", ok);
     const outcomes: LlmCallOutcome[] = [];
     await llmFetchCapturing("https://x/llm", { method: "POST" }, { softTimeoutMs: 1000, onOutcome: (o) => outcomes.push(o) });
     expect(outcomes[0]!.providerRequestId).toBeUndefined();

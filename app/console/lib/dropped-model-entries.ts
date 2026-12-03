@@ -5,26 +5,31 @@
  *  (`droppedModelEntrySentence`, src/lib/model-set-labels.ts, also used by the iOS save sheet).
  *  Pure. */
 
-import type { DroppedModelEntry } from "@/lib/model-rotation-selection";
-import { droppedDuplicateKeptEntry, droppedModelEntriesMoreSentence, droppedModelEntrySentence } from "@/lib/model-set-labels";
+import { isRecord } from "@/lib/is-record";
+import {
+  droppedDuplicateKeptEntry,
+  droppedModelEntriesMoreSentence,
+  droppedModelEntrySentence,
+  type ReadDroppedModelEntry
+} from "@/lib/model-set-labels";
 
 /** The four model-list fields a save can report an entry from. */
 export type DroppedModelEntryField = "llmRotationModels" | "redTeamRotationModels" | "llmFallbackModels" | "redTeamFallbackModels";
 
 /** The `droppedEntries` of a PUT /api/policy body.  An absent field (an older server) or a
- *  malformed item is treated as nothing left out for that item; nothing here invents an entry. */
-export function droppedModelEntriesFrom(body: unknown): DroppedModelEntry[] {
-  if (!body || typeof body !== "object") return [];
-  const list = (body as { droppedEntries?: unknown }).droppedEntries;
+ *  malformed item is treated as nothing left out for that item; nothing here invents an entry.
+ *  The body is outside data, read through runtime guards (no casts). */
+export function droppedModelEntriesFrom(body: unknown): ReadDroppedModelEntry[] {
+  const list = isRecord(body) ? body.droppedEntries : undefined;
   if (!Array.isArray(list)) return [];
-  const out: DroppedModelEntry[] = [];
+  const out: ReadDroppedModelEntry[] = [];
   for (const item of list) {
-    if (!item || typeof item !== "object") continue;
-    const { field, entry, reason } = item as { field?: unknown; entry?: unknown; reason?: unknown };
+    if (!isRecord(item)) continue;
+    const { field, entry, reason } = item;
     if (typeof field !== "string" || typeof entry !== "string" || typeof reason !== "string") continue;
-    // A reason code this build does not know is kept: `droppedModelEntrySentence` gives it a
-    // generic sentence rather than dropping the item.
-    out.push({ field, entry, reason: reason as DroppedModelEntry["reason"] });
+    // A reason code this build does not know is kept (`ReadDroppedModelEntry.reason` is any
+    // string): `droppedModelEntrySentence` gives it a generic sentence rather than dropping it.
+    out.push({ field, entry, reason });
   }
   return out;
 }
@@ -32,9 +37,9 @@ export function droppedModelEntriesFrom(body: unknown): DroppedModelEntry[] {
 /** The sentence for entries a save counted but did not list (`droppedEntriesTotal`, ST-4692
  *  repair S3/C1); "" when every one was listed or the server sent no total. */
 export function droppedEntriesMoreFrom(body: unknown): string {
-  if (!body || typeof body !== "object") return "";
+  if (!isRecord(body)) return "";
   const listed = droppedModelEntriesFrom(body).length;
-  return droppedModelEntriesMoreSentence(listed, (body as { droppedEntriesTotal?: unknown }).droppedEntriesTotal);
+  return droppedModelEntriesMoreSentence(listed, body.droppedEntriesTotal);
 }
 
 /** The sentences to show next to one field: one per entry the save left out of it.  A hand-typed
@@ -47,11 +52,11 @@ export function droppedEntriesMoreFrom(body: unknown): string {
  *  the kept entry is named in the spelling the page showed when the save only respelled it. */
 export function droppedEntrySentencesFor(
   field: DroppedModelEntryField,
-  entries: readonly DroppedModelEntry[],
+  entries: readonly ReadDroppedModelEntry[],
   response?: unknown,
   sent?: unknown
 ): string[] {
-  const stored = response && typeof response === "object" ? (response as Record<string, unknown>)[field] : undefined;
+  const stored = isRecord(response) ? response[field] : undefined;
   return entries.filter((item) => item.field === field).map((item) => droppedModelEntrySentence(item, droppedDuplicateKeptEntry(item, stored, sent)));
 }
 
@@ -72,11 +77,11 @@ export function listAfterDroppedSave(
   shown: readonly string[] | null,
   sent: unknown,
   response: unknown,
-  dropped: readonly DroppedModelEntry[]
+  dropped: readonly ReadDroppedModelEntry[]
 ): string[] | undefined {
   if (!dropped.some((item) => item.field === field)) return undefined;
   if (!shown || !Array.isArray(sent) || !sameEntries(shown, sent)) return undefined;
-  const saved = response && typeof response === "object" ? (response as Record<string, unknown>)[field] : undefined;
+  const saved = isRecord(response) ? response[field] : undefined;
   if (!Array.isArray(saved)) return undefined;
   return saved.filter((entry): entry is string => typeof entry === "string");
 }
@@ -91,7 +96,7 @@ export function fallbackDraftMatches(draft: string | null, sent: unknown): boole
 
 /** Entries reported for a field this page does not show (a newer server), so they are not lost:
  *  the page shows them under the Models card instead. */
-export function droppedEntriesForOtherFields(entries: readonly DroppedModelEntry[]): string[] {
+export function droppedEntriesForOtherFields(entries: readonly ReadDroppedModelEntry[]): string[] {
   const known = new Set<string>(["llmRotationModels", "redTeamRotationModels", "llmFallbackModels", "redTeamFallbackModels"]);
   return entries.filter((item) => !known.has(item.field)).map((item) => droppedModelEntrySentence(item));
 }
