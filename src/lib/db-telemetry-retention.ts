@@ -8,10 +8,13 @@
 //
 // Keep-forever tables this module MUST NEVER touch: audit_events, llm_usage, rag_usage,
 // strategy_runs, portfolio_snapshots, headline_first_seen, task_journal, and all learning
-// tables.  notification_events is deliberately NOT swept: every row is a user-visible
-// alert-center / Activity Notifications row that doubles as its own delivery ledger entry —
-// the delivery-telemetry-vs-user-visible split is not provable.  Evidence + reasoning:
-// docs/rollouts/2026-11-24-zc-od4-telemetry-retention.md (Zero-Code Finding).
+// tables.  notification_events is NOT swept on a standing schedule: every row is a user-visible
+// alert-center / Activity Notifications row that doubles as its own delivery ledger entry, and
+// the delivery-telemetry-vs-user-visible split is not provable.  It IS swept under a MEASURED
+// trigger, and only for rows the user has acknowledged (ST-4721, owner ruling of Dec 2, 2026) —
+// see section 4.  Evidence + reasoning:
+// docs/rollouts/2026-11-24-zc-od4-telemetry-retention.md (Zero-Code Finding) and
+// docs/rollouts/2026-12-03-zc-notification-events-trigger.md.
 //
 // Every sweep mirrors the api_health_log template (db-health-retention.ts, ST-4644) exactly:
 // a due-watermark (10 min), an env knob where 0 disables, 2,000-row bounded batches served by
@@ -384,6 +387,228 @@ export async function runSecIngestTaskAttemptsRetentionIfDue(
 }
 
 // ---------------------------------------------------------------------------
+// 4. notification_events — a TRIGGERED sweep, acknowledged rows only (ST-4721).
+// ---------------------------------------------------------------------------
+// The owner ruling of Dec 2, 2026 on ST-4681's decision package: notification_events is NOT
+// swept on a standing schedule.  Every row is user-visible state (the Alert Center's timeline)
+// that doubles as its own delivery ledger entry, and the delivery-telemetry-vs-user-visible
+// split is not provable, so an unconditional sweep would reach into a user's own history.  The
+// table is swept only when it has actually become a problem:
+//
+//   - the trigger is MEASURED, never assumed: the number of rows the sweep could actually
+//     remove (the acknowledged ones), and the table's own on-disk size including its index
+//     pages (SQLite's dbstat, whose name constraint walks only this table's b-tree);
+//   - only ACKNOWLEDGED rows older than the window go.  An unacknowledged row is the user's
+//     unread state and is never swept, whatever its age;
+//   - `option_alert` rows are NEVER swept: they are the permanent option-alert dedupe ledger;
+//   - an armed sweep with nothing eligible to remove does nothing, so the lane cannot sit armed
+//     over rows it may not touch;
+//   - both triggers and the window are env knobs, and 0 disables the sweep.
+//
+// Measured on production (Dec 2, 2026): 7,244 rows, 873 acknowledged, 8.17 MB of text, growing
+// about 1,400 rows a month.  The trigger is therefore years away and this lane is quiet by
+// design: a standing sweep would be work with nothing to remove.
+
+export const NOTIFICATION_EVENTS_TRIGGER_ROWS_DEFAULT = 250_000;
+export const NOTIFICATION_EVENTS_TRIGGER_BYTES_DEFAULT = 300_000_000;
+export const NOTIFICATION_EVENTS_SWEEP_DAYS_DEFAULT = 90;
+const NOTIFICATION_EVENTS_LAST_RUN_KEY = "notificationevents:lastRunAt";
+
+/**
+ * A non-negative integer env knob.  `0` means "disabled"; junk falls back to the default.
+ * Same shape as the days knob, but a count rather than a window, so it is not clamped to the
+ * retention-days maximum.
+ */
+function telemetryRetentionCountFromEnv(envName: string, fallback: number): number {
+  const raw = process.env[envName];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return Math.floor(parsed);
+}
+
+export function notificationEventsTriggerRows(): number {
+  return telemetryRetentionCountFromEnv(
+    "NOTIFICATION_EVENTS_TRIGGER_ROWS",
+    NOTIFICATION_EVENTS_TRIGGER_ROWS_DEFAULT
+  );
+}
+
+export function notificationEventsTriggerBytes(): number {
+  return telemetryRetentionCountFromEnv(
+    "NOTIFICATION_EVENTS_TRIGGER_BYTES",
+    NOTIFICATION_EVENTS_TRIGGER_BYTES_DEFAULT
+  );
+}
+
+export function notificationEventsSweepDays(): number {
+  return telemetryRetentionDaysFromEnv(
+    "NOTIFICATION_EVENTS_SWEEP_DAYS",
+    NOTIFICATION_EVENTS_SWEEP_DAYS_DEFAULT
+  );
+}
+
+export interface NotificationEventsFootprint {
+  /** Rows in the table (a cheap count: an index b-tree walk). */
+  rows: number;
+  /** Rows the sweep could actually remove right now: acknowledged, older than the window, and
+   *  not a permanent dedupe row — the SAME predicate the batch delete uses.  Measured ONLY when
+   *  a cheap counter is within reach of a threshold; 0 with `eligibleRowsMeasured: false`. */
+  eligibleRows: number;
+  /** True when the eligible count was actually measured this pass. */
+  eligibleRowsMeasured: boolean;
+  /** The table's on-disk size in bytes, table pages plus its index pages (0 when unmeasurable). */
+  bytes: number;
+}
+
+/**
+ * The table's measured footprint: the row count, how many rows the sweep could actually remove
+ * under the window, and its own on-disk size.  The eligible count uses the batch delete's own
+ * predicate (including the age bound), so a table holding acknowledged rows that are still inside
+ * the window cannot arm a sweep with provably nothing to remove (Kody's findings on #5548).
+ * dbstat is an optional SQLite extension, so the size is measured in a try/catch: when it is
+ * unavailable the size reports 0 and the ROW trigger carries the guard on its own (fail closed on
+ * the size side — an unmeasurable size never arms the sweep).
+ */
+export function notificationEventsFootprint(
+  cutoffIso: string,
+  triggerRows: number = notificationEventsTriggerRows(),
+  triggerBytes: number = notificationEventsTriggerBytes()
+): NotificationEventsFootprint {
+  const db = getDb();
+  const rows = (db.prepare("SELECT COUNT(*) AS n FROM notification_events").get() as { n: number }).n;
+  let bytes = 0;
+  try {
+    // dbstat pushes a NAME EQUALITY down to that object's b-tree; an OR/LIKE predicate would make
+    // it walk every page of every object in the database instead, so the table and each of its
+    // indexes are measured one at a time — the pattern sqlite-storage-hygiene.ts uses (Kody's
+    // finding on #5548).  The table's own pages plus its index pages are its real footprint.
+    const indexNames = (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'notification_events'")
+        .all() as { name: string }[]
+    ).map((row) => row.name);
+    for (const name of ["notification_events", ...indexNames]) {
+      const stat = db
+        .prepare("SELECT COALESCE(SUM(pgsize), 0) AS bytes FROM dbstat WHERE name = ?")
+        .get(name) as { bytes: number } | undefined;
+      bytes += Number(stat?.bytes) || 0;
+    }
+  } catch {
+    bytes = 0;
+  }
+  // The eligible count needs the ROW data (acknowledged_at, created_at and type), and no index
+  // covers them, so it degrades to a full table scan — two of them per 10-minute tick, for a
+  // trigger that is years away (Kody's finding on #5548).  It is therefore measured only when a
+  // CHEAP counter is within reach of a threshold: the eligible count can never exceed the row
+  // count, and the byte trigger needs the bytes, so below both thresholds neither trigger can
+  // fire and the measurement is not worth its scan.
+  const nearReach =
+    (triggerRows > 0 && rows >= triggerRows) || (triggerBytes > 0 && bytes >= triggerBytes);
+  let eligibleRows = 0;
+  if (nearReach) {
+    eligibleRows = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM notification_events
+           WHERE acknowledged_at IS NOT NULL AND created_at IS NOT NULL AND created_at < ?
+             AND type != 'option_alert'`
+        )
+        .get(cutoffIso) as { n: number }
+    ).n;
+  }
+  return { rows, eligibleRows, eligibleRowsMeasured: nearReach, bytes };
+}
+
+export interface NotificationEventsTriggerState extends NotificationEventsFootprint {
+  /** True when the table has passed the row or the size trigger. */
+  armed: boolean;
+  /** Which trigger fired; the row trigger wins when both have. */
+  reason: "rows" | "bytes" | null;
+}
+
+/** Whether the table has crossed a trigger, and which one.  Pure: the footprint is a parameter. */
+export function notificationEventsTriggerState(
+  footprint: NotificationEventsFootprint,
+  triggerRows: number = notificationEventsTriggerRows(),
+  triggerBytes: number = notificationEventsTriggerBytes()
+): NotificationEventsTriggerState {
+  // The ROW trigger counts what the sweep can actually REMOVE (the acknowledged, non-dedupe
+  // rows): a table full of unread user state must not arm a sweep that cannot touch it, and an
+  // armed sweep with nothing eligible would run every pass and delete nothing (Sentry's finding
+  // on #5548).
+  const armedByRows = triggerRows > 0 && footprint.eligibleRows >= triggerRows;
+  // The byte trigger also needs removable work: a table whose bytes are mostly unread or
+  // permanent dedupe rows can never come back under the threshold, so latching on its size
+  // alone would leave the lane re-measuring and re-attempting a sweep it cannot perform
+  // (Kody's finding on #5548).
+  const armedByBytes =
+    triggerBytes > 0 && footprint.bytes >= triggerBytes && footprint.eligibleRows > 0;
+  return {
+    ...footprint,
+    armed: armedByRows || armedByBytes,
+    reason: armedByRows ? "rows" : armedByBytes ? "bytes" : null
+  };
+}
+
+/**
+ * DELETE ONE bounded batch of the oldest ACKNOWLEDGED rows older than `cutoffIso`.  The age
+ * column is created_at (indexed by idx_notification_events_created, so the oldest-N subquery
+ * needs no sort and no table scan); the acknowledgement is the guard that keeps the user's own
+ * unread state out of the sweep.
+ *
+ * `option_alert` rows are NEVER swept: they are the PERMANENT option-alert dedupe ledger
+ * (src/lib/notifications.ts reads every delivered option_alert for a user with no time window),
+ * so deleting one would let the same alert be delivered again once the reservation TTL lapses
+ * (Kody's finding on #5548).
+ */
+export function sweepNotificationEventsBatch(
+  cutoffIso: string,
+  batchLimit = TELEMETRY_SWEEP_BATCH_LIMIT
+): number {
+  const result = getDb()
+    .prepare(
+      `DELETE FROM notification_events WHERE rowid IN (
+         SELECT rowid FROM notification_events
+         WHERE acknowledged_at IS NOT NULL AND created_at IS NOT NULL AND created_at < ?
+           AND type != 'option_alert'
+         ORDER BY created_at ASC LIMIT ?
+       )`
+    )
+    .run(cutoffIso, batchLimit);
+  return result.changes;
+}
+
+/** Sweep the acknowledged rows older than the window, but only once the trigger has fired. */
+export async function sweepNotificationEventsRetention(
+  now: number = Date.now(),
+  days = notificationEventsSweepDays()
+): Promise<number> {
+  if (days <= 0) return 0; // window disabled by configuration
+  const cutoffIso = telemetryRetentionCutoff(now, days);
+  // The footprint's eligible count uses the batch delete's own predicate, so an armed sweep
+  // always has at least one removable row: the lane cannot sit armed with nothing to do.
+  const trigger = notificationEventsTriggerState(
+    notificationEventsFootprint(cutoffIso, notificationEventsTriggerRows(), notificationEventsTriggerBytes())
+  );
+  if (!trigger.armed) return 0; // the table has not become a problem the sweep can act on
+  console.log(
+    `[notification-events-retention] armed by ${trigger.reason}: rows=${trigger.rows} ` +
+      `eligible=${trigger.eligibleRows} bytes=${trigger.bytes}`
+  );
+  return sweepBatches((limit) => sweepNotificationEventsBatch(cutoffIso, limit));
+}
+
+export async function runNotificationEventsRetentionIfDue(now: number = Date.now()): Promise<number | null> {
+  return runDueSweep(
+    "notification-events-retention",
+    NOTIFICATION_EVENTS_LAST_RUN_KEY,
+    now,
+    () => sweepNotificationEventsRetention(now)
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Aggregate entry — called from runApiHealthLogRetentionIfDue (db-health-retention.ts) so the
 // scheduler's single periodic "api-health-log-retention" lane drives all of it.  Each sweep is
 // independently due-gated (own watermark) and error-isolated; this function never throws.
@@ -393,4 +618,5 @@ export async function runOd4TelemetryRetentionIfDue(now: number = Date.now()): P
   await runProviderDispatchAttemptsRetentionIfDue(now);
   await runProviderUsageOutboxRetentionIfDue(now);
   await runSecIngestTaskAttemptsRetentionIfDue(now);
+  await runNotificationEventsRetentionIfDue(now);
 }
