@@ -101,7 +101,7 @@ const coveredExtra = (process.env.BACKFILL_EMBED_REV_COVER ?? "")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget, parseEmbedRevSymbolScope, planEmbedRevScope, DEFAULT_EMBED_REV_TOKENS_PER_ROW } =
+const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget, parseEmbedRevSymbolScope, planEmbedRevScope, embedRevScopeCompleted, DEFAULT_EMBED_REV_TOKENS_PER_ROW } =
   await import("../src/lib/rag/embed-rev-backfill");
 const { vectorWriteBackendOrNull } = await import("../src/lib/vector-store/qdrant-write");
 
@@ -177,41 +177,85 @@ if (symbols.length > 0) {
   const unfilteredDocTypes = DEFAULT_CORPUS_REEMBED_DOC_TYPES.filter(
     (docType) => !corpusReembedDocTypeHonorsSymbolFilter(docType)
   );
-  console.log(`[backfill-embed-rev] measuring the scope with a scoped dry run (no writes, no provider calls)...`);
-  const dry = await runCorpusReembedDryRun({ userId, symbols, docTypes: scopedDocTypes });
-  if (!dry.acquired || !dry.result) {
-    console.error(
-      "[backfill-embed-rev] REFUSED: the scoped dry run could not take the RAG_REINDEX lease " +
-        "(another corpus re-embed holds it).  Rerun when the lease is free."
+  if (!execute) {
+    // The scope measurement reads the scoped candidate corpus and holds the RAG_REINDEX lease
+    // while it does, which delays the report and blocks an admin re-embed; a plain dry run must
+    // not do that (Kody's finding on #5545).  The execute path measures it, and its refusal
+    // below names the caps the scope needs.
+    console.log(
+      "[backfill-embed-rev] scope not measured in dry-run mode (the measurement scans the scoped " +
+        "candidate corpus under the RAG_REINDEX lease).  Run with --execute to measure it; the " +
+        "refusal below names the caps the scope needs."
     );
-    process.exit(2);
-  }
-  const scopeRows = dry.result.docTypes.reduce((sum, d) => sum + d.candidatesSeen, 0);
-  const scopeEmbeds = dry.result.docTypes.reduce((sum, d) => sum + d.embedded, 0);
-  scopePlan = planEmbedRevScope({
-    symbols,
-    docTypes: scopedDocTypes,
-    unfilteredDocTypes,
-    scopeRows,
-    scopeEmbeds,
-    maxRows: budget.maxRows,
-    maxEstimatedTokens: budget.maxEstimatedTokens,
-    tokensPerRow: DEFAULT_EMBED_REV_TOKENS_PER_ROW
-  });
-  console.log(
-    `[backfill-embed-rev] scope measured: rows=${scopePlan.scopeRows} needing-an-embed=${scopePlan.scopeEmbeds} ` +
-      `reused-in-space=${scopeRows - scopeEmbeds}`
-  );
-  for (const note of scopePlan.notes) console.log(`[backfill-embed-rev] scope note: ${note}`);
-  if (execute && !scopePlan.capsCoverScope) {
-    console.error(
-      `[backfill-embed-rev] REFUSED: this invocation's caps do not cover the scope of ${scopePlan.scopeRows} rows. ` +
-        `BACKFILL_EMBED_REV_MAX_ROWS=${budget.maxRows} (needs >= ${scopePlan.requiredMaxRows}), ` +
-        `BACKFILL_EMBED_REV_MAX_TOKENS=${budget.maxEstimatedTokens} (needs >= ${scopePlan.requiredMaxTokens}). ` +
-        "A scoped run rescans the scope from the start, so a smaller cap would re-visit rows that are " +
-        "already embedded and embed nothing."
+  } else {
+    console.log(`[backfill-embed-rev] measuring the scope with a scoped dry run (no writes, no provider calls)...`);
+    const dry = await runCorpusReembedDryRun({ userId, symbols, docTypes: scopedDocTypes });
+    if (!dry.acquired || !dry.result) {
+      console.error(
+        "[backfill-embed-rev] REFUSED: the scoped dry run could not take the RAG_REINDEX lease " +
+          "(another corpus re-embed holds it).  Rerun when the lease is free."
+      );
+      process.exit(2);
+    }
+    const scopeRows = dry.result.docTypes.reduce((sum, d) => sum + d.candidatesSeen, 0);
+    const scopeEmbeds = dry.result.docTypes.reduce((sum, d) => sum + d.embedded, 0);
+    scopePlan = planEmbedRevScope({
+      symbols,
+      docTypes: scopedDocTypes,
+      unfilteredDocTypes,
+      scopeRows,
+      scopeEmbeds,
+      maxRows: budget.maxRows,
+      maxEstimatedTokens: budget.maxEstimatedTokens,
+      tokensPerRow: DEFAULT_EMBED_REV_TOKENS_PER_ROW
+    });
+    console.log(
+      `[backfill-embed-rev] scope measured: rows=${scopePlan.scopeRows} needing-an-embed=${scopePlan.scopeEmbeds} ` +
+        `reused-in-space=${scopeRows - scopeEmbeds}`
     );
-    process.exit(2);
+    for (const note of scopePlan.notes) console.log(`[backfill-embed-rev] scope note: ${note}`);
+    if (!scopePlan.capsCoverScope) {
+      console.error(
+        `[backfill-embed-rev] REFUSED: this invocation's caps do not cover the scope of ${scopePlan.scopeRows} rows. ` +
+          `BACKFILL_EMBED_REV_MAX_ROWS=${budget.maxRows} (needs >= ${scopePlan.requiredMaxRows}), ` +
+          `BACKFILL_EMBED_REV_MAX_TOKENS=${budget.maxEstimatedTokens} (needs >= ${scopePlan.requiredMaxTokens}). ` +
+          "A scoped run rescans the scope from the start, so a smaller cap would re-visit rows that are " +
+          "already embedded and embed nothing."
+      );
+      process.exit(2);
+    }
+    // The scope must actually match rows: an empty scope would report COMPLETE without embedding
+    // anything (Kody's finding on #5545).
+    if (scopePlan.scopeRows === 0) {
+      console.error(
+        `[backfill-embed-rev] REFUSED: the symbol scope matched no corpus rows at all ` +
+          `(symbols=${symbols.join(",")}).  A scope that matches nothing is a typo or a symbol the ` +
+          "corpus does not hold, not a finished campaign."
+      );
+      process.exit(2);
+    }
+    // The daily text budget is a rolling 24-hour window, so off-hours do not create headroom: the
+    // scope's texts are measured against what the window has LEFT right now (Kody's finding on
+    // #5545).  The cap is RAG_INGEST_MAX_TEXTS_PER_DAY (Admin > Operations override > env > 40,000).
+    const { ingestMaxTextsPerDay } = await import("../src/lib/vector-db");
+    const { usedIngestEmbedWindowsLast24h } = await import("../src/lib/rag-metering");
+    const sinceIso = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+    const used = usedIngestEmbedWindowsLast24h(userId, sinceIso);
+    const limit = ingestMaxTextsPerDay();
+    const headroom = Math.max(0, limit - used);
+    console.log(
+      `[backfill-embed-rev] daily text budget: used=${used} limit=${limit} headroom=${headroom} ` +
+        `(rolling 24h; the scope needs ${scopePlan.scopeEmbeds})`
+    );
+    if (scopePlan.scopeEmbeds > headroom) {
+      console.error(
+        `[backfill-embed-rev] REFUSED: the scope needs ${scopePlan.scopeEmbeds} embedded texts and the rolling ` +
+          `24-hour budget has ${headroom} left (used ${used} of ${limit}).  Off-hours do not create headroom in a ` +
+          "rolling window.  Raise RAG_INGEST_MAX_TEXTS_PER_DAY (Admin > Operations > server knob, or the env) " +
+          "and rerun, or run the scope when the window has rolled."
+      );
+      process.exit(2);
+    }
   }
 }
 
@@ -242,7 +286,13 @@ function printPlan(plan: Awaited<ReturnType<typeof planEmbedRevBackfill>>): void
 const outcome = await runEmbedRevBackfill({
   execute,
   userId,
-  budget,
+  // A scoped run is bounded by the SCOPE's own required caps, not by the operator's larger ones:
+  // the driver would otherwise re-list the scope from the start after the first pass and charge
+  // the re-visited rows against the invocation's budget until the caps tripped (Kody's finding on
+  // #5545).  With the scope's exact caps the invocation makes ONE pass and ends.
+  budget: scopePlan
+    ? { ...budget, maxRows: scopePlan.requiredMaxRows, maxEstimatedTokens: scopePlan.requiredMaxTokens }
+    : budget,
   planOptions: { coveredSources: coveredExtra },
   runner: execute
     ? async (maxDocs, remainingDocs) => {
@@ -293,7 +343,7 @@ console.log(
 // The scope is done when the run embedded at least as many rows as the scoped dry run said the
 // scope needed, so that is what decides the exit code for a scoped run.
 if (execute && scopePlan) {
-  const scopeCovered = outcome.embedded >= scopePlan.scopeEmbeds;
+  const scopeCovered = embedRevScopeCompleted(scopePlan, outcome.embedded);
   console.log(
     `[backfill-embed-rev] scope ${scopeCovered ? "COMPLETE" : "INCOMPLETE"}: ` +
       `embedded=${outcome.embedded} scope-needed=${scopePlan.scopeEmbeds} ` +

@@ -32,6 +32,7 @@
 // with a mocked embed path and no network.
 
 import { audit, getDb, getInternalSetting, setInternalSetting } from "../db";
+import { normalizeSymbol } from "../money";
 import { isSqliteBusy } from "../sqlite-event-loop";
 import {
   activeEmbeddingModel,
@@ -201,8 +202,10 @@ export interface EmbedRevScopePlan {
   scopeRows: number;
   /** Rows under the scope that would still need an embed (the dry run's own count). */
   scopeEmbeds: number;
-  /** True when the run advances NO watermark at all (every covered docType honours the filter). */
-  advancesCorpusWatermark: boolean;
+  /** True when AT LEAST ONE corpus watermark advances under this run: the covered docTypes that
+   *  ignore the symbol filter keep their own cursor even under a scope.  False means the run
+   *  advances no watermark at all. */
+  advancesAnyCorpusWatermark: boolean;
   /** Every invocation restarts the scope scan at the beginning. */
   rescansFromStart: true;
   /** Row cap that lets ONE invocation cover the scope. */
@@ -257,13 +260,21 @@ export function planEmbedRevScope(input: {
     watermarkDocTypes,
     scopeRows,
     scopeEmbeds,
-    advancesCorpusWatermark: watermarkDocTypes.length > 0,
+    advancesAnyCorpusWatermark: watermarkDocTypes.length > 0,
     rescansFromStart: true,
     requiredMaxRows,
     requiredMaxTokens,
     capsCoverScope,
     notes
   };
+}
+
+/**
+ * Whether a scoped run finished its scope.  An EMPTY scope is not a finished campaign: it matched
+ * no corpus rows at all, so nothing was embedded and nothing was covered (Kody's finding on #5545).
+ */
+export function embedRevScopeCompleted(plan: EmbedRevScopePlan, embedded: number): boolean {
+  return plan.scopeRows > 0 && embedded >= plan.scopeEmbeds;
 }
 
 // ── Watermark (settings table, durable across restarts) ─────────────────────────
@@ -304,7 +315,9 @@ export function readEmbedRevWatermark(targetEmbedRevision: string): EmbedRevWate
 export function parseEmbedRevSymbolScope(raw: string | undefined | null): string[] {
   const seen = new Set<string>();
   for (const part of String(raw ?? "").split(",")) {
-    const symbol = part.trim().toUpperCase();
+    // The corpus's own symbol normalizer, not a second copy of it: a scope that normalizes
+    // differently from the corpus would match no rows at all (Kody's finding on #5545).
+    const symbol = normalizeSymbol(part);
     if (symbol) seen.add(symbol);
   }
   return [...seen].sort();

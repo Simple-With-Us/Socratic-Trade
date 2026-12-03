@@ -186,7 +186,7 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
     });
     // A scoped run neither reads nor writes the corpus watermark, so a later full-corpus run
     // resumes from its own cursor: the scope is NOT a watermark reset.
-    expect(plan.advancesCorpusWatermark).toBe(false);
+    expect(plan.advancesAnyCorpusWatermark).toBe(false);
     expect(plan.rescansFromStart).toBe(true);
     expect(plan.symbols).toEqual(["CVX", "DIS"]);
     expect(plan.scopeRows).toBe(18_463);
@@ -231,6 +231,30 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
     expect(empty.requiredMaxRows).toBe(1);
   });
 
+  it("does not call an empty scope a finished campaign", async () => {
+    const { planEmbedRevScope, embedRevScopeCompleted } = await import("../src/lib/rag/embed-rev-backfill");
+    const empty = planEmbedRevScope({
+      symbols: ["NOSUCHTICKER"],
+      docTypes: ["sec-filings"],
+      scopeRows: 0,
+      scopeEmbeds: 0,
+      maxRows: 1_000,
+      maxEstimatedTokens: 1_000_000
+    });
+    // Nothing matched, so nothing was embedded — and that is not a finished scope.
+    expect(embedRevScopeCompleted(empty, 0)).toBe(false);
+    const covered = planEmbedRevScope({
+      symbols: ["CVX"],
+      docTypes: ["sec-filings"],
+      scopeRows: 100,
+      scopeEmbeds: 40,
+      maxRows: 1_000,
+      maxEstimatedTokens: 1_000_000
+    });
+    expect(embedRevScopeCompleted(covered, 40)).toBe(true);
+    expect(embedRevScopeCompleted(covered, 39)).toBe(false);
+  });
+
   it("names the docTypes whose watermark a scoped run DOES advance", async () => {
     const { planEmbedRevScope } = await import("../src/lib/rag/embed-rev-backfill");
     // The symbol-honoring set advances no watermark at all.
@@ -242,7 +266,7 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
       maxRows: 1_000,
       maxEstimatedTokens: 1_000_000
     });
-    expect(honoring.advancesCorpusWatermark).toBe(false);
+    expect(honoring.advancesAnyCorpusWatermark).toBe(false);
     expect(honoring.watermarkDocTypes).toEqual([]);
 
     // A docType that IGNORES the symbol filter keeps its own cursor even under a scope, and the
@@ -255,7 +279,7 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
       maxRows: 1_000,
       maxEstimatedTokens: 1_000_000
     });
-    expect(unfiltered.advancesCorpusWatermark).toBe(true);
+    expect(unfiltered.advancesAnyCorpusWatermark).toBe(true);
     expect(unfiltered.watermarkDocTypes).toEqual(["experience-memory"]);
     expect(unfiltered.notes.join(" ")).toContain("experience-memory");
     expect(unfiltered.notes.join(" ")).not.toContain("it neither reads nor writes the corpus watermark");
