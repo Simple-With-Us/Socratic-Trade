@@ -17,7 +17,9 @@ export type SecUniverseInclusionReason = (typeof SEC_UNIVERSE_INCLUSION_REASONS)
 // measurements ("live") or converter placeholders/sentinels ("sentinel", e.g. exchange:"UNKNOWN",
 // marketCapUsd:1, dollarVolumeUsd:1 — see convert-universe-manifest-v1-to-v2.ts). Introduced
 // 2026-07-19 so downstream consumers can distinguish the two without re-deriving the
-// exchange==="UNKNOWN"-and-cap===1 heuristic by hand.
+// exchange==="UNKNOWN"-and-cap===1 heuristic by hand. The validator rejects a sentinel-stamped
+// issuer with a blocking ("error"-severity) issue: the stamp exists so placeholder data is
+// recognized and refused, never accepted as schema-valid.
 export const SEC_UNIVERSE_DATA_QUALITIES = ["sentinel", "live"] as const;
 export type SecUniverseDataQuality = (typeof SEC_UNIVERSE_DATA_QUALITIES)[number];
 
@@ -254,6 +256,12 @@ export function validateSecUniverseManifest(
       );
     } else if (typeof issuer.dataQuality !== "string" || !DATA_QUALITIES.has(issuer.dataQuality)) {
       add("data_quality", `${path}.dataQuality`, "dataQuality must be \"sentinel\" or \"live\" when present");
+    } else if (issuer.dataQuality === "sentinel") {
+      add(
+        "data_quality_sentinel",
+        `${path}.dataQuality`,
+        "dataQuality \"sentinel\" marks converter placeholder data (e.g. exchange \"UNKNOWN\", marketCapUsd 1, dollarVolumeUsd 1), not a live measurement — a manifest carrying sentinel-stamped issuers must not be accepted; regenerate it from live provider data"
+      );
     }
     if (typeof issuer.inclusionReason !== "string" || !INCLUSION_REASONS.has(issuer.inclusionReason)) {
       add("inclusion_reason", `${path}.inclusionReason`, "inclusionReason must use a supported, non-sensitive category");

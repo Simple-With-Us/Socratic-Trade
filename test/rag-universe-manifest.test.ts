@@ -137,13 +137,29 @@ describe("SEC/RAG frozen universe acceptance", () => {
 
   // dataQuality (added 2026-07-19): machine-checkable marker distinguishing converter sentinel
   // placeholders (exchange:"UNKNOWN", marketCapUsd:1, dollarVolumeUsd:1) from genuine measurements.
+  // Hardened 2026-12-02 (ST-3852 follow-up): an explicit "sentinel" stamp is a blocking
+  // validation error, not a schema-valid state — only "live" (or the legacy missing-field
+  // warning) can pass.
   describe("dataQuality", () => {
-    it("accepts an explicit \"sentinel\" or \"live\" value with zero issues", () => {
+    it("accepts an explicit \"live\" value with zero issues", () => {
+      const value = manifest([issuer(1, "0000000001", "AAA")]);
+
+      expect(validateSecUniverseManifest(value, { expectedIssuerCount: 1 })).toEqual([]);
+    });
+
+    it("rejects an explicit \"sentinel\" stamp as a blocking error", () => {
       const sentinelIssuer: SecUniverseIssuer = { ...issuer(1, "0000000001", "AAA"), dataQuality: "sentinel" };
       const value = manifest([sentinelIssuer]);
       value.issuerSha256 = hashSecUniverseIssuers(value.issuers);
 
-      expect(validateSecUniverseManifest(value, { expectedIssuerCount: 1 })).toEqual([]);
+      const issues = validateSecUniverseManifest(value, { expectedIssuerCount: 1 });
+      expect(issues).toEqual([
+        expect.objectContaining({ code: "data_quality_sentinel", path: "$.issuers[0].dataQuality" })
+      ]);
+      // Blocking, not advisory: the seeder's loadManifest() refuses any manifest whose
+      // blockingUniverseValidationIssues() is non-empty, so a sentinel-stamped manifest can
+      // no longer be consumed as if it were live data.
+      expect(blockingUniverseValidationIssues(issues)).toHaveLength(1);
     });
 
     it("back-compat: a manifest frozen before this field existed gets a non-blocking warning, not a validation failure", () => {
