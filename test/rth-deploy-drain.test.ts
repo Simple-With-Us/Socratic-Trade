@@ -155,4 +155,24 @@ describe("rth-deploy-drain.sh range detection (OPS-1150)", () => {
     expect(result.triggers).toBe("");
     expect(result.status).toBe(0);
   });
+
+  it("holds a mixed range during regular US equity hours without reaching the trigger", () => {
+    // The latch checks image-noop BEFORE market hours, so a docs-only head over a queued runtime
+    // change during regular hours is: head rc 3 (the head commit is docs-only) and pending rc 2
+    // (the pending range is a runtime change and it is still regular hours).  The pending rc 2 is a
+    // HOLD, not a go — the build would be refused anyway, and the drain must not trigger it.
+    const fixture = makeFixture("3", "2");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead);
+    expect(result.stderr).toContain("still regular US equity hours");
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(0);
+  });
+
+  it("fails when the pending-range latch evaluation breaks", () => {
+    const fixture = makeFixture("3", "1");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead);
+    expect(result.stderr).toContain("latch evaluator exited 1");
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
 });

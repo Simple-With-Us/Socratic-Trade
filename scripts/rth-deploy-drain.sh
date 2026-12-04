@@ -110,6 +110,19 @@ if [ -n "$PENDING_FILES" ]; then
     log "$NOOP_OUT"
     exit 0
   fi
+  if [ "$NOOP_RC" -eq 2 ]; then
+    # The latch checks image-noop BEFORE market hours, so a RUNTIME pending range during regular
+    # hours exits 2 here.  That is a hold, not a go: the build would be refused anyway, and the
+    # drain must not trigger it (Jet's finding on #5550).
+    log "live is behind and the pending diff is a runtime change, but it is still regular US equity hours; not nudging Coolify"
+    log "$NOOP_OUT"
+    exit 0
+  fi
+  if [ "$NOOP_RC" -ne 0 ]; then
+    log "error: latch evaluator exited $NOOP_RC for the pending range; not nudging Coolify"
+    log "$NOOP_OUT"
+    exit 1
+  fi
 fi
 log "live $LIVE_SHA is behind $EXPECTED_SHA; nudging Coolify"
 
