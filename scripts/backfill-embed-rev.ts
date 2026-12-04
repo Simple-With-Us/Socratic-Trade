@@ -370,8 +370,10 @@ if (execute && scopePlan) {
   // second time. On 2026-12-04 two partial scans of an 18,604-row scope were added up to 18,605
   // and the receipt said COMPLETE while the measurement had said 7,342 rows still needed an
   // embed. The driver keeps the furthest scan per docType; those counts are summed here.
+  // A scan that ended on an error is never COMPLETE, whatever the coverage: nothing says that
+  // scan reached the end of its docType's candidate list (Kody's finding on #5552).
   const covered = embedRevScopeRowsCovered(outcome);
-  const scopeCovered = embedRevScopeCompleted(scopePlan, covered);
+  const scopeCovered = embedRevScopeCompleted(scopePlan, covered, outcome.abortedDocTypes);
   // Two notes an operator has to read before the receipt, each saying why its numbers are not
   // what they look like. Log lines carry plain spaces.
   if (outcome.slices > 1) {

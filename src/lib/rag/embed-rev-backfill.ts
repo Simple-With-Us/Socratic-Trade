@@ -288,9 +288,20 @@ export function planEmbedRevScope(input: {
  * of an 18,604-row scope summed to 18,605 and the script printed COMPLETE while its own measurement
  * said 7,342 rows still needed an embed.  `visited` therefore comes from
  * `embedRevScopeRowsCovered`, which keeps the furthest scan of each docType.
+ *
+ * A run is never COMPLETE while the FURTHEST scan of one of its docTypes ended on an error
+ * (`EmbedRevRunOutcome.abortedDocTypes`), whatever its coverage says: that scan stopped wherever the
+ * error struck, so nothing says it reached the end of that docType's candidate list, and the
+ * operator rule takes a receipt that names `scan-aborted=` as unfinished (Kody's and Sentry's
+ * findings on #5552).  The argument is optional only for a caller that has no aborted list to
+ * pass; the operator script always passes the run's.
  */
-export function embedRevScopeCompleted(plan: EmbedRevScopePlan, visited: number): boolean {
-  return plan.scopeRows > 0 && visited >= plan.scopeRows;
+export function embedRevScopeCompleted(
+  plan: EmbedRevScopePlan,
+  visited: number,
+  scanAborted: readonly string[] = []
+): boolean {
+  return plan.scopeRows > 0 && visited >= plan.scopeRows && scanAborted.length === 0;
 }
 
 /**
@@ -343,9 +354,12 @@ export function formatEmbedRevScopeReceipt(input: {
   // A run with no measurable time has no rate to report: zero is honest, Infinity is not.
   const textsPerMinute = minutes > 0 ? Math.round(input.embedded / minutes) : 0;
   // The receipt and the exit code must agree: the exit code is 0 only when the scope was
-  // covered AND the terminal record landed, so the verdict is exactly that.
+  // covered AND the terminal record landed AND no furthest scan was cut short, so the verdict is
+  // exactly that.  The abort term is repeated here so that no caller can print COMPLETE on a line
+  // that also names an aborted scan.
   const terminalRecordPersisted = input.terminalRecordPersisted ?? true;
-  const clean = input.complete && terminalRecordPersisted;
+  const scanAborted = input.scanAborted ?? [];
+  const clean = input.complete && terminalRecordPersisted && scanAborted.length === 0;
   const parts = [
     `scope ${clean ? "COMPLETE" : "INCOMPLETE"}`,
     `symbols=${input.plan.symbols.join(",")}`,

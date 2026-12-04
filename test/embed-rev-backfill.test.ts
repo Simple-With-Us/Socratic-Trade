@@ -450,6 +450,17 @@ describe("formatEmbedRevScopeReceipt (ST-4682 OD-6)", () => {
       scanAborted: ["earningscalls-transcripts", "sec-filings"]
     });
     expect(several).toContain("scan-aborted=earningscalls-transcripts,sec-filings");
+    // A caller that says complete beside an aborted scan is corrected on the line: the word and
+    // the field cannot disagree (Kody's finding on #5552).
+    const contradiction = formatEmbedRevScopeReceipt({
+      ...singleSlice,
+      slices: 1,
+      complete: true,
+      reason: "budget-rows",
+      scanAborted: ["sec-filings"]
+    });
+    expect(contradiction).toContain("scope INCOMPLETE");
+    expect(contradiction).toContain("scan-aborted=sec-filings");
   });
 });
 
@@ -572,6 +583,43 @@ describe("runEmbedRevBackfill driver", () => {
     expect(runB.embedded + runB.reused).toBeGreaterThanOrEqual(plan.scopeRows);
     expect(embedRevScopeRowsCovered(runB)).toBe(700);
     expect(embedRevScopeCompleted(plan, embedRevScopeRowsCovered(runB))).toBe(false);
+  });
+
+  it("is not judged COMPLETE while the furthest scan of a docType ended on an error, whatever its coverage", async () => {
+    // Kody's and Sentry's findings on #5552: the verdict read the coverage alone, so a scan that
+    // died after covering as many rows as the scope measured could still print COMPLETE.
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { planEmbedRevScope, runEmbedRevBackfill, embedRevScopeRowsCovered, embedRevScopeCompleted } =
+      await import("../src/lib/rag/embed-rev-backfill");
+    const plan = planEmbedRevScope({
+      symbols: ["CVX"],
+      docTypes: ["sec-filings", "earningscalls-transcripts"],
+      scopeRows: 800,
+      scopeEmbeds: 700,
+      maxRows: 800,
+      maxEstimatedTokens: 1_000_000
+    });
+
+    // The coverage meets the scope row for row, and the furthest filings scan died. Nothing says
+    // that scan reached the end of its list, so the scope is not called finished.
+    const diedAtTheEnd: PlaybackReport[] = [
+      { covered: { "sec-filings": 700, "earningscalls-transcripts": 100 }, aborted: ["sec-filings"], failed: 1 }
+    ];
+    const run = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(diedAtTheEnd), budget: playbackBudget(diedAtTheEnd) });
+    expect(embedRevScopeRowsCovered(run)).toBe(800);
+    expect(run.abortedDocTypes).toEqual(["sec-filings"]);
+    expect(embedRevScopeCompleted(plan, embedRevScopeRowsCovered(run), run.abortedDocTypes)).toBe(false);
+
+    // The same run with the scan ending on its list is COMPLETE, and the verdict shows it.
+    const endedOnItsList: PlaybackReport[] = [
+      { covered: { "sec-filings": 700, "earningscalls-transcripts": 100 } }
+    ];
+    const fine = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(endedOnItsList), budget: playbackBudget(endedOnItsList) });
+    expect(fine.abortedDocTypes).toEqual([]);
+    expect(embedRevScopeCompleted(plan, embedRevScopeRowsCovered(fine), fine.abortedDocTypes)).toBe(true);
+    // A caller that passes no aborted list gets the coverage verdict alone.
+    expect(embedRevScopeCompleted(plan, 800)).toBe(true);
+    expect(embedRevScopeCompleted(plan, 800, ["sec-filings"])).toBe(false);
   });
 
   it("keeps the scope's own coverage when the driver's follow-up slice re-covers one row of it", async () => {
