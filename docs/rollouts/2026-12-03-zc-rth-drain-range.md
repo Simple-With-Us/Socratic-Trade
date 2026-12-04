@@ -6,8 +6,9 @@
 
 - `scripts/rth-deploy-drain.sh` — the first latch evaluation no longer decides on the HEAD commit's diff alone.  The latch resolves the changed files of ONE commit when `CHANGED_FILES` is unset, so a docs-only HEAD on top of a queued runtime change made the drain exit 0 with "HEAD is image-noop / docs-only; not nudging Coolify" — a silent no-op with the runtime change still undeployed.  A docs-only HEAD is now only a note; the PENDING RANGE (serving revision → `origin/main`) is what decides, and that is evaluated below against the live sha.  The RTH-hours exit (code 2) still short-circuits, and an evaluator failure still exits 1.
 - `scripts/rth-deploy-drain.sh` — the PENDING-RANGE evaluation now handles all three of the latch's exit codes instead of only the image-noop one.  A pending range of exit code 2 is a HOLD (the build would be refused during regular hours, so the drain must not trigger it) and any other nonzero exit is an error (exit 1), so an in-hours runtime range can never fall through to the deployment trigger.  Jet's must-fix edge on the first version of this PR: the latch checks image-noop BEFORE market hours, so a docs-only head over a queued runtime change during regular hours is head exit 3 and pending exit 2 — and the pending branch handled only 3.
+- `scripts/rth-deploy-drain.sh` — the pending RANGE is now computed fail-closed.  The `git diff` between the serving revision and the expected one had its failure swallowed, so an unfetchable serving revision made the range look EMPTY, which skipped the pending-latch evaluation entirely and reached the trigger with nothing checked (Jet's finding on #5550).  A range that cannot be computed now fails the job, and a range that computes to EMPTY (two revisions with the same tree) is a skip rather than a nudge.
 - `scripts/rth-deploy-drain.sh` — one stray em-dash replaced with `--`.  The file's own header says to keep it ASCII, and the repo's operator-script rule says the same.
-- `test/rth-deploy-drain.test.ts` — the mixed-range regression, in five cases: a docs-only head over a queued runtime change reaches the trigger; a docs-only pending range skips; an in-hours runtime range stays latched; a mixed range during regular hours holds (head exit 3, pending exit 2) without reaching the trigger; and a broken pending-range evaluation fails the job instead of nudging.  The drain, the latch and the trigger are all stubs (a fake `npx` for the latch, a fake `curl` for the health probe and the trigger, a failing `gh` so the hook-redelivery lever cannot run), so the test touches no webhook, no deploy and no network.
+- `test/rth-deploy-drain.test.ts` — the mixed-range regression, in seven cases: a docs-only head over a queued runtime change reaches the trigger; a docs-only pending range skips; an in-hours runtime range stays latched; a mixed range during regular hours holds (head exit 3, pending exit 2) without reaching the trigger; an unresolvable serving revision fails the job without reaching the trigger; a range that computes to empty is skipped; and a broken pending-range evaluation fails the job.
 
 ## Decisions & Trade-offs
 
@@ -18,7 +19,7 @@
 ## Verification State
 
 ```
-npx vitest run test/rth-deploy-drain.test.ts     # 5 passed
+npx vitest run test/rth-deploy-drain.test.ts     # 7 passed
 bash -n scripts/rth-deploy-drain.sh              # ok
 npx tsc --noEmit                                 # (see the PR's verify run)
 npm run lint                                     # (see the PR's verify run)
@@ -35,4 +36,5 @@ The mixed-range case fails against the unfixed script (the drain stops at the he
 
 - With `CHANGED_FILES` unset, the latch resolves the changed files of a SINGLE commit (the head), so its image-noop answer is a statement about that commit, never about the range between the serving revision and `origin/main`.  Any caller that treats it as a range answer will skip work it should have done.
 - The drain's own second latch evaluation (over `CHANGED_FILES`) was already correct — the range answer existed and was simply unreachable when the head evaluation exited first.
+- The range itself has to be computed before it can be judged: swallowing the `git diff` failure turned "unknown" into "empty", and an empty range is the one answer that skips every check.
 - The latch checks image-noop BEFORE the market-hours check, so its exit codes are not in the order a reader would guess: a docs-only change during regular hours exits 3 (image-noop), never 2.  Every caller that branches on the latch's exit code has to handle 3 and 2 separately, because either can be the answer for the same clock.
