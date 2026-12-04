@@ -40,3 +40,49 @@ The new lease case fails against the unfixed lease with the production error (`O
 
 - The production image was still on 2f4a34068 while `main` was at d377ff5e3: the two merges landed during regular US equity hours, the Dockerfile's RTH latch refused the image build, and the 21:20Z drain could not nudge Coolify (all three of its levers were closed).  The campaign was therefore run against `main`'s exact driver bytes staged into the container, byte-verified, with the previous files kept for restoration.
 - Four campaign attempts died the same way before the fixes.  The scope measurement takes about six minutes, longer than the lease's five-minute TTL, and the heartbeat's renewal write could not land: the lease row after an attempt still named the campaign's own holder with its ORIGINAL expiry, which is the evidence that no renewal ever landed.  The instrumented renewal showed why — the heartbeat's timer never fired, because the candidate scan holds the event loop in one synchronous stretch, so the timer could not run at all.  A separate lease-holder probe in the same container, against a different lease group, renewed a dozen times without trouble, which isolated the difference to the scan.
+
+## A false COMPLETE (2026-12-04)
+
+**Context & Objective.**  The first campaign run after the deploy above printed `scope COMPLETE` for a scope its own measurement had just said still needed work.  These are the lines that matter, in order:
+
+```
+[backfill-embed-rev] scope measured: rows=18604 needing-an-embed=7342 reused-in-space=11262
+[corpus-reembed] sec-filings run failed: database is locked
+execute finished: reason=budget-rows slices=2 embedded=86 reused=18519 failed=2 rowsConsumed=18605 ...
+scope COMPLETE symbols=CVX,DIS,EOG,MDT,SPCX,VZ,XEL,XOM docTypes=sec-filings,earningscalls-transcripts visited=18605 embedded=86 reused=18519 scope-rows=18604 scope-needed-an-embed=7342 elapsedMs=155045 textsPerMinute=33 invocationMs=379515 terminalRecord=persisted reason=budget-rows
+```
+
+The verdict was `embedded + reused >= scopeRows`, read from the invocation's totals.  A scoped run never resumes from a watermark, so each of its slices rescans the scope from the start and a later slice reports the rows an earlier one covered again.  The sec-filings scan ended on `database is locked` (the run counts two failures, one per slice); the per-docType catch adds that single failure and lets the run carry on, and the slice came back as an ordinary result, so the driver started another.  Two partial scans added up to 18,605 against a scope of 18,604, and the receipt called the scope complete while 7,342 of its rows had never been reached.
+
+### Changes Made
+
+- `src/lib/rag/embed-rev-backfill.ts` — The driver keeps what a run COVERED apart from its totals.  `coveredByDocType` is optional on a slice result (the rows one continuous scan classified as embedded or already in the space, per docType) and required on the run's outcome, where it holds each docType's FURTHEST single slice: a per-key maximum across the slices, never a sum.  `abortedDocTypes` on the outcome lists the docTypes whose furthest scan ended on an error, sorted and unique.  `embedRevScopeCompleted(plan, visited)` now takes the rows covered once, and the new `embedRevScopeRowsCovered(outcome)` sums the per-docType coverage, falling back to `embedded + reused` only when no slice reported one (a dry run, a lease-busy stop, a runner that predates the field).  The receipt takes `slices` (printed as `slices=`) and `scanAborted` (printed as `scan-aborted=`, last on the line, only when the list is not empty).
+- `src/lib/rag/corpus-reembed.ts` — `abortedReason` on `DocTypeRunState` and on `CorpusReembedDocTypeResult`: the message the run logged, set in the generic branch of the per-docType catch and present on a result only when that scan ended on an error.  A result whose scan ended on its candidate list keeps the shape it always had.  The control flow is unchanged and the reason is never persisted.
+- `scripts/backfill-embed-rev.ts` — The runner closure reports each docType's coverage (`embedded + reusedInSpace`) and the docTypes whose scan it aborted.  The verdict is `embedRevScopeCompleted(scopePlan, embedRevScopeRowsCovered(outcome))`.  One note line is printed before the receipt when more than one slice ran, and another when a scan was aborted.  The exit-code rule is exactly what it was: covered, and the terminal record persisted.  The script's comments are ASCII now (five em dashes became ` - `).
+- `test/embed-rev-backfill.test.ts` — Eight new cases, and the verdict's three-argument calls updated.  The per-docType maximum (two slices reporting 400 then 700 filings give 700, while the totals are 1,300); the verdict on a two-slice run (900 texts with 800 covered is complete, 900 texts with 700 covered is not); the one-row follow-up slice a clean scoped run makes; the aborted flag's life across slices; the totals fallback; and the receipt's `visited`, `slices=` and `scan-aborted=`.
+- `test/corpus-reembed.test.ts` — One new case: the filings scan's candidate listing throws a plain (non-lock) error, the filings result carries `abortedReason` with the message the run logged and one failure, the transcripts docType still runs to the end of its list with no reason on its result, and the run's persisted record does not contain the message.
+
+### Decisions & Trade-offs
+
+- Coverage is the furthest scan of each docType, not a union of the slices.  The scans are deterministic (filings by `rowid`, transcripts by `symbol, fiscal_year, fiscal_quarter`), so the furthest one slice reached is exactly what the run covered; a union could not be computed from counts alone.
+- The aborted flag belongs to the same scan as the coverage.  A docType that aborted in one slice and was scanned to the end of its list in a later one is not reported aborted, and an equal rescan that reached the end clears the flag; a shorter rescan changes nothing.  So coverage and aborted flag never describe two different scans, and a COMPLETE receipt never carries `scan-aborted=`.
+- The runner's control flow is unchanged.  An aborted scan still counts one failure, the run still carries on to its next docType, and a full-corpus run still resumes the aborted docType from its watermark; only the report is new.
+- A clean scoped run still makes a second slice.  The driver hands the runner the scope's own caps (its rows plus one of slack), and a first slice that covers the scope also consumes rows, so the loop goes round once more with ONE document of budget: the follow-up slice covers one row, stops on its document cap, and the run ends on `budget-rows` with `slices=2`.  The verdict is no longer fooled by that, because it reads the coverage; the extra slice costs one row and is left alone here.
+- The operator script is ASCII now.  Five of its comments carried em dashes; the brief for this change required `grep -nP '[^\x00-\x7F]' scripts/backfill-embed-rev.ts` to print nothing, so they became ` - `.
+
+### Verification State
+
+```
+npx tsc --noEmit                                                                  # clean
+npx vitest run test/embed-rev-backfill.test.ts test/corpus-reembed.test.ts        # 49 passed (35 and 14)
+npx eslint src/lib/rag/embed-rev-backfill.ts src/lib/rag/corpus-reembed.ts scripts/backfill-embed-rev.ts test/embed-rev-backfill.test.ts test/corpus-reembed.test.ts    # 0 errors, 2 warnings
+grep -nP '[^\x00-\x7F]' scripts/backfill-embed-rev.ts                             # prints nothing
+```
+
+Both eslint warnings pre-date this change: the unused `planEmbedRevBackfill` binding on the script's import line and the unused `_input` parameter in the runner test's mocked upsert.  The new driver cases have teeth: with the verdict reading the totals again and the per-docType coverage summed instead of kept as a maximum, six of them fail, the two-slice verdict case among them.  The local Node here is v22 while CI pins Node 26, so the `verify` gate remains authoritative.
+
+### Next Steps & Blockers
+
+- The operator rule, corrected: the campaign is finished only when a receipt says COMPLETE from a single-slice run, or when the next invocation's `scope measured` line reads `needing-an-embed=0`.  In practice the second clause is what confirms a finish, because a clean scoped run also reports two slices (see Decisions): a COMPLETE with `slices=1` is out of reach until the driver stops after a completed slice.
+- A receipt that names `scan-aborted=` says the scan of those docTypes covered less than the scope, whatever its totals: take that run as unfinished, whatever the verdict line says.
+- The campaign itself still runs as an off-hours operator step inside the app container, and its receipts are reported in Linear ST-4682.

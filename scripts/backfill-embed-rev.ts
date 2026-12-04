@@ -5,7 +5,7 @@
 // being reused without a re-embed. This script is the OPERATOR ENTRY POINT for draining the
 // stale corpus: DRY-RUN by default (local-DB census only, zero network), `--execute` runs bounded
 // re-embed slices through the EXISTING embed path (corpus-reembed -> storeDocument/storeContexts,
-// so every ledger receipt, daily budget fuse and batch-pacing rule applies — no second write path).
+// so every ledger receipt, daily budget fuse and batch-pacing rule applies - no second write path).
 //
 // Unlike the older scripts in this directory, this one intentionally does NOT read .env.local
 // (strict-Infisical repo policy, 2026-09-18): run it inside the app's secret context (e.g.
@@ -13,13 +13,13 @@
 // database explicitly.
 //
 // `src/lib/db.ts` imports `server-only`, whose exports map resolves to an empty module ONLY under
-// the react-server condition (same requirement as scripts/eval/rag-production-eval.ts — see
+// the react-server condition (same requirement as scripts/eval/rag-production-eval.ts - see
 // scripts/eval/golden/rag-production-golden-v1.json). Invoke as:
 //
 //   NODE_OPTIONS="--conditions react-server" npx tsx scripts/backfill-embed-rev.ts --db <path-to-app.db>
 //       DRY RUN: per-(collection, source) stale counts + estimated embedding calls/tokens.
 //   NODE_OPTIONS="--conditions react-server" npx tsx scripts/backfill-embed-rev.ts --db <path> --execute
-//       Bounded execute: slices until budgets/watermark say stop. Resumable — the settings-table
+//       Bounded execute: slices until budgets/watermark say stop. Resumable - the settings-table
 //       watermark (`embedRevBackfill:progress`) tracks lifetime totals per target revision.
 //
 // Inside the app container the Infisical environment supplies its own NODE_OPTIONS, which
@@ -51,7 +51,7 @@
 // Guards: refuses without --db (no default database path); refuses --execute on a Pinecone write
 // backend (the retired Pinecone-only lane must never be touched); never reads or writes secrets.
 // The LIVE re-embed run against production data is a separate off-hours operator step (ST-4675
-// daily-embed-cap raise first) — running this script with --execute against a live DB spends real
+// daily-embed-cap raise first) - running this script with --execute against a live DB spends real
 // embedding budget and is gated on that coordination.
 import fs from "node:fs";
 import path from "node:path";
@@ -101,7 +101,7 @@ const coveredExtra = (process.env.BACKFILL_EMBED_REV_COVER ?? "")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget, parseEmbedRevSymbolScope, planEmbedRevScope, embedRevScopeCompleted, formatEmbedRevScopeReceipt, DEFAULT_EMBED_REV_TOKENS_PER_ROW } =
+const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget, parseEmbedRevSymbolScope, planEmbedRevScope, embedRevScopeCompleted, embedRevScopeRowsCovered, formatEmbedRevScopeReceipt, DEFAULT_EMBED_REV_TOKENS_PER_ROW } =
   await import("../src/lib/rag/embed-rev-backfill");
 const { vectorWriteBackendOrNull } = await import("../src/lib/vector-store/qdrant-write");
 
@@ -139,7 +139,7 @@ const budget = {
 // the scope from the start on every invocation, because idempotency comes from the embed path's
 // committed-receipt reuse rather than from a cursor.  The rows a previous invocation already
 // embedded are re-visited and still consume this invocation's row and token budget, so one
-// invocation's caps have to cover the WHOLE scope — otherwise the run ends having re-scanned the
+// invocation's caps have to cover the WHOLE scope - otherwise the run ends having re-scanned the
 // scope head and embedded nothing.  The scoped dry run below measures the scope, and an execute
 // run whose caps cannot cover it is refused rather than silently wasted.
 const symbols = parseEmbedRevSymbolScope(process.env.BACKFILL_EMBED_REV_SYMBOLS);
@@ -317,6 +317,19 @@ const outcome = await runEmbedRevBackfill({
         const reused = result.docTypes.reduce((s, d) => s + d.reusedInSpace, 0);
         const failed = result.docTypes.reduce((s, d) => s + d.failed, 0);
         const completed = result.docTypes.length > 0 && result.docTypes.every((d) => d.completed);
+        // What THIS scan covered, per docType. A scoped run never resumes from a watermark, so the
+        // driver's next slice rescans the scope from rowid 0 and reports these same rows again.
+        // The driver keeps the furthest scan per docType, and the verdict below sums those counts:
+        // never embedded plus reused, which add the slices up. A docType whose scan the corpus
+        // re-embed cut short on an error is named as well: that run carries on to its next docType
+        // and returns an ordinary-looking result, so nothing else says the scan stopped partway.
+        // On 2026-12-04 two partial scans of an 18,604-row scope were added up to 18,605 and the
+        // receipt called the scope COMPLETE.
+        const coveredByDocType: Record<string, number> = {};
+        for (const d of result.docTypes) coveredByDocType[d.docType] = d.embedded + d.reusedInSpace;
+        const abortedDocTypes = result.docTypes
+          .filter((d) => d.abortedReason !== undefined)
+          .map((d) => d.docType);
         return {
           embedded,
           reused,
@@ -326,7 +339,9 @@ const outcome = await runEmbedRevBackfill({
           // things. Reporting the cap as the fuse ended the run after one slice; only the
           // shared fuse may end the campaign early.
           stoppedForBudget: result.stoppedForBudget,
-          stoppedForCap: result.stoppedForCap
+          stoppedForCap: result.stoppedForCap,
+          coveredByDocType,
+          abortedDocTypes
         };
       }
     : async () => null
@@ -344,14 +359,33 @@ console.log(
 );
 // A scoped run's completion is the SCOPE's, not the whole corpus's: the driver's "exhausted"
 // reason means the full-corpus plan has no stale rows left, which a scoped run never reaches.
-// The scope is done when the run embedded at least as many rows as the scoped dry run said the
-// scope needed, so that is what decides the exit code for a scoped run.
+// The scope is done when the run COVERED every row the scoped dry run measured, each counted
+// once, so that is what decides the exit code for a scoped run.
 if (execute && scopePlan) {
-  // The verdict is the run's VISITED scope candidates (embedded plus reused), not the pre-run
-  // embed count: the pre-run count can be stale (a filing committed after the measurement), and
-  // it cannot tell a scope that was already in the embedding space from one that was genuinely
-  // embedded (Kody's finding on #5545).
-  const scopeCovered = embedRevScopeCompleted(scopePlan, outcome.embedded, outcome.reused);
+  // The verdict is the rows the run covered ONCE, not the pre-run embed count and not the run's
+  // totals. The pre-run count can be stale (a filing committed after the measurement), and it
+  // cannot tell a scope that was already in the embedding space from one that was genuinely
+  // embedded (Kody's finding on #5545). The totals are not the coverage: every slice of a scoped
+  // run rescans the scope from the start, so a second slice reports the first slice's rows a
+  // second time. On 2026-12-04 two partial scans of an 18,604-row scope were added up to 18,605
+  // and the receipt said COMPLETE while the measurement had said 7,342 rows still needed an
+  // embed. The driver keeps the furthest scan per docType; those counts are summed here.
+  const covered = embedRevScopeRowsCovered(outcome);
+  const scopeCovered = embedRevScopeCompleted(scopePlan, covered);
+  // Two notes an operator has to read before the receipt, each saying why its numbers are not
+  // what they look like. Log lines carry plain spaces.
+  if (outcome.slices > 1) {
+    console.log(
+      `[backfill-embed-rev] scope note: ${outcome.slices} slices ran and each one rescans the scope ` +
+        "from the start, so embedded and reused are the invocation's totals while visited counts each row once"
+    );
+  }
+  if (outcome.abortedDocTypes.length > 0) {
+    console.log(
+      `[backfill-embed-rev] scope note: the scan of ${outcome.abortedDocTypes.join(",")} ended on an error ` +
+        "(see the corpus-reembed lines above), so it covered less than the scope"
+    );
+  }
   // The receipt names the scope it covered and the rate it worked at, so the run can be read
   // back without the operator holding the invocation's arguments.  The verdict it prints is the
   // run's own cleanliness: a run whose terminal record did not land is not a clean run, whatever
@@ -359,14 +393,16 @@ if (execute && scopePlan) {
   console.log(
     `[backfill-embed-rev] ${formatEmbedRevScopeReceipt({
       plan: scopePlan,
-      visited: outcome.embedded + outcome.reused,
+      visited: covered,
       embedded: outcome.embedded,
       reused: outcome.reused,
+      slices: outcome.slices,
       elapsedMs: Date.now() - runStartedAt,
       invocationMs: Date.now() - invocationStartedAt,
       complete: scopeCovered,
       terminalRecordPersisted: outcome.terminalRecordPersisted,
-      reason: outcome.reason
+      reason: outcome.reason,
+      scanAborted: outcome.abortedDocTypes
     })}`
   );
   if (!scopeCovered) process.exitCode = 1;
