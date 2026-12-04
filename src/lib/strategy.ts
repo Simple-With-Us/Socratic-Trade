@@ -217,6 +217,7 @@ import { auditBoundedStrategyRunResult } from "./audit-bounded-run";
 import { clearStopPlans, clearTakeProfitTrimBands, filterFullStopPlansByLiveBasis, filterStopPlansByLiveBasis, getStopPlans, getTakeProfitTrimBands, persistedOrFallbackStopPct, recordStopPlan, listSyntheticStops } from "./db";
 import type { TakeProfitTrimBand } from "./db";
 import { recordLlmUsage, extractLlmUsage, providerRequestIdFromPayload, remapOpenRouterTelemetry } from "./llm-usage";
+import { isSameModelLine, reportedOpenRouterModel } from "./model-identity";
 import { recordLlmCallOutcome } from "./llm-late-usage";
 import { withLlmGeneration, recordDecisionObservation } from "./observability";
 import { retrieveLearnedContextDetailed } from "./learned-context/store";
@@ -776,6 +777,7 @@ export async function runStrategyOnce(
       emptyReason,
       greenRotationPool,
       redRotationPool,
+      redEligibleForReview,
       greenSeat: greenRotationSeat,
       redSeat: redRotationSeat,
       greenUnavailable: greenSeatUnavailable,
@@ -1619,11 +1621,13 @@ export async function runStrategyOnce(
     const redReviewSeatFacts: {
       storedSeatPolicy: RunnablePolicy;
       storedRedFallbackModels?: readonly unknown[] | null;
+      redEligibleForReview?: readonly string[];
       redModelBeforeBudgetDowngrade?: string;
       namedFallbacks?: string[];
     } = {
       storedSeatPolicy: policy,
       storedRedFallbackModels: Array.isArray(policy.redTeamFallbackModels) ? policy.redTeamFallbackModels : null,
+      redEligibleForReview,
       ...(runLlmOverride.redTeamLlmModel
         ? { redModelBeforeBudgetDowngrade: rotationOverride.redTeamLlmModel ?? gatePolicy.redTeamLlmModel ?? undefined }
         : {})
@@ -7875,7 +7879,10 @@ async function proposeTrades(input: {
               if (status === "success") noteRotationMemberAnswer({ userId: input.userId, seat: "green", model: attempt.proposalModel });
               else if (!opts.retryScheduled) noteBullAttemptFailure();
             };
-            bullServedProposalModel = attempt.proposalModel;
+            const reportedModel = reportedOpenRouterModel(attempt.provider, payload);
+            bullServedProposalModel = reportedModel && !isSameModelLine(reportedModel, attempt.proposalModel)
+              ? reportedModel
+              : attempt.proposalModel;
             bullServedAttemptIndex = bullAttemptsStarted;
             bullServedReasoningEffort = attempt.reasoningEffort;
             bullServedFrom = attempt.servedFrom;
