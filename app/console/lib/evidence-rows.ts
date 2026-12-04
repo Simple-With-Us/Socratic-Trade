@@ -233,7 +233,9 @@ function proposalAttributionRows(p?: TradeProposal): EvidenceRow[] {
     if (verdict.available) {
       extra.push({
         title: "Adversarial review",
-        meta: verdict.model ?? "red team",
+        meta: p.modelSelection?.red?.sameModelFallback
+          ? `${verdict.model ?? "Red Team"} · Same-model fallback`
+          : verdict.model ?? "red team",
         body: verdict.reason,
         tone: verdict.rejected ? "neg" : "warn"
       });

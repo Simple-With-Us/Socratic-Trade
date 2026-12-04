@@ -260,8 +260,8 @@ describe("usage-budget Phase 2: enforcement ON + downgrade", () => {
     // the curated catalog. The downgrade chain for the remaining OpenAI rows ends at gpt-6-luna
     // (no cheaper OpenAI tier exists). Use gpt-6-astra (premium) → gpt-6.1-sol (mid-tier) to
     // exercise the enforcement-and-downgrade path; the test still proves the policy-override
-    // threading (Bull and Bear both serve the downgraded model) without depending on a row that
-    // was removed from the curated catalog.
+    // threading without depending on a removed catalog row. The owner's saved pair is on Astra,
+    // not on the run-scoped Sol downgrade, so Red needs a distinct budget-compatible line.
     await seedTestAccountAndPolicy({ llmModel: "openai/gpt-6-astra", redTeamLlmModel: "openai/gpt-6-astra" });
     const { runStrategyOnce } = await import("../src/lib/strategy");
     const { listAudit, listRecentProposals, getPolicy } = await import("../src/lib/db");
@@ -271,18 +271,24 @@ describe("usage-budget Phase 2: enforcement ON + downgrade", () => {
 
     const enforcedAudits = listAudit(500).filter((e) => e.kind === "usage_budget_enforced");
     expect(enforcedAudits.length).toBeGreaterThanOrEqual(1);
-    const payload = enforcedAudits[0].payload as { action?: string; before?: { llmModel?: string }; after?: { llmModel?: string } };
-    expect(payload.action).toBe("downgrade");
-    expect(payload.before?.llmModel).toBe("openai/gpt-6-astra");
-    expect(payload.after?.llmModel).toBe("openai/gpt-6.1-sol");
+    const receipts = enforcedAudits.map((entry) => entry.payload as { action?: string });
+    expect(receipts.find((entry) => entry.action === "downgrade")).toMatchObject({
+      before: { llmModel: "openai/gpt-6-astra" },
+      after: { llmModel: "openai/gpt-6.1-sol" }
+    });
+    expect(receipts.find((entry) => entry.action === "red_downgrade_exception")).toMatchObject({
+      outcome: "retargeted",
+      downgraded: { redTeamLlmModel: "openai/gpt-6.1-sol" },
+      after: { redTeamLlmModel: "openai/gpt-6-luna" }
+    });
 
     // The model actually used for the Bull call was the downgraded one (OpenRouter wire slug).
     // 2026-09-18: gpt-6.1-sol is a catalog hit — its openRouterSlug is 'openai/gpt-6.1-sol'
     // (no tilde). Tilde is reserved for openRouterOnly entries that must be force-routed;
     // gpt-6.1-sol is reachable on OpenAI's native API too, so the wire field has no tilde.
     expect(bullModelUsed).toBe("openai/gpt-6.1-sol");
-    // Finding 6: the Bear (Red Team) request also carried the downgraded model.
-    expect(redTeamModelUsed).toBe("openai/gpt-6.1-sol");
+    // Red's budget substitution is also carried end-to-end, without sharing Green's run line.
+    expect(redTeamModelUsed).toBe("openai/gpt-6-luna");
 
     // The persisted proposal reflects the served (downgraded) model.
     const proposals = listRecentProposals("TEST", 100, "local");

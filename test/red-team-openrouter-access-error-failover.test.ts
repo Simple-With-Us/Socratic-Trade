@@ -241,13 +241,9 @@ describe("debateProposal — OpenRouter access-error (403) failover", () => {
   });
 });
 
-// Review round 2026-09-25 (P1): a fallback reviewer must never be the model that PROPOSED the
-// trade.  Red's implicit rotation chain used to put Green's own pick first; the strategy loop now
-// excludes it when planning, and debateProposal also refuses at call time so a Green FAILOVER onto
-// a model in Red's chain is covered too.  Before #3761 the review was simply unavailable (held for
-// human approval) in this situation; a self-review that auto-executes under Autopilot is worse.
-describe("debateProposal: a fallback reviewer never reviews its own proposal", () => {
-  it("skips a fallback that is the proposer and fails closed when nothing else remains", async () => {
+// ST-4722: a same-line fallback never outranks an eligible independent reviewer.
+describe("debateProposal: independent reviewers before a same-model fallback", () => {
+  it("uses the configured proposer only after the independent reviewer cannot run", async () => {
     const { debateProposal } = await import("../src/lib/red-team");
     await setupWithFallback("RT_SELF_REVIEW_ONLY");
     const calledModels: string[] = [];
@@ -260,12 +256,11 @@ describe("debateProposal: a fallback reviewer never reviews its own proposal", (
 
     const result = await debateProposal({ ...buyProposal(), proposedByModel: "anthropic/claude-opus-4-8" }, undefined);
 
-    expect(result.available).toBe(false);
-    // The proposer was never asked to review itself: only the primary reviewer was called.
-    expect(calledModels.length).toBe(1);
+    expect(result.available).toBe(true);
+    expect(calledModels).toHaveLength(2);
     expect(calledModels[0]).toContain("mistral");
-    expect(result.reason).toContain("anthropic/claude-opus-4-8");
-    expect(result.reason).toContain("proposed this trade");
+    expect(calledModels[1]).toContain("claude");
+    expect(result.selection?.sameModelFallback).toBe(true);
   });
 
   it("skips the proposer (matched by model line, any spelling) and serves from the next fallback", async () => {

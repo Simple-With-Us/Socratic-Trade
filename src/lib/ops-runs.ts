@@ -1749,6 +1749,7 @@ export interface OpsRunSeatSelection {
   attempt: number | null;
   ownerSet: boolean | null;
   ownerExplicitSameModel: boolean;
+  sameModelFallback: boolean;
   demotedForFailures: string[];
   unavailable: { reason: string | null; message: string } | null;
   /** Owner ruling 7: "chosen" or "named-fallback" (which kind of model served); null when the
@@ -1817,6 +1818,7 @@ function projectSeatSelection(value: unknown): OpsRunSeatSelection | null {
     attempt: num(value.attempt),
     ownerSet: typeof value.ownerSet === "boolean" ? value.ownerSet : null,
     ownerExplicitSameModel: value.ownerExplicitSameModel === true,
+    sameModelFallback: value.sameModelFallback === true,
     demotedForFailures: strings(value.demotedForFailures),
     unavailable,
     servedFrom: servedFromWord(value.servedFrom),

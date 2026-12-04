@@ -299,7 +299,7 @@ describe("production shape: two Single Model seats with named fallbacks, no rota
     }
   }, 60_000);
 
-  it("the only newly held case: a Green failover onto Red's primary line when neither Red's chain nor Green's named list has anything else", async () => {
+  it("marks a same-line Red fallback after Green fails over onto Red's only configured reviewer", async () => {
     const seen = stubNetwork({ green: (model) => (model === wire(GREEN) ? rateLimited() : greenOk()), red: () => redOk() });
     // Green's named list holds ONLY Red's model, and Red has no fallback.
     await setup({ llmFallbackModels: [RED], redTeamFallbackModels: [] });
@@ -308,16 +308,15 @@ describe("production shape: two Single Model seats with named fallbacks, no rota
     const result = await runStrategyOnce();
 
     expect(seen.green).toEqual([wire(GREEN), wire(RED)]);
-    // No reviewer was called at all: the only one was the proposer's own model.
-    expect(seen.red).toEqual([]);
-    const held = await runAudits(result.runId, "strategy_red_team_unavailable");
-    expect(held.length).toBeGreaterThan(0);
-    expect(held[0]).toMatchObject({ heldForHuman: true });
-    expect(result.proposals.length).toBeGreaterThan(0);
-    for (const p of result.proposals) {
+    expect(seen.red.length).toBeGreaterThan(0);
+    expect(seen.red.every((model) => model === wire(RED))).toBe(true);
+    expect(await runAudits(result.runId, "strategy_red_team_unavailable")).toEqual([]);
+    const reviewed = result.proposals.filter((p) => p.proposal.redTeamVerdict?.available);
+    expect(reviewed.length).toBeGreaterThan(0);
+    for (const p of reviewed) {
       expect(p.proposal.proposedByModel).toBe(RED);
-      expect(p.proposal.redTeamVerdict?.available).toBe(false);
-      expect(p.status).not.toBe("filled");
+      expect(p.proposal.reviewedByModel).toBe(RED);
+      expect(p.proposal.modelSelection?.red?.sameModelFallback).toBe(true);
     }
   }, 60_000);
 

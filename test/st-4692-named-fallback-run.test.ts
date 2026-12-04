@@ -327,3 +327,25 @@ describe("Red: ruling 7 in a run", () => {
     for (const p of reviewed) expect(p.proposal.modelSelection?.red?.servedFrom).toBe("chosen");
   }, 45_000);
 });
+
+it("stamps the concrete Green model from a router reply and skips an otherwise matching Red primary", async () => {
+  const router = "openrouter/openrouter/auto";
+  const reported = wire(FIXED_RED);
+  const seen = stubNetwork({
+    green: () => new Response(JSON.stringify({
+      model: reported,
+      choices: [{ finish_reason: "stop", message: { content: PROPOSALS_JSON } }]
+    }), { status: 200, headers: { "content-type": "application/json" } }),
+    red: () => redOk()
+  });
+  await setup({ llmModel: router, redTeamLlmModel: FIXED_RED, redTeamFallbackModels: [NAMED] });
+  const { runStrategyOnce } = await import("../src/lib/strategy");
+
+  const result = await runStrategyOnce();
+
+  expect(seen.green).toEqual(["openrouter/auto"]);
+  expect(seen.red.length).toBeGreaterThan(0);
+  expect(seen.red.every((model) => model === wire(NAMED))).toBe(true);
+  expect(result.proposals.length).toBeGreaterThan(0);
+  expect(result.proposals.every((row) => row.proposal.proposedByModel === reported)).toBe(true);
+});

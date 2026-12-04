@@ -191,4 +191,38 @@ describe("durable provider operation lease", () => {
 
     await expect(outer).rejects.toThrow("no longer owns group");
   });
+
+  it("keeps the claim alive when a heartbeat renewal is blocked by another writer", async () => {
+    const group = OPERATION_LEASE_GROUPS.RAG_REINDEX;
+    // A second connection that holds the write lock: the heartbeat's renewal write cannot land,
+    // exactly as it cannot against a serving process that is writing at the same time.
+    const Database = (await import("better-sqlite3")).default;
+    const dbPath = String(process.env.DATABASE_URL ?? "").replace(/^file:/, "");
+    const blocker = new Database(dbPath);
+    blocker.pragma("busy_timeout = 100");
+
+    const entered = deferred();
+    let aborted = false;
+    const result = runWithOperationLease(
+      { group, operation: "scoped-reembed", ttlMs: 5_000, heartbeatMs: 25 },
+      async (_claim, signal) => {
+        signal.addEventListener("abort", () => { aborted = true; });
+        entered.resolve();
+        blocker.exec("BEGIN IMMEDIATE");
+        // Several heartbeat ticks pass with every renewal blocked.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        blocker.exec("ROLLBACK");
+        // The next tick renews the lease once the lock is free again.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return "done";
+      }
+    );
+
+    await entered.promise;
+    expect(aborted).toBe(false);
+    const settled = await result;
+    expect(settled).toMatchObject({ acquired: true, value: "done" });
+    expect(aborted).toBe(false);
+    blocker.close();
+  });
 });

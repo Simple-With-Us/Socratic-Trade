@@ -638,7 +638,7 @@ function SeatSetNotes({ redSharesGreen, single }: { redSharesGreen?: "explicit-p
     <>
       {redSharesGreen === "may-hold" && (
         <p className={warn}>
-          {`Every Red model that can run is also a Green model, and the Red Team never reviews a trade with the model line that proposed it.${SENTENCE_GAP}Openings proposed with that model wait for your approval, unless you put one model on both teams yourself.`}
+          {`The selected teams overlap.${SENTENCE_GAP}Red tries an eligible model that did not propose the trade first.${SENTENCE_GAP}It can use the proposer’s model only if no independent reviewer can run.${SENTENCE_GAP}If no Red reviewer can run at all, the trade waits for your approval.`}
         </p>
       )}
       {redSharesGreen === "explicit-pair" && (

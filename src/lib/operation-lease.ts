@@ -6,6 +6,7 @@
 // removing the cross-process read-then-write race that an in-memory guard cannot cover.
 
 import { getDb } from "./db";
+import { isSqliteBusy } from "./sqlite-event-loop";
 
 /** Distinguishes an ownership-loss/lease-lost condition from an arbitrary Error so money-path
  *  callers can short-circuit it (never contact the broker, never audit order_placement_uncertain)
@@ -196,9 +197,13 @@ function acquireOperationLease(
   return { claim, tookOverExpired };
 }
 
-function renewOperationLease(claim: OperationLeaseClaim, ttlMs: number, now: Date = new Date()): boolean {
+function renewOperationLease(
+  claim: OperationLeaseClaim,
+  ttlMs: number,
+  now: Date = new Date()
+): "renewed" | "busy" | "lost" {
   const state = claimStates.get(claim);
-  if (!state?.active) return false;
+  if (!state?.active) return "lost";
   const nowIso = now.toISOString();
   try {
     const database = getDb();
@@ -213,9 +218,15 @@ function renewOperationLease(claim: OperationLeaseClaim, ttlMs: number, now: Dat
       }, nowIso);
       return true;
     });
-    return renew.immediate() as boolean;
-  } catch {
-    return false;
+    return renew.immediate() ? "renewed" : "lost";
+  } catch (error) {
+    // A BUSY database is not lost ownership: the write never landed, so the lease row still
+    // names this holder and nothing was taken from it.  Reporting a busy write as a lost claim
+    // ends any holder whose database another process is writing -- which is every operator run
+    // against a live database, because the serving process holds the write lock in bursts.  The
+    // heartbeat retries on its next tick; if the row has lapsed by then, the read inside the
+    // renewal reports "lost" and the claim is dropped then.
+    return isSqliteBusy(error) ? "busy" : "lost";
   }
 }
 
@@ -325,7 +336,9 @@ export async function runWithOperationLease<T>(
 
   const state = claimStates.get(acquired.claim)!;
   const interval = setInterval(() => {
-    if (!renewOperationLease(acquired.claim, ttl)) {
+    // "busy" means the renewal write was blocked, not that ownership was lost: the claim stays
+    // alive and the next tick retries.
+    if (renewOperationLease(acquired.claim, ttl) === "lost") {
       markClaimLost(
         acquired.claim,
         new OperationLeaseOwnershipError(`Operation lease heartbeat could not prove ownership of group "${options.group}".`)
@@ -376,7 +389,9 @@ export function startDetachedOperationLease(
 
   const state = claimStates.get(acquired.claim)!;
   const interval = setInterval(() => {
-    if (!renewOperationLease(acquired.claim, ttl)) {
+    // "busy" means the renewal write was blocked, not that ownership was lost: the claim stays
+    // alive and the next tick retries.
+    if (renewOperationLease(acquired.claim, ttl) === "lost") {
       markClaimLost(
         acquired.claim,
         new OperationLeaseOwnershipError(`Operation lease heartbeat could not prove ownership of group "${options.group}".`)

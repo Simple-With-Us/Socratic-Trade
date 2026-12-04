@@ -410,7 +410,7 @@ describe("Red seat on a model set", () => {
     for (const p of second.proposals) expect(p.status).not.toBe("filled");
   }, 90_000);
 
-  it("a Red set holding only the proposer's model is held with the reason on the pick audit, never a self-review (D1)", async () => {
+  it("a Red set holding only the proposer's model uses it as a labelled last resort", async () => {
     const seen = stubNetwork({ green: () => greenOk(), red: () => redOk() });
     // Green's stored set {X, a retired tick} is two model lines (not the owner's explicit pairing)
     // but can only serve X; Red's set is only X.
@@ -425,15 +425,16 @@ describe("Red seat on a model set", () => {
     const result = await runStrategyOnce();
 
     expect(seen.green).toEqual([wire(X)]);
-    expect(seen.red).toEqual([]);
+    expect(seen.red.length).toBeGreaterThan(0);
+    expect(seen.red.every((model) => model === wire(X))).toBe(true);
     const picks = await runAudits(result.runId, "model_rotation_pick");
     expect(picks.find((row) => row.seat === "red")).toMatchObject({ model: "", outcome: "seat_unavailable", reason: "only_proposer", proposerModel: X });
-    const held = await runAudits(result.runId, "strategy_red_team_unavailable");
-    expect(held.length).toBeGreaterThan(0);
-    expect(held[0]).toMatchObject({ heldForHuman: true });
-    for (const p of result.proposals) {
-      expect(p.proposal.redTeamVerdict?.available).toBe(false);
-      expect(p.status).not.toBe("filled");
+    expect(await runAudits(result.runId, "strategy_red_team_unavailable")).toEqual([]);
+    const reviewed = result.proposals.filter((p) => p.proposal.redTeamVerdict?.available);
+    expect(reviewed.length).toBeGreaterThan(0);
+    for (const p of reviewed) {
+      expect(p.proposal.modelSelection?.red).toMatchObject({ sameModelFallback: true, ownerSet: true });
+      expect(p.proposal.modelSelection?.red?.ownerExplicitSameModel).toBeUndefined();
     }
   }, 45_000);
 

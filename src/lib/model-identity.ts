@@ -86,6 +86,20 @@ export function canonicalModelId(model: string | null | undefined): string {
  * fallback attempts).  Blank ids never match anything.
  */
 export function isSameModelLine(a: string | null | undefined, b: string | null | undefined): boolean {
-  const left = canonicalModelId(a);
-  return left !== "" && left === canonicalModelId(b);
+  const concrete = (model: string | null | undefined): string => canonicalModelId(model?.trim().replace(/:(?:free|nitro|floor|extended)$/i, ""));
+  const left = concrete(a);
+  return left !== "" && left === concrete(b);
+}
+
+/** OpenRouter selectors can choose a different model for every call. */
+export function isOpaqueOpenRouterModel(model: string): boolean {
+  return /^(?:openrouter\/)?openrouter\/(?:auto|auto-code|pareto-code|free)(?::[a-z0-9-]+)?$/i.test(model.trim());
+}
+
+/** Read the provider envelope, not model-authored content or the optional usage block. */
+export function reportedOpenRouterModel(provider: string, payload: unknown): string | undefined {
+  if (provider !== "openrouter" || payload === null || typeof payload !== "object" || !("model" in payload)) return undefined;
+  const value = typeof payload.model === "string" ? payload.model.trim() : "";
+  if (!/^[a-z0-9][a-z0-9._~:\/-]{0,159}$/i.test(value) || isOpaqueOpenRouterModel(value)) return undefined;
+  return value;
 }

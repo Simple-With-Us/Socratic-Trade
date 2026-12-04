@@ -99,6 +99,7 @@ export function seatModelNoteLines(selection: unknown): string[] {
   if (!selection || typeof selection !== "object") return [];
   const s = selection as Record<string, unknown>;
   const lines: string[] = [];
+  if (s.sameModelFallback === true) lines.push("Red used the Green model as a last resort because no independent reviewer could run.");
   if (s.servedFrom === "named-fallback") lines.push("Served by one of the fallback models, not one of the chosen models.");
   const unservable = skipNotes(s.unservableMembers);
   // A model with no recorded reason was judged unable to run (older receipts carried only those).
