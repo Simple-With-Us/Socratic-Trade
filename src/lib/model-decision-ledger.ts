@@ -366,6 +366,7 @@ export function normalizeSeatModelSelection(value: unknown): SeatModelSelection 
   // and why a seat had no model.  Each is kept only in its exact shape; anything else is dropped.
   if (typeof source.ownerSet === "boolean") selection.ownerSet = source.ownerSet;
   if (source.ownerExplicitSameModel === true) selection.ownerExplicitSameModel = true;
+  if (source.sameModelFallback === true) selection.sameModelFallback = true;
   const demoted = boundedModelIdList(source.demotedForFailures);
   truncated = truncated || demoted.cut;
   if (demoted.list.length > 0) selection.demotedForFailures = demoted.list;

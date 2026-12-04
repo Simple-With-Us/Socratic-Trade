@@ -200,7 +200,7 @@ describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () =
     expect(seen.models).toEqual(Array.from({ length: 6 }, () => wire(C)));
   });
 
-  it("does not prefer a prior reviewer that is the proposer, and fails closed when only the proposer remains", async () => {
+  it("prefers an independent member and labels the last resort when only the proposer remains", async () => {
     const userId = await openRouterUser();
     const { debateProposal } = await import("../src/lib/red-team");
     const seen = stubReviewer(() => jsonResponse(APPROVE, 200));
@@ -214,34 +214,22 @@ describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () =
     expect(other.available).toBe(true);
     expect(other.model).toBe(B);
     expect(seen.models).toEqual([wire(B)]);
-    // ST-4692 lead decision D1 changed the next case.  The Red set holds ONLY the proposer's model
-    // and Green is a Single Model seat on that model: that is the owner's explicit same-model pair,
-    // the one case in which Red reviews with the proposer's line, and the receipt says so.  (This
-    // case used to be held; outside a run it now agrees with a run.)
+    // A rotating choice is not an explicit fixed pair, even when only one item remains.
     const paired = await debateProposal(buyProposal({ proposedByModel: A }), undefined, userId, rotatingRedPolicy({ redTeamRotationModels: [A] }));
     expect(paired.available).toBe(true);
     expect(paired.model).toBe(A);
-    expect(paired.selection?.ownerExplicitSameModel).toBe(true);
-    expect(seen.models).toEqual([wire(B), wire(A)]);
-    // The same Red set while Green draws from two models is not the owner's pick: no reviewer
-    // call at all, held for a human, and the receipt says why.
-    const closed = await debateProposal(
+    expect(paired.selection?.ownerExplicitSameModel).toBeUndefined();
+    expect(paired.selection?.sameModelFallback).toBe(true);
+    const overlapping = await debateProposal(
       buyProposal({ proposedByModel: A }),
       undefined,
       userId,
       rotatingRedPolicy({ llmModel: "__rotate__", llmRotationModels: [A, B], redTeamRotationModels: [A] })
     );
-    expect(closed.available).toBe(false);
-    expect(closed.rejected).toBe(false);
-    expect(closed.failureKind).toBe("not_configured");
-    // CHANGED EXPECTATION (owner, Dec 2, 2026: "how about "Green Model(s)" or "Red Model(s)"
-    // instead of model set?"): was toMatch(/model set/i).
-    expect(closed.reason).toContain("Red Model(s)");
-    expect(closed.reason).not.toMatch(/model set/i);
-    expect(closed.reason).toContain(A);
-    expect(closed.selection?.unavailable?.reason).toBe("only_proposer");
-    expect(closed.selection?.ownerExplicitSameModel).toBeUndefined();
-    expect(seen.models).toEqual([wire(B), wire(A)]);
+    expect(overlapping.available).toBe(true);
+    expect(overlapping.selection?.sameModelFallback).toBe(true);
+    expect(overlapping.selection?.ownerExplicitSameModel).toBeUndefined();
+    expect(seen.models).toEqual([wire(B), wire(A), wire(A)]);
   });
 
   it("fails over INSIDE the set, ignores the named fallback list, and audits the hop", async () => {
@@ -311,28 +299,23 @@ describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () =
       rotatingRedPolicy({ llmModel: D, redTeamFallbackModels: [D] })
     );
 
-    // Fail closed: every member of the set was tried, then the named fallback was skipped as the
-    // proposer, and the review is unavailable.
+    // No attempt produced a verdict; the named same-model last resort was last.
     expect(result.available).toBe(false);
     expect(result.failureKind).toBe("malformed_response");
-    expect(seen.models).toHaveLength(3);
-    expect([...seen.models].sort()).toEqual([wire(A), wire(B), wire(C)].sort());
-    expect(seen.models).not.toContain(wire(D));
-    expect(result.reason).toContain(`Skipped fallback reviewer ${D} because it proposed this trade.`);
-    const skips = await auditsOfKind(userId, "red_team_self_review_skipped");
-    expect(skips).toHaveLength(1);
-    expect(skips[0]).toMatchObject({ proposerModel: D, primarySkipped: false, skipped: [D] });
+    expect(seen.models).toHaveLength(4);
+    expect(seen.models.slice(0, 3).sort()).toEqual([wire(A), wire(B), wire(C)].sort());
+    expect(seen.models.at(-1)).toBe(wire(D));
     const hops = await auditsOfKind(userId, "red_team_llm_failover");
-    expect(hops).toHaveLength(2);
+    expect(hops).toHaveLength(3);
     for (const hop of hops) expect(hop).toMatchObject({ step: "red", reason: "empty_response", fromProvider: "openrouter", toProvider: "openrouter" });
     expect(hops[0]!.fromModel).toBe(seen.models[0]);
     expect(hops[0]!.toModel).toBe(seen.models[1]);
     expect(hops[1]!.toModel).toBe(seen.models[2]);
-    expect(result.selection).toMatchObject({ mode: "set-thin-history", attempt: 3 });
+    expect(result.selection).toMatchObject({ mode: "set-thin-history", attempt: 4, sameModelFallback: true });
     // Lead decision D8: each billed empty reply keeps its row, as a failed call (status "error").
     const rows = await usageRows(userId);
-    expect(rows.map((row) => row.status)).toEqual(["error", "error", "error"]);
-    expect(rows.map((row) => row.attempt_index)).toEqual([1, 2, 3]);
+    expect(rows.map((row) => row.status)).toEqual(["error", "error", "error", "error"]);
+    expect(rows.map((row) => row.attempt_index)).toEqual([1, 2, 3, 4]);
   });
 
   it("random mode is recorded as set-random", async () => {
@@ -375,7 +358,68 @@ describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () =
     expect(result.selection?.unavailable).toBeUndefined();
   });
 
-  it("a stored set with no servable member and only a named fallback on the proposer's line is held, with both reasons (ruling 7, D1)", async () => {
+  it("does not restore a proposer the eligible Red pool explicitly excluded", async () => {
+    const userId = await openRouterUser();
+    const { debateProposal } = await import("../src/lib/red-team");
+    const seen = stubReviewer(() => jsonResponse({ error: { message: "Service unavailable" } }, 503));
+    const result = await debateProposal(
+      buyProposal({ proposedByModel: A, reviewedByModel: B }),
+      undefined,
+      userId,
+      rotatingRedPolicy({ redTeamRotationModels: [A, B], rotationPin: { weights: { [A]: 0 } } })
+    );
+
+    expect(result.available).toBe(false);
+    expect(seen.models).toEqual([wire(B)]);
+    expect(result.selection?.sameModelFallback).toBeUndefined();
+  });
+
+  it("keeps a valid independent veto even when the proposer is available as a fallback", async () => {
+    const userId = await openRouterUser();
+    const { debateProposal } = await import("../src/lib/red-team");
+    const seen = stubReviewer(() => jsonResponse({ choices: [{ message: { content: JSON.stringify({ verdict: "reject", reason: "Underpriced downside." }) } }] }, 200));
+    const result = await debateProposal(
+      buyProposal({ proposedByModel: A, reviewedByModel: B }),
+      undefined,
+      userId,
+      rotatingRedPolicy({ redTeamRotationModels: [A, B] })
+    );
+
+    expect(result).toMatchObject({ available: true, rejected: true, model: B });
+    expect(seen.models).toEqual([wire(B)]);
+    expect(result.selection?.sameModelFallback).toBeUndefined();
+  });
+
+  it("uses an eligible whole-pool proposer only when no independent candidate remains", async () => {
+    const userId = await openRouterUser();
+    const { debateProposal } = await import("../src/lib/red-team");
+    const seen = stubReviewer(() => jsonResponse(APPROVE, 200));
+    const stored = rotatingRedPolicy({ redTeamRotationModels: [] });
+    const selection = { mode: "set-thin-history" as const, ownerSet: false, unavailable: {
+      reason: "only_proposer" as const, message: "No independent reviewer"
+    } };
+    const result = await debateProposal(
+      buyProposal({ proposedByModel: A }),
+      undefined,
+      userId,
+      { ...stored, llmModel: A, redTeamLlmModel: "" },
+      { storedSeatPolicy: stored, selection, redEligibleForReview: [A] }
+    );
+    expect(result).toMatchObject({ available: true, model: A, selection: { sameModelFallback: true } });
+    expect(seen.models).toEqual([wire(A)]);
+
+    const held = await debateProposal(
+      buyProposal({ proposedByModel: A }),
+      undefined,
+      userId,
+      { ...stored, llmModel: A, redTeamLlmModel: "" },
+      { storedSeatPolicy: stored, selection, redEligibleForReview: [A, B] }
+    );
+    expect(held.available).toBe(false);
+    expect(seen.models).toEqual([wire(A)]);
+  });
+
+  it("uses the same-line named fallback when no chosen Red model can run", async () => {
     const userId = await openRouterUser();
     const { debateProposal } = await import("../src/lib/red-team");
     const seen = stubReviewer(() => jsonResponse(APPROVE, 200));
@@ -387,15 +431,10 @@ describe("debateProposal: a stored rotating Red seat (the sentinel guard)", () =
       rotatingRedPolicy({ redTeamRotationModels: ["gpt-5.6-sol"], redTeamFallbackModels: [A] })
     );
 
-    expect(result.available).toBe(false);
-    expect(result.failureKind).toBe("not_configured");
-    expect(seen.models).toEqual([]);
-    expect(result.reason).toContain("No model in the Red Model(s) list can run: gpt-5.6-sol (no longer offered).");
-    expect(result.reason).toContain(`No named fallback can review either: ${A} (same model line as the proposer).`);
-    expect(result.selection?.unavailable?.reason).toBe("no_servable_member");
-    expect(result.selection?.servedFrom).toBeUndefined();
-    expect(result.selection?.skippedFallbacks).toEqual([{ model: A, reason: "same model line as the proposer" }]);
-    expect(result.selection?.unservableMembers).toEqual([{ model: "gpt-5.6-sol", reason: "no longer offered" }]);
+    expect(result.available).toBe(true);
+    expect(seen.models).toEqual([wire(A)]);
+    expect(result.selection?.sameModelFallback).toBe(true);
+    expect(result.selection?.ownerExplicitSameModel).toBeUndefined();
   });
 
   it("keeps the selection receipt out of the reviewer's prompt", async () => {

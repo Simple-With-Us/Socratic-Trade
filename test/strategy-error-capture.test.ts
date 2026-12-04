@@ -510,34 +510,27 @@ describe("W12: a failed run records what failed and where; the credits hint foll
   }, 120_000);
 });
 
-describe("F1: a hold for want of an independent reviewer says so in every stored text", () => {
-  it("the routing note, the human-review summary and the decision reasons say 'no independent reviewer'", async () => {
+describe("F1: a last-resort review is distinguished from a fixed pair or a hold", () => {
+  it("persists the fallback receipt when Green fails onto the only configured Red model", async () => {
     const seen = stubNetwork({
       green: (model) => (model === wire(GREEN) ? new Response("rate limited", { status: 429 }) : greenOk()),
       red: () => redOk()
     });
-    // Green's named list holds ONLY Red's model, and Red has no fallback: the D1 hold.
     await setup({ llmFallbackModels: [RED], redTeamFallbackModels: [] });
     const { runStrategyOnce } = await import("../src/lib/strategy");
-
+    const { getProposal } = await import("../src/lib/db-proposals");
     const result = await runStrategyOnce();
 
-    expect(seen.red).toEqual([]);
-    expect(result.proposals.length).toBeGreaterThan(0);
-    for (const p of result.proposals) {
-      expect(p.proposal.redTeamVerdict?.available).toBe(false);
-      expect(p.proposal.rationale).toContain("RED TEAM FAILED (no independent reviewer)");
-      expect(p.proposal.rationale).not.toContain("(not configured)");
-      const summary = p.proposal.humanReviewReasons?.find((reason) => reason.code === "initial_red_team")?.summary ?? "";
-      expect(summary).toContain("(no independent reviewer)");
-      expect(summary).not.toContain("(not configured)");
-      expect(p.reasons.join(" ")).toContain("(no independent reviewer)");
-      expect(p.reasons.join(" ")).not.toContain("(not configured)");
-      // The STORED decision's reasons, which the approval card and the decision ledger read.
-      const { getProposal } = await import("../src/lib/db-proposals");
+    expect(seen.red.length).toBeGreaterThan(0);
+    expect(seen.red.every((model) => model === wire(RED))).toBe(true);
+    const reviewed = result.proposals.filter((p) => p.proposal.redTeamVerdict?.available);
+    expect(reviewed.length).toBeGreaterThan(0);
+    for (const p of reviewed) {
+      expect(p.proposal.modelSelection?.red).toMatchObject({ sameModelFallback: true });
+      expect(p.proposal.modelSelection?.red?.ownerExplicitSameModel).toBeUndefined();
       const stored = getProposal(String(p.id), "local");
-      expect(stored?.decision.reasons.some((reason) => reason.startsWith("Red Team review unavailable (no independent reviewer):"))).toBe(true);
-      expect(stored?.decision.reasons.join(" ")).not.toContain("(not configured)");
+      expect(stored?.proposal.modelSelection?.red?.sameModelFallback).toBe(true);
+      expect(stored?.decision.reasons.join(" ")).not.toContain("(no independent reviewer)");
     }
   }, 120_000);
 });

@@ -77,10 +77,11 @@ export interface SeatModelSelection {
   /** Set modes only: true when the seat drew from the owner's own stored set, false when it drew
    *  from every offered model (an empty stored set).  A stored set is the seat's only pool (D2). */
   ownerSet?: boolean;
-  /** The owner explicitly put both seats on one model line (two Single Model seats, or one-line
-   *  sets, on the same model): the only case in which Red may review with the proposer's model
-   *  line (lead decision D1).  Absent otherwise. */
+  /** The owner explicitly put both teams on the same fixed model. Historical receipts can
+   *  also carry this marker for one-line sets. Last-resort matching uses a separate marker. */
   ownerExplicitSameModel?: true;
+  /** The proposer was used only after no eligible independent Red reviewer could serve. */
+  sameModelFallback?: true;
   /** Members whose draw weight was capped at 1 because they kept failing (lead decision D5). */
   demotedForFailures?: string[];
   /** Why the seat had no model this time; the seat was unavailable (Green: the run failed closed;

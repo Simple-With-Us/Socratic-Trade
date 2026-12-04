@@ -1895,6 +1895,8 @@ export async function resolveModelRotationForRun(input: {
    *  not hold every opening for human approval under Autopilot (2026-09-24 fix), and never offers
    *  Green's own model as Red's fallback (review round 2026-09-25). */
   redRotationPool?: string[];
+  /** Eligible Red rotation candidates before excluding Green, for last-resort review only. */
+  redEligibleForReview?: string[];
   /** ST-4692: what each rotating seat could draw from and how, for the usage rows, the proposal
    *  stamp and the in-set failover chain.  Present only for a seat that rotated and got a pick. */
   greenSeat?: RotationSeatReceipt;
@@ -2473,6 +2475,9 @@ export async function resolveModelRotationForRun(input: {
       ...(rotateRed && !redPick && redUnavailable ? { redUnavailable } : {}),
       ...(rotateGreen && greenPick && greenPool.length > 0 ? { greenRotationPool: greenPool } : {}),
       ...(rotateRed && redPick && redPool.length > 0 ? { redRotationPool: redPool } : {}),
+      ...(rotateRed ? {
+        redEligibleForReview: eligibleRedReviewPool(redKeyed, input.policy.rotationPin, greenSeatModel, now)
+      } : {}),
       ...(greenSeat ? { greenSeat } : {}),
       ...(redSeat ? { redSeat } : {}),
       ...(pinReport ? { rotationPin: pinReport } : {}),
@@ -2545,6 +2550,15 @@ function seatRotationSelection(raw: unknown): SeatRotationSelection {
  * Undefined means no eligible reviewer.  Never throws for an unavailable model; storage errors
  * propagate to the caller, which fails the review closed.
  */
+function eligibleRedReviewPool(
+  keyed: readonly string[], pin: unknown, proposer: string | undefined, now: number
+): string[] {
+  const weights = resolveRotationSeatPin({
+    pin, seat: "red", pool: keyed, knownModels: MODEL_ROTATION_POOL, excludeModel: proposer, now
+  }).weightOverrides;
+  return excludeZeroWeighted([...keyed], weights);
+}
+
 export async function resolveRotatingRedSeatOutsideRun(input: {
   userId: string;
   /** The STORED policy (the caller holds it: the Red seat is still the sentinel). */
@@ -2565,6 +2579,7 @@ export async function resolveRotatingRedSeatOutsideRun(input: {
   /** Called once, before undefined is returned, with why Red has no reviewer and the sentence to
    *  show the owner (lead decision D1).  Optional so existing callers keep working. */
   onUnavailable?: (unavailable: RotationSeatUnavailable) => void;
+  onEligibleForReview?: (pool: readonly string[]) => void;
 }): Promise<
   | {
       model: string;
@@ -2597,6 +2612,7 @@ export async function resolveRotatingRedSeatOutsideRun(input: {
     redTeamRotationModels: input.policy.redTeamRotationModels ?? undefined
   };
   const proposer = input.proposerModel?.trim() || undefined;
+  input.onEligibleForReview?.(eligibleRedReviewPool(keyed, input.policy.rotationPin, proposer, now));
   const pairLine = isOwnerExplicitSameModelPair(storedSeats) ? storedSeatModelLines(storedSeats, "red")[0] : undefined;
   const allowProposerLine = Boolean(proposer && pairLine && isSameModelLine(proposer, pairLine));
   const nonProposer = proposer && !allowProposerLine ? keyed.filter((model) => !isSameModelLine(model, proposer)) : keyed;

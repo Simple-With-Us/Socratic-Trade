@@ -1,3 +1,5 @@
+> **2026-12-03 [JET] ST-4722.** Preserve explicit same-model pairs, prefer independent Red reviewers in shared pools, and label an eligible same-model fallback when no independent reviewer can serve. [Rollout](docs/rollouts/2026-12-03-independent-red-team-review.md).
+
 > **2026-12-02 [JET] ST-4704 iOS event filters.** Bring the web console’s user-wide event filter to native Alerts settings. Channel configuration is a separate parity slice; existing iPhone push permission stays independent. No strategy or trading changes. [Rollout](docs/rollouts/2026-12-02-st-4704-ios-event-notifications.md).
 
 > **2026-11-28 — ST-4690 PR #5493 base refresh.** Merge the latest fetched `origin/main` into the existing branch; no implementation scope change. Preserve the original hourly-cap timestamp semantics and reviewed manifest pipeline. Owner merge remains required. Rollout: `docs/rollouts/2026-11-28-st-4690-merge-main.md`.
