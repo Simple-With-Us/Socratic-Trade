@@ -72,6 +72,7 @@ import { EARNINGSCALLS_TRANSCRIPT_SOURCE, EARNINGSCALLS_TRANSCRIPT_DOC_TYPE } fr
 import { EARNINGSCALLS_BASE, accessionFor as earningsCallsAccessionFor } from "../earningscalls-transcripts";
 import { EXPERIENCE_MEMORY_SOURCE, listClosedLotExperienceDocumentsForAccount } from "../experience-memory";
 import { loadCikMap } from "../web-sources/sec8k";
+import { yieldEventLoop } from "../slow-sync-guard";
 import { padCik } from "../web-sources/sec-filings";
 import { listUsers, listConnectedAccounts } from "../db";
 import { decodeTextPayload } from "../text-payload-codec";
@@ -447,8 +448,18 @@ async function reembedSecFilings(ctx: RunContext, state: DocTypeRunState): Promi
       state.completed = true;
       return;
     }
+    let rowsSinceYield = 0;
     for (const row of rows) {
       ctx.throwIfCancelled();
+      // Yield between rows: without it the candidate scan is one long synchronous stretch (a SQL
+      // probe per row), and a stretch that never turns the event loop starves the lease heartbeat
+      // -- the claim is renewed from a timer, so a starved loop loses the lease mid-scan -- and
+      // every request the serving process owes.
+      rowsSinceYield += 1;
+      if (rowsSinceYield >= 25) {
+        rowsSinceYield = 0;
+        await yieldEventLoop();
+      }
       ctx.consumeMaxTexts();
       const documentKey = `${row.accession}:${row.content_hash}`;
       const docType = (row.form || "10-k").toLowerCase();
@@ -665,8 +676,18 @@ async function reembedEarningsCallsTranscripts(ctx: RunContext, state: DocTypeRu
       state.completed = true;
       return;
     }
+    let rowsSinceYield = 0;
     for (const row of rows) {
       ctx.throwIfCancelled();
+      // Yield between rows: without it the candidate scan is one long synchronous stretch (a SQL
+      // probe per row), and a stretch that never turns the event loop starves the lease heartbeat
+      // -- the claim is renewed from a timer, so a starved loop loses the lease mid-scan -- and
+      // every request the serving process owes.
+      rowsSinceYield += 1;
+      if (rowsSinceYield >= 25) {
+        rowsSinceYield = 0;
+        await yieldEventLoop();
+      }
       ctx.consumeMaxTexts();
       const key = { symbol: row.symbol, fiscalYear: row.fiscal_year, fiscalQuarter: row.fiscal_quarter };
       let plain: string;
@@ -827,8 +848,18 @@ async function reembedInsiderForm4(ctx: RunContext, state: DocTypeRunState): Pro
       state.completed = true;
       return;
     }
+    let rowsSinceYield = 0;
     for (const row of rows) {
       ctx.throwIfCancelled();
+      // Yield between rows: without it the candidate scan is one long synchronous stretch (a SQL
+      // probe per row), and a stretch that never turns the event loop starves the lease heartbeat
+      // -- the claim is renewed from a timer, so a starved loop loses the lease mid-scan -- and
+      // every request the serving process owes.
+      rowsSinceYield += 1;
+      if (rowsSinceYield >= 25) {
+        rowsSinceYield = 0;
+        await yieldEventLoop();
+      }
       const symbol = paddedCikToTicker[row.cik];
       // A CIK not in the current company_tickers.json snapshot (delisted/renamed) can't be
       // resolved to a symbol; skip it rather than embed an unattributed document. Does not advance

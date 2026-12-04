@@ -290,6 +290,70 @@ export function embedRevScopeCompleted(
   return plan.scopeRows > 0 && embedded + reused >= plan.scopeRows;
 }
 
+/**
+ * A scoped run's operator receipt, as one line.
+ *
+ * The receipt names the scope it covered, because a receipt that does not say WHICH symbols and
+ * docTypes it covered cannot be read back: the same completion line is otherwise indistinguishable
+ * from any other scope's.  It carries the RATE the run worked at, because the rate is how an
+ * operator sizes the rest of the corpus (a campaign's remaining issuers are costed by how fast
+ * the last run moved).
+ *
+ * `elapsedMs` is the embedding run itself (the corpus re-embed call), not the whole invocation:
+ * the scope measurement in front of it is a database scan that spends nothing, so charging it to
+ * the rate would understate the rate the operator has to plan with.  `invocationMs` carries the
+ * whole invocation separately, so both numbers are visible.
+ */
+export function formatEmbedRevScopeReceipt(input: {
+  /** The scope the run covered. */
+  plan: EmbedRevScopePlan;
+  /** Candidates the run visited (embedded plus reused). */
+  visited: number;
+  /** Rows the run embedded. */
+  embedded: number;
+  /** Rows the run found already embedded in the target space. */
+  reused: number;
+  /** Wall-clock milliseconds of the embedding run itself. */
+  elapsedMs: number;
+  /** Wall-clock milliseconds of the whole invocation, including the scope measurement. */
+  invocationMs?: number;
+  /** Whether the run covered the whole scope. */
+  complete: boolean;
+  /** Whether the run's terminal record (the watermark and the run audit) was persisted.  A run
+   *  whose terminal record could not land is NOT a clean run, so its receipt must not claim to
+   *  be one however completely it covered the scope (Sentry's finding on #5549). */
+  terminalRecordPersisted?: boolean;
+  /** Why the run stopped (the driver's own reason). */
+  reason?: string;
+}): string {
+  const elapsedMs = Math.max(0, Math.floor(input.elapsedMs));
+  const minutes = elapsedMs / 60_000;
+  // A run with no measurable time has no rate to report: zero is honest, Infinity is not.
+  const textsPerMinute = minutes > 0 ? Math.round(input.embedded / minutes) : 0;
+  // The receipt and the exit code must agree: the exit code is 0 only when the scope was
+  // covered AND the terminal record landed, so the verdict is exactly that.
+  const terminalRecordPersisted = input.terminalRecordPersisted ?? true;
+  const clean = input.complete && terminalRecordPersisted;
+  const parts = [
+    `scope ${clean ? "COMPLETE" : "INCOMPLETE"}`,
+    `symbols=${input.plan.symbols.join(",")}`,
+    `docTypes=${input.plan.docTypes.join(",")}`,
+    `visited=${input.visited}`,
+    `embedded=${input.embedded}`,
+    `reused=${input.reused}`,
+    `scope-rows=${input.plan.scopeRows}`,
+    `scope-needed-an-embed=${input.plan.scopeEmbeds}`,
+    `elapsedMs=${elapsedMs}`,
+    `textsPerMinute=${textsPerMinute}`
+  ];
+  if (input.invocationMs !== undefined) {
+    parts.push(`invocationMs=${Math.max(0, Math.floor(input.invocationMs))}`);
+  }
+  parts.push(`terminalRecord=${terminalRecordPersisted ? "persisted" : "missing"}`);
+  if (input.reason !== undefined) parts.push(`reason=${input.reason}`);
+  return parts.join(" ");
+}
+
 // ── Watermark (settings table, durable across restarts) ─────────────────────────
 
 export interface EmbedRevWatermark {

@@ -101,7 +101,7 @@ const coveredExtra = (process.env.BACKFILL_EMBED_REV_COVER ?? "")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget, parseEmbedRevSymbolScope, planEmbedRevScope, embedRevScopeCompleted, DEFAULT_EMBED_REV_TOKENS_PER_ROW } =
+const { planEmbedRevBackfill, runEmbedRevBackfill, defaultEmbedRevBudget, parseEmbedRevSymbolScope, planEmbedRevScope, embedRevScopeCompleted, formatEmbedRevScopeReceipt, DEFAULT_EMBED_REV_TOKENS_PER_ROW } =
   await import("../src/lib/rag/embed-rev-backfill");
 const { vectorWriteBackendOrNull } = await import("../src/lib/vector-store/qdrant-write");
 
@@ -162,6 +162,9 @@ console.log(
 // the scope never asked for and advance a watermark the scope never asked about).
 let scopePlan: ReturnType<typeof planEmbedRevScope> | undefined;
 let scopedDocTypes: CorpusReembedDocType[] | undefined;
+// The invocation's wall clock: the scope measurement in front of the run is a database scan that
+// spends nothing, so it is reported separately from the embedding run's own rate.
+const invocationStartedAt = Date.now();
 if (symbols.length > 0) {
   const {
     runCorpusReembedDryRun,
@@ -283,6 +286,7 @@ function printPlan(plan: Awaited<ReturnType<typeof planEmbedRevBackfill>>): void
   );
 }
 
+const runStartedAt = Date.now();
 const outcome = await runEmbedRevBackfill({
   execute,
   userId,
@@ -348,11 +352,22 @@ if (execute && scopePlan) {
   // it cannot tell a scope that was already in the embedding space from one that was genuinely
   // embedded (Kody's finding on #5545).
   const scopeCovered = embedRevScopeCompleted(scopePlan, outcome.embedded, outcome.reused);
+  // The receipt names the scope it covered and the rate it worked at, so the run can be read
+  // back without the operator holding the invocation's arguments.  The verdict it prints is the
+  // run's own cleanliness: a run whose terminal record did not land is not a clean run, whatever
+  // it covered, and the exit code says the same thing (Sentry's finding on #5549).
   console.log(
-    `[backfill-embed-rev] scope ${scopeCovered ? "COMPLETE" : "INCOMPLETE"}: ` +
-      `visited=${outcome.embedded + outcome.reused} embedded=${outcome.embedded} ` +
-      `reused=${outcome.reused} scope-rows=${scopePlan.scopeRows} ` +
-      `scope-needed-an-embed=${scopePlan.scopeEmbeds} reason=${outcome.reason}`
+    `[backfill-embed-rev] ${formatEmbedRevScopeReceipt({
+      plan: scopePlan,
+      visited: outcome.embedded + outcome.reused,
+      embedded: outcome.embedded,
+      reused: outcome.reused,
+      elapsedMs: Date.now() - runStartedAt,
+      invocationMs: Date.now() - invocationStartedAt,
+      complete: scopeCovered,
+      terminalRecordPersisted: outcome.terminalRecordPersisted,
+      reason: outcome.reason
+    })}`
   );
   if (!scopeCovered) process.exitCode = 1;
 } else if (execute && outcome.reason !== "exhausted") {
