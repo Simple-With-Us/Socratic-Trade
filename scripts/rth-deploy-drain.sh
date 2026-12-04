@@ -22,7 +22,7 @@
 # COOLIFY_DEPLOY_WEBHOOK_URL (repo secret unset or rotated away), and lever 1
 # needs a GH_PAT with admin:repo_hooks that the Actions token does not carry.
 # A runtime-tree push (scripts/** is inside watch_paths) re-fires the webhook
-# the sanctioned way — which is exactly what this commit rides.  Restore or
+# the sanctioned way -- which is exactly what this commit rides.  Restore or
 # reset the COOLIFY_DEPLOY_WEBHOOK_URL repo secret before the next RTH window,
 # or lever 3's COOLIFY_DEPLOY token must live in repo secrets instead.
 #
@@ -53,10 +53,13 @@ if [ "$LATCH_RC" -eq 2 ]; then
   exit 0
 fi
 if [ "$LATCH_RC" -eq 3 ]; then
-  log "HEAD is image-noop / docs-only; not nudging Coolify"
-  exit 0
-fi
-if [ "$LATCH_RC" -ne 0 ]; then
+  # A docs-only HEAD is NOT a reason to skip: the latch resolves the changed files of ONE
+  # commit when CHANGED_FILES is unset, so a docs-only head on top of a queued runtime change
+  # would skip the drain and report success while the runtime change sat undeployed.  The
+  # PENDING RANGE (serving revision -> origin/main) is what decides, and that is evaluated
+  # below against the live sha.  (Jet's finding on the 2026-12-03 drain.)
+  log "HEAD is image-noop / docs-only; deciding on the pending range instead"
+elif [ "$LATCH_RC" -ne 0 ]; then
   log "error: latch evaluator exited $LATCH_RC"
   exit 1
 fi
@@ -96,17 +99,40 @@ if git merge-base --is-ancestor "$EXPECTED_SHA" "$LIVE_SHA" 2>/dev/null; then
   log "live $LIVE_SHA already contains $EXPECTED_SHA; nothing to drain"
   exit 0
 fi
-PENDING_FILES="$(git diff --name-only --no-renames "$LIVE_SHA" "$EXPECTED_SHA" 2>/dev/null || true)"
-if [ -n "$PENDING_FILES" ]; then
-  set +e
-  NOOP_OUT="$(CHANGED_FILES="$PENDING_FILES" npx --yes tsx scripts/assert-rth-deploy-latch.ts 2>&1)"
-  NOOP_RC=$?
-  set -e
-  if [ "$NOOP_RC" -eq 3 ]; then
-    log "live is behind, but the pending diff is image-noop / docs-only; not nudging Coolify"
-    log "$NOOP_OUT"
-    exit 0
-  fi
+if ! PENDING_FILES="$(git diff --name-only --no-renames "$LIVE_SHA" "$EXPECTED_SHA" 2>/dev/null)"; then
+  # The range could not be computed (an unfetchable serving revision, for one).  Swallowing that
+  # failure made the range look EMPTY, which skipped the pending-latch evaluation entirely and
+  # reached the trigger with nothing checked -- so fail closed instead (Jet's finding on #5550).
+  log "error: cannot compute the pending range between $LIVE_SHA and $EXPECTED_SHA; not nudging Coolify"
+  exit 1
+fi
+if [ -z "$PENDING_FILES" ]; then
+  # The range computed and it is empty: the two revisions carry the same tree, so there is
+  # nothing to rebuild (Jet's finding on #5550).
+  log "live $LIVE_SHA is behind $EXPECTED_SHA, but the pending range is empty; not nudging Coolify"
+  exit 0
+fi
+set +e
+NOOP_OUT="$(CHANGED_FILES="$PENDING_FILES" npx --yes tsx scripts/assert-rth-deploy-latch.ts 2>&1)"
+NOOP_RC=$?
+set -e
+if [ "$NOOP_RC" -eq 3 ]; then
+  log "live is behind, but the pending diff is image-noop / docs-only; not nudging Coolify"
+  log "$NOOP_OUT"
+  exit 0
+fi
+if [ "$NOOP_RC" -eq 2 ]; then
+  # The latch checks image-noop BEFORE market hours, so a RUNTIME pending range during regular
+  # hours exits 2 here.  That is a hold, not a go: the build would be refused anyway, and the
+  # drain must not trigger it (Jet's finding on #5550).
+  log "live is behind and the pending diff is a runtime change, but it is still regular US equity hours; not nudging Coolify"
+  log "$NOOP_OUT"
+  exit 0
+fi
+if [ "$NOOP_RC" -ne 0 ]; then
+  log "error: latch evaluator exited $NOOP_RC for the pending range; not nudging Coolify"
+  log "$NOOP_OUT"
+  exit 1
 fi
 log "live $LIVE_SHA is behind $EXPECTED_SHA; nudging Coolify"
 
