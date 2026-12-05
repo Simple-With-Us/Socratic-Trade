@@ -11,7 +11,9 @@
 //   4. Driver — dry-run touches nothing; bounded execute stops on row budget; resume accumulates
 //      the settings-table watermark across runs; a watermark under a different target revision is
 //      discarded; embed-error cap and lease-busy stop reasons; a slice that loses the live
-//      database's write-lock race is retried, then stops cleanly as sqlite-busy.
+//      database's write-lock race is retried, then stops cleanly as sqlite-busy; a run of several
+//      slices is COVERED by the furthest scan of each docType (never a sum of the slices) and names
+//      the docTypes whose furthest scan was cut short by an error.
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -243,8 +245,8 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
       maxRows: 1_000,
       maxEstimatedTokens: 1_000_000
     });
-    // Nothing matched, so nothing was visited — and that is not a finished scope.
-    expect(embedRevScopeCompleted(empty, 0, 0)).toBe(false);
+    // Nothing matched, so nothing was covered — and that is not a finished scope.
+    expect(embedRevScopeCompleted(empty, 0)).toBe(false);
     const covered = planEmbedRevScope({
       symbols: ["CVX"],
       docTypes: ["sec-filings"],
@@ -253,12 +255,13 @@ describe("planEmbedRevScope (ST-4682 OD-6)", () => {
       maxRows: 1_000,
       maxEstimatedTokens: 1_000_000
     });
-    // The verdict is the VISITED candidates (embedded plus reused): a scope that was already in
-    // the embedding space counts as covered even though nothing was embedded.
-    expect(embedRevScopeCompleted(covered, 40, 60)).toBe(true);
-    expect(embedRevScopeCompleted(covered, 40, 0)).toBe(false);
-    // One candidate short is not covered.
-    expect(embedRevScopeCompleted(covered, 39, 60)).toBe(false);
+    // The verdict is the COVERED candidates (embedded, or already in the space), each counted
+    // once: a scope that was already in the embedding space counts as covered even though nothing
+    // was embedded.
+    expect(embedRevScopeCompleted(covered, 100)).toBe(true);
+    expect(embedRevScopeCompleted(covered, 40)).toBe(false);
+    // One row short is not covered.
+    expect(embedRevScopeCompleted(covered, 99)).toBe(false);
   });
 
   it("names the docTypes whose watermark a scoped run DOES advance", async () => {
@@ -381,9 +384,121 @@ describe("formatEmbedRevScopeReceipt (ST-4682 OD-6)", () => {
     expect(receipt).toContain("terminalRecord=missing");
     expect(receipt).toContain("embedded=18463");
   });
+
+  it("prints the rows it covered as given, and never re-derives them from the run's totals", async () => {
+    const { formatEmbedRevScopeReceipt } = await import("../src/lib/rag/embed-rev-backfill");
+    // Two slices that rescanned part of the same scope: 900 texts were classified in all, but
+    // only 800 distinct rows were covered. The receipt prints both numbers, each as its own.
+    const receipt = formatEmbedRevScopeReceipt({
+      plan: await scopePlan(),
+      visited: 800,
+      embedded: 500,
+      reused: 400,
+      elapsedMs: 60_000,
+      complete: false
+    });
+    expect(receipt).toContain("visited=800");
+    expect(receipt).toContain("embedded=500");
+    expect(receipt).toContain("reused=400");
+    expect(receipt).toContain("scope INCOMPLETE");
+  });
+
+  it("says how many slices ran, and names an aborted scan only when there was one", async () => {
+    const { formatEmbedRevScopeReceipt } = await import("../src/lib/rag/embed-rev-backfill");
+    const singleSlice = {
+      plan: await scopePlan(),
+      visited: 18_463,
+      embedded: 12_000,
+      reused: 6_463,
+      elapsedMs: 600_000,
+      complete: true,
+      reason: "exhausted"
+    };
+    // A run that was not told its slice count prints no slice field, exactly as before.
+    expect(formatEmbedRevScopeReceipt(singleSlice)).not.toContain("slices=");
+    expect(formatEmbedRevScopeReceipt(singleSlice)).not.toContain("scan-aborted=");
+    // A one-slice run says so, and has no aborted scan to name.
+    const oneSlice = formatEmbedRevScopeReceipt({ ...singleSlice, slices: 1 });
+    expect(oneSlice).toContain("slices=1");
+    expect(oneSlice).not.toContain("scan-aborted=");
+    // Two slices: the totals in front of it are then the invocation's, not the scope's, so the
+    // count is what tells an operator to read `visited` for the coverage.
+    const twoSlices = formatEmbedRevScopeReceipt({ ...singleSlice, slices: 2 });
+    expect(twoSlices).toContain("slices=2");
+    expect(twoSlices).not.toContain("scan-aborted=");
+    // An empty list prints nothing, like an absent one.
+    expect(formatEmbedRevScopeReceipt({ ...singleSlice, slices: 2, scanAborted: [] })).not.toContain("scan-aborted=");
+
+    // The 2026-12-04 receipt: the sec-filings scan died on "database is locked", the run still
+    // said COMPLETE, and nothing on the line said that a scan had been cut short.
+    const aborted = formatEmbedRevScopeReceipt({
+      ...singleSlice,
+      slices: 2,
+      complete: false,
+      reason: "budget-rows",
+      scanAborted: ["sec-filings"]
+    });
+    expect(aborted).toContain("scope INCOMPLETE");
+    expect(aborted).toContain("slices=2");
+    expect(aborted).toContain("scan-aborted=sec-filings");
+    // Last on the line, after the reason, so the fields an operator already reads keep their places.
+    expect(aborted).toMatch(/reason=budget-rows scan-aborted=sec-filings$/);
+    // Several docTypes are comma-joined, in the order given.
+    const several = formatEmbedRevScopeReceipt({
+      ...singleSlice,
+      complete: false,
+      scanAborted: ["earningscalls-transcripts", "sec-filings"]
+    });
+    expect(several).toContain("scan-aborted=earningscalls-transcripts,sec-filings");
+    // A caller that says complete beside an aborted scan is corrected on the line: the word and
+    // the field cannot disagree (Kody's finding on #5552).
+    const contradiction = formatEmbedRevScopeReceipt({
+      ...singleSlice,
+      slices: 1,
+      complete: true,
+      reason: "budget-rows",
+      scanAborted: ["sec-filings"]
+    });
+    expect(contradiction).toContain("scope INCOMPLETE");
+    expect(contradiction).toContain("scan-aborted=sec-filings");
+  });
 });
 
 describe("runEmbedRevBackfill driver", () => {
+  type PlaybackReport = { covered: Record<string, number>; aborted?: string[]; failed?: number };
+
+  /** A runner that plays back one report per slice, the way a scoped corpus re-embed reports: the
+   *  coverage it reached in THAT slice, per docType, and the docTypes whose scan it ended on an
+   *  error. It refuses a slice it has no report for, so a run that asks for one more slice than
+   *  the test planned fails loudly instead of silently repeating the last report. */
+  function playbackRunner(reports: PlaybackReport[]) {
+    let call = 0;
+    return async () => {
+      const report = reports[call];
+      call += 1;
+      if (!report) throw new Error(`the driver asked for slice ${call}, which has no report`);
+      const visited = Object.values(report.covered).reduce((sum, rows) => sum + rows, 0);
+      return {
+        embedded: 0,
+        reused: visited,
+        failed: report.failed ?? 0,
+        completed: false,
+        stoppedForBudget: false,
+        coveredByDocType: report.covered,
+        abortedDocTypes: report.aborted ?? []
+      };
+    };
+  }
+
+  /** The rows the playback reports classify in all: the budget that makes the driver stop exactly
+   *  after the last report, on its row budget. */
+  function playbackBudget(reports: Array<{ covered: Record<string, number> }>) {
+    const rows = reports.reduce(
+      (sum, report) => sum + Object.values(report.covered).reduce((total, counted) => total + counted, 0),
+      0
+    );
+    return { maxRows: rows, maxEstimatedTokens: 100_000_000, maxEmbedErrors: 5, batchDocs: 100 };
+  }
   it("dry-run reports the plan and touches neither the runner nor the watermark", async () => {
     await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 3 });
     const { runEmbedRevBackfill, EMBED_REV_BACKFILL_WATERMARK_KEY } = await import("../src/lib/rag/embed-rev-backfill");
@@ -399,6 +514,261 @@ describe("runEmbedRevBackfill driver", () => {
     expect(outcome.reason).toBe("dry-run");
     expect(outcome.finalPlan.coverableStaleRows).toBe(3);
     expect(getDb().prepare("SELECT COUNT(*) AS n FROM settings WHERE key = ?").get(EMBED_REV_BACKFILL_WATERMARK_KEY)).toEqual({ n: 0 });
+    // Nothing ran, so there is no coverage and no aborted scan to report.
+    expect(outcome.coveredByDocType).toEqual({});
+    expect(outcome.abortedDocTypes).toEqual([]);
+  });
+
+  it("keeps each docType's FURTHEST slice as its coverage, never a sum of the slices", async () => {
+    // ST-4682: a scoped corpus re-embed is stateless, so every slice rescans the scope from the
+    // start and reports the rows an earlier slice covered again. What the run covered is the
+    // furthest ONE slice reached in each docType; `embedded` and `reused` stay the invocation's
+    // totals and count a row once per slice that visited it.
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { runEmbedRevBackfill, embedRevScopeRowsCovered } = await import("../src/lib/rag/embed-rev-backfill");
+    const scans = [
+      { covered: { "sec-filings": 400, "earningscalls-transcripts": 100 } },
+      { covered: { "sec-filings": 700, "earningscalls-transcripts": 100 } }
+    ];
+
+    const run = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(scans), budget: playbackBudget(scans) });
+
+    expect(run.slices).toBe(2);
+    // The invocation's totals: 500 texts in the first slice, 800 in the second, the 500 visited
+    // twice counted twice.
+    expect(run.embedded + run.reused).toBe(1300);
+    // The coverage: the furthest scan of each docType.
+    expect(run.coveredByDocType).toEqual({ "sec-filings": 700, "earningscalls-transcripts": 100 });
+    expect(embedRevScopeRowsCovered(run)).toBe(800);
+  });
+
+  it("is judged by the rows it COVERED, so two half-scans of one scope are not a COMPLETE (2026-12-04)", async () => {
+    // Production, the night of 2026-12-03: a scope of 18,604 rows, a two-slice run that
+    // classified 19,605 texts, and `scope COMPLETE` on a line whose own scope still needed 7,342
+    // embeds. Each slice rescans from the start and the sec-filings scan died on "database is
+    // locked" in both, so the run's totals were two partial scans added together.
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { planEmbedRevScope, runEmbedRevBackfill, embedRevScopeRowsCovered, embedRevScopeCompleted } =
+      await import("../src/lib/rag/embed-rev-backfill");
+    const plan = planEmbedRevScope({
+      symbols: ["CVX"],
+      docTypes: ["sec-filings", "earningscalls-transcripts"],
+      scopeRows: 800,
+      scopeEmbeds: 700,
+      maxRows: 800,
+      maxEstimatedTokens: 1_000_000
+    });
+
+    // Run A: the first slice covers the whole scope, 700 filings and every transcript; the second
+    // rescans the first 100 filings and stops. 900 texts classified, 800 distinct rows covered:
+    // complete.
+    const covered: PlaybackReport[] = [
+      { covered: { "sec-filings": 700, "earningscalls-transcripts": 100 } },
+      { covered: { "sec-filings": 100 } }
+    ];
+    const runA = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(covered), budget: playbackBudget(covered) });
+    expect(runA.embedded + runA.reused).toBe(900);
+    expect(embedRevScopeRowsCovered(runA)).toBe(800);
+    expect(embedRevScopeCompleted(plan, embedRevScopeRowsCovered(runA))).toBe(true);
+
+    // Run B: the same 900 texts, but the second slice got LESS far into the filings than the
+    // first. The totals still reach the scope's size, which is all the old verdict read and why
+    // it said COMPLETE; only 700 rows were ever covered.
+    const cutShort = [
+      { covered: { "sec-filings": 500, "earningscalls-transcripts": 200 } },
+      { covered: { "sec-filings": 100, "earningscalls-transcripts": 100 } }
+    ];
+    const runB = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(cutShort), budget: playbackBudget(cutShort) });
+    expect(runB.embedded + runB.reused).toBe(900);
+    expect(runB.embedded + runB.reused).toBeGreaterThanOrEqual(plan.scopeRows);
+    expect(embedRevScopeRowsCovered(runB)).toBe(700);
+    expect(embedRevScopeCompleted(plan, embedRevScopeRowsCovered(runB))).toBe(false);
+  });
+
+  it("is not judged COMPLETE while the furthest scan of a docType ended on an error, whatever its coverage", async () => {
+    // Kody's and Sentry's findings on #5552: the verdict read the coverage alone, so a scan that
+    // died after covering as many rows as the scope measured could still print COMPLETE.
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { planEmbedRevScope, runEmbedRevBackfill, embedRevScopeRowsCovered, embedRevScopeCompleted } =
+      await import("../src/lib/rag/embed-rev-backfill");
+    const plan = planEmbedRevScope({
+      symbols: ["CVX"],
+      docTypes: ["sec-filings", "earningscalls-transcripts"],
+      scopeRows: 800,
+      scopeEmbeds: 700,
+      maxRows: 800,
+      maxEstimatedTokens: 1_000_000
+    });
+
+    // The coverage meets the scope row for row, and the furthest filings scan died. Nothing says
+    // that scan reached the end of its list, so the scope is not called finished.
+    const diedAtTheEnd: PlaybackReport[] = [
+      { covered: { "sec-filings": 700, "earningscalls-transcripts": 100 }, aborted: ["sec-filings"], failed: 1 }
+    ];
+    const run = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(diedAtTheEnd), budget: playbackBudget(diedAtTheEnd) });
+    expect(embedRevScopeRowsCovered(run)).toBe(800);
+    expect(run.abortedDocTypes).toEqual(["sec-filings"]);
+    expect(embedRevScopeCompleted(plan, embedRevScopeRowsCovered(run), run.abortedDocTypes)).toBe(false);
+
+    // The same run with the scan ending on its list is COMPLETE, and the verdict shows it.
+    const endedOnItsList: PlaybackReport[] = [
+      { covered: { "sec-filings": 700, "earningscalls-transcripts": 100 } }
+    ];
+    const fine = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(endedOnItsList), budget: playbackBudget(endedOnItsList) });
+    expect(fine.abortedDocTypes).toEqual([]);
+    expect(embedRevScopeCompleted(plan, embedRevScopeRowsCovered(fine), fine.abortedDocTypes)).toBe(true);
+    // A caller that passes no aborted list gets the coverage verdict alone.
+    expect(embedRevScopeCompleted(plan, 800)).toBe(true);
+    expect(embedRevScopeCompleted(plan, 800, ["sec-filings"])).toBe(false);
+  });
+
+  it("keeps the scope's own coverage when the driver's follow-up slice re-covers one row of it", async () => {
+    // With the caps the script hands the driver for a scope (its rows plus one of slack), a clean
+    // run does not stop after its first slice: the slice covered the scope, but it also consumed
+    // rows, so the loop goes round once more and hands the runner ONE document of budget. A
+    // scoped scan starts again at the first row, covers that one, and stops on its document cap.
+    // The invocation then reports two slices and 501 classified texts for a 500-row scope.
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { planEmbedRevScope, runEmbedRevBackfill, embedRevScopeRowsCovered, embedRevScopeCompleted } =
+      await import("../src/lib/rag/embed-rev-backfill");
+    const plan = planEmbedRevScope({
+      symbols: ["CVX"],
+      docTypes: ["sec-filings", "earningscalls-transcripts"],
+      scopeRows: 500,
+      scopeEmbeds: 400,
+      maxRows: 501,
+      maxEstimatedTokens: 1_000_000
+    });
+    const remaining: number[] = [];
+    // The follow-up slice's coverage names one docType where the first slice's named two. Typed as
+    // the same record, because TypeScript would otherwise widen the missing key to `undefined`.
+    const rescanned: Record<string, number> = { "sec-filings": 1 };
+    const runner: Parameters<typeof runEmbedRevBackfill>[0]["runner"] = async (_maxDocs, remainingDocs) => {
+      remaining.push(remainingDocs);
+      if (remaining.length === 1) {
+        return {
+          embedded: 0, reused: 500, failed: 0, completed: true, stoppedForBudget: false,
+          coveredByDocType: { "sec-filings": 400, "earningscalls-transcripts": 100 }
+        };
+      }
+      return {
+        embedded: 0, reused: 1, failed: 0, completed: false, stoppedForBudget: false, stoppedForCap: true,
+        coveredByDocType: rescanned
+      };
+    };
+    const run = await runEmbedRevBackfill({
+      execute: true,
+      // Exactly the budget the script builds for a scoped run.
+      budget: { maxRows: plan.requiredMaxRows, maxEstimatedTokens: plan.requiredMaxTokens, maxEmbedErrors: 5, batchDocs: 100 },
+      runner
+    });
+
+    expect(remaining).toEqual([501, 1]);
+    expect(run.slices).toBe(2);
+    expect(run.reason).toBe("budget-rows");
+    // The totals overshoot the scope by the follow-up slice's one row; the coverage does not.
+    expect(run.embedded + run.reused).toBe(501);
+    expect(run.coveredByDocType).toEqual({ "sec-filings": 400, "earningscalls-transcripts": 100 });
+    expect(embedRevScopeRowsCovered(run)).toBe(500);
+    expect(embedRevScopeCompleted(plan, embedRevScopeRowsCovered(run))).toBe(true);
+  });
+
+  it("names the docTypes whose FURTHEST scan ended on an error, sorted and once each", async () => {
+    // The 2026-12-04 shape: both slices' sec-filings scan died on "database is locked", each a
+    // little further in. The docType is named once, and its coverage is the further scan's.
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { runEmbedRevBackfill } = await import("../src/lib/rag/embed-rev-backfill");
+    const tonight = [
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 400 }, aborted: ["sec-filings"], failed: 1 },
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 550 }, aborted: ["sec-filings"], failed: 1 }
+    ];
+    const run = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(tonight), budget: playbackBudget(tonight) });
+
+    expect(run.coveredByDocType).toEqual({ "earningscalls-transcripts": 100, "sec-filings": 550 });
+    expect(run.abortedDocTypes).toEqual(["sec-filings"]);
+    expect(run.failed).toBe(2);
+
+    // Two docTypes whose furthest scans both ended on an error, named in different slices and in
+    // the opposite order: the list is sorted, and names each docType once.
+    const both = [
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 400 }, aborted: ["earningscalls-transcripts"], failed: 1 },
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 550 }, aborted: ["sec-filings", "earningscalls-transcripts"], failed: 2 }
+    ];
+    const twice = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(both), budget: playbackBudget(both) });
+    expect(twice.abortedDocTypes).toEqual(["earningscalls-transcripts", "sec-filings"]);
+
+    // A slice that reports a coverage but no aborted scan leaves the list empty.
+    const clean = [
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 400 } },
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 550 } }
+    ];
+    const fine = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(clean), budget: playbackBudget(clean) });
+    expect(fine.coveredByDocType).toEqual({ "earningscalls-transcripts": 100, "sec-filings": 550 });
+    expect(fine.abortedDocTypes).toEqual([]);
+  });
+
+  it("drops a docType's aborted flag once a later slice scans it to the end of its list, and keeps it through shorter rescans", async () => {
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { runEmbedRevBackfill } = await import("../src/lib/rag/embed-rev-backfill");
+    // The first slice's filings scan dies; the second gets further and reaches the end of the
+    // list. The docType was aborted, and is not any more: the run's verdict is about the scan
+    // that got furthest.
+    const recovered = [
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 400 }, aborted: ["sec-filings"], failed: 1 },
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 700 }, aborted: [], failed: 1 }
+    ];
+    const run = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(recovered), budget: playbackBudget(recovered) });
+    expect(run.coveredByDocType).toEqual({ "earningscalls-transcripts": 100, "sec-filings": 700 });
+    expect(run.abortedDocTypes).toEqual([]);
+
+    // The other way round: the first slice finished the filings and died in the transcripts; the
+    // second got less far into both and died in the filings. Nothing changes: not the coverage,
+    // and not which docType the run says was cut short.
+    const shorter = [
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 700 }, aborted: ["earningscalls-transcripts"], failed: 1 },
+      { covered: { "earningscalls-transcripts": 60, "sec-filings": 400 }, aborted: ["sec-filings"], failed: 1 }
+    ];
+    const rescan = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(shorter), budget: playbackBudget(shorter) });
+    expect(rescan.coveredByDocType).toEqual({ "earningscalls-transcripts": 100, "sec-filings": 700 });
+    expect(rescan.abortedDocTypes).toEqual(["earningscalls-transcripts"]);
+
+    // An equal rescan that reached the end of the list clears the flag: a tie goes to the scan
+    // that ended on its candidate list.
+    const tied = [
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 400 }, aborted: ["sec-filings"], failed: 1 },
+      { covered: { "earningscalls-transcripts": 100, "sec-filings": 400 }, aborted: [], failed: 1 }
+    ];
+    const equal = await runEmbedRevBackfill({ execute: true, runner: playbackRunner(tied), budget: playbackBudget(tied) });
+    expect(equal.abortedDocTypes).toEqual([]);
+  });
+
+  it("falls back to the run's totals only when no slice reported a per-docType coverage", async () => {
+    await seedCommit({ source: "sec-edgar", embedRevision: "v1-baai-bge-m3", expectedVectors: 1 });
+    const { runEmbedRevBackfill, embedRevScopeRowsCovered } = await import("../src/lib/rag/embed-rev-backfill");
+
+    // A lease-busy stop: the runner returned null before any scan reported anything, so the run
+    // knows only its totals (here none at all).
+    const busy = await runEmbedRevBackfill({ execute: true, runner: async () => null });
+    expect(busy.reason).toBe("lease-busy");
+    expect(busy.coveredByDocType).toEqual({});
+    expect(busy.abortedDocTypes).toEqual([]);
+    expect(embedRevScopeRowsCovered(busy)).toBe(0);
+
+    // A runner that predates the fields reports a plain slice: no coverage, so the totals are
+    // what the run covered, as they always were.
+    const plain = await runEmbedRevBackfill({
+      execute: true,
+      budget: { maxRows: 100, maxEstimatedTokens: 1_000_000, maxEmbedErrors: 5, batchDocs: 10 },
+      runner: async () => ({ embedded: 40, reused: 60, failed: 0, completed: true, stoppedForBudget: false })
+    });
+    expect(plain.slices).toBe(1);
+    expect(plain.coveredByDocType).toEqual({});
+    expect(plain.abortedDocTypes).toEqual([]);
+    expect(embedRevScopeRowsCovered(plain)).toBe(100);
+
+    // The rule on its own: the map's values when it has any, the totals only when it is empty.
+    expect(embedRevScopeRowsCovered({ coveredByDocType: { "sec-filings": 40, "earningscalls-transcripts": 60 }, embedded: 900, reused: 100 })).toBe(100);
+    expect(embedRevScopeRowsCovered({ coveredByDocType: {}, embedded: 40, reused: 60 })).toBe(100);
   });
 
   it("execute drives bounded slices through the embed path and stops 'exhausted' when the ledger is fresh", async () => {
