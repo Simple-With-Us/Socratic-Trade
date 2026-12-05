@@ -1,6 +1,9 @@
 import { applyProfileToAccount } from "@/lib/db";
+import { z } from "zod";
 import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
 import { NextResponse } from "next/server";
+
+const IdParamsSchema = z.object({ id: z.string().min(1) });
 
 export const dynamic = "force-dynamic";
 
@@ -12,7 +15,11 @@ const ACCOUNT_NOT_FOUND = "Connected account not found for this user.";
 // flips the library active flag), this only writes the target account's live row — and never
 // changes that account's run-state.
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
-  const { id } = await context.params;
+  const parsedParams = IdParamsSchema.safeParse(await context.params);
+  if (!parsedParams.success) {
+    return NextResponse.json({ error: "bad_request", message: "Invalid route id." }, { status: 400 });
+  }
+  const { id } = parsedParams.data;
   // Identity resolves outside any try: a fault here is a server fault answered as a 500,
   // not a bad request carrying internal text. (ST-4727 BA-02)
   const userId = resolveRequestUserIdOrResponse(request);

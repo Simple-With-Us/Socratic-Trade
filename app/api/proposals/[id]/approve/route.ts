@@ -9,6 +9,8 @@ import { executeProposal, LiveApprovalConfirmationError, ProposalApprovalRefused
 import { z } from "zod";
 import { PayloadTooLargeError, PROPOSAL_APPROVE_MAX_BYTES, readBodyWithLimit } from "@/lib/bounded-body";
 
+const IdParamsSchema = z.object({ id: z.string().min(1) });
+
 export const dynamic = "force-dynamic";
 
 const LiveApprovalConfirmationSchema = z.strictObject({
@@ -28,6 +30,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   // not a bad request carrying internal text. (ST-4727 BA-01 / BA-02)
   const userId = resolveRequestUserIdOrResponse(request);
   if (userId instanceof Response) return userId;
+  const parsedParams = IdParamsSchema.safeParse(await params);
+  if (!parsedParams.success) {
+    return NextResponse.json({ error: "bad_request", message: "Invalid route id." }, { status: 400 });
+  }
+  const { id } = parsedParams.data;
   try {
     const limited = enforceRateLimit(userId, "proposals/approve", RATE_LIMITS.orders);
     if (limited) return limited;
@@ -53,7 +60,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         { status: 409 }
       );
     }
-    const { id } = await params;
     const liveConfirmation = body.liveConfirmation
       ? {
           proposalId: body.liveConfirmation.proposalId ?? undefined,

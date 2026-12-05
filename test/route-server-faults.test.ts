@@ -3,7 +3,7 @@
 // as the user's mistake. Identity now resolves before any try, and the catches answer only their
 // known client-error classes; a server fault escapes the handler and surfaces as a 500 without
 // echoing internal text (mirrors app/api/profiles/[id]/activate/route.ts).
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 const FAULT = "SQLITE_BUSY: database is locked";
 
@@ -24,6 +24,13 @@ const post = (url: string, body?: string): Request =>
   });
 
 describe("ST-4727 BA-02 server faults escape instead of answering 400", () => {
+  afterEach(() => {
+    // Mock registrations and the module registry must not outlive a test.
+    vi.doUnmock("@/lib/request-user");
+    vi.doUnmock("@/lib/db");
+    vi.resetModules();
+  });
+
   it("connected-accounts/[id] DELETE", async () => {
     withIdentityFault();
     const { DELETE } = await import("../app/api/connected-accounts/[id]/route");
@@ -167,15 +174,81 @@ describe("ST-4727 BA-02 server faults escape instead of answering 400", () => {
   });
 
   it("proposals/bulk-approve (policy lookup)", async () => {
+    // Fresh registry and resolving identity, so this test exercises ITS fault, not a leaked
+    // identity mock from an earlier test (review).
+    vi.resetModules();
+    vi.doUnmock("@/lib/request-user");
+    type GetPolicy = typeof import("../src/lib/db")["getPolicy"];
+    const getPolicy = vi.fn<(...args: Parameters<GetPolicy>) => ReturnType<GetPolicy>>(() => {
+      throw new Error("SQLITE_BUSY: policy lookup failed");
+    });
     vi.doMock("@/lib/db", async (importOriginal) => ({
       ...(await importOriginal<typeof import("../src/lib/db")>()),
-      getPolicy: () => {
-        throw new Error(FAULT);
-      }
+      getPolicy: (...args: Parameters<typeof import("../src/lib/db")["getPolicy"]>) => getPolicy(...args)
     }));
     const { POST } = await import("../app/api/proposals/bulk-approve/route");
     await expect(
       POST(post("http://localhost/api/proposals/bulk-approve", JSON.stringify({ proposalIds: ["p1"] })))
-    ).rejects.toThrow(/database is locked/);
+    ).rejects.toThrow(/policy lookup failed/);
+    expect(getPolicy).toHaveBeenCalled();
+  });
+
+  it("connected-accounts/[id] activate answers an unknown account with its 404 (review)", async () => {
+    vi.doMock("@/lib/db", () => ({
+      setActiveConnectedAccount: () => {
+        throw new Error("Connected account not found.");
+      }
+    }));
+    const { POST } = await import("../app/api/connected-accounts/[id]/activate/route");
+    const res = await POST(post("http://localhost/api/connected-accounts/row-1/activate"), params);
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe("Connected account not found.");
+  });
+
+  it("connected-accounts/[id] activate answers the draining guard with 409 (review)", async () => {
+    vi.doMock("@/lib/db", () => ({
+      setActiveConnectedAccount: () => {
+        throw new Error("This account is disconnected and being wound down - it can no longer be made active.");
+      }
+    }));
+    const { POST } = await import("../app/api/connected-accounts/[id]/activate/route");
+    const res = await POST(post("http://localhost/api/connected-accounts/row-1/activate"), params);
+    expect(res.status).toBe(409);
+    expect(await res.text()).toContain("being wound down");
+  });
+
+  it("connected-accounts/[id] PATCH answers the label refusals with 400 (review)", async () => {
+    vi.doMock("@/lib/db", () => ({
+      renameConnectedAccount: (_id: string, label: string) => {
+        throw new Error(label.length > 120 ? "Account name is too long (max 120 characters)." : "Account name cannot be empty.");
+      }
+    }));
+    const { PATCH } = await import("../app/api/connected-accounts/[id]/route");
+    const empty = await PATCH(post("http://localhost/api/connected-accounts/row-1", JSON.stringify({ label: " " })), params);
+    expect(empty.status).toBe(400);
+    expect(await empty.text()).toBe("Account name cannot be empty.");
+    const long = await PATCH(
+      post("http://localhost/api/connected-accounts/row-1", JSON.stringify({ label: "x".repeat(121) })),
+      params
+    );
+    expect(long.status).toBe(400);
+    expect(await long.text()).toBe("Account name is too long (max 120 characters).");
+  });
+
+  it("rejects an empty route id with 400 (review)", async () => {
+    const { DELETE } = await import("../app/api/learned-context/[id]/route");
+    const res = await DELETE(new Request("http://localhost/api/learned-context/", { method: "DELETE" }), {
+      params: Promise.resolve({ id: "" })
+    });
+    expect(res.status).toBe(400);
+    await expect(res.json()).resolves.toEqual({ error: "bad_request", message: "Invalid route id." });
+  });
+
+  it("rejects an empty route id on profiles copy with 400 (review)", async () => {
+    const { POST } = await import("../app/api/profiles/[id]/copy/route");
+    const res = await POST(post("http://localhost/api/profiles//copy", JSON.stringify({ connectedAccountId: "acct" })), {
+      params: Promise.resolve({ id: "" })
+    });
+    expect(res.status).toBe(400);
   });
 });

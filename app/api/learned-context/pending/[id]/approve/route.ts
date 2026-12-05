@@ -1,7 +1,10 @@
 import { audit, getPendingLearnedContext, setPendingLearnedContextStatus } from "@/lib/db";
+import { z } from "zod";
 import { applyApprovedPending } from "@/lib/learned-context/store";
 import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
 import { NextResponse } from "next/server";
+
+const IdParamsSchema = z.object({ id: z.string().min(1) });
 
 export const dynamic = "force-dynamic";
 
@@ -12,7 +15,11 @@ export const dynamic = "force-dynamic";
 // Identity resolves outside any try: a fault here is a server fault answered as a 500, not a
 // bad request carrying internal text. (ST-4727 BA-02)
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const { id } = await params;
+  const parsedParams = IdParamsSchema.safeParse(await params);
+  if (!parsedParams.success) {
+    return NextResponse.json({ error: "bad_request", message: "Invalid route id." }, { status: 400 });
+  }
+  const { id } = parsedParams.data;
   const userId = resolveRequestUserIdOrResponse(request);
   if (userId instanceof Response) return userId;
   const pending = getPendingLearnedContext(id, userId);

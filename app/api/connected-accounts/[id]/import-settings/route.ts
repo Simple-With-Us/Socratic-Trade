@@ -1,6 +1,9 @@
 import { ImportAccountSettingsError, importAccountSettings } from "@/lib/db";
+import { z } from "zod";
 import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
 import { NextResponse } from "next/server";
+
+const IdParamsSchema = z.object({ id: z.string().min(1) });
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +14,11 @@ export const dynamic = "force-dynamic";
 // for the copy/strip/provenance rules (identity fields stripped, user-level fields stripped, the
 // target's own systemState is always preserved).
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
-  const { id: targetConnectedAccountId } = await context.params;
+  const parsedParams = IdParamsSchema.safeParse(await context.params);
+  if (!parsedParams.success) {
+    return NextResponse.json({ error: "bad_request", message: "Invalid route id." }, { status: 400 });
+  }
+  const { id: targetConnectedAccountId } = parsedParams.data;
   // Identity resolves outside any try: a fault here is a server fault answered as a 500,
   // not a bad request carrying internal text. (ST-4727 BA-02)
   const userId = resolveRequestUserIdOrResponse(request);
