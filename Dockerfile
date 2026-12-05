@@ -66,13 +66,17 @@ COPY . .
 # exit code for type validity again:
 # - `npx tsc --noEmit` is the same gate CI runs (ci.yml) and fails the RUN on
 #   any TS error.  It checks exactly the tree the image ships: the non-runtime
-#   trees (.git, test, ios, docs, scripts/eval) are left out by .dockerignore,
-#   never removed here.
+#   trees (.git, test, ios, scripts/eval, and docs except its benchmarks -
+#   .dockerignore re-includes docs/benchmarks because Next imports that JSON
+#   at build time) are left out by .dockerignore, never removed here.
 # - `test -f .next/BUILD_ID` fails the build if Next ever again completes
 #   without emitting a production build, whatever the cause.
-# One `&&` chain and no `||`: a failed step fails the RUN.  A trailing
-# `|| true` parses as `(a && b) || true && c`, so the list exits 0 with every
-# guard unevaluated and the image still ships (ST-4729).
+# One `&&` chain and no `||`: a failed step fails the RUN.  The old
+# chain's trailing `|| true` parsed as `(a && b) || true && c`: POSIX evaluates
+# left to right, so the guards ran and their failures were masked - a type
+# check can pass while `next build` again exits 0 without emitting,
+# `test -f .next/BUILD_ID` then fails, and the list still exits 0 and ships
+# (ST-4729).
 # test/dockerfile-build-guards.test.ts pins this.
 RUN npx tsc --noEmit \
   && npm run build \

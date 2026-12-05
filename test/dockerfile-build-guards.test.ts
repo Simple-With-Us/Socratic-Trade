@@ -11,10 +11,11 @@ import { describe, expect, it } from "vitest";
  * exited 0.
  *
  * In a shell list `a && b || true && c` parses as `((a && b) || true) && c`, so
- * one `|| true` anywhere in the same `RUN` short-circuits every `&&` before it:
- * the list jumps to `|| true`, returns 0, and the `RUN` succeeds with the type
- * check unevaluated, no build output, devDependencies un-pruned and
- * better-sqlite3 unverified.   That is how the guards sat inert from
+ * POSIX evaluates the chain left to right and one `|| true` anywhere in the
+ * same `RUN` masks every failure before it: the guards run, and when one fails
+ * the list jumps to `|| true`, returns 0, and the `RUN` succeeds and ships
+ * anyway - no production build, devDependencies un-pruned and better-sqlite3
+ * unverified.   That is how the guards sat masked from
  * 2026-10-17 to 2026-12-04 (ST-4729): the `|| true` belonged to a `find docs`
  * cleanup line and outlived its purpose.
  *
