@@ -53,7 +53,7 @@ final class UserFacingCopyTests: XCTestCase {
 
     func testRotationSeatIsLowercaseRotateModels() {
         XCTAssertEqual(DeskCopy.modelSeatValue("__rotate__"), "rotate models")
-        XCTAssertEqual(DeskCopy.modelSeatValue("__rotate__", fallbacks: ["x"]), "rotate models")
+        XCTAssertEqual(DeskCopy.modelSeatValue("__rotate__", fallbacks: ["x"]), "rotate models, then x")
         assertOrdinary(DeskCopy.modelSeatValue("__rotate__"))
     }
 

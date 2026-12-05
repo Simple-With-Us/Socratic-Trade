@@ -98,7 +98,7 @@ struct GuardrailsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeading("Stops and Models")
                 policyRow("Green Team", DeskCopy.modelSeatValue(policy.llmModel, fallbacks: policy.llmFallbackModels ?? []))
-                policyRow("Red Team", DeskCopy.modelSeatValue(policy.redTeamLlmModel, fallbacks: policy.llmFallbackModels ?? []))
+                policyRow("Red Team", DeskCopy.modelSeatValue(policy.redTeamLlmModel, fallbacks: policy.redTeamFallbackModels ?? []))
                 // "(Base %)" because ATR stops are on by default — this is only the
                 // fallback distance, and no ATR row sits next to it to say so.
                 policyRow("Stop-Loss (Base %)", DeskCopy.percentPoints(policy.stopLossPct))

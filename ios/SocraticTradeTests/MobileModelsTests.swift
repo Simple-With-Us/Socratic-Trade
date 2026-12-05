@@ -163,10 +163,98 @@ final class MobileModelsTests: XCTestCase {
         XCTAssertTrue(snapshot.partialData)
     }
 
+    /// ST-4730 (IOS-02): a money-path list that is present but cannot be read is one dropped
+    /// list, not an empty book — an empty book left Owner Approve enabled beside hidden orders.
+    @MainActor
+    func testUnreadableMoneyPathListCountsAsOneDropAndPausesOwnerApprove() throws {
+        let json = #"""
+        {"readiness":{"hasAccount":true,"hasUniverse":true,"systemState":"active","strategyAuthority":"decide","commandBacklog":{"queued":0,"running":0}},
+         "policy":{"systemState":"active","strategyAuthority":"decide"},
+         "positions":"unavailable",
+         "orders":{"items":[]},
+         "pendingProposals":false}
+        """#
+        let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(json.utf8))
+
+        XCTAssertTrue(snapshot.positions.isEmpty)
+        XCTAssertEqual(snapshot.partialDropCounts.positions, 1)
+        XCTAssertEqual(snapshot.partialDropCounts.orders, 1)
+        XCTAssertEqual(snapshot.partialDropCounts.pendingProposals, 1)
+        XCTAssertTrue(snapshot.partialData)
+
+        let store = MobileStore(
+            client: MobileAPIClient(baseURL: URL(string: "https://socratictrade.com")!),
+            previewSnapshot: snapshot
+        )
+        XCTAssertFalse(store.canSubmit("proposal.approve"), "an unreadable list must pause Owner Approve")
+        XCTAssertTrue(store.canSubmit("order.cancel"))
+    }
+
+    func testUnreadableRowsInsideARealListStillCountOneDropEach() throws {
+        let json = #"""
+        {"readiness":{"hasAccount":true,"hasUniverse":true,"systemState":"active","strategyAuthority":"decide","commandBacklog":{"queued":0,"running":0}},
+         "policy":{"systemState":"active","strategyAuthority":"decide"},
+         "positions":["a","b"],
+         "orders":[7]}
+        """#
+        let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.partialDropCounts.positions, 2)
+        XCTAssertEqual(snapshot.partialDropCounts.orders, 1)
+        XCTAssertEqual(snapshot.partialDropCounts.total, 3)
+        XCTAssertTrue(snapshot.partialData)
+    }
+
+    func testAbsentOrNullMoneyPathListIsNotADrop() throws {
+        let absent = #"""
+        {"readiness":{"hasAccount":true,"hasUniverse":true,"systemState":"active","strategyAuthority":"decide","commandBacklog":{"queued":0,"running":0}},
+         "policy":{"systemState":"active","strategyAuthority":"decide"},
+         "positions":[]}
+        """#
+        let nullLists = #"""
+        {"readiness":{"hasAccount":true,"hasUniverse":true,"systemState":"active","strategyAuthority":"decide","commandBacklog":{"queued":0,"running":0}},
+         "policy":{"systemState":"active","strategyAuthority":"decide"},
+         "positions":null,
+         "orders":null,
+         "pendingProposals":null}
+        """#
+        for json in [absent, nullLists] {
+            let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(json.utf8))
+            XCTAssertTrue(snapshot.positions.isEmpty)
+            XCTAssertTrue(snapshot.orders.isEmpty)
+            XCTAssertTrue(snapshot.pendingProposals.isEmpty)
+            XCTAssertTrue(snapshot.partialDropCounts.isEmpty, json)
+            XCTAssertFalse(snapshot.partialData, json)
+        }
+    }
+
     func testCleanSnapshotHasPartialDataFalse() throws {
         let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(fullSnapshotJSON.utf8))
         XCTAssertFalse(snapshot.partialData)
         XCTAssertEqual(snapshot.partialDropCounts.total, 0)
+    }
+
+    /// ST-4730 (IOS-11): the fills list is a newest-50 window, and the flag that says so is
+    /// optional with a false default — a wrong-shaped value degrades instead of throwing.
+    func testFillsTruncatedDecodesLeniently() throws {
+        let head =
+            "{\"readiness\":{\"hasAccount\":true,\"hasUniverse\":true,\"systemState\":\"active\",\"strategyAuthority\":\"decide\",\"commandBacklog\":{\"queued\":0,\"running\":0}},"
+            + "\"policy\":{\"systemState\":\"active\",\"strategyAuthority\":\"decide\"}"
+        let withComma = head + ","
+        let truncated = try JSONDecoder().decode(
+            MobileSnapshot.self,
+            from: Data((withComma + "\"fillsTruncated\":true}").utf8)
+        )
+        XCTAssertTrue(truncated.fillsTruncated)
+        let clean = try JSONDecoder().decode(
+            MobileSnapshot.self,
+            from: Data((head + "}").utf8)
+        )
+        XCTAssertFalse(clean.fillsTruncated)
+        let wrongShape = try JSONDecoder().decode(
+            MobileSnapshot.self,
+            from: Data((withComma + "\"fillsTruncated\":\"true\"}").utf8)
+        )
+        XCTAssertFalse(wrongShape.fillsTruncated)
     }
 
     func testMissingReadinessRejectsTheSnapshot() {
@@ -209,6 +297,38 @@ final class MobileModelsTests: XCTestCase {
          "policy":{"systemState":"active","strategyAuthority":"decide"}}
         """#
         XCTAssertThrowsError(try JSONDecoder().decode(MobileSnapshot.self, from: Data(json.utf8)))
+    }
+
+    /// ST-4730 (IOS-01): a display-only section this build cannot read shows empty or "—" — it
+    /// must never take the whole snapshot down, which froze every screen on the cached copy.
+    func testUnreadableDisplayOnlySectionsDegradeInsteadOfBlankingTheSnapshot() throws {
+        let json = #"""
+        {"readiness":{"hasAccount":true,"hasUniverse":true,"systemState":"active","strategyAuthority":"decide","commandBacklog":{"queued":0,"running":0}},
+         "policy":{"systemState":"active","strategyAuthority":"decide"},
+         "scheduler":"off",
+         "portfolio":"unavailable",
+         "dailyStats":7,
+         "watchlist":"v2",
+         "alerts":{"items":[]},
+         "notifications":"none",
+         "latestScan":7,
+         "weeklyMarketDigest":"later"}
+        """#
+        let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(json.utf8))
+
+        // Each of the eight sections lands on its "no data" value.
+        XCTAssertNil(snapshot.scheduler.nextRunAt)
+        XCTAssertNil(snapshot.portfolio)
+        XCTAssertEqual(snapshot.dailyStats.orderCount, 0)
+        XCTAssertTrue(snapshot.watchlist.isEmpty)
+        XCTAssertTrue(snapshot.alerts.isEmpty)
+        XCTAssertTrue(snapshot.notifications.isEmpty)
+        XCTAssertNil(snapshot.latestScan)
+        XCTAssertNil(snapshot.weeklyMarketDigest)
+        // The rest of the snapshot is intact, and nothing counts as a money-path drop.
+        XCTAssertEqual(snapshot.readiness.systemState, "active")
+        XCTAssertFalse(snapshot.partialData)
+        XCTAssertEqual(snapshot.partialDropCounts.total, 0)
     }
 
     func testSnapshotDecodesCompactLatestScan() throws {
@@ -1260,6 +1380,172 @@ final class ProposalSafetyDecodeTests: XCTestCase {
         )
         XCTAssertNil(withoutExpiry.proposalExpiryMinutes)
         XCTAssertNil(PolicySummary.default.proposalExpiryMinutes)
+    }
+}
+
+/// ST-4730 (IOS-04): a proposal's seat receipt keeps three Red outcomes apart on the phone — a
+/// review that ran with an independent model, one that ran with the Green model only because no
+/// independent reviewer could run, and a hold for want of an independent reviewer.
+final class ProposalSeatReceiptTests: XCTestCase {
+    private let message =
+        "The Red Team model set holds no model other than the one that proposed this trade (gpt-6-luna)."
+
+    private let proposalHead = "\"symbol\":\"AAPL\",\"side\":\"buy\",\"type\":\"market\""
+
+    private let notConfigured = "not_configured"
+
+    /// A review that did not run, stored under the given failure kind.
+    private func heldVerdict(kind: String) -> String {
+        "{\"available\":false,\"rejected\":false,\"reason\":\"Held for your approval.\",\"failureKind\":\"\(kind)\"}"
+    }
+
+    private func decodeProposal(_ members: String) throws -> Proposal {
+        try JSONDecoder().decode(Proposal.self, from: Data("{\(members)}".utf8))
+    }
+
+    func testHeldReviewWithARedReceiptReadsAsNoIndependentReviewer() throws {
+        let receipt = "\"modelSelection\":{\"green\":{\"mode\":\"rotate\"},\"red\":{\"mode\":\"set\",\"unavailable\":{\"reason\":\"only_proposer\",\"message\":\"\(message)\"}}}"
+        let proposal = try decodeProposal(
+            proposalHead + ",\"redTeamVerdict\":" + heldVerdict(kind: notConfigured) + "," + receipt
+        )
+
+        XCTAssertEqual(proposal.redTeamVerdict?.available, false)
+        XCTAssertEqual(proposal.redTeamVerdict?.failureKind, notConfigured)
+        XCTAssertEqual(proposal.redSeatUnavailable?.reason, "only_proposer")
+        XCTAssertEqual(proposal.redSeatUnavailable?.message, message)
+        XCTAssertFalse(proposal.redUsedSameModelFallback)
+    }
+
+    func testHeldReviewWithoutARedReceiptKeepsThePlainNotConfiguredReading() throws {
+        let withoutReceipt = try decodeProposal(proposalHead + ",\"redTeamVerdict\":" + heldVerdict(kind: notConfigured))
+        let greenOnly = try decodeProposal(
+            proposalHead + ",\"redTeamVerdict\":" + heldVerdict(kind: notConfigured)
+                + ",\"modelSelection\":{\"green\":{\"mode\":\"rotate\"}}"
+        )
+
+        for proposal in [withoutReceipt, greenOnly] {
+            XCTAssertNil(proposal.redSeatUnavailable)
+            XCTAssertFalse(proposal.redUsedSameModelFallback)
+        }
+    }
+
+    func testARedReceiptOnlySpeaksForAReviewThatDidNotRun() throws {
+        let receipt = "\"modelSelection\":{\"red\":{\"unavailable\":{\"reason\":\"only_proposer\",\"message\":\"\(message)\"}}}"
+        let proposal = try decodeProposal(
+            proposalHead + ",\"redTeamVerdict\":{\"verdict\":\"approve\",\"rejected\":false,\"available\":true,\"reason\":\"Fine.\"}," + receipt
+        )
+
+        XCTAssertNil(proposal.redSeatUnavailable)
+        XCTAssertFalse(proposal.redUsedSameModelFallback)
+    }
+
+    func testReceiptOfTheWrongShapeNeverDropsTheRow() throws {
+        let shapes = [
+            "\"modelSelection\":\"unavailable\"",
+            "\"modelSelection\":{\"red\":\"unavailable\"}",
+            "\"modelSelection\":{\"red\":{\"sameModelFallback\":\"true\",\"unavailable\":7}}",
+            "\"modelSelection\":{\"red\":[{\"unavailable\":{\"message\":\"held\"}}]}"
+        ]
+        for shape in shapes {
+            let proposal = try decodeProposal(proposalHead + ",\"redTeamVerdict\":" + heldVerdict(kind: notConfigured) + "," + shape)
+            XCTAssertEqual(proposal.symbol, "AAPL", shape)
+            XCTAssertNil(proposal.modelSelection?.value, shape)
+            XCTAssertNotNil(proposal.modelSelection?.error, shape)
+            XCTAssertNil(proposal.redSeatUnavailable, shape)
+            XCTAssertFalse(proposal.redUsedSameModelFallback, shape)
+        }
+    }
+
+    func testReceiptOfTheWrongShapeKeepsTheRowInTheSnapshotWithoutPausingApprove() throws {
+        let json = #"""
+        {"readiness":{"hasAccount":true,"hasUniverse":true,"systemState":"active","strategyAuthority":"decide","commandBacklog":{"queued":0,"running":0}},
+         "policy":{"systemState":"active","strategyAuthority":"decide"},
+         "pendingProposals":[{"id":"p-1","proposal":{"symbol":"AAPL","side":"buy","type":"market","redTeamVerdict":{"available":false,"rejected":false,"failureKind":"not_configured"},"modelSelection":"unavailable"}}]}
+        """#
+        let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(json.utf8))
+
+        XCTAssertEqual(snapshot.pendingProposals.count, 1)
+        XCTAssertEqual(snapshot.pendingProposals.first?.proposal.symbol, "AAPL")
+        XCTAssertNil(snapshot.pendingProposals.first?.proposal.modelSelection?.value)
+        XCTAssertEqual(snapshot.partialDropCounts.total, 0)
+        XCTAssertFalse(snapshot.partialData)
+    }
+
+    func testHoldSummaryIsRelabelledOnlyWhenItQuotesTheReceiptsOwnMessage() throws {
+        let receipt = "\"modelSelection\":{\"red\":{\"unavailable\":{\"reason\":\"only_proposer\",\"message\":\"\(message)\"}}}"
+        let proposal = try decodeProposal(
+            proposalHead + ",\"redTeamVerdict\":" + heldVerdict(kind: notConfigured) + "," + receipt
+        )
+        let runHold = "The adversarial review could not run (not configured): " + message
+        let relabelled = "The adversarial review could not run (no independent reviewer): " + message
+
+        // The opening review and the final-size re-review are the two reasons that are corrected.
+        XCTAssertEqual(proposal.redHoldTextForDisplay(runHold, code: "initial_red_team"), relabelled)
+        XCTAssertEqual(proposal.redHoldTextForDisplay(runHold, code: "final_size_red_team"), relabelled)
+        // Another reason keeps its words, even with the same label in the text.
+        XCTAssertEqual(proposal.redHoldTextForDisplay(runHold, code: "liquidity"), runHold)
+        XCTAssertEqual(proposal.redHoldTextForDisplay(runHold, code: nil), runHold)
+        // An older hold for another cause quotes a different message and keeps its words.
+        let olderHold = "The adversarial review could not run (not configured): No Red Team model is configured."
+        XCTAssertEqual(proposal.redHoldTextForDisplay(olderHold, code: "initial_red_team"), olderHold)
+        // A retry stores its own wording with no kind label, so there is nothing to change.
+        let retryHold = "The adversarial review could not run: " + message
+        XCTAssertEqual(proposal.redHoldTextForDisplay(retryHold, code: "initial_red_team"), retryHold)
+    }
+
+    func testHoldSummaryIsNeverRelabelledWithoutARedReceipt() throws {
+        let proposal = try decodeProposal(proposalHead + ",\"redTeamVerdict\":" + heldVerdict(kind: notConfigured))
+        let runHold = "The adversarial review could not run (not configured): " + message
+
+        XCTAssertEqual(proposal.redHoldTextForDisplay(runHold, code: "initial_red_team"), runHold)
+    }
+
+    func testFinishedReviewThatUsedTheGreenModelSaysSo() throws {
+        let review = "\"redTeamVerdict\":{\"verdict\":\"approve\",\"rejected\":false,\"available\":true,\"reason\":\"Concentration is acceptable.\",\"model\":\"openrouter/openai/gpt-5-mini\"},"
+        let lastResort = try decodeProposal(
+            proposalHead + "," + review + "\"modelSelection\":{\"green\":{\"mode\":\"fixed\"},\"red\":{\"mode\":\"set\",\"sameModelFallback\":true}}"
+        )
+        let independent = try decodeProposal(
+            proposalHead + "," + review + "\"modelSelection\":{\"red\":{\"mode\":\"set\"}}"
+        )
+        // The owner putting both teams on one fixed model is a choice the console does not flag.
+        let ownerChoice = try decodeProposal(
+            proposalHead + "," + review + "\"modelSelection\":{\"green\":{\"mode\":\"fixed\"},\"red\":{\"mode\":\"fixed\",\"ownerExplicitSameModel\":true}}"
+        )
+
+        XCTAssertTrue(lastResort.redUsedSameModelFallback)
+        XCTAssertNil(lastResort.redSeatUnavailable)
+        XCTAssertFalse(independent.redUsedSameModelFallback)
+        XCTAssertFalse(ownerChoice.redUsedSameModelFallback)
+    }
+
+    func testRetryOfferedFollowsTheConsoleRule() throws {
+        let heldWithReceipt = try decodeProposal(
+            proposalHead + ",\"redTeamVerdict\":" + heldVerdict(kind: notConfigured)
+                + ",\"modelSelection\":{\"red\":{\"unavailable\":{\"reason\":\"only_proposer\",\"message\":\"\(message)\"}}}"
+        )
+        let receipt = try XCTUnwrap(heldWithReceipt.redSeatUnavailable)
+
+        // A finished review is never retried, whatever the receipt says.
+        XCTAssertFalse(try XCTUnwrap(availableVerdict()).retryOffered(redSeatUnavailable: receipt))
+        // A review that failed another way keeps its retry button.
+        XCTAssertTrue(try XCTUnwrap(decodedHeldVerdict(kind: "timeout")).retryOffered(redSeatUnavailable: nil))
+        // A plain not-configured seat has no reviewer to retry, a hold for want of an
+        // independent reviewer does — and only while the receipt is in hand.
+        XCTAssertFalse(try XCTUnwrap(decodedHeldVerdict(kind: notConfigured)).retryOffered(redSeatUnavailable: nil))
+        XCTAssertTrue(try XCTUnwrap(decodedHeldVerdict(kind: notConfigured)).retryOffered(redSeatUnavailable: receipt))
+    }
+
+    private func availableVerdict() throws -> RedTeamVerdict {
+        try XCTUnwrap(try decodeProposal(
+            proposalHead + ",\"redTeamVerdict\":{\"verdict\":\"approve\",\"rejected\":false,\"available\":true,\"reason\":\"Fine.\"}"
+        ).redTeamVerdict)
+    }
+
+    private func decodedHeldVerdict(kind: String) throws -> RedTeamVerdict {
+        try XCTUnwrap(try decodeProposal(
+            proposalHead + ",\"redTeamVerdict\":" + heldVerdict(kind: kind)
+        ).redTeamVerdict)
     }
 }
 

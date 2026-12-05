@@ -200,6 +200,23 @@ enum AppFormat {
         return String(display)
     }
 
+    /// A broker state as the owner reads it, sentence case for a value: "partially_filled"
+    /// becomes "Partially filled" (ActivityView's Title Case pill is a different surface).
+    static func brokerStateLabel(_ raw: String) -> String {
+        let sentence = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: " ")
+            .lowercased()
+        guard !sentence.isEmpty else { return "—" }
+        return sentence.prefix(1).uppercased() + String(sentence.dropFirst())
+    }
+
+    /// The unit a position's quantity is spoken in — whole numbers are shares, a fractional
+    /// quantity reads "units" so VoiceOver never announces "0.5 shares" for a crypto
+    /// position (the wire's Position slice carries no instrument field to key on).
+    static func positionQuantityUnit(_ quantity: Double) -> String {
+        quantity.truncatingRemainder(dividingBy: 1) == 0 ? "shares" : "units"
+    }
+
     /// Red Team failure-kind slug → console wording (src/lib/red-team-routing.ts
     /// `describeRedTeamFailureKind`): "not configured", "provider error", …, else "unavailable".
     static func redTeamFailureKindLabel(_ failureKind: String?) -> String {
@@ -1138,9 +1155,9 @@ private struct SnapshotStatusBanner: View {
 
 /// 2026-09-23 MM (held-batch): surfaces the partial-decode state from the most recent
 /// snapshot decode so the user understands why Owner Approve is disabled.  Renders only when
-/// `store.partialData == true` (the parent view guards the insert).  Drops are item-level,
-/// not whole-collection — every money-path collection that lost an item is listed in the
-/// message so the user can judge whether to refresh-and-retry or back off.
+/// `store.partialData == true` (the parent view guards the insert), and names every money-path
+/// collection that lost an item or could not be read as a list, so the user can judge whether
+/// to refresh-and-retry or back off.
 private struct PartialDataBanner: View {
     @Environment(MobileStore.self) private var store
     let dropCounts: MobileSnapshot.PartialDropCounts
@@ -1184,21 +1201,18 @@ private struct PartialDataBanner: View {
     }
 
     private var message: String {
-        var parts: [String] = []
-        if dropCounts.positions > 0 {
-            parts.append("\(dropCounts.positions) position\(dropCounts.positions == 1 ? "" : "s")")
-        }
-        if dropCounts.orders > 0 {
-            parts.append("\(dropCounts.orders) order\(dropCounts.orders == 1 ? "" : "s")")
-        }
-        if dropCounts.pendingProposals > 0 {
-            parts.append("\(dropCounts.pendingProposals) pending proposal\(dropCounts.pendingProposals == 1 ? "" : "s")")
-        }
-        if parts.isEmpty, let reason = store.snapshot?.partialReason, !reason.isEmpty {
+        // One count cannot tell "one item dropped" from "the whole list was unreadable"
+        // (decodeEach reports a list-level failure as 1), so the banner names the
+        // affected lists and says both possibilities instead of quoting a count.
+        var affected: [String] = []
+        if dropCounts.positions > 0 { affected.append("positions") }
+        if dropCounts.orders > 0 { affected.append("orders") }
+        if dropCounts.pendingProposals > 0 { affected.append("pending proposals") }
+        if affected.isEmpty, let reason = store.snapshot?.partialReason, !reason.isEmpty {
             return "\(reason)\u{00A0} Owner Approve is paused until a complete refresh lands."
         }
-        let which = parts.isEmpty ? "snapshot items" : parts.joined(separator: ", ")
-        return "\(which) were dropped during decode. Owner Approve is paused until a clean refresh lands — a pending proposal might not be visible right now."
+        let which = affected.isEmpty ? "the snapshot" : affected.joined(separator: ", ")
+        return "Data for \(which) may be incomplete: items may have been dropped, or a whole list could not be read.\u{00A0} Owner Approve is paused until a clean refresh lands — a pending proposal might not be visible right now."
     }
 }
 
