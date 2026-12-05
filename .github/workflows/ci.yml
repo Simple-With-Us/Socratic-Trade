@@ -94,9 +94,7 @@ jobs:
       ios-changed: ${{ steps.check.outputs.ios_changed }}
       redundant: ${{ steps.backstop.outputs.redundant }}
     steps:
-      - name: Disable lingering sparse-checkout
-        run: rm -rf ./* ./.git || true
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         with:
           # Classify only needs the two endpoint trees. Full-history fetches can
@@ -304,33 +302,24 @@ jobs:
                 ;;
             esac
           fi
-      - name: Disable lingering sparse-checkout
-        run: rm -rf ./* ./.git || true
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
+          # Hosted runners cache the npm download fine (the post-action wedge was on the
+          # retired self-hosted Mac runner); the lockfile hash is the cache key.
+          cache: npm
       # Split restore/save (2026-07-04, cache-hygiene): PR/merge_group runs only restore;
       # a new entry is saved only on main pushes and the nightly schedule so cache storage
       # stays a single rolling lineage per OS instead of one throwaway entry per PR push.
-      # cleanup-caches.yml deletes stray PR-ref entries on PR close and prunes older
-      # lineage entries daily.
       - name: Restore Next.js build cache
-        uses: actions/cache/restore@v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .next/cache
           key: ${{ runner.os }}-nextjs-${{ hashFiles('package.json') }}-${{ hashFiles('src/**', 'app/**') }}
           restore-keys: |
             ${{ runner.os }}-nextjs-${{ hashFiles('package.json') }}-
             ${{ runner.os }}-nextjs-
-      # The long-lived Linux runner has twice lost its checkout between the
-      # initial checkout and npm install while another runner job was cleaning
-      # a stale workspace. Re-checkout at the package-operation boundary so a
-      # transient cleanup cannot turn into a false ENOENT failure.
-      - name: Disable lingering sparse-checkout
-        run: rm -rf ./* ./.git || true
-      - name: Refresh checkout before package operations
-        uses: actions/checkout@v7
       # verify-hosted only runs when docs-only is false (job-level `if` above), so per-step
       # docs-only guards are unnecessary here. Tokenless `npm ci` from the lockfile — the
       # shared dependency resolves over public HTTPS now (no deploy key).
@@ -427,7 +416,7 @@ jobs:
         # so cache storage stays one rolling lineage per OS. The schedule leg keeps the Linux
         # cache fresh during quiet stretches with no main pushes.
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')
-        uses: actions/cache/save@v6.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .next/cache
           key: ${{ runner.os }}-nextjs-${{ hashFiles('package.json') }}-${{ hashFiles('src/**', 'app/**') }}

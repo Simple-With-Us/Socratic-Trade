@@ -37,8 +37,10 @@ describe("CI queue safety", () => {
   it("path-gates verify-ios for merge_group runs too, failing closed", () => {
     const source = workflow("ci.yml");
     // classify must have a checkout on merge_group to diff the queue commit.
+    // The ref may be a mutable tag or a commit-SHA pin (IC-11 pins by SHA, with a
+    // version comment).
     expect(source).toMatch(
-      /- uses: actions\/checkout@v\d+\n\s+if: github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'/,
+      /- uses: actions\/checkout@(?:v\d+|[0-9a-f]{40})(?:[ \t]+#[^\n]*)?\n\s+if: github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'/,
     );
     expect(source).toMatch(
       /if \[ "\$\{\{ github\.event_name \}\}" = "merge_group" \]; then[\s\S]*?github\.event\.merge_group\.base_sha[\s\S]*?github\.event\.merge_group\.head_sha[\s\S]*?ios_changed=true[\s\S]*?ios_gate "\$mg_files"/,
@@ -101,6 +103,101 @@ describe("CI queue safety", () => {
 
     expect(triggers).not.toMatch(/^  pull_request:/m);
     expect(triggers).not.toMatch(/^  merge_group:/m);
+  });
+
+  it("does not start jobs with nothing to do on PR close or per-PR pushes", () => {
+    // IC-16 (2026-12-04 audit): no workflow writes a PR-scoped cache any more (ci.yml
+    // saves .next/cache only on main pushes and the nightly canary), and the Sentry
+    // reporter for a non-main head has nothing to verify, so neither trigger may start
+    // a job that can only skip itself.
+    const cleanup = workflow("cleanup-caches.yml");
+    expect(cleanup).not.toContain("delete-pr-caches");
+    expect(topLevelBlock(cleanup, "on")).not.toMatch(/^  pull_request:/m);
+
+    const sentryDeploy = workflow("sentry-deploy.yml");
+    const testReporter = sentryDeploy.match(/^  test-reporter:\n((?:^[ \t].*(?:\n|$))+)/m)?.[1];
+    expect(testReporter).toBeDefined();
+    expect(testReporter).toMatch(
+      /if: github\.event_name == 'pull_request' \|\| github\.event\.workflow_run\.head_branch == 'main'/,
+    );
+  });
+
+  it("keeps one checkout on the hosted jobs with no scrub or re-checkout pair", () => {
+    // IC-05 (2026-12-04 audit): the scrub + re-checkout pair existed for the retired
+    // long-lived runners; on ephemeral hosted runners it is a wasted clone, and in
+    // ci.yml it sat between the .next/cache restore and the build that consumes it.
+    for (const name of ["ci.yml", "e2e.yml", "shared-package-pin-check.yml"]) {
+      const source = workflow(name);
+      expect(source, name).not.toContain("Disable lingering sparse-checkout");
+      expect(source, name).not.toContain("Refresh checkout before");
+    }
+  });
+
+  it("restores the npm cache at every setup-node step of the install jobs", () => {
+    // IC-06 (2026-12-04 audit): `cache: npm` was dropped along with the self-hosted
+    // runner (its post-action wedged the retired Mac runner). Hosted runners cache
+    // fine, and each of these jobs installs from the lockfile right after setup-node.
+    for (const name of ["ci.yml", "e2e.yml", "shared-package-pin-check.yml", "rth-deploy-latch.yml"]) {
+      const lines = workflow(name).split("\n");
+      const setupNodes = lines.reduce<number[]>(
+        (acc, line, index) => (line.includes("uses: actions/setup-node@") ? [...acc, index] : acc),
+        [],
+      );
+      expect(setupNodes.length, name).toBeGreaterThan(0);
+      for (const start of setupNodes) {
+        const step: string[] = [];
+        for (let j = start + 1; j < lines.length && !/^\s*-\s/.test(lines[j]); j++) step.push(lines[j]);
+        expect(step.join("\n"), `${name} setup-node at line ${start + 1}`).toMatch(/cache:\s*npm\b/);
+      }
+    }
+  });
+
+  it("version-pins every npx --yes tsx call in the workflows", () => {
+    // IC-07 (2026-12-04 audit): an unpinned `npx --yes tsx` executes whatever tsx
+    // release is newest in the registry at run time — and the RTH latch step runs
+    // under contents:write. Same reason scripts/alert-deploy-freshness.sh pins
+    // DEPLOY_FRESHNESS_TSX_VERSION.
+    const workflowFiles = readdirSync(join(repoRoot, ".github", "workflows")).filter(
+      (name) => name.endsWith(".yml") || name.endsWith(".yaml"),
+    );
+    let calls = 0;
+    for (const name of workflowFiles) {
+      const found = workflow(name).match(/npx --yes tsx(?:@\d+\.\d+\.\d+)?\b/g) ?? [];
+      for (const call of found) {
+        expect(call, `${name}: ${call}`).toMatch(/^npx --yes tsx@\d+\.\d+\.\d+$/);
+        calls++;
+      }
+    }
+    expect(calls).toBeGreaterThan(0);
+  });
+
+  it("pins every external action reference by commit SHA", () => {
+    // IC-11 (2026-12-04 audit): a mutable tag can be moved by its owner — or by whoever
+    // compromises it — to any commit, and the required gate and the RTH workflow
+    // (contents:write) execute whatever it points to. Local reusable workflows (./...)
+    // need no pin; this repo's own _merge-shepherd-impl reusable runs from main by
+    // design (Renovate is told to leave it alone), so same-repo refs are allowed.
+    const sameRepo = /^Simple-With-Us\/Socratic-Trade\//;
+    const workflowFiles = readdirSync(join(repoRoot, ".github", "workflows")).filter(
+      (name) => name.endsWith(".yml") || name.endsWith(".yaml"),
+    );
+    for (const name of workflowFiles) {
+      const uses = [...workflow(name).matchAll(/uses:\s*(\S+)/g)].map((match) => match[1]);
+      for (const ref of uses) {
+        if (ref.startsWith("./")) continue;
+        const at = ref.lastIndexOf("@");
+        if (at === -1) {
+          throw new Error(`${name}: uses "${ref}" carries no ref at all`);
+        }
+        const slug = ref.slice(0, at);
+        const sha = ref.slice(at + 1);
+        if (sameRepo.test(slug)) continue;
+        expect(
+          sha,
+          `${name}: external action ${slug}@${sha} is not pinned to a commit SHA`,
+        ).toMatch(/^[0-9a-f]{40}$/);
+      }
+    }
   });
 
   it("runs the shared-package pin check on every PR with Node available before comparison", () => {

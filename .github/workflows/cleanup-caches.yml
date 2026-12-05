@@ -1,8 +1,9 @@
 name: Cleanup Actions Caches
 
+# Daily prune only. The per-PR closed-event delete job is gone (IC-16): no workflow
+# writes a PR-scoped cache any more (ci.yml saves .next/cache only on main pushes
+# and the nightly canary), so a closed PR had a job with nothing to delete.
 on:
-  pull_request:
-    types: [closed]
   schedule:
     - cron: "5 3 * * *" # daily, off-peak
   workflow_dispatch: {}
@@ -16,49 +17,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  delete-pr-caches:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Ensure GitHub CLI is on PATH
-        shell: bash
-        run: |
-          set -euo pipefail
-          if command -v gh >/dev/null 2>&1; then
-            gh --version
-            exit 0
-          fi
-          # Pin gh CLI by version + sha256. Do not curl /releases/latest (mutable).
-          ver="2.76.2"
-          arch="$(uname -m)"
-          case "$arch" in
-            x86_64|amd64) arch=amd64; want=62544b0f3759bbf1155c0ac3d75838b5fe23d66dfb75cf8368f84fff8f82b93e ;;
-            aarch64|arm64) arch=arm64; want=a77f6d709c5100cda8e9bbb8d8b7143120121233d9102ba2f2bc254134db18dc ;;
-            *) echo "::error::unsupported arch $arch"; exit 1 ;;
-          esac
-          mkdir -p "$HOME/.local/bin" /tmp/gh-cli-pin
-          curl -fsSL "https://github.com/cli/cli/releases/download/v${ver}/gh_${ver}_linux_${arch}.tar.gz" \
-            -o "/tmp/gh-cli-pin/gh_${ver}_linux_${arch}.tar.gz"
-          echo "${want}  /tmp/gh-cli-pin/gh_${ver}_linux_${arch}.tar.gz" | sha256sum -c -
-          tar -xz -C /tmp/gh-cli-pin -f "/tmp/gh-cli-pin/gh_${ver}_linux_${arch}.tar.gz"
-          install -m 0755 "/tmp/gh-cli-pin/gh_${ver}_linux_${arch}/bin/gh" "$HOME/.local/bin/gh"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/gh" --version
-      - name: Delete every cache scoped to this PR's ref
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
-        run: |
-          set -euo pipefail
-          echo "Deleting caches for ref ${PR_REF}..."
-          gh cache delete --all --ref "$PR_REF" --succeed-on-no-caches --repo "$REPO"
-
   prune-stale-caches:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Ensure GitHub CLI is on PATH
         shell: bash
         run: |
