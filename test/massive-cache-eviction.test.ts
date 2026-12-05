@@ -23,6 +23,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   delete process.env.MASSIVE_API_KEY;
+  delete process.env.MASSIVE_REST_MAX_CALLS_PER_MINUTE;
 });
 
 describe("massive cache eviction (BD-07)", () => {
@@ -121,5 +122,61 @@ describe("massive cache eviction (BD-07)", () => {
     vi.setSystemTime(start + 31 * 60_000);
     expect(await massive.fetchMassiveNews(8, "bd07-drop-news-user")).toEqual([]);
     expect(massive.massiveCacheSizeForTests().news).toBe(0);
+  });
+
+  // Kody finding on PR #5556: the BD-07 eviction ran BEFORE the REST-budget check, so a caller
+  // arriving with the budget exhausted deleted the entry and then returned [] — the stale data
+  // the budget fallback is supposed to serve was gone for every later caller too.
+  it("serves stale headlines to budget-exhausted callers and keeps the entry across two calls", async () => {
+    process.env.MASSIVE_REST_MAX_CALLS_PER_MINUTE = "1";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ results: [{ title: "kept through exhaustion" }] })
+      }))
+    );
+    const massive = await import("../src/lib/market-signals/massive");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+
+    // The one allowed refresh of this window caches the headlines.
+    expect((await massive.fetchMassiveNews(8, "bd07-budget-user"))[0]?.title).toBe("kept through exhaustion");
+    expect(massive.massiveCacheSizeForTests().news).toBe(1);
+
+    // Past the TTL the old timestamp has left the rolling window; exhaust the fresh window's
+    // single slot before any news caller arrives.
+    vi.setSystemTime(start + 31 * 60_000);
+    expect(massive.reserveMassiveRestCall(Date.now())).toBe(true);
+
+    // Both budget-refused callers get the stale headlines, and the entry survives both.
+    expect((await massive.fetchMassiveNews(8, "bd07-budget-user"))[0]?.title).toBe("kept through exhaustion");
+    expect((await massive.fetchMassiveNews(8, "bd07-budget-user"))[0]?.title).toBe("kept through exhaustion");
+    expect(massive.massiveCacheSizeForTests().news).toBe(1);
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+  });
+
+  it("keeps an expired grouped-bars entry when the budget refuses the refresh", async () => {
+    process.env.MASSIVE_REST_MAX_CALLS_PER_MINUTE = "1";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ status: "ok", results: [{ T: "AAPL", c: 100, v: 1_000 }] })
+      }))
+    );
+    const massive = await import("../src/lib/market-signals/massive");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+
+    await massive.fetchGroupedBarsRest("2026-12-05", "bd07-budget-bars");
+    expect(massive.massiveCacheSizeForTests().groupedBars).toBe(1);
+
+    vi.setSystemTime(start + 31 * 60_000);
+    expect(massive.reserveMassiveRestCall(Date.now())).toBe(true);
+    // Budget refused: null either way, but the expired entry must stay for a later caller.
+    expect(await massive.fetchGroupedBarsRest("2026-12-05", "bd07-budget-bars")).toBeNull();
+    expect(massive.massiveCacheSizeForTests().groupedBars).toBe(1);
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
   });
 });

@@ -169,10 +169,11 @@ export async function fetchGroupedBarsRest(date: string, userId?: string): Promi
   const cached = groupedBarsCache.get(cacheKey);
   const now = Date.now();
   if (cached && cached.expiresAt > now) return cached.data;
-  // An expired entry holds a full-market bar array: drop it on the stale hit, as the query-embed
-  // cache does (BD-07).
-  if (cached) groupedBarsCache.delete(cacheKey);
+  // Budget check BEFORE eviction: a refused refresh keeps the expired entry (a later caller
+  // within the window still needs it); the stale data is dropped only once a refresh can
+  // actually proceed (BD-07, reordered on Kody review of PR #5556).
   if (!reserveMassiveRestCall()) return null;
+  if (cached) groupedBarsCache.delete(cacheKey);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20000);
   try {
@@ -247,9 +248,12 @@ export async function fetchMassiveNews(limit = 8, userId?: string): Promise<Mark
   const cacheKey = `${userId ?? "local"}:${limit}`;
   const cached = newsCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.data;
-  // Drop the expired entry on the stale hit instead of leaving dead weight (BD-07).
-  if (cached) newsCache.delete(cacheKey);
+  // Budget check BEFORE eviction: an exhausted budget must keep serving the stale headlines —
+  // deleting first made the budget-exhausted fallback lose the data permanently and return [].
+  // The stale entry is dropped once a refresh can actually proceed (BD-07, reordered on Kody
+  // review of PR #5556).
   if (!reserveMassiveRestCall(now)) return cached?.data ?? [];
+  if (cached) newsCache.delete(cacheKey);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
