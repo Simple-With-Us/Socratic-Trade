@@ -1,12 +1,17 @@
 name: Cleanup Actions Caches
 
-# Daily prune plus the per-PR closed-event delete (IC-16 as corrected in review).
-# setup-node's `cache: npm` (ci.yml verify-hosted, rth-deploy-latch.yml) saves an
-# entry keyed by the lockfile hash, and on a pull_request run whose exact key misses
-# (a lockfile bump before main re-saves, or a merge-queue run) the entry lands on
-# refs/pull/<n>/merge; scripts/prune-stale-actions-caches.py keeps the newest entry
-# per (key prefix, ref), so a closed PR's ref-scoped entries would never be
-# reclaimed. The delete job removes them when the PR closes.
+# Daily prune plus the per-PR closed-event delete (IC-16 as corrected in review, then
+# 4809774080): setup-node's `cache: npm` (ci.yml verify-hosted, rth-deploy-latch.yml) saves
+# an entry keyed by the lockfile hash, and on a run whose exact key misses (a lockfile bump
+# before main re-saves) a pull_request run lands it on refs/pull/<n>/merge and a
+# merge-queue attempt lands it on a one-shot gh-readonly-queue/pr-<n>-<sha> ref that is
+# deleted after the attempt, so its entry can never be read again. The delete job
+# reclaims both classes when the PR closes -- option (a) of the two fixes offered:
+# PR merge-ref entries are reused by later runs of the same PR, so they are worth
+# keeping until close, and gating ci.yml's npm cache key (option (b)) would throw that
+# reuse away too while leaving nothing to reclaim the already-written queue entries.
+# scripts/prune-stale-actions-caches.py keeps the newest entry per (key prefix, ref),
+# so a closed PR's ref-scoped entries would never be reclaimed otherwise.
 on:
   pull_request:
     types: [closed]
@@ -27,26 +32,48 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
     runs-on: ubuntu-latest
     steps:
-      - name: Delete this PR's merge-ref cache entries
+      - name: Delete this PR's merge-ref and merge-queue cache entries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
+          QUEUE_PREFIX: gh-readonly-queue/pr-${{ github.event.pull_request.number }}-
         run: |
           set -euo pipefail
+          echo "Deleting cache entries on $PR_REF (if any):"
           ids="$(gh cache list --repo "$REPO" --ref "$PR_REF" --limit 100 \
             --json id --jq '.[].id' || true)"
-          if [ -z "$ids" ]; then
-            echo "No cache entries on $PR_REF."
-            exit 0
-          fi
-          echo "Deleting cache entries on $PR_REF:"
           while read -r id; do
             [ -z "$id" ] && continue
             echo "Deleting cache id $id"
             gh cache delete "$id" --repo "$REPO" || echo "::warning::failed to delete cache $id (already gone?)"
           done <<EOF
           $ids
+          EOF
+          # The merge-queue class: gh-readonly-queue/pr-<n>-<sha> refs are one-shot (the ref is
+          # gone after the queue attempt, so its cache entry can never be read again), and the
+          # caches API filters by exact ref only, so the entries are found by listing and
+          # matching the ref prefix. Ids are parsed with python: rounded ids above 2^53 404 on
+          # delete.
+          echo "Deleting merge-queue cache entries under ${QUEUE_PREFIX}*:"
+          queue_ids="$(gh cache list --repo "$REPO" --limit 100 --json id,ref \
+            | QUEUE_PREFIX="$QUEUE_PREFIX" python3 -c '
+          import json, os, sys
+          try:
+              items = json.load(sys.stdin)
+          except Exception:
+              sys.exit(0)
+          prefix = os.environ["QUEUE_PREFIX"]
+          for item in items:
+              if isinstance(item, dict) and str(item.get("ref") or "").startswith(prefix):
+                  print(item.get("id") or "")')" || true
+          while read -r id; do
+            [ -z "$id" ] && continue
+            echo "Deleting cache id $id"
+            gh cache delete "$id" --repo "$REPO" || echo "::warning::failed to delete cache $id (already gone?)"
+          done <<EOF
+          $queue_ids
           EOF
 
   prune-stale-caches:

@@ -126,6 +126,29 @@ describe("CI queue safety", () => {
     );
   });
 
+  it("reclaims the PR's one-shot merge-queue cache refs when the PR closes", () => {
+    // 4809774080 (Kody, #5560): a merge-queue attempt saves its `cache: npm` entry under
+    // gh-readonly-queue/pr-<n>-<sha> - a ref that exists once and is deleted after the
+    // attempt, so nothing can ever read that entry again and only a close-time reclaim
+    // deletes it. Option (a) of the two fixes offered: the delete job lists and deletes the
+    // whole gh-readonly-queue/pr-<n>-* prefix beside the refs/pull/<n>/merge entry. Option
+    // (b), gating ci.yml's npm cache key, was declined because PR merge-ref entries ARE
+    // reused by later runs of the same PR, so gating the key would discard that reuse
+    // without reclaiming anything already written.
+    const cleanup = workflow("cleanup-caches.yml");
+    const deleteJob = cleanup.match(/^  delete-pr-caches:\n((?:^[ \t].*(?:\n|$))+)/m)?.[1];
+    expect(deleteJob).toBeDefined();
+    if (deleteJob === undefined) {
+      throw new Error("cleanup-caches.yml lost the delete-pr-caches job");
+    }
+    // The prefix is derived from the closing PR's own number, never a wildcard sweep.
+    expect(deleteJob).toContain(
+      "QUEUE_PREFIX: gh-readonly-queue/pr-${{ github.event.pull_request.number }}-",
+    );
+    expect(deleteJob).toMatch(/startswith\(prefix\)/);
+    expect(deleteJob).toContain("gh cache delete");
+  });
+
   it("keeps one checkout on the hosted jobs with no scrub or re-checkout pair", () => {
     // IC-05 (2026-12-04 audit): the scrub + re-checkout pair existed for the retired
     // long-lived runners; on ephemeral hosted runners it is a wasted clone, and in
