@@ -190,8 +190,92 @@ export function columnExists(database: Database.Database, tableName: string, col
   return cols.some((c) => c.name === columnName);
 }
 
-/** Install fail-closed INSERT/UPDATE guards for every current user_id table plus user settings. */
-export function installAccountWriteFenceTriggers(database: Database.Database): void {
+/**
+ * Which tables keep accepting writes from an account whose deletion is only prepared.
+ * Every user_id table outside these sets is fenced from the moment deletion is prepared.
+ */
+export interface AccountWriteFenceAllowlist {
+  /** Tables that get no per-table trigger. */
+  noFence: ReadonlySet<string>;
+  /** Tables that accept updates from a prepared account. */
+  preparedUpdateAllowed: ReadonlySet<string>;
+  /** Tables that accept inserts from a prepared account. */
+  preparedInsertAllowed: ReadonlySet<string>;
+}
+
+export const ACCOUNT_WRITE_FENCE_ALLOWLIST: AccountWriteFenceAllowlist = {
+  noFence: new Set(["account_deletion_requests"]),
+  preparedUpdateAllowed: new Set([
+    "api_health_log",
+    "audit_events",
+    "fill_events",
+    "mobile_commands",
+    "order_replacements",
+    "provider_dispatch_attempts",
+    "provider_usage_outbox",
+    "rag_usage",
+    "strategy_runs",
+    "strategy_run_requests",
+    "task_journal",
+    "trade_proposals"
+  ]),
+  preparedInsertAllowed: new Set([
+    "api_health_log",
+    "audit_events",
+    "provider_usage_outbox",
+    "rag_usage",
+    "task_journal"
+  ])
+};
+
+/**
+ * Trigger text as SQLite stores it: the stored copy drops IF NOT EXISTS and the closing
+ * semicolon and keeps whitespace exactly as typed, so compare with all three removed.
+ */
+function normalizedTriggerText(sql: string): string {
+  return sql
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/^CREATE TRIGGER (IF NOT EXISTS )?/i, "CREATE TRIGGER ")
+    .replace(/;+\s*$/, "")
+    .trim();
+}
+
+/**
+ * Create the trigger from `statement` when it is missing, and rebuild it when its stored text no
+ * longer matches.
+ * CREATE TRIGGER IF NOT EXISTS never changes a trigger that already exists, so an edited fence
+ * allowlist would otherwise never reach an existing database.
+ * A trigger that already matches is left alone, so re-installing on a consistent database changes
+ * no schema.
+ */
+function keepTriggerCurrent(
+  database: Database.Database,
+  storedTriggers: ReadonlyMap<string, string | null>,
+  name: string,
+  statement: string
+): void {
+  const existing = storedTriggers.get(name);
+  const matches = typeof existing === "string" && normalizedTriggerText(existing) === normalizedTriggerText(statement);
+  if (existing !== undefined && !matches) {
+    // One transaction, so no write ever sees the table between the drop and the recreate.
+    database.transaction(() => {
+      database.exec(`DROP TRIGGER IF EXISTS ${quoteSqlIdentifier(name)}`);
+      database.exec(statement);
+    })();
+    return;
+  }
+  database.exec(statement);
+}
+
+/**
+ * Install fail-closed INSERT/UPDATE guards for every current user_id table plus user settings.
+ * A trigger whose stored text differs from what `allowlist` asks for is dropped and recreated.
+ */
+export function installAccountWriteFenceTriggers(
+  database: Database.Database,
+  allowlist: AccountWriteFenceAllowlist = ACCOUNT_WRITE_FENCE_ALLOWLIST
+): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS account_write_fences (
       subject_token TEXT PRIMARY KEY,
@@ -207,35 +291,18 @@ export function installAccountWriteFenceTriggers(database: Database.Database): v
   `).all() as Array<{ name: string }>).filter(({ name }) => (
     database.prepare(`PRAGMA table_info(${quoteSqlIdentifier(name)})`).all() as Array<{ name: string }>
   ).some((column) => column.name === "user_id"));
-  const noFence = new Set(["account_deletion_requests"]);
-  const preparedUpdateAllowed = new Set([
-    "api_health_log",
-    "audit_events",
-    "fill_events",
-    "mobile_commands",
-    "order_replacements",
-    "provider_dispatch_attempts",
-    "provider_usage_outbox",
-    "rag_usage",
-    "strategy_runs",
-    "strategy_run_requests",
-    "task_journal",
-    "trade_proposals"
-  ]);
-  const preparedInsertAllowed = new Set([
-    "api_health_log",
-    "audit_events",
-    "provider_usage_outbox",
-    "rag_usage",
-    "task_journal"
-  ]);
+  const storedTriggers = new Map<string, string | null>(
+    (database
+      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'account_write_fence_*'")
+      .all() as Array<{ name: string; sql: string | null }>).map((row) => [row.name, row.sql])
+  );
   for (const { name } of tables) {
-    if (noFence.has(name)) continue;
+    if (allowlist.noFence.has(name)) continue;
     const table = quoteSqlIdentifier(name);
     const triggerBase = name.replace(/[^A-Za-z0-9_]/g, "_");
-    const insertStatuses = preparedInsertAllowed.has(name) ? "('completed')" : "('prepared','completed')";
-    const updateStatuses = preparedUpdateAllowed.has(name) ? "('completed')" : "('prepared','completed')";
-    database.exec(`
+    const insertStatuses = allowlist.preparedInsertAllowed.has(name) ? "('completed')" : "('prepared','completed')";
+    const updateStatuses = allowlist.preparedUpdateAllowed.has(name) ? "('completed')" : "('prepared','completed')";
+    keepTriggerCurrent(database, storedTriggers, `account_write_fence_${triggerBase}_insert`, `
       CREATE TRIGGER IF NOT EXISTS account_write_fence_${triggerBase}_insert
       BEFORE INSERT ON ${table}
       WHEN NEW.user_id IS NOT NULL AND EXISTS (
@@ -246,7 +313,8 @@ export function installAccountWriteFenceTriggers(database: Database.Database): v
       BEGIN
         SELECT RAISE(ABORT, 'account-write-fenced');
       END;
-
+    `);
+    keepTriggerCurrent(database, storedTriggers, `account_write_fence_${triggerBase}_update`, `
       CREATE TRIGGER IF NOT EXISTS account_write_fence_${triggerBase}_update
       BEFORE UPDATE ON ${table}
       WHEN EXISTS (
@@ -261,7 +329,7 @@ export function installAccountWriteFenceTriggers(database: Database.Database): v
       END;
     `);
   }
-  database.exec(`
+  keepTriggerCurrent(database, storedTriggers, "account_write_fence_settings_insert", `
     CREATE TRIGGER IF NOT EXISTS account_write_fence_settings_insert
     BEFORE INSERT ON settings
     WHEN EXISTS (
@@ -272,7 +340,8 @@ export function installAccountWriteFenceTriggers(database: Database.Database): v
     BEGIN
       SELECT RAISE(ABORT, 'account-write-fenced');
     END;
-
+  `);
+  keepTriggerCurrent(database, storedTriggers, "account_write_fence_settings_update", `
     CREATE TRIGGER IF NOT EXISTS account_write_fence_settings_update
     BEFORE UPDATE ON settings
     WHEN EXISTS (
@@ -288,7 +357,7 @@ export function installAccountWriteFenceTriggers(database: Database.Database): v
     END;
   `);
   if (columnExists(database, "learned_context", "contributor_user_id")) {
-    database.exec(`
+    keepTriggerCurrent(database, storedTriggers, "account_write_fence_learned_context_contributor_insert", `
       CREATE TRIGGER IF NOT EXISTS account_write_fence_learned_context_contributor_insert
       BEFORE INSERT ON learned_context
       WHEN NEW.contributor_user_id IS NOT NULL AND EXISTS (
@@ -299,7 +368,8 @@ export function installAccountWriteFenceTriggers(database: Database.Database): v
       BEGIN
         SELECT RAISE(ABORT, 'account-write-fenced');
       END;
-
+    `);
+    keepTriggerCurrent(database, storedTriggers, "account_write_fence_learned_context_contributor_update", `
       CREATE TRIGGER IF NOT EXISTS account_write_fence_learned_context_contributor_update
       BEFORE UPDATE ON learned_context
       WHEN EXISTS (

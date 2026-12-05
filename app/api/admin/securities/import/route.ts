@@ -21,6 +21,7 @@ import {
   SECURITIES_IMPORT_MAX_BYTES
 } from "@/lib/bounded-body";
 import { enforceRateLimit, RATE_LIMITS, trustedCloudflareClientIp } from "@/lib/rate-limit";
+import { auditRejectionWithinBudget } from "@/lib/unauth-audit";
 import { SecuritiesImportPayloadSchema } from "@/lib/securities-import-schema";
 import {
   PEER_PUSH_ID_HEADER,
@@ -78,7 +79,9 @@ export async function POST(req: Request) {
       RATE_LIMITS.securitiesImportUnauth
     );
     if (unauthLimited) return unauthLimited;
-    audit("securities_import_rejected", { reason: "token" });
+    // The audit budget is aggregate: claimed IPs rotate, so per-IP audit buckets would let
+    // a flood write unbounded rows into the largest table. The 401 always goes out.
+    auditRejectionWithinBudget("securities_import_rejected", { reason: "token" }, RATE_LIMITS.securitiesImportUnauthAggregate);
     return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
   }
 

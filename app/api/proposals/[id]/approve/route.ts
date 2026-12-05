@@ -5,7 +5,7 @@ import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
 import { httpStatusForPlacement, resolvePlacementOutcome } from "@/lib/placement-outcome";
 import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { NextResponse } from "next/server";
-import { executeProposal, LiveApprovalConfirmationError } from "@/lib/strategy-execution";
+import { executeProposal, LiveApprovalConfirmationError, ProposalApprovalRefusedError } from "@/lib/strategy-execution";
 import { z } from "zod";
 import { PayloadTooLargeError, PROPOSAL_APPROVE_MAX_BYTES, readBodyWithLimit } from "@/lib/bounded-body";
 
@@ -24,9 +24,11 @@ const ApproveBodySchema = z.strictObject({
 });
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  // Identity resolves outside any try: a fault here is a server fault answered as a 500,
+  // not a bad request carrying internal text. (ST-4727 BA-01 / BA-02)
+  const userId = resolveRequestUserIdOrResponse(request);
+  if (userId instanceof Response) return userId;
   try {
-    const userId = resolveRequestUserIdOrResponse(request);
-    if (userId instanceof Response) return userId;
     const limited = enforceRateLimit(userId, "proposals/approve", RATE_LIMITS.orders);
     if (limited) return limited;
     let rawBody: unknown;
@@ -62,6 +64,14 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         }
       : undefined;
     const result = await executeProposal(id, userId, { liveConfirmation });
+    // Post-submit, answer unknown (no order id, or a receipt that could not be committed):
+    // never 200, and never an ordinary refusal. The placement carries the truthful outcome
+    // so every client treats it as unresolved. (ST-4727 BA-01)
+    if (result.status === "uncertain") {
+      invalidateDashboardSnapshotCache(userId);
+      const placement = resolvePlacementOutcome(result);
+      return NextResponse.json({ error: "placement_not_confirmed", ...placement }, { status: 409 });
+    }
     const placement = resolvePlacementOutcome(result);
     // C1: order/proposal state changed — next dashboard poll must recompute.
     invalidateDashboardSnapshotCache(userId);
@@ -79,6 +89,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (message === "Proposal not found.") {
       return NextResponse.json({ error: "not_found", message }, { status: 404 });
     }
-    return NextResponse.json({ error: "bad_request", message }, { status: 400 });
+    // An intentional refusal (state mismatch, policy gate, protective hold, terminal broker
+    // decline, ...) keeps its historical 400 bad_request shape; any other error is a server
+    // fault and surfaces as a 500 without echoing internal text. (ST-4727 BA-01 / BA-02)
+    if (error instanceof ProposalApprovalRefusedError) {
+      return NextResponse.json({ error: "bad_request", message }, { status: 400 });
+    }
+    // A pre-claim broker read failure throws the documented "safe to retry" marker (the
+    // tradability lookup, ST-4728 BM-01) before any status write: the card stays proposed and
+    // the approval can be retried, so it keeps the historical 400 with its message rather than
+    // surfacing as a server fault. (ST-4727 BA-02 cross-lane note)
+    if (message.startsWith("Order not placed (safe to retry):")) {
+      return NextResponse.json({ error: "bad_request", message }, { status: 400 });
+    }
+    throw error;
   }
 }

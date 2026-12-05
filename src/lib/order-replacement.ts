@@ -73,6 +73,18 @@ export class MarketReplacePreconditionError extends Error {
   }
 }
 
+/**
+ * The replacement's cancel leg succeeded but its place leg ended in a failed row: the order
+ * may or may not be live, so callers must answer it as an unresolved placement rather than
+ * an ordinary refusal. (ST-4727 BA-01)
+ */
+export class ReplacementPlaceFailedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReplacementPlaceFailedError";
+  }
+}
+
 export interface MarketReplaceResult {
   status: "replaced" | "already_filled" | "pending_cancel";
   canceledOrderId: string;
@@ -259,7 +271,9 @@ export async function replaceStaleLimitOrderWithMarket(input: MarketReplaceInput
     }
     return { status: "pending_cancel", canceledOrderId: original.id, remainingQuantity: stale.remainingQuantity };
   } else if (row?.status === 'failed') {
-    throw new Error(row.error ?? "Replacement failed");
+    // The cancel leg already succeeded, so this is a post-submit failure: the caller must see
+    // it as an unresolved placement, not an ordinary precondition refusal. (ST-4727 BA-01)
+    throw new ReplacementPlaceFailedError(row.error ?? "Replacement failed");
   } else {
     // Timeout or pending
     return { status: "pending_cancel", canceledOrderId: original.id, remainingQuantity: stale.remainingQuantity };

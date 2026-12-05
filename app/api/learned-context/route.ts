@@ -11,5 +11,11 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   const userId = resolveRequestUserIdOrResponse(request);
   if (userId instanceof Response) return userId;
-  return NextResponse.json(listLearnedContext(userId));
+  const url = new URL(request.url);
+  // Only a positive integer is a page size; anything else falls back to the default,
+  // and anything past 500 clamps to it.
+  const rawLimit = url.searchParams.get("limit");
+  const parsedLimit = rawLimit ? Number(rawLimit) : 200;
+  const limit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 500) : 200;
+  return NextResponse.json(listLearnedContext(userId, limit));
 }

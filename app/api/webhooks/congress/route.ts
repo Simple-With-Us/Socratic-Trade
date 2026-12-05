@@ -12,6 +12,7 @@ import { verifyCongressWebhookSignature } from "@jaywedgeworth22/congress-tradin
 import { logApiHealth } from "@/lib/db-health";
 import { CONGRESS_WEBHOOK_MAX_BYTES, PayloadTooLargeError, readBodyWithLimit } from "@/lib/bounded-body";
 import { enforceRateLimit, RATE_LIMITS, trustedCloudflareClientIp } from "@/lib/rate-limit";
+import { auditRejectionWithinBudget } from "@/lib/unauth-audit";
 
 export const dynamic = "force-dynamic";
 
@@ -72,7 +73,9 @@ export async function POST(req: Request) {
       RATE_LIMITS.congressWebhookUnauth
     );
     if (unauthLimited) return unauthLimited;
-    audit("congress_webhook_rejected", { reason: "signature" });
+    // The audit budget is aggregate: claimed IPs rotate, so per-IP audit buckets would let
+    // a flood write unbounded rows into the largest table. The 401 always goes out.
+    auditRejectionWithinBudget("congress_webhook_rejected", { reason: "signature" }, RATE_LIMITS.congressWebhookUnauthAggregate);
     return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
   }
 

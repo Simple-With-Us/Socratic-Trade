@@ -5,14 +5,17 @@ import { consumeMobileAuthHandoff } from "@/lib/mobile-auth-handoff";
 import { decodeSessionToken } from "@/lib/auth/session-token";
 import { SESSION_JWT_SID_CLAIM } from "@/lib/auth/session-policy";
 import { LEGACY_MOBILE_SESSION_ID } from "@/lib/auth/mobile-session-hardening";
-import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
+import { enforceRateLimit, RATE_LIMITS, trustedCloudflareClientIp } from "@/lib/rate-limit";
 import { APPLE_AUTH_MAX_BYTES, PayloadTooLargeError, readJsonWithLimit } from "@/lib/bounded-body";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
-  const clientIp = request.headers.get("cf-connecting-ip")?.trim() || "unknown-ip";
+  // The limiter key is the client address only when it parses as one IP (and, under the origin
+  // lock, only when the proxy vouched for it). Anything else shares the fallback bucket, so a
+  // caller that rotates junk in the header cannot mint a fresh bucket per request.
+  const clientIp = trustedCloudflareClientIp(request) ?? "unknown-ip";
   const limited = enforceRateLimit(clientIp, "mobile/auth/exchange", RATE_LIMITS.oauth);
   if (limited) return limited;
 

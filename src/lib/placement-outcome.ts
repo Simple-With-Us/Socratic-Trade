@@ -6,7 +6,7 @@ import { isTradierSandboxOpenDeferralMessage, isTradierTransientServerError } fr
  * `outcome === "placed"`.
  */
 
-export type PlacementOutcomeKind = "placed" | "blocked" | "busy" | "retryable" | "rejected";
+export type PlacementOutcomeKind = "placed" | "blocked" | "busy" | "retryable" | "rejected" | "uncertain";
 
 export interface ExecuteProposalResult {
   status: string;
@@ -132,6 +132,10 @@ export function classifyPlacementOutcomeKind(status: string, reasons?: string[])
       return "busy";
     case "not_placed":
       return "retryable";
+    case "uncertain":
+      // The broker was reached but the answer is unknown (no order id, or a receipt that
+      // could not be committed). Never reported as placed and never as an ordinary refusal.
+      return "uncertain";
     case "proposed":
       return "rejected";
     case "error": {
@@ -173,6 +177,8 @@ export function placementCommandErrorMessage(outcome: PlacementOutcome): string 
       return "Approval is still busy.";
     case "retryable":
       return "Order not placed — safe to retry.";
+    case "uncertain":
+      return "Order result could not be confirmed — verify with the broker before retrying.";
     case "rejected":
       return "Order was not placed.";
   }

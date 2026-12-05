@@ -1042,10 +1042,19 @@ export function listLearnedContextForDecision(
     .filter((r) => r.symbol === null || normalizedSymbols.has(r.symbol.toUpperCase()));
 }
 
-export function listLearnedContext(userId: string): LearnedContextRow[] {
-  const rows = getDb()
-    .prepare("SELECT * FROM learned_context WHERE user_id = ? AND superseded_by IS NULL ORDER BY asserted_at DESC")
-    .all(userId) as RawLearnedContextRow[];
+/**
+ * List learned-context rows, newest first.
+ * `limit` bounds the response; omitting it keeps the historical unbounded read that the
+ * internal learning-review callers rely on. The browse route passes a bounded default.
+ */
+export function listLearnedContext(userId: string, limit?: number): LearnedContextRow[] {
+  const rows = (limit === undefined
+    ? getDb()
+      .prepare("SELECT * FROM learned_context WHERE user_id = ? AND superseded_by IS NULL ORDER BY asserted_at DESC")
+      .all(userId)
+    : getDb()
+      .prepare("SELECT * FROM learned_context WHERE user_id = ? AND superseded_by IS NULL ORDER BY asserted_at DESC LIMIT ?")
+      .all(userId, limit)) as RawLearnedContextRow[];
   return rows.map(mapLearnedContext);
 }
 
@@ -1386,17 +1395,31 @@ export function insertPendingLearnedContext(row: LearnedContextPendingRow): Lear
   return row;
 }
 
+/**
+ * List pending learned-context rows, newest first.
+ * `limit` bounds the response; omitting it keeps the historical unbounded read that the
+ * internal learning-review callers rely on. The browse route passes a bounded default.
+ */
 export function listPendingLearnedContext(
   userId: string,
-  status: LearnedContextPendingStatus = "pending"
+  status: LearnedContextPendingStatus = "pending",
+  limit?: number
 ): LearnedContextPendingRow[] {
-  const rows = getDb()
-    .prepare(
-      `SELECT * FROM learned_context_pending
-       WHERE user_id = ? AND status = ?
-       ORDER BY created_at DESC`
-    )
-    .all(userId, status) as RawLearnedContextPendingRow[];
+  const rows = (limit === undefined
+    ? getDb()
+      .prepare(
+        `SELECT * FROM learned_context_pending
+         WHERE user_id = ? AND status = ?
+         ORDER BY created_at DESC`
+      )
+      .all(userId, status)
+    : getDb()
+      .prepare(
+        `SELECT * FROM learned_context_pending
+         WHERE user_id = ? AND status = ?
+         ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(userId, status, limit)) as RawLearnedContextPendingRow[];
   return rows.map(mapLearnedContextPending);
 }
 

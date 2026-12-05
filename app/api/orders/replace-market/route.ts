@@ -5,11 +5,13 @@ import { emitDashboardEvent } from "@/lib/events";
 import {
   MarketReplaceConfirmationError,
   MarketReplacePreconditionError,
+  ReplacementPlaceFailedError,
   replaceStaleLimitOrderWithMarket,
   type MarketReplaceConfirmation
 } from "@/lib/order-replacement";
 import { STOPPED_PROPOSAL_ACTION_MESSAGE, isProposalActionStopped } from "@/lib/proposal-actions";
 import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
+import { resolvePlacementOutcome } from "@/lib/placement-outcome";
 import { getActiveConnectedAccount, getPolicy } from "@/lib/db";
 import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
 import { NextResponse } from "next/server";
@@ -17,14 +19,16 @@ import { NextResponse } from "next/server";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
+  // Identity resolves outside any try: a fault here is a server fault answered as a 500,
+  // not a bad request carrying internal text. (ST-4727 BA-02)
+  const userId = resolveRequestUserIdOrResponse(request);
+  if (userId instanceof Response) return userId;
   try {
     const body = (await request.json().catch(() => ({}))) as {
       orderId?: unknown;
       liveConfirmation?: MarketReplaceConfirmation;
       userId?: unknown;
     };
-    const userId = resolveRequestUserIdOrResponse(request);
-    if (userId instanceof Response) return userId;
     const limited = enforceRateLimit(userId, "orders/replace-market", RATE_LIMITS.orders);
     if (limited) return limited;
 
@@ -87,6 +91,17 @@ export async function POST(request: Request) {
     if (error instanceof MarketReplacePreconditionError) {
       return NextResponse.json({ error: "replace_precondition_failed", message: error.message }, { status: error.status });
     }
-    return new NextResponse(error instanceof Error ? error.message : "Failed to replace order.", { status: 400 });
+    // Post-submit failure of the replacement's place leg: the order may be live, so the
+    // answer carries the truthful placement outcome instead of a plain refusal. The message
+    // stays on the body for the console toast. (ST-4727 BA-01)
+    if (error instanceof ReplacementPlaceFailedError) {
+      const placement = resolvePlacementOutcome({ status: "error", reasons: [error.message] });
+      return NextResponse.json(
+        { error: "placement_not_confirmed", message: error.message, ...placement },
+        { status: 409 }
+      );
+    }
+    // Any other error is a server fault: it surfaces as a 500 without echoing internal text.
+    throw error;
   }
 }

@@ -12,32 +12,30 @@ export const dynamic = "force-dynamic";
 // row. listConnectedAccounts/getConnectedAccount never include secrets, and this
 // response only projects an explicit safe subset.
 export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
-  try {
-    const { id } = await params;
-    const userId = resolveRequestUserIdOrResponse(req);
-    if (userId instanceof Response) return userId;
-    const account = getConnectedAccount(id, userId);
-    if (!account) return new NextResponse("Connected account not found.", { status: 404 });
+  const { id } = await params;
+  // Identity resolves outside any try: a fault here is a server fault answered as a 500,
+  // not a bad request carrying internal text. (ST-4727 BA-02)
+  const userId = resolveRequestUserIdOrResponse(req);
+  if (userId instanceof Response) return userId;
+  const account = getConnectedAccount(id, userId);
+  if (!account) return new NextResponse("Connected account not found.", { status: 404 });
 
-    const performance = account.accountNumber ? getPerformanceSummary(account.accountNumber, {}, userId) : undefined;
+  const performance = account.accountNumber ? getPerformanceSummary(account.accountNumber, {}, userId) : undefined;
 
-    return NextResponse.json({
-      account: {
-        id: account.id,
-        label: account.label,
-        broker: account.broker,
-        environment: account.environment
-      },
-      performance: performance ?? null,
-      // This comparison-only endpoint deliberately never fetches live quotes (no
-      // currentPrices are passed to getPerformanceSummary above), so whenever `performance`
-      // is present its unrealized-P&L fields are NOT real numbers -- just the zero you get
-      // from an empty currentPrices map. Flag it so the client renders unrealized as
-      // unavailable ("-") instead of a fabricated $0.00 next to the active account's real
-      // figure. Meaningless (and false) when there's no performance to mark.
-      pricesUnavailable: Boolean(performance)
-    });
-  } catch (err) {
-    return new NextResponse(err instanceof Error ? err.message : "Error", { status: 400 });
-  }
+  return NextResponse.json({
+    account: {
+      id: account.id,
+      label: account.label,
+      broker: account.broker,
+      environment: account.environment
+    },
+    performance: performance ?? null,
+    // This comparison-only endpoint deliberately never fetches live quotes (no
+    // currentPrices are passed to getPerformanceSummary above), so whenever `performance`
+    // is present its unrealized-P&L fields are NOT real numbers -- just the zero you get
+    // from an empty currentPrices map. Flag it so the client renders unrealized as
+    // unavailable ("-") instead of a fabricated $0.00 next to the active account's real
+    // figure. Meaningless (and false) when there's no performance to mark.
+    pricesUnavailable: Boolean(performance)
+  });
 }
