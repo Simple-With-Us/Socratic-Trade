@@ -48,7 +48,14 @@ const DEFAULT_REST_MAX_CALLS_PER_MINUTE = 100;
 const DEFAULT_NEWS_TTL_MS = 30 * 60_000;
 const GROUPED_BARS_TTL_MS = 30 * 60_000;
 const restCallTimestamps: number[] = [];
-const groupedBarsCache = new Map<string, { expiresAt: number; data: GroupedDailyBar[] }>();
+declare global {
+  var __massiveGroupedBarsCache: Map<string, { expiresAt: number; data: GroupedDailyBar[] }> | undefined;
+}
+// globalThis-pinned like the repo's other shared caches (the news store, the RAG sentry
+// cooldown): duplicate Next.js bundle copies of this module must not hold separate stale
+// entries (Kody review of PR #5556).
+const groupedBarsCache: Map<string, { expiresAt: number; data: GroupedDailyBar[] }> =
+  globalThis.__massiveGroupedBarsCache ?? (globalThis.__massiveGroupedBarsCache = new Map());
 
 function numericEnv(name: string, fallback: number, min = 0): number {
   const parsed = Number(process.env[name] ?? fallback);
