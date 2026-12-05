@@ -189,8 +189,18 @@ describe("admin connections raw-log panel (ST-4724)", () => {
     ts: "2026-12-04T12:00:00.000Z",
     ok: 1,
     latency_ms: 12,
-    error_text: null
+    error_text: null,
+    key_source: "env",
+    user_id: null
   };
+  // The route's verified envelope: { service, keySource, log, limit, offset }.
+  const envelope = (log: unknown, keySource: string | null = "env") => ({
+    service: "svc-a",
+    keySource,
+    log,
+    limit: 100,
+    offset: 0
+  });
 
   /** A fetch stand-in that answers every call with what `reply` returns and records the request. */
   function fetchReplying(reply: () => Response | Promise<Response>) {
@@ -256,19 +266,39 @@ describe("admin connections raw-log panel (ST-4724)", () => {
     expect(await pending).toBeNull();
   });
 
-  it("returns the rows of a good reply and an empty list for a reply without one", async () => {
+  it("returns only schema-checked rows from a good reply", async () => {
     const { loadServiceLog } = await loadClient();
-    const withRows = fetchReplying(() => json({ log: [ROW] }));
-    const bare = fetchReplying(() => json({}));
-    const noKeySource = fetchReplying(() => json({ log: [] }));
+    const withRows = fetchReplying(() => json(envelope([ROW])));
+    const empty = fetchReplying(() => json(envelope([])));
 
     expect(await loadServiceLog(LANE, new AbortController().signal, withRows.fetchImpl)).toEqual({
       kind: "rows",
       rows: [ROW]
     });
-    expect(await loadServiceLog(LANE, new AbortController().signal, bare.fetchImpl)).toEqual({ kind: "rows", rows: [] });
+    expect(await loadServiceLog(LANE, new AbortController().signal, empty.fetchImpl)).toEqual({ kind: "rows", rows: [] });
+  });
+
+  it("routes the no-keySource lane request to the empty keySource parameter", async () => {
+    const { loadServiceLog } = await loadClient();
+    const noKeySource = fetchReplying(() => json(envelope([], null)));
+
     await loadServiceLog({ service: "svc-b", keySource: null }, new AbortController().signal, noKeySource.fetchImpl);
     expect(noKeySource.urls).toEqual(["/api/admin/connections-health?service=svc-b&limit=100&keySource="]);
+  });
+
+  it("shows an unexpected-reply error, never empty rows, when the reply is not in shape", async () => {
+    const { loadServiceLog, UNEXPECTED_LOG_REPLY } = await loadClient();
+    const bare = fetchReplying(() => json({}));
+    const extraKey = fetchReplying(() => json({ ...envelope([ROW]), surprise: true }));
+    const extraRowKey = fetchReplying(() => json(envelope([{ ...ROW, surprise: 1 }])));
+    const badShape = fetchReplying(() => json(envelope("not-a-list")));
+
+    for (const fetchImpl of [bare.fetchImpl, extraKey.fetchImpl, extraRowKey.fetchImpl, badShape.fetchImpl]) {
+      const result = await loadServiceLog(LANE, new AbortController().signal, fetchImpl);
+      if (result?.kind !== "error") throw new Error("expected the error state");
+      expect(result.error).toBe(UNEXPECTED_LOG_REPLY);
+      expect(result.error.rawLabel).toBe("unexpected reply");
+    }
   });
 
   async function render(state: {

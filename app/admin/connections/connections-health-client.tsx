@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
+import { z } from "zod";
 import { Card, Chip, Dot, Segmented } from "../../console/ui/primitives";
 import { cx } from "../../console/lib/format";
 import { describeProbeNetworkError, describeProbeStatus, type ProbeErrorDescription } from "../lib/probe-error";
@@ -29,14 +30,30 @@ interface ServiceHealthSummary {
   intentionalOff?: boolean;
 }
 
-interface HealthLogRow {
-  id: string;
-  service: string;
-  ts: string;
-  ok: number;
-  latency_ms: number | null;
-  error_text: string | null;
-}
+// ST-4724 review: the log endpoint's JSON is boundary data, so the panel reads
+// only values a schema checked. The keys mirror the route's reply exactly
+// (app/api/admin/connections-health/route.ts -> getServiceHealthLog's SELECT:
+// id, service, ts, ok, latency_ms, error_text, key_source, user_id).
+export const HealthLogRowSchema = z.strictObject({
+  id: z.string(),
+  service: z.string(),
+  ts: z.string(),
+  ok: z.number(),
+  latency_ms: z.number().nullable(),
+  error_text: z.string().nullable(),
+  key_source: z.string().nullable(),
+  user_id: z.string().nullable()
+});
+
+export type HealthLogRow = z.infer<typeof HealthLogRowSchema>;
+
+export const ConnectionsHealthLogResponseSchema = z.strictObject({
+  service: z.string(),
+  keySource: z.string().nullable(),
+  log: z.array(HealthLogRowSchema),
+  limit: z.number(),
+  offset: z.number()
+});
 
 interface ErrorPatternRow {
   id: string;
@@ -228,6 +245,14 @@ export type ServiceLogLoad =
   | { kind: "rows"; rows: HealthLogRow[] }
   | { kind: "error"; error: ProbeErrorDescription };
 
+/** Shown when the reply does not match the schema: the route broke shape, which
+ *  is not a network failure and must not read as an empty log. */
+export const UNEXPECTED_LOG_REPLY: ProbeErrorDescription = {
+  rawLabel: "unexpected reply",
+  message: "The server's reply was not in the expected shape.\u00A0 Try refreshing.",
+  shortMessage: "Unexpected reply"
+};
+
 /** Loads one lane's raw log and resolves to null when the request was aborted, so the panel never
  *  hears about a lane the operator has already left. Exported for unit tests. */
 export async function loadServiceLog(
@@ -242,10 +267,9 @@ export async function loadServiceLog(
       { signal }
     );
     if (!r.ok) return { kind: "error", error: describeProbeStatus(r.status) };
-    const data = (await r.json()) as { log?: unknown } | null;
-    // A reply without a log list is an empty log, not a failure.
-    const log = data?.log;
-    return { kind: "rows", rows: Array.isArray(log) ? (log as HealthLogRow[]) : [] };
+    const parsed = ConnectionsHealthLogResponseSchema.safeParse(await r.json());
+    if (!parsed.success) return { kind: "error", error: UNEXPECTED_LOG_REPLY };
+    return { kind: "rows", rows: parsed.data.log };
   } catch {
     return signal.aborted ? null : { kind: "error", error: describeProbeNetworkError() };
   }
