@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 @testable import SocraticTrade
 
@@ -69,16 +70,33 @@ final class ConsentSaveFailureTests: XCTestCase {
         XCTAssertTrue(store.needsAppConsent)
     }
 
-    /// ST-4730 review: a second, identical failure sets the consent outlet again — the attempt
-    /// clears it first, so the nil→message transition happens twice.
+    /// ST-4730 review: a second, identical failure re-emits the consent outlet — the attempt
+    /// clears it first, so the nil→message transition happens twice.  Asserted through the
+    /// observation pipeline, because SwiftUI's onChange never fires on a repeated value and a
+    /// final-value check could not tell one failure from a stale leftover.
     @MainActor
-    func testARepeatedIdenticalConsentFailureKeepsSettingTheError() async throws {
+    func testARepeatedIdenticalConsentFailureEmitsTheConsentErrorTwice() async throws {
         let store = try failingStore(message: "Saving did not land")
         defer { ConsentStubURLProtocol.handler = nil }
 
+        // withObservationTracking fires on every write to the tracked property, equal value
+        // or not, and is one-shot per registration — the same contract TabPreferencesTests
+        // pins for the shell's stores.
+        var emissions = 0
+        func observeConsentError() {
+            withObservationTracking {
+                _ = store.consentError
+            } onChange: {
+                emissions += 1
+            }
+        }
+        observeConsentError()
+
         await store.acceptAppConsent()
+        observeConsentError()
         await store.acceptAppConsent()
 
+        XCTAssertEqual(emissions.count, 2)
         XCTAssertEqual(store.consentError, "Saving did not land")
         XCTAssertEqual(store.error, "Saving did not land")
         XCTAssertTrue(store.needsAppConsent)
