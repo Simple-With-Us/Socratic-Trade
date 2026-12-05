@@ -498,3 +498,38 @@ describe("fetchDailyOHLC imported-EOD tier", () => {
     expect(bars!.every((b) => b.source === "imported-eod-stale")).toBe(true);
   });
 });
+
+// ST-4727 BA-04: the unauth rejection audit budget is aggregate, so a caller rotating
+// claimed IPs cannot grow the audit ledger without bound. Every rejected caller still
+// gets its 401; only the audit row is skipped once the budget is spent.
+describe("securities import unauth audit budget", () => {
+  it("bounds rotating-IP rejection floods in aggregate while audit rows stay capped", async () => {
+    const { getDb } = await import("../src/lib/db");
+    // Default-closed: with no token configured every request is rejected on the token path.
+    delete process.env.APP_B_INGEST_TOKEN;
+    const rejectedRows = () =>
+      (getDb().prepare("SELECT COUNT(*) AS count FROM audit_events WHERE kind = 'securities_import_rejected'").get() as { count: number }).count;
+    const before = rejectedRows();
+
+    const budget = RATE_LIMITS.securitiesImportUnauthAggregate.limit;
+    for (let i = 0; i < budget; i++) {
+      const res = await importRoute(new Request("http://localhost/api/admin/securities/import", {
+        method: "POST",
+        // Every request claims a fresh source IP, so the per-IP cap never trips.
+        headers: { "cf-connecting-ip": `198.51.${Math.floor(i / 250) + 1}.${i % 250}` }
+      }));
+      expect(res.status, `request ${i}`).toBe(401);
+    }
+    expect(rejectedRows() - before).toBe(budget);
+
+    // Past the budget, fresh claimed IPs keep their proper 401s with no new audit rows.
+    for (let i = 0; i < 3; i++) {
+      const res = await importRoute(new Request("http://localhost/api/admin/securities/import", {
+        method: "POST",
+        headers: { "cf-connecting-ip": `203.0.113.${210 + i}` }
+      }));
+      expect(res.status).toBe(401);
+    }
+    expect(rejectedRows() - before).toBe(budget);
+  });
+});

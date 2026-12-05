@@ -333,3 +333,145 @@ describe("retrieveLearnedContext relevance", () => {
     expect(retrieveLearnedContext("p5-user", ["META"]).some((s) => s.includes("XOM"))).toBe(false);
   });
 });
+
+// ST-4727 BA-10: the operator audit view filters kinds server-side (SQL, before LIMIT), and
+// the two learned-context browse routes answer bounded pages instead of whole-table reads.
+describe("ST-4727 BA-10 route filters and bounds", () => {
+  it("serves kind, limit and since on /api/audit and keeps the kind filter SQL-side", async () => {
+    const { GET } = await import("../app/api/audit/route");
+    const { audit } = await import("../src/lib/db");
+    const database = getDb();
+
+    // Rare kinds sit OUTSIDE the newest 200 rows: seeded first (oldest), noise after.
+    audit("ba10-rare", { index: 0 }, "local");
+    audit("ba10-rare", { index: 1 }, "local");
+    audit("ba10-rare", { index: 2 }, "local");
+    for (let i = 0; i < 250; i++) {
+      audit("ba10-noise", { index: i }, "local");
+    }
+    // since rows carry fixed future timestamps, so the since case is deterministic.
+    audit("ba10-since", {}, "local");
+    audit("ba10-since", {}, "local");
+    audit("ba10-since", {}, "local");
+    const sinceIds = database
+      .prepare(`SELECT id FROM audit_events WHERE kind = 'ba10-since' ORDER BY rowid`)
+      .all() as Array<{ id: string }>;
+    const sinceTimestamps = ["2027-01-01T00:00:01.000Z", "2027-01-01T00:00:02.000Z", "2027-01-01T00:00:03.000Z"];
+    for (const [index, row] of sinceIds.entries()) {
+      database.prepare("UPDATE audit_events SET created_at = ? WHERE id = ?").run(sinceTimestamps[index], row.id);
+    }
+    const rareIds = database
+      .prepare(`SELECT id FROM audit_events WHERE kind = 'ba10-rare' ORDER BY rowid`)
+      .all() as Array<{ id: string }>;
+    const rareTimestamps = ["2026-01-01T00:00:01.000Z", "2026-01-01T00:00:02.000Z", "2026-01-01T00:00:03.000Z"];
+    for (const [index, row] of rareIds.entries()) {
+      database.prepare("UPDATE audit_events SET created_at = ? WHERE id = ?").run(rareTimestamps[index], row.id);
+    }
+
+    const list = async (query = ""): Promise<Array<{ kind: string }>> => {
+      const res = await GET(new Request(`http://localhost/api/audit${query}`));
+      expect(res.status).toBe(200);
+      return (await res.json()) as Array<{ kind: string }>;
+    };
+
+    // The default page is the newest 200 rows and does not contain the old rare kind.
+    const defaultPage = await list();
+    expect(defaultPage).toHaveLength(200);
+    expect(defaultPage.some((row) => row.kind === "ba10-rare")).toBe(false);
+
+    // The kind filter applies in SQL before LIMIT, so the rare rows are found anyway.
+    const rare = await list("?kind=ba10-rare");
+    expect(rare).toHaveLength(3);
+    expect(rare.every((row) => row.kind === "ba10-rare")).toBe(true);
+
+    // Multiple kinds are accepted, comma-separated: exactly the six rows of those two kinds.
+    const mixed = await list("?kind=ba10-rare,ba10-since&limit=10");
+    expect(mixed).toHaveLength(6);
+    expect(mixed.every((row) => ["ba10-rare", "ba10-since"].includes(row.kind))).toBe(true);
+
+    // A usable limit applies; an unusable one falls back to the default page.
+    expect(await list("?limit=3")).toHaveLength(3);
+    expect(await list("?limit=abc")).toHaveLength(200);
+    expect(await list("?limit=0")).toHaveLength(200);
+    // The page cap matches the default, so a big ask returns the same 200-row page.
+    expect(await list("?limit=500")).toHaveLength(200);
+    // The SQL IN-list is capped: 26 kinds are refused with 400.
+    const tooManyKinds = Array.from({ length: 26 }, (_, i) => `ba10-kind-${i}`).join(",");
+    const capped = await GET(new Request(`http://localhost/api/audit?kind=${tooManyKinds}`));
+    expect(capped.status).toBe(400);
+
+    // since filters on created_at before LIMIT, so only the newer since rows answer.
+    const sinceRows = await list("?since=2027-01-01T00:00:02.000Z");
+    expect(sinceRows).toHaveLength(2);
+    expect(sinceRows.every((row) => row.kind === "ba10-since")).toBe(true);
+
+    // The kind-filtered query still seeks an index rather than scanning the table. (The
+    // planner picks idx_audit_events_user_created for the IN-list shape here; the kind index
+    // idx_audit_events_kind_user_created also exists for single-kind shapes.)
+    const plan = database
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT id, created_at, kind, payload FROM audit_events
+         WHERE user_id = ? AND kind IN (?, ?) ORDER BY created_at DESC LIMIT ?`
+      )
+      .all("local", "a", "b", 200) as Array<{ detail: string }>;
+    const planText = plan.map((row) => row.detail).join(" ");
+    expect(planText).toContain("SEARCH audit_events USING INDEX");
+    expect(planText).not.toContain("SCAN audit_events");
+  });
+
+  it("answers bounded pages on the learned-context browse routes", async () => {
+    const { GET } = await import("../app/api/learned-context/route");
+    const { GET: pendingGet } = await import("../app/api/learned-context/pending/route");
+    const { insertPendingLearnedContext } = await import("../src/lib/db");
+    const statusOf = async (path: "root" | "pending", query = ""): Promise<number> => {
+      const handler = path === "pending" ? pendingGet : GET;
+      const suffix = path === "pending" ? "/pending" : "";
+      return (await handler(new Request(`http://localhost/api/learned-context${suffix}${query}`))).status;
+    };
+    const list = async (path: "root" | "pending", query = ""): Promise<unknown[]> => {
+      const handler = path === "pending" ? pendingGet : GET;
+      const suffix = path === "pending" ? "/pending" : "";
+      const res = await handler(new Request(`http://localhost/api/learned-context${suffix}${query}`));
+      expect(res.status).toBe(200);
+      return (await res.json()) as unknown[];
+    };
+
+    for (let i = 0; i < 205; i++) {
+      await ingestLearned("local", { kind: "fact", subject: `fact:ba10-lc-${i}`, value: `ba10 learned row ${i}` }, "ingest");
+    }
+    expect(await list("root")).toHaveLength(200);
+    expect(await list("root", "?limit=5")).toHaveLength(5);
+    // Strict query boundary: unusable limits and unknown keys are client mistakes (review).
+    expect(await statusOf("root", "?limit=abc")).toBe(400);
+    expect(await statusOf("root", "?limit=501")).toBe(400);
+    expect(await statusOf("root", "?limit=1.5")).toBe(400);
+    expect(await statusOf("root", "?foo=1")).toBe(400);
+
+    for (const index of [0, 1, 2]) {
+      insertPendingLearnedContext({
+        id: `ba10-pending-${index}`,
+        userId: "local",
+        scope: "private",
+        kind: "decision",
+        subject: `ba10 pending ${index}`,
+        symbol: null,
+        value: `ba10 pending value ${index}`,
+        source: "inferred",
+        origin: "autonomous",
+        riskTier: "risk",
+        connectedAccountId: null,
+        accountEnvironment: null,
+        learningScope: "portfolio",
+        transferState: "not_applicable",
+        classifierReason: null,
+        createdAt: new Date(Date.now() + index).toISOString(),
+        status: "pending",
+        resolvedAt: null
+      });
+    }
+    expect(await list("pending")).toHaveLength(3);
+    expect(await list("pending", "?limit=2")).toHaveLength(2);
+    expect(await statusOf("pending", "?limit=abc")).toBe(400);
+    expect(await statusOf("pending", "?bar=1")).toBe(400);
+  });
+});

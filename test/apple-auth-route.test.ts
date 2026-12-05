@@ -17,7 +17,15 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { issueAppleSignInNonce } from "../src/lib/auth/apple-signin-nonce";
 
 const mocks = vi.hoisted(() => ({
-  createRemoteJWKSet: vi.fn(() => "JWKS_SENTINEL" as unknown as ReturnType<typeof import("jose").createRemoteJWKSet>),
+  // Plain capture array: the resolver is pinned on globalThis, so the recorded call must
+  // survive vi.clearAllMocks and module-cache reuse across tests.
+  jwksArgs: [] as unknown[],
+  createRemoteJWKSet: vi.fn(
+    (url: URL, options?: Record<string, unknown>) => {
+      mocks.jwksArgs.push([url, options]);
+      return "JWKS_SENTINEL" as unknown as ReturnType<typeof import("jose").createRemoteJWKSet>;
+    }
+  ),
   appleNonce: "",
   // Declared with explicit (token, jwks) params so mock.calls is typed as a 2-tuple — the
   // JWKS-reuse test below reads call[1] to assert reference equality across requests.
@@ -276,5 +284,60 @@ describe("POST /api/mobile/auth/apple", () => {
       })
     );
     expect(res.status).toBe(200);
+  });
+
+  function strictSignIn(nonce: string, clientIp: string): Request {
+    return new Request(APPLE_AUTH_URL, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-socratic-mobile-session-hardening": "1",
+        "cf-connecting-ip": clientIp
+      },
+      body: JSON.stringify({ identityToken: "token", nonce })
+    });
+  }
+
+  it("leaves the nonce consumable when token verification fails, so the same sign-in can be retried", async () => {
+    const { POST } = await import("../app/api/mobile/auth/apple/route");
+    const { appleSignInNonceDigest } = await import("../src/lib/auth/apple-signin-nonce");
+    const issued = issueAppleSignInNonce();
+    const previousNonce = mocks.appleNonce;
+    mocks.appleNonce = appleSignInNonceDigest(issued);
+    try {
+      // A cold key fetch or a network blip fails verification while the token itself is fine.
+      mocks.jwtVerify.mockRejectedValueOnce(new Error("JWKS request timed out"));
+      expect((await POST(strictSignIn(issued, "203.0.113.71"))).status).toBe(401);
+      // The nonce was never spent, so the client can send the same token and nonce again.
+      const retry = await POST(strictSignIn(issued, "203.0.113.71"));
+      expect(retry.status).toBe(200);
+    } finally {
+      mocks.appleNonce = previousNonce;
+    }
+  });
+
+  it("consumes the nonce once a sign-in succeeds, so a replay of the same token is refused", async () => {
+    const { POST } = await import("../app/api/mobile/auth/apple/route");
+    const { appleSignInNonceDigest } = await import("../src/lib/auth/apple-signin-nonce");
+    const issued = issueAppleSignInNonce();
+    const previousNonce = mocks.appleNonce;
+    mocks.appleNonce = appleSignInNonceDigest(issued);
+    try {
+      expect((await POST(strictSignIn(issued, "203.0.113.72"))).status).toBe(200);
+      const replay = await POST(strictSignIn(issued, "203.0.113.72"));
+      expect(replay.status).toBe(401);
+      await expect(replay.json()).resolves.toEqual({ error: "Invalid or expired nonce" });
+    } finally {
+      mocks.appleNonce = previousNonce;
+    }
+  });
+
+  it("bounds the Apple key fetch with an explicit five second timeout", async () => {
+    // The resolver is pinned on globalThis (review), so the file's first import built it and
+    // its recorded arguments are asserted without resetting modules.
+    expect(mocks.jwksArgs.length).toBeGreaterThan(0);
+    const [jwksUrl, jwksOptions] = mocks.jwksArgs[0] as [URL, Record<string, unknown>];
+    expect(jwksUrl.href).toBe("https://appleid.apple.com/auth/keys");
+    expect(jwksOptions).toEqual({ timeoutDuration: 5000 });
   });
 });

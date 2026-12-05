@@ -5,7 +5,7 @@ import { isEmailAllowed, userIdForEmail } from "../../../../../src/lib/auth/iden
 import { encodeSessionToken } from "../../../../../src/lib/auth/session-token";
 import { resolveAppleClientIds } from "../../../../../src/lib/auth/apple-client-id";
 import { APPLE_AUTH_MAX_BYTES, PayloadTooLargeError, readJsonWithLimit } from "../../../../../src/lib/bounded-body";
-import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
+import { enforceRateLimit, RATE_LIMITS, trustedCloudflareClientIp } from "@/lib/rate-limit";
 import { applePresentedNonceMatches, consumeAppleSignInNonce } from "@/lib/auth/apple-signin-nonce";
 import {
   absoluteExpUnixSeconds,
@@ -31,10 +31,24 @@ import {
 
 // Module-scope JWKS: jose caches keys per resolver instance; recreate-per-request
 // re-fetches https://appleid.apple.com/auth/keys on every sign-in.
-const APPLE_JWKS = createRemoteJWKSet(new URL("https://appleid.apple.com/auth/keys"));
+// The key fetch is bounded so a stalled Apple endpoint cannot hold the request open.
+// jose already defaults to five seconds; stating it keeps that bound if the default moves.
+const globalForAppleJwks = globalThis as typeof globalThis & {
+  __appleSignInJwks?: ReturnType<typeof createRemoteJWKSet>;
+};
+// Pinned on globalThis: App Router and route bundles can load separate copies of this module,
+// and per-copy resolvers would each fetch and cache Apple's keys independently (the same
+// reason the rate limiter and the dashboard event bus pin their state).
+const APPLE_JWKS = (globalForAppleJwks.__appleSignInJwks ??= createRemoteJWKSet(
+  new URL("https://appleid.apple.com/auth/keys"),
+  { timeoutDuration: 5000 },
+));
 
 export async function POST(request: Request) {
-  const clientIp = request.headers.get("cf-connecting-ip")?.trim() || "unknown-ip";
+  // The limiter key is the client address only when it parses as one IP (and, under the origin
+  // lock, only when the proxy vouched for it). Anything else shares the fallback bucket, so a
+  // caller that rotates junk in the header cannot mint a fresh bucket per request.
+  const clientIp = trustedCloudflareClientIp(request) ?? "unknown-ip";
   const limited = enforceRateLimit(clientIp, "mobile/auth/apple", RATE_LIMITS.oauth);
   if (limited) return limited;
 
@@ -47,14 +61,10 @@ export async function POST(request: Request) {
     const { identityToken, name, nonce } = parsedBody.data;
     const nonceValue = nonce ?? "";
     const strictApple = mobileAppleSignInIsStrict(request, nonceValue);
-    if (strictApple) {
-      if (!nonceValue) {
-        return NextResponse.json({ error: "Missing or invalid nonce" }, { status: 400 });
-      }
-      if (!consumeAppleSignInNonce(nonceValue)) {
-        return NextResponse.json({ error: "Invalid or expired nonce" }, { status: 401 });
-      }
-    } else {
+    if (strictApple && !nonceValue) {
+      return NextResponse.json({ error: "Missing or invalid nonce" }, { status: 400 });
+    }
+    if (!strictApple) {
       logMobileSessionHardeningCompat(
         "/api/mobile/auth/apple",
         "missing server nonce from shipped iOS build",
@@ -87,6 +97,12 @@ export async function POST(request: Request) {
     if (!authSecret) {
       console.error("AUTH_SECRET is missing");
       return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
+    }
+
+    // The nonce is one-time, so it is spent only after the token has proved itself: a failed
+    // key fetch or a transient Apple error must leave the same sign-in retryable.
+    if (strictApple && !consumeAppleSignInNonce(nonceValue)) {
+      return NextResponse.json({ error: "Invalid or expired nonce" }, { status: 401 });
     }
 
     const salt = process.env.NODE_ENV === "production" ? "__Secure-authjs.session-token" : "authjs.session-token";
