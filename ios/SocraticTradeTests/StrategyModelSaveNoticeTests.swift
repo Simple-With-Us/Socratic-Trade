@@ -79,6 +79,19 @@ final class StrategyModelSaveNoticeTests: XCTestCase {
         XCTAssertTrue(StrategyModelSaveNotice.isDropNotice(notice))
     }
 
+    /// ST-4730 review: one malformed dropped-entry element drops itself and the entries
+    /// that decode stay — the whole notice array is never discarded (FailableDecodable style).
+    func testAMalformedDroppedEntryKeepsTheRestOfTheNotice() throws {
+        let saved = try receipt(
+            droppedEntries: #"[{"field":"llmRotationModels","entry":"a","reason":"duplicate"},{"field":7},{"entry":"x"}]"#
+        )
+        XCTAssertEqual(saved.droppedEntries.count, 1)
+        XCTAssertEqual(saved.droppedEntries.first?.field, "llmRotationModels")
+        XCTAssertEqual(saved.droppedEntries.first?.entry, "a")
+        XCTAssertEqual(saved.droppedEntries.first?.reason, "duplicate")
+        XCTAssertTrue(StrategyModelSaveNotice.isDropNotice(StrategyModelSaveNotice.message(for: saved)))
+    }
+
     func testNoticeFieldsOfTheWrongShapeStillDecodeTheReceipt() throws {
         let saved = try receipt(droppedEntries: "\"later\"", droppedTotal: "\"41\"")
         XCTAssertTrue(saved.droppedEntries.isEmpty)

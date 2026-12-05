@@ -36,8 +36,16 @@ struct StrategyModelReceipt: Decodable {
         settings = try values.decode(StrategyModelValues.self, forKey: .settings)
         catalog = try values.decodeIfPresent([StrategyModelOption].self, forKey: .catalog)
         // The notice fields sit beside the saved settings — they never fail a save that stored.
-        droppedEntries = (try? values.decodeIfPresent([StrategyModelDroppedEntry].self, forKey: .droppedEntries))
-            ?? []
+        // Each dropped entry decodes independently, FailableDecodable style (as the proposal
+        // seat receipt does): one malformed entry drops itself from the notice instead of
+        // discarding every entry the save did report.  Absent, null, or a list that cannot
+        // be read at all leaves the notice empty.
+        if values.contains(.droppedEntries), (try? values.decodeNil(forKey: .droppedEntries)) != true,
+           let rawEntries = try? values.decode([FailableDecodable<StrategyModelDroppedEntry>].self, forKey: .droppedEntries) {
+            droppedEntries = rawEntries.compactMap(\.value)
+        } else {
+            droppedEntries = []
+        }
         droppedEntriesTotal = try? values.decodeIfPresent(Int.self, forKey: .droppedEntriesTotal)
     }
 }
