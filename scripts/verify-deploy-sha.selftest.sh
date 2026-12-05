@@ -194,11 +194,13 @@ RUN_CWD="sub"
 run_case "non-watched tip above a LIVE watched commit, run from a subdirectory" 0 "$N" 200 "$(payload "\"${W}\"" 9000)"
 RUN_CWD=""
 
-# A git failure while narrowing is an operational error, not a quieter gate.
-# The rule this replaced swallowed the exit status (2>/dev/null || true), so a
-# git that could not read the history left the tip as the expected commit and
-# the gate answered 3 for a gap that did not exist.  The shim fails only for
-# `git log`; the other git calls run for real.
+# A git failure while narrowing is an operational error, not a quieter gate,
+# and it exits 6 - not the generic 1 - so the watchdog cannot read it as
+# reachable-site-down and swallow it into the unreachable-OK path.  The rule
+# this replaced swallowed the exit status (2>/dev/null || true), so a git that
+# could not read the history left the tip as the expected commit and the gate
+# answered 3 for a gap that did not exist.  The shim fails only for `git log`;
+# the other git calls run for real.
 REAL_GIT="$(command -v git)"
 mkdir -p "${WORK}/shim-log"
 cat > "${WORK}/shim-log/git" <<SH
@@ -214,7 +216,7 @@ SH
 chmod +x "${WORK}/shim-log/git"
 EXTRA_PATH="${WORK}/shim-log"
 EXPECT_OUTPUT="git log failed while finding the newest commit"
-run_case "a git failure while narrowing is an operational error" 1 "$N" 200 "$(payload "\"${W}\"" 9000)"
+run_case "a git failure while narrowing exits the dedicated code" 6 "$N" 200 "$(payload "\"${W}\"" 9000)"
 EXPECT_OUTPUT=""
 EXTRA_PATH=""
 

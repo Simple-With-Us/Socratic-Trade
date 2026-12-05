@@ -42,6 +42,8 @@
 #   3  drift: live is BEHIND the expected commit when the poll window ran out
 #   4  divergence: the live commit neither contains nor is contained by the expected commit
 #   5  the live commit id is not an object in this repo, so it cannot be classified
+#   6  a git failure while finding the newest watched-path commit (operational
+#      error like 1, but distinct so the watchdog cannot read it as unreachable)
 #
 # Usage:
 #   bash scripts/verify-deploy-sha.sh                  # expect origin/main, poll up to 25 min
@@ -118,13 +120,14 @@ fi
 #
 # Git exits 0 with empty output when the pathspec matches nothing, and then the
 # requested commit stays the expected one.  A non-zero exit means git could not
-# do the job at all, which is an operational error and not a pass.  Git resolves
+# do the job at all, which is an operational error and not a pass (exit 6, kept
+# distinct from 1 because the watchdog reads 1 as reachable-site-down).  Git resolves
 # a pathspec against the working directory, so the root is resolved once and
 # git runs from it.
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 [ -n "$REPO_ROOT" ] || fail_usage "cannot resolve the repository root."
 WATCHED_SHA="$(git -C "$REPO_ROOT" log --first-parent -1 --format=%H "$EXPECTED_SHA" -- $WATCH_PATHS 2>/dev/null)" \
-  || fail_usage "git log failed while finding the newest commit that touches a watched path at or below ${EXPECTED_SHA}."
+  || { log "error: git log failed while finding the newest commit that touches a watched path at or below ${EXPECTED_SHA}."; exit 6; }
 if [ -n "$WATCHED_SHA" ]; then
   log "requested ${EXPECTED_SHA} (${EXPECTED_REF}); the newest commit at or below it that touches a watched path is ${WATCHED_SHA}"
   EXPECTED_SHA="$WATCHED_SHA"

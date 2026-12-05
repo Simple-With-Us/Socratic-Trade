@@ -27,7 +27,8 @@
 #      undeployed commit is <1h, OR no commit in the gap can change the image)
 #      Unreachable health is also 0 by default - UptimeRobot already pages
 #      site-down; this watchdog is for the silent-green-on-old-sha class.
-#   1  operational error (bad usage, missing git object, unexpected probe)
+#   1  operational error (bad usage, missing git object, unexpected probe, or
+#      the gate's narrowing git failure, which arrives as exit 6)
 #   2  live release sha is null/absent
 #   3  STALE: oldest undeployed commit exceeds DEPLOY_FRESHNESS_STALE_SECONDS
 #      after any weekday RTH latch window (see deploy-freshness-staleness-cli.ts)
@@ -182,6 +183,15 @@ case "$VERIFY_CODE" in
     LIVE_SHA="$(extract_live_sha)"
     log "FAIL: live ${LIVE_SHA:-unknown} is not a commit in this repo."
     exit 5
+    ;;
+  6)
+    # The gate could not narrow the newest watched commit because git failed.
+    # That is not the unreachable class:  the health endpoint answered and the
+    # toolchain is broken, so TREAT_UNREACHABLE_OK must not turn this into a
+    # fresh pass.
+    VERDICT="git-failure"
+    log "FAIL: verify-deploy-sha hit a git failure while narrowing the watched commit; not the unreachable class."
+    exit 1
     ;;
   3)
     ;;
