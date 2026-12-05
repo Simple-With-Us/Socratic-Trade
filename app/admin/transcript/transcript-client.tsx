@@ -9,7 +9,8 @@
 // instead of the cross-user record this page shows. Each turn now carries its userId so a turn from
 // another account is attributable rather than silently blended in.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { z } from "zod";
 import { Btn, Card } from "../../console/ui/primitives";
 import { StatusNotice } from "../ui/status-notice";
 import { Markdown } from "./markdown";
@@ -22,44 +23,73 @@ import {
 } from "./long-turn";
 import { describeProbeNetworkError, describeProbeStatus, type ProbeErrorDescription } from "../lib/probe-error";
 
-interface Turn {
-  id: string;
-  userId: string;
-  role: "user" | "assistant";
-  text: string;
-  intent: string | null;
-  model: string | null;
-  redacted: boolean;
-  createdAt: string;
-}
+// ST-4724 review: the route's JSON is boundary data, so the page reads only
+// values a schema checked. The keys mirror app/api/admin/transcript/route.ts ->
+// listAllTurns' rows (mapChatTurn) exactly.
+export const TranscriptTurnSchema = z.strictObject({
+  id: z.string(),
+  userId: z.string(),
+  role: z.enum(["user", "assistant"]),
+  text: z.string(),
+  citations: z.array(z.string()),
+  intent: z.string().nullable(),
+  redacted: z.boolean(),
+  model: z.string().nullable(),
+  clientTurnId: z.string().nullable(),
+  connectedAccountId: z.string().nullable(),
+  createdAt: z.string()
+});
+
+export type Turn = z.infer<typeof TranscriptTurnSchema>;
+
+export const TranscriptResponseSchema = z.strictObject({ turns: z.array(TranscriptTurnSchema) });
+
+/** A reply outside the schema is a server-side fault, not a connection failure. */
+const UNEXPECTED_REPLY_ERROR: ProbeErrorDescription = {
+  rawLabel: "unexpected reply",
+  message: "The server's reply was not in the expected shape.\u00A0 Try refreshing.",
+  shortMessage: "Unexpected reply"
+};
 
 export function TranscriptClient() {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ProbeErrorDescription | null>(null);
   const [limit, setLimit] = useState(DEFAULT_TURN_WINDOW);
+  // The newest request wins: a slower older reply must never overwrite newer
+  // state, and the window only moves when its own reply is the one applied.
+  const loadSeqRef = useRef(0);
+  // Read by load's default argument so its identity never changes with the
+  // window and the mount effect below runs exactly once.
+  const limitRef = useRef(DEFAULT_TURN_WINDOW);
 
-  const load = useCallback(
-    async (nextLimit: number = limit) => {
-      setLoading(true);
-      setError(null);
-      try {
-        const res = await fetch(`/api/admin/transcript?limit=${nextLimit}`);
-        if (!res.ok) {
-          setError(describeProbeStatus(res.status));
-          return;
-        }
-        const body = (await res.json()) as { turns: Turn[] };
-        setTurns(body.turns ?? []);
-        setLimit(nextLimit);
-      } catch {
-        setError(describeProbeNetworkError());
-      } finally {
-        setLoading(false);
+  const load = useCallback(async (nextLimit: number = limitRef.current) => {
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/admin/transcript?limit=${nextLimit}`);
+      if (seq !== loadSeqRef.current) return;
+      if (!res.ok) {
+        setError(describeProbeStatus(res.status));
+        return;
       }
-    },
-    [limit]
-  );
+      const parsed = TranscriptResponseSchema.safeParse(await res.json());
+      if (seq !== loadSeqRef.current) return;
+      if (!parsed.success) {
+        setError(UNEXPECTED_REPLY_ERROR);
+        return;
+      }
+      setTurns(parsed.data.turns);
+      limitRef.current = nextLimit;
+      setLimit(nextLimit);
+    } catch {
+      if (seq !== loadSeqRef.current) return;
+      setError(describeProbeNetworkError());
+    } finally {
+      if (seq === loadSeqRef.current) setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void load();

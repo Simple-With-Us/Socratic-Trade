@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { TranscriptClient } from "../app/admin/transcript/transcript-client";
+import { TranscriptClient, TranscriptResponseSchema, TranscriptTurnSchema } from "../app/admin/transcript/transcript-client";
 import { Markdown } from "../app/admin/transcript/markdown";
 import {
   DEFAULT_TURN_WINDOW,
@@ -93,5 +93,49 @@ describe("admin transcript window (ST-4724)", () => {
     expect(client).toContain("turnTextTruncated(t.text)");
     expect(shell).toContain('desc: "The newest 200 turns (500 max), with the model that produced each assistant reply."');
     expect(shell).not.toContain('desc: "Every chat turn');
+  });
+
+  it("sequences its requests so a slower older reply never wins (ST-4724 review)", () => {
+    const client = readFileSync(resolve("app/admin/transcript/transcript-client.tsx"), "utf8");
+    expect(client).toContain("const seq = ++loadSeqRef.current;");
+    // State is written only when this reply is still the newest one.
+    expect(client.match(/if \(seq !== loadSeqRef\.current\) return;/g)?.length).toBeGreaterThanOrEqual(3);
+    expect(client).toContain("if (seq === loadSeqRef.current) setLoading(false);");
+    // The window moves only together with the rows it came from.
+    expect(client).toContain("limitRef.current = nextLimit;");
+    expect(client).toContain("setLimit(nextLimit);");
+  });
+
+  it("keeps load's identity stable so the mount effect runs once (ST-4724 review)", () => {
+    const client = readFileSync(resolve("app/admin/transcript/transcript-client.tsx"), "utf8");
+    // The default window comes from the ref, not from state, so load never
+    // changes identity when the window changes.
+    expect(client).toContain("nextLimit: number = limitRef.current");
+    expect(client).toMatch(/}\, \[\]\);\n\n  useEffect\(\(\) => \{\n    void load\(\);\n  \}, \[load\]\);/);
+    expect(client).not.toContain("useEffect(() => {\n    void load();\n  }, []);");
+    expect(client).not.toContain("eslint-disable");
+  });
+
+  it("parses the route reply through the strict schemas", () => {
+    const turn = {
+      id: "t1",
+      userId: "u1",
+      role: "assistant",
+      text: "hello",
+      citations: [],
+      intent: null,
+      redacted: false,
+      model: null,
+      clientTurnId: null,
+      connectedAccountId: null,
+      createdAt: "2026-12-05T12:00:00.000Z"
+    };
+    expect(TranscriptTurnSchema.safeParse(turn).success).toBe(true);
+    expect(TranscriptResponseSchema.safeParse({ turns: [turn] }).success).toBe(true);
+    // Unknown keys anywhere, or a wrong role, fail instead of passing through.
+    expect(TranscriptTurnSchema.safeParse({ ...turn, surprise: 1 }).success).toBe(false);
+    expect(TranscriptResponseSchema.safeParse({ turns: [turn], extra: true }).success).toBe(false);
+    expect(TranscriptTurnSchema.safeParse({ ...turn, role: "system" }).success).toBe(false);
+    expect(TranscriptResponseSchema.safeParse({}).success).toBe(false);
   });
 });
