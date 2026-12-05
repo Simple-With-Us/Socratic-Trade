@@ -1,3 +1,4 @@
+import "server-only";
 import { NextResponse } from "next/server";
 import { timingSafeEqual } from "node:crypto";
 import { audit } from "@/lib/db";
