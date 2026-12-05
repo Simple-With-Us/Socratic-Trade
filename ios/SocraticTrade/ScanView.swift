@@ -270,6 +270,11 @@ struct ScanView: View {
                         priceAgeNote = nil
                     }
                 } catch {
+                    if ScanLoadOutcome.after(error: error) == .cancelled {
+                        // Leaving the tab cancelled the recovery fetch — not a failed
+                        // refresh, so the gate stays open and the next visit loads again.
+                        return
+                    }
                     priceAgeNote = DeskCopy.scanPriceAgeNote(pricesAsOf: response.pricesAsOf, refreshPending: false)
                 }
                 didAttemptLiveRefresh = true
