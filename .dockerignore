@@ -76,3 +76,10 @@ reference
 server/code-cli-broker
 marketing
 ci-pending
+
+# Host-side asset generators (favicon / launcher raster): they read graphics/
+# and are invoked by no package script, Dockerfile step, boot path or workflow,
+# so they are dead weight in the image.  Their outputs are committed under
+# public/ and ship from there.
+scripts/generate-favicon-st.mjs
+scripts/generate-pwa-icons.mjs

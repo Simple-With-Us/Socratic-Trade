@@ -14,6 +14,8 @@ MAIN_TREE="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print
 # shellcheck disable=SC2016  # the awk count is single-quoted on purpose
 if [ "$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{n++} END{print n+0}')" -le 1 ]; then
   MAIN_TREE=""
+  # Not silent: an operator should see why the guard stood down.
+  echo "[pre-commit] note: single-worktree repo (standalone clone) - the main-integration-tree guard is disabled here." >&2
 fi
 RESOLVED_WORKTREE="$(cd "$WORKTREE_DIR" 2>/dev/null && pwd -P 2>/dev/null || echo "")"
 RESOLVED_MAIN="$(cd "$MAIN_TREE" 2>/dev/null && pwd -P 2>/dev/null || echo "__not_found__")"

@@ -73,6 +73,8 @@ describe("agent worktree guards derive the main worktree from git (ST-4729)", ()
       const source = readRepoFile(file);
       expect(source, file).toMatch(/awk '\/\^worktree \/\{n\+\+\} END\{print n\+0\}'/);
       expect(source, file).toMatch(/-le 1 \]; then\n\s*(MAIN_INTEGRATION_WORKTREE|MAIN_TREE)=""/);
+      // The stand-down is not silent: an operator sees why the guard skipped.
+      expect(source, file).toContain("the main-integration-tree guard is disabled here");
     }
   });
 
@@ -166,6 +168,7 @@ describe("the pre-commit hook in a scratch repository (functional)", () => {
     expect(git(["add", "zc.txt"], solo).status).toBe(0);
     const commit = git(["commit", "-q", "-m", "standalone lane work"], solo);
     expect(commit.status).toBe(0);
+    expect(commit.stderr).toContain("the main-integration-tree guard is disabled here");
     expect(commit.stderr).not.toContain("AGENTS MUST NOT WORK");
   });
 

@@ -66,6 +66,8 @@ MAIN_INTEGRATION_WORKTREE="$(git worktree list --porcelain 2>/dev/null | awk '/^
 # shellcheck disable=SC2016  # the awk count is single-quoted on purpose
 if [ "$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{n++} END{print n+0}')" -le 1 ]; then
   MAIN_INTEGRATION_WORKTREE=""
+  # Not silent: an operator should see why the guard stood down.
+  warn "single-worktree repo (standalone clone): the main-integration-tree guard is disabled here."
 fi
 CURRENT_WORKTREE="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
 CURRENT_BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || echo "DETACHED")"

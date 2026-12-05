@@ -68,6 +68,15 @@ describe(".dockerignore non-runtime trees (ST-4729)", () => {
     }
   });
 
+  it("keeps the host-side favicon generators out of the image, where nothing runs them", () => {
+    // They read graphics/ (now out of the context) and are invoked by no
+    // package script, Dockerfile step, boot path or workflow; their outputs
+    // are committed under public/ and ship from there.
+    for (const script of ["scripts/generate-favicon-st.mjs", "scripts/generate-pwa-icons.mjs"]) {
+      expect(isExcluded(allPatterns, script), script).toBe(true);
+    }
+  });
+
   it("does not exclude .design-sync, which Tailwind's class scanner reads at build time", () => {
     expect(NON_RUNTIME_TREES).not.toContain(".design-sync");
     expect(isExcluded(allPatterns, ".design-sync/conventions.md")).toBe(false);
