@@ -1,3 +1,4 @@
+import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { completeMcpOAuthCallback, resolvePublicAppOrigin } from "@/lib/mcp-oauth";
 import { resolveRequestUserFromEmail } from "@/lib/request-user";
