@@ -200,9 +200,15 @@ describe("POST /api/proposals/[id]/approve", () => {
         throw new Error("SQLITE_BUSY: database is locked");
       }
     }));
-    const { POST: freshPost } = await import("../app/api/proposals/[id]/approve/route");
-    const req = new Request("http://localhost/api/proposals/123/approve", { method: "POST", body: "{}" });
-    await expect(freshPost(req, { params: Promise.resolve({ id: "123" }) })).rejects.toThrow(/database is locked/);
+    try {
+      const { POST: freshPost } = await import("../app/api/proposals/[id]/approve/route");
+      const req = new Request("http://localhost/api/proposals/123/approve", { method: "POST", body: "{}" });
+      await expect(freshPost(req, { params: Promise.resolve({ id: "123" }) })).rejects.toThrow(/database is locked/);
+    } finally {
+      // The throwing identity resolver must not outlive this test.
+      vi.doUnmock("@/lib/request-user");
+      vi.resetModules();
+    }
   });
 
   it("keeps a terminal broker rejection off the success status", async () => {

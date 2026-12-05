@@ -17,7 +17,9 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { issueAppleSignInNonce } from "../src/lib/auth/apple-signin-nonce";
 
 const mocks = vi.hoisted(() => ({
-  createRemoteJWKSet: vi.fn(() => "JWKS_SENTINEL" as unknown as ReturnType<typeof import("jose").createRemoteJWKSet>),
+  createRemoteJWKSet: vi.fn(
+    (url: URL, options?: Record<string, unknown>) => "JWKS_SENTINEL" as unknown as ReturnType<typeof import("jose").createRemoteJWKSet>
+  ),
   appleNonce: "",
   // Declared with explicit (token, jwks) params so mock.calls is typed as a 2-tuple — the
   // JWKS-reuse test below reads call[1] to assert reference equality across requests.
@@ -318,10 +320,7 @@ describe("POST /api/mobile/auth/apple", () => {
     // A fresh import re-runs the module-scope resolver, whose call record beforeEach clears.
     vi.resetModules();
     await import("../app/api/mobile/auth/apple/route");
-    // The hoisted mock declares no parameters, so its call tuple is typed empty.
-    const [jwksUrl, jwksOptions] = mocks.createRemoteJWKSet.mock.calls[0] as unknown as Parameters<
-      typeof import("jose").createRemoteJWKSet
-    >;
+    const [jwksUrl, jwksOptions] = mocks.createRemoteJWKSet.mock.calls[0];
     expect(jwksUrl.href).toBe("https://appleid.apple.com/auth/keys");
     expect(jwksOptions).toEqual({ timeoutDuration: 5000 });
   });
