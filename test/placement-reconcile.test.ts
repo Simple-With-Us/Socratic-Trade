@@ -14,7 +14,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import type { BrokerGateway, EquityOrder, ExecutedOrder, MarketQuote, MarketScan, ReviewedOrder } from "../src/lib/types";
 
@@ -72,6 +72,13 @@ vi.mock("../src/lib/market", async (importOriginal) => {
       };
     }
   };
+});
+
+// Put back the environment this file changes once it finishes (restore-mutated-config rule).
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
 });
 
 const ACCOUNT = "RECONCILE-TEST";
@@ -884,14 +891,13 @@ describe("inline placement-error reconciliation via executeProposal", () => {
     const { executeProposal } = await import("../src/lib/strategy");
     const { getProposal, listFillEventsByProposalId, listNotificationEvents } = await import("../src/lib/db");
 
-    // #3343: broker reachable, conservative-broker guard triggers → throw, row stays 'placing'.
-    // The Error message includes the network/timeout detail — the 'verify with broker' phrasing
-    // lives on the notification title (audit row), not on the thrown message.
-    const result: Error = await executeProposal(proposalId, userId).then(
-      (v) => { throw new Error(`expected throw, got ${JSON.stringify(v)}`); },
-      (e) => e
-    );
-    expect(result.message).toMatch(/Order placement (failed|uncertain)/);
+    // #3343 + review (ST-4727): the conservative-broker guard is post-submit, so the caller
+    // gets the uncertain RESULT instead of a throw; the row stays 'placing'.
+    // The reason keeps the network/timeout detail — the 'verify with broker' phrasing
+    // lives on the notification title, not on the result reasons.
+    const result = await executeProposal(proposalId, userId);
+    expect(result.status).toBe("uncertain");
+    expect((result.reasons ?? []).join(" ")).toMatch(/Order placement (failed|uncertain)/);
     // Must stay 'placing' (the ONLY durable-intent state) — never not_placed for a non-authoritative broker.
     expect(getProposal(proposalId, userId)?.status).toBe("placing");
     expect(listFillEventsByProposalId(proposalId, userId).length).toBe(0);
@@ -911,14 +917,13 @@ describe("inline placement-error reconciliation via executeProposal", () => {
     const { executeProposal } = await import("../src/lib/strategy");
     const { getProposal, listFillEventsByProposalId, listNotificationEvents } = await import("../src/lib/db");
 
-    // #3343: broker unreachable → throw, row stays 'placing' (regression guard #3).
-    // The Error message includes the network/timeout detail — the 'verify with broker' phrasing
-    // lives on the notification title, not on the thrown message.
-    const result: Error = await executeProposal(proposalId, userId).then(
-      (v) => { throw new Error(`expected throw, got ${JSON.stringify(v)}`); },
-      (e) => e
-    );
-    expect(result.message).toMatch(/Order placement (failed|uncertain)/);
+    // #3343 + review (ST-4727): broker unreachable is post-submit → the caller gets the
+    // uncertain RESULT; the row stays 'placing' (regression guard #3).
+    // The reason keeps the network/timeout detail — the 'verify with broker' phrasing
+    // lives on the notification title, not on the result reasons.
+    const result = await executeProposal(proposalId, userId);
+    expect(result.status).toBe("uncertain");
+    expect((result.reasons ?? []).join(" ")).toMatch(/Order placement (failed|uncertain)/);
     // The (3) regression guard: the row must remain 'placing' (NOT 'placing_failed') so the sweep
     // can finish it — this is the ONLY branch that leaves a durable intent.
     expect(getProposal(proposalId, userId)?.status).toBe("placing");

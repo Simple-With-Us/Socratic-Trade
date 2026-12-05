@@ -70,6 +70,8 @@ describe("POST /api/orders/replace-market", () => {
 
   it("answers a post-submit replacement failure with 409 placement_not_confirmed (ST-4727 BA-01)", async () => {
     const { ReplacementPlaceFailedError, replaceStaleLimitOrderWithMarket } = await import("../src/lib/order-replacement");
+    // A failed replacement row cannot prove the broker never accepted the replacement, so
+    // both failure sentences answer outcome "uncertain", never retryable or rejected.
     vi.mocked(replaceStaleLimitOrderWithMarket).mockRejectedValueOnce(
       new ReplacementPlaceFailedError("Broker rejected the replacement order (state: rejected)")
     );
@@ -81,9 +83,8 @@ describe("POST /api/orders/replace-market", () => {
     const declinedBody = (await declined.json()) as { error?: string; message?: string; outcome?: string };
     expect(declinedBody.error).toBe("placement_not_confirmed");
     expect(declinedBody.message).toContain("Broker rejected the replacement order");
-    expect(declinedBody.outcome).toBe("rejected");
+    expect(declinedBody.outcome).toBe("uncertain");
 
-    // A submission that timed out may be live, so its outcome is retryable, still 409.
     vi.mocked(replaceStaleLimitOrderWithMarket).mockRejectedValueOnce(
       new ReplacementPlaceFailedError("Replacement order submission timed out or failed to reach the broker.")
     );
@@ -94,7 +95,7 @@ describe("POST /api/orders/replace-market", () => {
     expect(uncertain.status).toBe(409);
     const uncertainBody = (await uncertain.json()) as { error?: string; outcome?: string };
     expect(uncertainBody.error).toBe("placement_not_confirmed");
-    expect(uncertainBody.outcome).toBe("retryable");
+    expect(uncertainBody.outcome).toBe("uncertain");
   });
 
   it("should block if system is stopped", async () => {

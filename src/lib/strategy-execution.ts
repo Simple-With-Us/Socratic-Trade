@@ -1622,13 +1622,15 @@ export async function executeProposal(
             throw new ProposalApprovalRefusedError([`Order not placed (safe to retry): ${message}`].join(" "));
           }
           // uncertain: broker unreachable — KEEP status 'placing' so flagStalePlacingIntents retries.
+          // Post-submit, so the caller gets the uncertain result (409 placement_not_confirmed),
+          // not a refusal. (ST-4727 BA-01, review)
           updateProposalStatus(proposalId, "placing", undefined, review, review.estimatedNotional, userId, undefined, outcome.error);
           audit("order_placement_uncertain", { proposalId, refId, symbol: sym, side: proposal.side, estimatedNotional: review.estimatedNotional, error: outcome.error, brokerUnreachable: true }, userId, policy.connectedAccountId);
           await sendNotification(
             { type: "run_failed", title: `${sym} order placement uncertain — verify with broker`, payload: { proposalId, refId, error: outcome.error, reconcile: "uncertain" } },
             { policy, userId }
           );
-          throw new ProposalApprovalRefusedError([`Order placement failed/uncertain: ${outcome.error}`].join(" "));
+          return { status: "uncertain", reasons: [`Order placement failed/uncertain: ${outcome.error}`] };
         }
 
         // See the matching comment in the autonomous run-loop placement path above: a non-throwing

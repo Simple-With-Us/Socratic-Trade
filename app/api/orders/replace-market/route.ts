@@ -91,11 +91,12 @@ export async function POST(request: Request) {
     if (error instanceof MarketReplacePreconditionError) {
       return NextResponse.json({ error: "replace_precondition_failed", message: error.message }, { status: error.status });
     }
-    // Post-submit failure of the replacement's place leg: the order may be live, so the
-    // answer carries the truthful placement outcome instead of a plain refusal. The message
-    // stays on the body for the console toast. (ST-4727 BA-01)
+    // Post-submit failure surfaced by the replacement state machine: the failed row cannot
+    // prove the broker never accepted the replacement (the submission may have gone through
+    // before the failure was recorded), so the outcome is uncertain rather than retryable or
+    // rejected. The message stays on the body for the console toast. (ST-4727 BA-01, review)
     if (error instanceof ReplacementPlaceFailedError) {
-      const placement = resolvePlacementOutcome({ status: "error", reasons: [error.message] });
+      const placement = resolvePlacementOutcome({ status: "uncertain", reasons: [error.message] });
       return NextResponse.json(
         { error: "placement_not_confirmed", message: error.message, ...placement },
         { status: 409 }
