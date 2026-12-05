@@ -7,6 +7,14 @@
 # silently stopped firing (ST-4729).
 WORKTREE_DIR=$(git rev-parse --show-toplevel)
 MAIN_TREE="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}' || true)"
+# A repo with no linked worktrees has no separate main integration tree: the
+# only porcelain entry is the checkout itself, and treating it as the review
+# base would block honest standalone clones.  A lane or the integration tree
+# always carries at least two entries, so their guard is untouched (ST-4729).
+# shellcheck disable=SC2016  # the awk count is single-quoted on purpose
+if [ "$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{n++} END{print n+0}')" -le 1 ]; then
+  MAIN_TREE=""
+fi
 RESOLVED_WORKTREE="$(cd "$WORKTREE_DIR" 2>/dev/null && pwd -P 2>/dev/null || echo "")"
 RESOLVED_MAIN="$(cd "$MAIN_TREE" 2>/dev/null && pwd -P 2>/dev/null || echo "__not_found__")"
 

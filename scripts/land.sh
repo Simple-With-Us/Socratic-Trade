@@ -59,6 +59,14 @@ ok "Node v${NODE_VERSION} matches the supported Node 26 runtime."
 # definition.  A hardcoded path went dead when the repo moved and the guard
 # silently stopped firing (ST-4729).
 MAIN_INTEGRATION_WORKTREE="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}' || true)"
+# A repo with no linked worktrees has no separate main integration tree: the
+# only porcelain entry is the checkout itself, and treating it as the review
+# base would block honest standalone clones.  A lane or the integration tree
+# always carries at least two entries, so their guard is untouched (ST-4729).
+# shellcheck disable=SC2016  # the awk count is single-quoted on purpose
+if [ "$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{n++} END{print n+0}')" -le 1 ]; then
+  MAIN_INTEGRATION_WORKTREE=""
+fi
 CURRENT_WORKTREE="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
 CURRENT_BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || echo "DETACHED")"
 

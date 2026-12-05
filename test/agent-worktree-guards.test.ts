@@ -64,6 +64,18 @@ describe("agent worktree guards derive the main worktree from git (ST-4729)", ()
     expect(pkg.scripts?.test).toBe("vitest run");
   });
 
+  it("treats a standalone clone as having no separate main tree", () => {
+    // A repo with no linked worktrees has one porcelain entry: the checkout
+    // itself.  Taking it as the review base blocked honest standalone clones,
+    // so the guards empty the derivation there; a lane or the integration tree
+    // always carries at least two entries and keeps its guard.
+    for (const file of ["scripts/land.sh", "scripts/githooks/pre-push", "scripts/githooks/pre-commit"]) {
+      const source = readRepoFile(file);
+      expect(source, file).toMatch(/awk '\/\^worktree \/\{n\+\+\} END\{print n\+0\}'/);
+      expect(source, file).toMatch(/-le 1 \]; then\n\s*(MAIN_INTEGRATION_WORKTREE|MAIN_TREE)=""/);
+    }
+  });
+
   it("blocks zc agent branches in the main integration tree, like the other seats", () => {
     // Z Code is a full seat with zc/ branches; the pre-commit regex predates
     // the seat and let a zc/ branch commit into the review base.
@@ -75,6 +87,7 @@ describe("agent worktree guards derive the main worktree from git (ST-4729)", ()
 describe("the pre-commit hook in a scratch repository (functional)", () => {
   let repo = "";
   let linked = "";
+  const soloRepos: string[] = [];
 
   function git(args: string[], cwd: string): { status: number; stderr: string } {
     const run = spawnSync("git", ["-c", "commit.gpgsign=false", ...args], {
@@ -103,6 +116,7 @@ describe("the pre-commit hook in a scratch repository (functional)", () => {
 
   afterAll(() => {
     rmSync(repo, { recursive: true, force: true });
+    for (const extra of soloRepos) rmSync(extra, { recursive: true, force: true });
   });
 
   it("refuses a zc/ branch committed in the main worktree", () => {
@@ -130,6 +144,27 @@ describe("the pre-commit hook in a scratch repository (functional)", () => {
     writeFileSync(join(repo, "owner.txt"), "fine\n");
     expect(git(["add", "owner.txt"], repo).status).toBe(0);
     const commit = git(["commit", "-q", "-m", "owner edit"], repo);
+    expect(commit.status).toBe(0);
+    expect(commit.stderr).not.toContain("AGENTS MUST NOT WORK");
+  });
+
+  it("lets a zc/ branch commit in a standalone clone with no linked worktrees", () => {
+    // The scratch repos above carry a linked lane worktree, so their main
+    // tree is derivable; this one has none, and the guard must stand down
+    // instead of treating the clone as the review base.
+    const solo = mkdtempSync(join(tmpdir(), "agentic-worktree-solo-"));
+    soloRepos.push(solo);
+    git(["init", "-q", "-b", "main"], solo);
+    git(["config", "user.email", "selftest@example.invalid"], solo);
+    git(["config", "user.name", "selftest"], solo);
+    git(["config", "core.hooksPath", HOOKS_DIR], solo);
+    writeFileSync(join(solo, "seed.txt"), "seed\n");
+    expect(git(["add", "seed.txt"], solo).status).toBe(0);
+    expect(git(["commit", "-q", "-m", "seed"], solo).status).toBe(0);
+    expect(git(["checkout", "-q", "-b", "zc/standalone"], solo).status).toBe(0);
+    writeFileSync(join(solo, "zc.txt"), "fine\n");
+    expect(git(["add", "zc.txt"], solo).status).toBe(0);
+    const commit = git(["commit", "-q", "-m", "standalone lane work"], solo);
     expect(commit.status).toBe(0);
     expect(commit.stderr).not.toContain("AGENTS MUST NOT WORK");
   });
