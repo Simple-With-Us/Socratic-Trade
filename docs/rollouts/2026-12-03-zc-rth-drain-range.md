@@ -145,6 +145,19 @@ npx tsc --noEmit                                                      # exit 0, 
 
 The five new cases pin both findings: the proof loop survives one `{"checks":null}` probe answer and lands on the next, a degraded 503 that names the serving revision holds with the code and the revision in the message, a degraded 503 without a usable identity fails closed, a structurally invalid upfront answer fails closed, and an unreachable host names its code.  The curl stub answers with `-o`/`-w` codes now, so the tests model the status line the real call carries.  The five fail against the fourth-pass script (verified by control run before this push).  As in every earlier pass, the full `npm test`, `npm run build` and the whole-repo `npm run lint` were not run, and nothing was exercised against the real GitHub API, Coolify or production.
 
+Sixth pass (2026-12-05, on Kody's completed review of the fifth pass): five findings, all fixed.  The parser narrows `release.sha` to a nonblank string, so a body naming a non-string sha (`{"checks":{"release":{"sha":[]}}}`) reads as a missing identity and fails closed instead of carrying junk toward the range;  the upfront answer is written to an `mktemp` file under `${RUNNER_TEMP:-${TMPDIR:-/tmp}}` and removed by an EXIT trap, replacing the shared `/tmp/rth-drain-health.out` path two overlapping runs could delete out from under each other;  the upfront fetch drops its `2>/dev/null`, so curl's `-sS` diagnostic (DNS, TLS or timeout, the public URL only) reaches the job log that a failed scheduled run is diagnosed from;  the proof-loop stub restores its fallback to `DRAIN_HEALTH_JSON` when no post-nudge body is set, so the case whose nudge never lands again exercises the branch that keeps polling while production still serves the old revision;  and the malformed-probe regression asserts the health probe count (three: upfront, malformed, expected), so it cannot pass with the malformed fixture ignored.
+
+Verification (sixth pass):
+
+```
+npx vitest run test/rth-deploy-drain.test.ts                          # 22 passed (22)
+bash -n scripts/rth-deploy-drain.sh                                   # ok
+grep -nP '[^\x00-\x7F]' scripts/rth-deploy-drain.sh                   # no output
+npx tsc --noEmit                                                      # exit 0, no errors
+```
+
+As in every earlier pass, the full `npm test`, `npm run build` and the whole-repo `npm run lint` were not run, and nothing was exercised against the real GitHub API, Coolify or production.
+
 ### Next Steps & Blockers
 
 - The drain still has no working deployment credential, and that is credential administration, the owner's task on OPS-1150.  The Dec 3 findings, none of them addressed here: lever 1 needs `GH_PAT` with `admin:repo_hook`, `COOLIFY_DEPLOY_WEBHOOK_URL` is unset, and lever 3's `COOLIFY_DEPLOY` answers 401.  Until one lever works, every scheduled run that has a runtime change to deliver ends in exit 1 without deploying: `could not nudge Coolify` when no lever accepts the nudge, or the proof loop's `the deploy did not land` when one accepts it and production never moves.  The proof loop has therefore never run against production, and its 1500 s window has never been measured against a real build.

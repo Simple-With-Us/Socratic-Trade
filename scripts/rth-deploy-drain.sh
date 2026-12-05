@@ -82,6 +82,8 @@ try:
     checks=body.get("checks") if isinstance(body, dict) else None
     release=checks.get("release") if isinstance(checks, dict) else None
     sha=release.get("sha") if isinstance(release, dict) else None
+    if not isinstance(sha, str) or not sha.strip():
+        sha = None
 except Exception:
     sys.exit(0)
 print(sha or "")'
@@ -142,10 +144,12 @@ EXPECTED_SHA="$(git rev-parse "$EXPECTED_REF")"
 # whatever the HTTP code, because /api/health answers 503 with a full JSON body when a
 # dependency is degraded and that body still carries the release identity (the same rule as
 # scripts/verify-deploy-sha.sh).  The code decides what the drain says about the answer.
-HEALTH_FILE=/tmp/rth-drain-health.out
-HEALTH_CODE="$(curl -sS --max-time 20 -o "$HEALTH_FILE" -w '%{http_code}' "${HOST%/}/api/health" 2>/dev/null || true)"
+HEALTH_FILE="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rth-drain-health.XXXXXX")"
+trap 'rm -f "$HEALTH_FILE"' EXIT
+# curl's -sS diagnostic reaches the log on purpose: it names DNS, TLS or timeout, which is
+# the only why a failed scheduled run carries, and it carries the public URL only.
+HEALTH_CODE="$(curl -sS --max-time 20 -o "$HEALTH_FILE" -w '%{http_code}' "${HOST%/}/api/health" || true)"
 HEALTH_JSON="$(cat "$HEALTH_FILE" 2>/dev/null || true)"
-rm -f "$HEALTH_FILE"
 if [ -z "$HEALTH_JSON" ]; then
   log "error: ${HOST%/}/api/health did not answer (http ${HEALTH_CODE:-none}); not nudging Coolify"
   exit 1

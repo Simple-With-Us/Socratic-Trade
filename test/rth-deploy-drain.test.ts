@@ -149,7 +149,7 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
       '      n=$((n + 1))',
       '      printf "%s" "$n" > "$COUNT_FILE"',
       '      if [ "$n" -gt 1 ]; then',
-      '        body="${DRAIN_HEALTH_JSON_AFTER:-}"',
+      '        body="${DRAIN_HEALTH_JSON_AFTER:-${DRAIN_HEALTH_JSON:-}}"',,
       '        code="${DRAIN_HEALTH_CODE_AFTER:-200}"',
       '        if [ "$n" -eq 2 ] && [ -n "${DRAIN_HEALTH_JSON_PROBE2:-}" ]; then',
       '          body="${DRAIN_HEALTH_JSON_PROBE2}"',
@@ -596,6 +596,9 @@ describe("rth-deploy-drain.sh health answers (OPS-1150)", () => {
     expect(result.stderr).not.toContain("Traceback");
     expect(result.stderr).toContain("the deploy landed");
     expect(result.status).toBe(0);
+    // The control: three probes were served (upfront, the malformed one, the expected one),
+    // so the case cannot pass with the malformed fixture ignored.
+    expect(readFileSync(join(fixture.countDir, "health.count"), "utf8").trim()).toBe("3");
   });
 
   it("holds when the upfront answer is degraded but still identifies the revision", () => {
@@ -631,6 +634,18 @@ describe("rth-deploy-drain.sh health answers (OPS-1150)", () => {
     const fixture = makeFixture("3", "0");
     const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
       env: { DRAIN_HEALTH_JSON: '{"checks":null}' }
+    });
+    expect(result.stderr).toContain("live release sha is missing");
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
+
+  it("fails closed when the upfront answer names a non-string sha", () => {
+    // A sha that is not a string (an array, a number) is not an identity: the parser
+    // narrows it away, and the drain fails closed instead of carrying junk forward.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_JSON: '{"checks":{"release":{"sha":[]}}}' }
     });
     expect(result.stderr).toContain("live release sha is missing");
     expect(result.triggers).toBe("");
