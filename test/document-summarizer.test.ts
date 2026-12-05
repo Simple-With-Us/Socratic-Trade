@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, it, expect, beforeEach } from "vitest";
 import {
   insertDocumentAbstract,
   getDocumentAbstractsForTicker,
@@ -13,6 +16,17 @@ import {
 } from "../src/lib/rag/document-summarizer";
 import { hashContent } from "../src/lib/rag/chunk";
 import { getDb } from "../src/lib/db";
+
+// This file owns its database: a fresh temp SQLite file per run, the way the rest of the suite does it.  Without it the file opened the checkout's real data/app.db, deleted every document_abstracts row in it and wrote test rows there, and its outcome depended on whatever DATABASE_URL a previous file in the single worker had left behind (ST-4729).  Captured before this file changes anything, restored after it finishes.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
+
+beforeAll(() => {
+  process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-document-summarizer-${randomUUID()}.db`)}`;
+});
 
 describe("Document Abstracts & Summarizer", () => {
   beforeEach(() => {

@@ -1,19 +1,27 @@
 #!/bin/bash
 # Pre-commit hook to prevent agents from committing in the main integration tree
 
+# The main integration worktree is what git says it is: the first `worktree`
+# entry of `git worktree list --porcelain`, which git lists first by
+# definition.  A hardcoded path went dead when the repo moved and the guard
+# silently stopped firing (ST-4729).
 WORKTREE_DIR=$(git rev-parse --show-toplevel)
-MAIN_TREE="/Users/jay/Code/Socratic-Trade"
+MAIN_TREE="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}' || true)"
+RESOLVED_WORKTREE="$(cd "$WORKTREE_DIR" 2>/dev/null && pwd -P 2>/dev/null || echo "")"
+RESOLVED_MAIN="$(cd "$MAIN_TREE" 2>/dev/null && pwd -P 2>/dev/null || echo "__not_found__")"
 
-if [ "$WORKTREE_DIR" = "$MAIN_TREE" ]; then
+# An empty derivation cannot match anything: skip the guard rather than
+# block on two empty comparisons.
+if [ -n "$MAIN_TREE" ] && [ "$RESOLVED_WORKTREE" = "$RESOLVED_MAIN" ]; then
     BRANCH_NAME=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
     
-    if [[ "$BRANCH_NAME" =~ ^(agent|claude|codex|cursor|monet|grok|kimi)/ ]]; then
+    if [[ "$BRANCH_NAME" =~ ^(agent|claude|codex|cursor|monet|grok|kimi|zc)/ ]]; then
         if [ -z "${ALLOW_MAIN_WORKTREE_COMMIT:-}" ]; then
             echo "======================================================================"
             echo "🚨 CRITICAL ERROR: AGENTS MUST NOT WORK IN THE MAIN INTEGRATION TREE!"
             echo "======================================================================"
             echo "You are attempting to commit to an agent branch ($BRANCH_NAME)"
-            echo "while operating inside the main project folder ($MAIN_TREE)."
+            echo "while operating inside the main project folder ($RESOLVED_MAIN)."
             echo "This causes the main folder to drift out of sync and corrupts"
             echo "the review base for other agents."
             echo ""

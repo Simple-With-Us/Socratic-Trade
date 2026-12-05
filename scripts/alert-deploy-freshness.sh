@@ -101,30 +101,15 @@ fi
 EXPECTED_SHA="$(resolve_commit "$EXPECTED_REF")"
 [ -n "$EXPECTED_SHA" ] || fail_usage "cannot resolve expected ref '${EXPECTED_REF}' to a commit in this repo."
 
-# Coolify `watch_paths` on socratic-app is an ALLOW list: a push that touches
-# none of these paths never creates a deployment, so no deployment is owed for
-# it and the watchdog must not age it.  This mirrors
-# COOLIFY_WATCH_PATHS_LIVE in src/lib/deploy-image-impact.ts, which records the
-# live value; test/deploy-freshness-watch-paths.test.ts fails if the two drift.
-# Do not PATCH the live list from a PR - it is applied out of band.
-#
-# A git pathspec names a directory and everything under it, so `src` covers
-# `src/**` and `app` covers `app/**`, exactly as the live list pairs them.
-WATCH_PATHS="Dockerfile .dockerignore package.json package-lock.json next.config.mjs postcss.config.mjs tsconfig.json middleware.ts instrumentation.ts instrumentation-client.ts sentry.server.config.ts sentry.edge.config.ts litestream.coolify.yml src app public scripts"
-
-# This is the TRIGGER list, not the image-difference list.  The repo has a
-# second list, isImageNoopPath in src/lib/deploy-image-impact.ts, which answers
-# a different question:  "if a build happens, would the image differ?"  It
-# treats docs/benchmarks as image-relevant, because Next imports those JSON
-# files at build time.  The two lists differ on purpose and
-# test/rth-deploy-latch.test.ts asserts both halves of the difference:
-# docs/** is OMITTED from the trigger, so a push that touches only
-# docs/benchmarks never creates a deployment and none is owed, while the
-# build-time latch still refuses to skip a build that some other watched path
-# triggered, because the benchmark JSON is in that image.  The watchdog asks
-# whether a deployment was OWED, so it must use the trigger list.  Adding
-# docs/benchmarks here would make it wait for a deployment Coolify never
-# creates, which is the false-positive class ST-4575 removes.
+# Coolify `watch_paths` decides which commits Coolify owes a deployment for.
+# The list is shared with verify-deploy-sha.sh, so the two scripts cannot
+# disagree about which commit is owed (ST-4729).  The shared file says what the
+# list is, why it is the trigger list and not the image-difference list, and why
+# --first-parent is load-bearing wherever it is used.
+WATCH_PATHS_FILE="${SCRIPT_DIR}/lib/deploy-watch-paths.sh"
+[ -f "$WATCH_PATHS_FILE" ] || fail_usage "missing ${WATCH_PATHS_FILE}"
+# shellcheck disable=SC1090  # the shared list lives beside this script, located at run time
+. "$WATCH_PATHS_FILE"
 
 # The gap between live and expected is classified below, once, against this
 # list.  There is deliberately no separate "newest image-affecting commit"
@@ -133,16 +118,12 @@ WATCH_PATHS="Dockerfile .dockerignore package.json package-lock.json next.config
 # non-runtime tree counted as image-affecting and the watchdog paged on CI
 # commits (ST-4575).  One rule, applied to the whole gap: a deployment is owed
 # only if some commit in the gap changed a watched path.
-#
-# `--first-parent` is load-bearing wherever the list is used.  Without it a
-# merge commit is compared against its first parent, which for a PR merge is
-# the PR branch tip, so the merge looks like it changed every path main gained
-# since the branch point and a docs-only PR is classified as image-affecting.
-# On the first-parent chain each commit is a state of main and its own diff is
-# what landed on main, which is exactly what decides whether Coolify owes a
-# build.
 
 # Single-shot reuse of the existing gate. Capture both streams; the gate logs to stderr.
+# The gate compares production with the newest first-parent commit that touches
+# a watched path at or below EXPECTED_SHA, so a gap that owes no deployment
+# passes here and is reported as fresh; the classification below only runs when
+# a watched commit really is unlive.
 set +e
 VERIFY_OUT="$(
   DEPLOY_VERIFY_HOST="$HOST" \
@@ -174,7 +155,7 @@ extract_live_sha() {
 case "$VERIFY_CODE" in
   0)
     VERDICT="fresh"
-    log "PASS: live contains ${EXPECTED_SHA}."
+    log "PASS: live contains every watched-path commit up to ${EXPECTED_SHA}."
     exit 0
     ;;
   1)

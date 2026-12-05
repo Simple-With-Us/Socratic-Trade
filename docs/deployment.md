@@ -131,6 +131,14 @@ bash scripts/verify-deploy-sha.sh   # live sha contains your commit
 curl -sS https://socratictrade.com/api/health
 ```
 
+The gate compares production with the newest first-parent commit at or below
+the requested one that touches a path in Coolify's `watch_paths` allow list, not
+with the requested commit itself.  A merge that changed only `docs`, `ios`,
+`test` or `.github` never deploys, so waiting for it would end in a false
+"BEHIND" after the whole poll window.  A merge that changed a watched path still
+answers 3 until that commit is live.  The list is shared with the deploy-freshness
+watchdog through `scripts/lib/deploy-watch-paths.sh`.
+
 CI: GitHub-hosted `ubuntu-latest` only (no self-hosted Mac/Oracle runner labels).
 
 ## Deploy freshness (silent-freeze watch)

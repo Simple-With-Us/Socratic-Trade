@@ -41,7 +41,6 @@ const HAND_TYPED_PREFIX = "custom:";
  * wrote to.
  */
 declare global {
-  // eslint-disable-next-line no-var
   var __st4692RotationFailureStreaks: Map<string, StreakEntry> | undefined;
 }
 const streaks: Map<string, StreakEntry> = (globalThis.__st4692RotationFailureStreaks ??= new Map());

@@ -159,7 +159,6 @@ type AlpacaProbeCacheEntry = {
 };
 // Pinned on globalThis so separate Next.js bundle copies share one throttle and cannot each probe.
 declare global {
-  // eslint-disable-next-line no-var
   var __stAlpacaProbeCache: Map<string, AlpacaProbeCacheEntry> | undefined;
 }
 const alpacaProbeCache = (globalThis.__stAlpacaProbeCache ??= new Map<string, AlpacaProbeCacheEntry>());
@@ -178,7 +177,6 @@ type AlpacaAccountReadState = {
   inflight: Map<string, Promise<unknown>>;
 };
 declare global {
-  // eslint-disable-next-line no-var
   var __stAlpacaAccountReads: AlpacaAccountReadState | undefined;
 }
 // One lifecycle for account objects, joins and their producer proof across route bundles.

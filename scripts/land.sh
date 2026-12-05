@@ -54,7 +54,11 @@ esac
 ok "Node v${NODE_VERSION} matches the supported Node 26 runtime."
 
 # ── 1. worktree / branch guards ────────────────────────────────────────────
-MAIN_INTEGRATION_WORKTREE="$HOME/Code/Agentic Trading"
+# The main integration worktree is what git says it is: the first `worktree`
+# entry of `git worktree list --porcelain`, which git lists first by
+# definition.  A hardcoded path went dead when the repo moved and the guard
+# silently stopped firing (ST-4729).
+MAIN_INTEGRATION_WORKTREE="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}' || true)"
 CURRENT_WORKTREE="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
 CURRENT_BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || echo "DETACHED")"
 
@@ -63,8 +67,10 @@ if [[ -z "${LAND_FORCE_PUSH:-}" ]]; then
   RESOLVED_CURRENT="$(cd "$CURRENT_WORKTREE" 2>/dev/null && pwd -P)"
   RESOLVED_MAIN="$(cd "$MAIN_INTEGRATION_WORKTREE" 2>/dev/null && pwd -P 2>/dev/null || echo "__not_found__")"
 
-  if [[ "$RESOLVED_CURRENT" == "$RESOLVED_MAIN" ]]; then
-    die "You are in the MAIN INTEGRATION WORKTREE ('~/Code/Agentic Trading').
+  # An empty derivation cannot match anything: skip the guard rather than
+  # block on two empty comparisons.
+  if [[ -n "$MAIN_INTEGRATION_WORKTREE" && "$RESOLVED_CURRENT" == "$RESOLVED_MAIN" ]]; then
+    die "You are in the MAIN INTEGRATION WORKTREE ('${RESOLVED_MAIN}').
   That worktree is for human/Cursor review and merges only — NOT for agent landing.
   Work in your own worktree:
     Claude      → ~/apps/trading-claude   (branch agent/claude)
@@ -160,7 +166,7 @@ else
   ok "  tsc clean."
 
   info "  [2/3] npm test"
-  if ! VITEST_MAX_THREADS="${VITEST_MAX_THREADS:-4}" npm test -- --run 2>&1; then
+  if ! npm test 2>&1; then
     die "Tests failed.  Fix them, then re-run land.sh."
   fi
   ok "  tests pass."
@@ -267,7 +273,7 @@ fi
 echo ""
 echo -e "${BOLD}Next steps for reviewer:${RESET}"
 echo "  1. Review the PR at the URL above"
-echo "  2. Merge via GitHub UI  —OR—  pull to '~/Code/Agentic Trading' and:"
+echo "  2. Merge via GitHub UI  —OR—  pull to the main integration worktree and:"
 echo "       git fetch origin && git merge --ff-only origin/${CURRENT_BRANCH}"
 echo "  3. If .github/workflows/ files are staged in ci-pending/:"
 echo "       gh auth refresh -s workflow && cp ci-pending/*.yml .github/workflows/"

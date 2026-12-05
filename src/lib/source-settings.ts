@@ -45,7 +45,6 @@ export const SOURCE_SETTINGS_CACHE_TTL_MS = 3_000;
  * cache in db-health.ts already avoids this way.
  */
 declare global {
-  // eslint-disable-next-line no-var
   var __socraticSourceSettingsCache: Map<string, { at: number; map: SourceSettingsMap }> | undefined;
 }
 const sourceSettingsCache: Map<string, { at: number; map: SourceSettingsMap }> =

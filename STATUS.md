@@ -8,11 +8,6 @@
 **What.**  The corpus re-embed measured out as a multi-week job (63 documents in 91 seconds, one provider call per chunk, so 2,011,644 coverable rows is about 34 days of continuous running), and the recommendation was to narrow the campaign rather than run all of it.  The runner could already filter candidates by symbol, and the July corpus CLI (scripts/reindex-all.ts --ticker) could scope a run to a single ticker, but the OD-6 drain driver — the one this campaign runs through, with the bounded row and token budget — could not ask for a scope, so a narrowed campaign had no way to start.  `BACKFILL_EMBED_REV_SYMBOLS` (a CSV) now scopes a run, through a tested parser and a tested scope plan in `src/lib/rag/embed-rev-backfill.ts`.  The scope is a SYMBOL list and not a date bound because the corpus cannot be dated: 2,569,083 SEC chunks across 764 issuers, and 2,559,273 of them (99.6%) have no row in `sec_filings` at all.  The account's universe (six held symbols, two watched) is 18,463 chunks, 0.72% of the corpus.  A scoped run over the docTypes that honour the symbol filter is a stateless top-up: it advances no corpus watermark, so a later full-corpus run resumes from its own cursor and needs no watermark cleared, and it rescans the scope from the start on every invocation, so one invocation's caps have to cover the whole scope.  The docType that ignores the symbol filter (experience-memory) is excluded from a scoped run, because it visits unfiltered rows and keeps its own cursor.  The script measures the scope with a scoped dry run and refuses an execute whose caps cannot cover it, so a mis-sized campaign cannot spend an evening re-scanning a scope head and embedding nothing.  The daily embed cap is untouched by the code, but the campaign's text budget is a rolling 24-hour window with only about 6,900 texts of headroom left at the last measurement — less than the scope's 18,463 — so the campaign needs a raised cap or a window that has rolled, and the script now measures that headroom and refuses a scope that does not fit.  Rollout: `docs/rollouts/2026-12-02-zc-od6-universe-scope.md`.
 
 **Next.**  PR #5545 goes through review and merge.  After deploy: run the scoped campaign off hours with the caps the scope measurement printed, and take the receipts (coverage of the account's universe, the measured rate, what is left for the other 756 issuers).  The remaining corpus is the owner's next scope decision; batching the provider calls is the only change that would make it shorter than the 34 days it measures out at.
-## 2026-12-04 [ZC:   RR.3.S] ST-4682: a scoped re-embed verdict counts each row once
-
-**What.**  The first scoped campaign run after the deploy printed `scope COMPLETE` for a scope whose own measurement said 7,342 rows still needed an embed.  The verdict read the invocation's totals, and every slice of a scoped run rescans the scope from the start, so two partial scans (the sec-filings one died on `database is locked`) added up to 18,605 against 18,604.  The verdict is now the rows COVERED, each counted once: the driver keeps the furthest scan of each docType, a scan that ends on an error is reported (`abortedReason`, `abortedDocTypes`), and the receipt prints `slices=` and `scan-aborted=`.  A run whose furthest scan of a docType ended on an error is never COMPLETE, whatever its coverage.
-
-**Next.**  The campaign is finished only when a receipt says COMPLETE from a single-slice run, or when the next invocation's `scope measured` line reads `needing-an-embed=0`; a clean run also makes a second one-row slice, so in practice the `scope measured` line is what confirms a finish.  Rollout: `docs/rollouts/2026-12-03-zc-od6-scope-receipt.md`, section "A false COMPLETE (2026-12-04)".
 ## 2026-12-03 [ZC] ST-4721: notification_events gets a measured trigger instead of a standing sweep
 
 **What.**  ST-4681's owner ruling of Dec 2: no standing sweep for notification_events, a trigger at 250,000 rows or 300 MB instead.  The OD-4 retention lane now measures the table (how many rows the sweep could actually remove under the window, and its own on-disk size through SQLite's dbstat, table pages plus index pages) and sweeps it only once the trigger has fired, and then only the ACKNOWLEDGED rows older than 90 days; an unacknowledged row is the user's own unread state and is never swept, an acknowledged row still inside the window cannot arm the sweep, and the permanent option-alert dedupe rows are never swept at all.  The filtered count is a full table scan, so it is measured only when a cheap counter is within reach of a threshold.  The lane keeps the house shape (10-minute watermark, 2,000-row bounded batches, a yield between batches, one log line per run) and needs no scheduler.ts edit.  Measured on production the table is 7,244 rows and 8.17 MB, so the trigger is about twelve years away, which is the point: a standing sweep would be work with nothing to remove.  Test: test/od4-telemetry-retention.test.ts.  Rollout: docs/rollouts/2026-12-03-zc-notification-events-trigger.md.
@@ -42,6 +37,38 @@ An explicit same-model pair remains allowed.  Shared pools alone do not permit 
 ## 2026-12-02 [CLAUDE] ST-4719: cross-spawn 7.1.2 (Dependabot alert 84)
 
 Lockfile-only bump of the dev-only `cross-spawn` (under eslint) from 7.0.6 to 7.1.2, for Dependabot alert 84 (Windows command injection).  7.1.2 rather than the alert's 7.1.0, because 7.1.0 still has a second high-severity Windows injection.  Dependabot had already bumped it on Dec 1 (#5519); Renovate lock file maintenance (#5521) undid that the same day.  No app behavior change.  **Next:** review, `verify` and `gitleaks`, merge, then confirm the alert reads fixed and the deploy landed.  See [rollout](docs/rollouts/2026-12-02-st-4719-cross-spawn-7-1-2.md).
+
+## 2026-12-04 [ZC:   RR.3.S] ST-4729: CI and Docker hygiene
+
+**What.**  The audit lane for infra/CI landed nine findings as one branch of small commits. 
+The Dockerfile's guarded RUN no longer ends in `|| true` (which short-circuited every fail-closed
+build guard since 2026-10-17) and drops three cleanup lines that removed trees .dockerignore never
+sends; `test/dockerfile-build-guards.test.ts` pins the guards, and five trees nothing in the image
+build or at run time reads (graphics, reference, server/code-cli-broker, marketing, ci-pending) are
+out of the build context.  .design-sync stays in on purpose: Tailwind's class scanner reads it
+during next build and excluding it drops three rules from the production stylesheet. 
+verify-deploy-sha.sh now compares production with the newest first-parent commit that touches a
+Coolify watched path, from one shared list (scripts/lib/deploy-watch-paths.sh) the deploy-freshness
+watchdog also sources, so an ios-only or CI-only tip no longer polls 25 minutes and exits 3
+(41 of the last 400 first-parent commits); the selftest gains four cases and the drift test covers
+both scripts.  test/document-summarizer.test.ts owns a temp SQLite file instead of opening the
+checkout's real data/app.db.  land.sh, githooks/pre-push and githooks/pre-commit derive the main
+integration worktree from `git worktree list --porcelain` (the hardcoded paths were dead on every
+host) and the pre-commit regex covers `zc/`; land.sh runs the suite as plain `npm test`.  Eight
+unreferenced root debris files are deleted with their .gitignore shapes; next.config.mjs sets
+`poweredByHeader: false`; the gitleaks hook rev matches CI (v8.24.3) and the npm script redacts. 
+Lint: react/display-name and @next/next/no-html-link-for-pages are errors (zero violations), the
+unused-vars backlog excludes the `_unused` convention, 25 eslint-disable directives that disabled
+nothing are gone, the brand splash lists its effect dependencies, and exhaustive-deps is an error
+for app/**.  Measured: `npx eslint . --no-cache` 916 warnings before, 728 after, 0 errors
+throughout.  Rollout: docs/rollouts/2026-12-04-zc-4729-ci-docker-hygiene.md.
+
+**Next.**  The lane is not pushed; ZC's audit coordinator opens the PR, and `verify` plus the
+ops-scripts ShellCheck gate are the real checks (the Dockerfile guards only compile in CI's image
+build, so the first image build after merge is the live verification).  After merge, confirm the
+deploy lands with `bash scripts/verify-deploy-sha.sh` on an ios-only tip - the false BEHIND is the
+bug this fixes.  Held for the owner: .design-sync exclusion (needs a rendered CSS check), and the
+8 pre-existing historical gitleaks findings (redacted test fixtures) the npm script now surfaces.
 
 ## 2026-11-29 [CLAUDE] ST-4692 model classes, model sets, permanent decision ledger, decision memory and OpenRouter records
 

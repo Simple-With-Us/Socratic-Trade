@@ -624,7 +624,7 @@ export function BrandIntro({ variant = "console" }: { variant?: IntroVariant }) 
       window.removeEventListener("keydown", onKey);
       wrap.removeEventListener("click", skip);
     };
-  }, []);
+  }, [cfg.cacheHeaderTop, cfg.sessionKey, variant]);
 
   if (hidden) return null;
   return (

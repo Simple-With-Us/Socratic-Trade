@@ -775,7 +775,6 @@ interface HealthLaneCache {
 // another database's lanes.  Pinned on globalThis so separate Next.js bundle copies of this
 // module share one cache instead of each paying for its own load.
 declare global {
-  // eslint-disable-next-line no-var
   var __stHealthLaneCaches: WeakMap<object, HealthLaneCache> | undefined;
 }
 const healthLaneCaches = (globalThis.__stHealthLaneCaches ??= new WeakMap<object, HealthLaneCache>());

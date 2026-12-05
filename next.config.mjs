@@ -15,6 +15,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   outputFileTracingRoot: __dirname,
+  // Next sends `X-Powered-By: Next.js <version>` on every response unless this is false (ST-4729).
+  poweredByHeader: false,
   async headers() {
     return [
       {

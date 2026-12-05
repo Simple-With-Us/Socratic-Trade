@@ -530,11 +530,8 @@ interface PickerInputsPart {
  * copy would keep two divergent copies and sync the ledger twice.
  */
 declare global {
-  // eslint-disable-next-line no-var
   var __st4692ModelStatsWindowIndependentCache: Map<string, WindowIndependentPart> | undefined;
-  // eslint-disable-next-line no-var
   var __st4692ModelStatsLastLedgerSyncAtMs: Map<string, number> | undefined;
-  // eslint-disable-next-line no-var
   var __st4692ModelStatsPickerInputsCache: Map<string, PickerInputsPart> | undefined;
 }
 const windowIndependentCache: Map<string, WindowIndependentPart> = (globalThis.__st4692ModelStatsWindowIndependentCache ??= new Map());

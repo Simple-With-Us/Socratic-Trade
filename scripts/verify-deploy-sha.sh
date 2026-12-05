@@ -22,6 +22,14 @@
 # makes the check safely cancellable -- if a newer commit is verified live, every earlier commit
 # on main is live too.
 #
+# THE EXPECTED COMMIT is not always the one asked for.  Coolify `watch_paths` is an
+# allow list: a push that touches only `docs`, `ios`, `test` or `.github` never creates a
+# deployment, so that commit is never live, and waiting for it ends in a false "BEHIND"
+# after the whole poll window.  The expected commit is therefore the newest first-parent
+# commit at or below the requested one that touches a watched path, which is the rule the
+# deploy-freshness watchdog has used since ST-4575.  The list is shared with the watchdog
+# through scripts/lib/deploy-watch-paths.sh, so the two scripts cannot drift apart.
+#
 # It reads the sha from the PUBLIC part of the payload and degrades gracefully if the field is
 # absent (exit 2 with an actionable message) rather than silently passing. `null` is never a pass:
 # nothing in this repo sets APP_RELEASE_SHA/SOURCE_COMMIT, so the value depends entirely on
@@ -67,6 +75,11 @@ command -v curl >/dev/null 2>&1 || fail_usage "curl is required."
 command -v git >/dev/null 2>&1 || fail_usage "git is required."
 command -v jq >/dev/null 2>&1 || fail_usage "jq is required (brew install jq / apt-get install jq)."
 git rev-parse --git-dir >/dev/null 2>&1 || fail_usage "must run inside the Socratic-Trade git repo."
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+WATCH_PATHS_FILE="${SCRIPT_DIR}/lib/deploy-watch-paths.sh"
+[ -f "$WATCH_PATHS_FILE" ] || fail_usage "missing ${WATCH_PATHS_FILE}"
+# shellcheck disable=SC1090  # the shared list lives beside this script, located at run time
+. "$WATCH_PATHS_FILE"
 
 FETCH_ATTEMPTS=0
 try_fetch() {
@@ -96,11 +109,25 @@ if [ -z "$EXPECTED_SHA" ]; then
   fail_usage "cannot resolve expected ref '${EXPECTED_REF}' to a commit in this repo."
 fi
 
-# watch_paths in Coolify skips docs/**, so a docs-only commit never deploys.
-# Compare against the newest image-affecting commit instead.
-IMAGE_AFFECTING_SHA="$(git log -1 --format="%H" "$EXPECTED_SHA" -- . ":(exclude)docs" 2>/dev/null || true)"
-if [ -n "$IMAGE_AFFECTING_SHA" ]; then
-  EXPECTED_SHA="$IMAGE_AFFECTING_SHA"
+# Coolify `watch_paths` is an allow list: a push that touches none of those
+# paths never creates a deployment, so a commit that changed only `docs`,
+# `ios`, `test` or `.github` is never live and must not be waited for.  The
+# expected commit is the newest first-parent commit at or below the requested
+# one that touches a watched path.  What the list is, and why --first-parent is
+# load-bearing, is documented in the shared file.
+#
+# Git exits 0 with empty output when the pathspec matches nothing, and then the
+# requested commit stays the expected one.  A non-zero exit means git could not
+# do the job at all, which is an operational error and not a pass.  Git resolves
+# a pathspec against the working directory, so the root is resolved once and
+# git runs from it.
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+[ -n "$REPO_ROOT" ] || fail_usage "cannot resolve the repository root."
+WATCHED_SHA="$(git -C "$REPO_ROOT" log --first-parent -1 --format=%H "$EXPECTED_SHA" -- $WATCH_PATHS 2>/dev/null)" \
+  || fail_usage "git log failed while finding the newest commit that touches a watched path at or below ${EXPECTED_SHA}."
+if [ -n "$WATCHED_SHA" ]; then
+  log "requested ${EXPECTED_SHA} (${EXPECTED_REF}); the newest commit at or below it that touches a watched path is ${WATCHED_SHA}"
+  EXPECTED_SHA="$WATCHED_SHA"
 fi
 
 log "expecting ${EXPECTED_SHA} (${EXPECTED_REF})"

@@ -947,7 +947,6 @@ function normalizedProviderAuthority(scope: ManagedReceiptScope): string | null 
 
 // Pinned on globalThis so separate Next.js bundle copies of this module share one cache.
 declare global {
-  // eslint-disable-next-line no-var
   var __stCommittedManagedReceiptStatementCache: WeakMap<object, Map<string, ReceiptStatement>> | undefined;
 }
 const receiptStatementCache = (globalThis.__stCommittedManagedReceiptStatementCache ??=

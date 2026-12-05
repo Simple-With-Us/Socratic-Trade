@@ -56,7 +56,6 @@ logs
 
 # Agent / worktree noise
 apps
-_ragproof.ts
 Picsew_*
 
 # Large local history hoards (prod reads from volume / providers, not image)
@@ -66,3 +65,14 @@ data/fmp-*
 
 # Eval runners import test fixtures; not needed in prod image
 scripts/eval
+
+# Trees that nothing in the image build or at run time reads (ST-4729): asset
+# sources for the favicon generators, reference code, a Python broker, marketing
+# notes and the land.sh CI-staging fallback.  Not .design-sync:
+# Tailwind's class scanner reads it during next build.
+# test/dockerignore-non-runtime-trees.test.ts pins this list.
+graphics
+reference
+server/code-cli-broker
+marketing
+ci-pending
