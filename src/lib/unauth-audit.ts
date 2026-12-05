@@ -11,6 +11,12 @@ import { rateLimit, type RateLimitOptions } from "@/lib/rate-limit";
 
 export function auditRejectionWithinBudget(kind: string, details: Record<string, unknown>, limits: RateLimitOptions): boolean {
   if (!rateLimit(`global:${kind}`, limits).allowed) return false;
-  audit(kind, details);
-  return true;
+  try {
+    audit(kind, details);
+    return true;
+  } catch {
+    // A failed audit write must not abort the caller's rejection response: the promised
+    // 401 still goes out, only the row is lost. (review, ST-4727)
+    return false;
+  }
 }
