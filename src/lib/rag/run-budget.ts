@@ -4,8 +4,9 @@
  * Rerank is on by default and the strategy scan fans out per candidate symbol; on a large
  * universe (especially with a paid Voyage key and VECTOR_EMBED_BATCH_DELAY_MS=0) this is an
  * effectively unbounded embed+rerank+query volume per process. This module implements a
- * default-off, VERY-HIGH-ceiling rolling-window counter of retrieval "operations" (embed/rerank
- * calls tallied via `recordRagOperation`). Deliberately process-global (not threaded through
+ * default-ON (owner enablement 2026-07-24), VERY-HIGH-ceiling rolling-window counter of
+ * retrieval "operations" (embed/rerank calls tallied via `recordRagOperation`). Deliberately
+ * process-global (not threaded through
  * every call signature via a `runId`) — a per-run accounting scheme is a natural follow-up once
  * R5 telemetry shows a real, specific cost problem worth the wiring cost.
  *
@@ -14,8 +15,8 @@
  * recall, and emits exactly one audit row per trip (not one per call, which would itself be a
  * cost/log-volume problem under sustained load).
  *
- * Default OFF via RAG_RUN_BUDGET_ENABLED — when off, `shouldDegradeForBudget()` always returns
- * false and `recordRagOperation()` is a no-op, so default retrieval is completely unaffected.
+ * Default ON via RAG_RUN_BUDGET_ENABLED — set it off and `shouldDegradeForBudget()` always
+ * returns false and `recordRagOperation()` is a no-op, so retrieval is completely unaffected.
  */
 
 import { audit } from "../db";

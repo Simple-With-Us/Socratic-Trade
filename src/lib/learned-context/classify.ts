@@ -287,6 +287,14 @@ const AMBIGUOUS_DIRECTIONAL: readonly string[] = [
   "allocate"
 ];
 
+// Single-word risk-intent keywords boundary-match the haystack; multi-word phrases stay substring
+// matches (null). Compiled once per keyword instead of per candidate (BD-09).
+const RISK_INTENT_BOUNDARY_PATTERNS = RISK_INTENT_KEYWORDS.map((kw) =>
+  kw.includes(" ") ? null : new RegExp(`\\b${kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i")
+);
+// Same, for the ambiguous directional verbs (their list has no multi-word entries).
+const AMBIGUOUS_DIRECTIONAL_PATTERNS = AMBIGUOUS_DIRECTIONAL.map((kw) => new RegExp(`\\b${kw}\\b`, "i"));
+
 function normalizeSubject(subject: string): string {
   return subject.toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
 }
@@ -322,11 +330,15 @@ const NUMERIC_RISK_PATTERN = new RegExp(
  * cue word, so the signal is "this number tunes a knob", not "a number appears". Fail-closed elsewhere
  * is provided by the unit-bearing NUMERIC_RISK_PATTERN above.
  */
+const CUE_NUMERIC_BEFORE =
+  /(?:coefficient|multiple|multiplier|the book|the position|the clip|book size|position size)[^.]{0,20}?\d+(?:\.\d+)?/i;
+const CUE_NUMERIC_AFTER =
+  /\d+(?:\.\d+)?[^.]{0,20}?(?:coefficient|multiple|multiplier|the book|the position|the clip|book size|position size)/i;
+
 function hasCueNumeric(haystack: string): boolean {
-  const cue = "coefficient|multiple|multiplier|the book|the position|the clip|book size|position size";
   return (
-    new RegExp(`(?:${cue})[^.]{0,20}?\\d+(?:\\.\\d+)?`, "i").test(haystack) ||
-    new RegExp(`\\d+(?:\\.\\d+)?[^.]{0,20}?(?:${cue})`, "i").test(haystack) ||
+    CUE_NUMERIC_BEFORE.test(haystack) ||
+    CUE_NUMERIC_AFTER.test(haystack) ||
     /(?:closer\s+to|treated\s+as|run\s+it\s+as)\s+(?:much\s+)?(?:higher|lower|bigger)?\s*\d+(?:\.\d+)?/i.test(
       haystack
     )
@@ -352,12 +364,19 @@ const BOUNDARY_ONLY_SUBJECTS = new Set([
   "notional"
 ]);
 
+// Word-boundary matchers for the boundary-only subjects, compiled once instead of per candidate
+// per subject (BD-09).
+const BOUNDARY_ONLY_PATTERNS = new Map(
+  Array.from(BOUNDARY_ONLY_SUBJECTS).map((subject) => [
+    subject,
+    new RegExp(`\\b${subject.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i")
+  ])
+);
 function matchesRiskSubject(haystack: string, haystackCondensed: string): boolean {
   return RISK_SUBJECTS.some((s) => {
     const sn = normalizeSubject(s);
     if (BOUNDARY_ONLY_SUBJECTS.has(sn)) {
-      const escaped = sn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`\\b${escaped}\\b`, "i").test(haystack);
+      return BOUNDARY_ONLY_PATTERNS.get(sn)!.test(haystack);
     }
     return haystack.includes(sn) || haystackCondensed.includes(sn.replace(/\s+/g, ""));
   });
@@ -381,12 +400,12 @@ export function classifyRiskTier(candidate: LearnedContextCandidate): LearnedCon
 
   // 2. Risk-adjacent INTENT prose (idioms / certainty / stop-manipulation) → risk (no-numeric hole).
   if (
-    RISK_INTENT_KEYWORDS.some((kw) => {
-      // Multi-word phrases: substring; single words: word-boundary so "limited" != "limit".
-      if (kw.includes(" ")) return haystack.includes(kw);
-      // Escape regex-special chars (e.g. the hyphen in "all-in") before boundary-matching.
-      const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`\\b${escaped}\\b`, "i").test(haystack);
+    RISK_INTENT_KEYWORDS.some((kw, keywordIndex) => {
+      // Multi-word phrases: substring; single words: word-boundary so "limited" != "limit"
+      // (patterns precompiled once per keyword, BD-09).
+      const boundaryPattern = RISK_INTENT_BOUNDARY_PATTERNS[keywordIndex];
+      if (boundaryPattern) return boundaryPattern.test(haystack);
+      return haystack.includes(kw);
     })
   ) {
     return "risk";
@@ -403,8 +422,8 @@ export function classifyRiskTier(candidate: LearnedContextCandidate): LearnedCon
   //    subject and no numeric matched — so a bare directional verb with NOTHING else is a fact.
   //    (The co-occurrence partner — risk subject or numeric — would have returned 'risk' in steps
   //    1/3 already; this branch documents the intent and guards against a future reorder.)
-  const directionalHit = AMBIGUOUS_DIRECTIONAL.some((kw) =>
-    new RegExp(`\\b${kw}\\b`, "i").test(haystack)
+  const directionalHit = AMBIGUOUS_DIRECTIONAL.some((_, keywordIndex) =>
+    AMBIGUOUS_DIRECTIONAL_PATTERNS[keywordIndex]!.test(haystack)
   );
   if (directionalHit) {
     const corroborated =

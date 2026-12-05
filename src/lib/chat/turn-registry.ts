@@ -47,6 +47,3 @@ export function releaseChatTurn(turnKey: string): void {
   store().delete(turnKey);
 }
 
-export function getChatTurn(turnKey: string): ChatTurnHandle | undefined {
-  return store().get(turnKey);
-}
