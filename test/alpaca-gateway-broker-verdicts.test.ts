@@ -167,6 +167,19 @@ describe("Alpaca gateway cancelEquityOrder: the reconcile read reports the broke
     expect(result.state).toBe("canceled");
   });
 
+  // Kody review 4810179995: the broker payload is boundary input — a malformed response must not
+  // have its fields coerced into a booked fill (without the schema, filled_qty: true parses as
+  // quantity 1); the reconcile throws, callMcp surfaces the cancel as ambiguous
+  // (verify-with-broker), and nothing is invented from the malformed payload.
+  it("a malformed broker order payload is rejected, not booked", async () => {
+    mockGetOrder.mockResolvedValue({ id: "ord-4", symbol: "AAPL", status: "filled", filled_qty: true });
+    const { AlpacaMcpWriteAmbiguousError } = await import("../src/lib/alpaca");
+    const gateway = mcpGateway();
+
+    await expect(gateway.cancelEquityOrder("PA33IDTHMFK9", "ord-4")).rejects.toBeInstanceOf(AlpacaMcpWriteAmbiguousError);
+    expect(mockCancelOrder).not.toHaveBeenCalled();
+  });
+
   it("the plain REST cancel still reports the honest cancel_requested acknowledgement", async () => {
     mockGetConnectedAccount.mockReturnValue(undefined);
     mockCancelOrder.mockResolvedValue(undefined);

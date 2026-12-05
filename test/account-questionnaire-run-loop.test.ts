@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import type { BrokerGateway, MarketQuote, MarketScan } from "../src/lib/types";
 
@@ -178,6 +178,13 @@ beforeEach(() => {
     alerts: [],
     raw: {}
   }));
+});
+
+afterEach(() => {
+  // The shared tradability control sets are restored right after the test that mutated them,
+  // not just before the next one (Kody review 4810180397).
+  tradabilityMissing.clear();
+  tradabilityRefused.clear();
 });
 
 function stubBuyProposals(buys: Array<{ symbol: string; dollarAmount: number }>): void {

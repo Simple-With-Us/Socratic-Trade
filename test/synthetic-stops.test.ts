@@ -186,6 +186,9 @@ describe("runSyntheticStopMonitor (orchestration)", () => {
     // test that left full fake timers installed would hang every later case in this
     // file (vitest maxWorkers=1).  Date-only faking is restored here too.
     vi.useRealTimers();
+    // The shared broker mock's tradability override is restored right after the test
+    // that set it, not just before the next one (Kody review 4810180397).
+    broker.tradability = "tradable";
   });
 
   /** Audit receipts of one kind for one symbol (payloads are JSON with a `symbol` field). */

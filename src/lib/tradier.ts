@@ -1002,8 +1002,10 @@ class TradierBrokerGateway implements BrokerGateway {
 
   async getEquityTradability(accountNumber: string, symbols: string[]) {
     // v1 stub mirroring Alpaca, but fractional MUST be false — Tradier has no fractional equities,
-    // which also forces whole-share sizing upstream.
-    return Object.fromEntries(symbols.map((symbol) => [fromTradierSymbol(symbol), { tradable: true, fractional: false }]));
+    // which also forces whole-share sizing upstream. The result is keyed by the record contract's
+    // normalized symbol: fromTradierSymbol additionally rewrites dots to dashes (Tradier's wire
+    // form), which would make a stored dot-form symbol miss an entry Tradier actually answered.
+    return Object.fromEntries(symbols.map((symbol) => [normalizeSymbol(symbol), { tradable: true, fractional: false }]));
   }
 
   async reviewEquityOrder(input: EquityOrderInput): Promise<ReviewedOrder> {

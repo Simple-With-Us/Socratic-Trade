@@ -1192,14 +1192,17 @@ async function reconcileBrokerProtectiveStopsCore(
     // cancel-on-close section leaves it for section 4 (Codex review, PR #1738).
     if (row.status === "pending_replace") continue;
     if (!livePositions.has(normalizeSymbol(row.symbol))) {
+      const rowSym = normalizeSymbol(row.symbol);
       try {
         await gateway.cancelEquityOrder(accountNumber, row.brokerOrderId);
         // A successful cancel doesn't mean nothing filled first — book any executed fill ATOMICALLY
-        // with deleting this row, exactly like every other cancel path in this reconciler.
+        // with deleting this row, exactly like every other cancel path in this reconciler, and defer
+        // this symbol's same-tick re-placement the way the sibling booking paths do.
         const preCancelOrder = orders.find((o) => o.id === row.brokerOrderId);
         if (preCancelOrder && hadExecutedFill(preCancelOrder)) {
           deleteAndBookBrokerStopFill(row, preCancelOrder);
-          out.filledRecoverySymbols.push(normalizeSymbol(row.symbol));
+          filledRecoverySymbols.add(rowSym);
+          out.filledRecoverySymbols.push(rowSym);
         } else {
           deleteBrokerProtectiveStop(row.id, userId);
         }

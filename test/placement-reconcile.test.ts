@@ -14,7 +14,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
 import { normalizeSymbol } from "../src/lib/money";
 import type { BrokerGateway, EquityOrder, ExecutedOrder, MarketQuote, MarketScan, ReviewedOrder } from "../src/lib/types";
@@ -233,6 +233,12 @@ beforeEach(() => {
   // Deterministic booked price for the recovered fill (the paper cost model would nudge it).
   process.env.PAPER_EXECUTION_COST_MODEL = "off";
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-placement-reconcile-${randomUUID()}.db`)}`;
+});
+
+afterEach(() => {
+  // The shared tradability override is restored right after the test that set it, not just
+  // before the next one (Kody review 4810180397).
+  tradabilityOutcome = "tradable";
 });
 
 function brokerOrder(over: Partial<EquityOrder>): EquityOrder {

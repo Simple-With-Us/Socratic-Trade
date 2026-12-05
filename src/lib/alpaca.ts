@@ -671,15 +671,21 @@ class AlpacaBrokerGateway implements BrokerGateway {
         () => this.alpaca.getOrder(orderId),
         { deadlineMs: ALPACA_BROKER_IO_DEADLINE_MS, retryTransient: true }
       );
-      const state = String(raw?.status ?? "");
+      // Boundary rule: the broker payload is untrusted — narrow it before reading the fields that
+      // downstream code books as a fill (status / executed quantity / average price).
+      const parsedOrder = AlpacaReconciledOrderSchema.safeParse(raw);
+      if (!parsedOrder.success) {
+        throw new Error(`Invalid broker order payload for order ${orderId}`);
+      }
+      const state = String(parsedOrder.data.status ?? "");
       if (isRejectedOrCanceledState(state) || state.toLowerCase() === "filled") {
         // The order was just read back: report the broker's real terminal state (lower-cased, the way
         // the Tradier adapter does), not the canned cancel acknowledgement — "cancel_requested" on an
         // order that already filled told the owner a cancel was in flight for an executed order. The
         // executed quantity and price ride along (same extraction as the placement path) so a
         // consumer that learns the order filled from this receipt has something to book.
-        const filledQuantity = optionalNumber(raw?.filled_qty);
-        const averagePrice = optionalNumber(raw?.filled_avg_price);
+        const filledQuantity = optionalNumber(parsedOrder.data.filled_qty);
+        const averagePrice = optionalNumber(parsedOrder.data.filled_avg_price);
         return {
           orderId,
           refId: crypto.randomUUID(),
@@ -1526,6 +1532,17 @@ const AlpacaErrorSchema = z
       })
       .passthrough()
       .optional()
+  })
+  .passthrough();
+
+/** The fields the cancel reconcile reads off the broker's GET /orders/{id} payload (boundary
+ *  narrowing per the repo's zod rule — the values become a booked fill's quantity and price).
+ *  Passthrough keeps the untouched payload on `data` for the raw receipt. */
+const AlpacaReconciledOrderSchema = z
+  .object({
+    status: z.string().nullish(),
+    filled_qty: z.union([z.string(), z.number()]).nullish(),
+    filled_avg_price: z.union([z.string(), z.number()]).nullish()
   })
   .passthrough();
 
