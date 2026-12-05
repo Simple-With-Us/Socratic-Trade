@@ -342,7 +342,15 @@ struct LegalConsentSheet: View {
                 }
                 Button {
                     acceptError = nil
-                    Task { await store.acceptAppConsent() }
+                    Task {
+                        await store.acceptAppConsent()
+                        // store.error is set on every failed attempt — even when the
+                        // message repeats the previous one, which onChange cannot fire on —
+                        // so read it here instead of only watching it.
+                        if store.needsAppConsent, let message = store.error, !message.isEmpty {
+                            acceptError = message
+                        }
+                    }
                 } label: {
                     Text(store.isAcceptingConsent ? "Saving…" : "Accept & Continue")
                         .frame(maxWidth: .infinity)

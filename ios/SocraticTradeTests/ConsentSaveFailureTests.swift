@@ -61,4 +61,33 @@ final class ConsentSaveFailureTests: XCTestCase {
         XCTAssertEqual(store.error, "Saving did not land")
         XCTAssertTrue(store.needsAppConsent)
     }
+
+    /// ST-4730 review: a second, identical failure sets store.error again — the contract the
+    /// consent cover reads after each attempt relies on, since onChange cannot fire on a
+    /// repeated value.
+    @MainActor
+    func testARepeatedIdenticalConsentFailureKeepsSettingTheError() async throws {
+        let json = #"""
+        {"readiness":{"hasAccount":true,"hasUniverse":true,"systemState":"active","strategyAuthority":"decide","needsAppConsent":true,"commandBacklog":{"queued":0,"running":0}},
+         "policy":{"systemState":"active","strategyAuthority":"decide"}}
+        """#
+        let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(json.utf8))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ConsentStubURLProtocol.self]
+        ConsentStubURLProtocol.handler = { _ in
+            (400, Data(#"{"error":"Saving did not land"}"#.utf8))
+        }
+        defer { ConsentStubURLProtocol.handler = nil }
+        let client = MobileAPIClient(
+            baseURL: URL(string: "https://socratictrade.com")!,
+            session: URLSession(configuration: configuration)
+        )
+        let store = MobileStore(client: client, previewSnapshot: snapshot)
+
+        await store.acceptAppConsent()
+        await store.acceptAppConsent()
+
+        XCTAssertEqual(store.error, "Saving did not land")
+        XCTAssertTrue(store.needsAppConsent)
+    }
 }
