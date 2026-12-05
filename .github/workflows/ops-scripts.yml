@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 / actions/checkout v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install pinned ShellCheck
         env:
@@ -51,6 +51,49 @@ jobs:
             bash -n "$f"
           done
           echo "bash -n: ${#files[@]} scripts OK"
+
+      - name: ASCII-only rule for operator scripts (AGENTS.md)
+        run: |
+          set -euo pipefail
+          fail=0
+          mapfile -d '' files < <(find scripts -type f -name '*.sh' -print0 | sort -z)
+          for f in "${files[@]}"; do
+            # Hard fail: a non-ASCII byte directly adjacent to a shell variable is
+            # swallowed into the identifier by Apple's /bin/bash 3.2, and the script
+            # dies under set -u with a cryptic "unbound variable" (AGENTS.md traps).
+            # grep exit 1 = no match; exit >= 2 = the file could not be scanned,
+            # which fails the check instead of reading as clean.
+            grc=0
+            grep -nP '\$\{?\w+\}?[^\x00-\x7F]' "$f" >/dev/null 2>&1 || grc=$?
+            if [ "$grc" -ge 2 ]; then
+              echo "::error::$f: grep could not scan the file (exit $grc)"
+              fail=1
+            elif [ "$grc" -eq 1 ]; then
+              :
+            else
+              echo "::error::$f: non-ASCII byte directly adjacent to a shell variable"
+              # head truncates the listing; the pipe must not SIGPIPE-kill the
+              # scan under pipefail, so the display tolerates the short read.
+              grep -nP '\$\{?\w+\}?[^\x00-\x7F]' "$f" | head -5 || true
+              fail=1
+            fi
+            # Warn on any other non-ASCII byte: operator scripts should stay pure
+            # ASCII, so the remaining lines surface for burn-down (making them an
+            # error is a follow-up owner call). Same exit-status discipline: a
+            # grep error fails, an empty count does not.
+            crc=0
+            n="$(grep -cP '[^\x00-\x7F]' "$f" 2>/dev/null)" || crc=$?
+            if [ "$crc" -ge 2 ]; then
+              echo "::error::$f: grep could not count non-ASCII lines (exit $crc)"
+              fail=1
+            elif [ "${n:-0}" -gt 0 ]; then
+              echo "::warning::$f has ${n} non-ASCII line(s) - operator scripts should stay ASCII-only"
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::operator scripts failed the ASCII adjacency rule"
+          fi
+          exit "$fail"
 
       - name: ShellCheck scripts (severity warning)
         run: |
