@@ -464,7 +464,7 @@ export default function ConsoleHomePage() {
               {state.state === "active" && state.marketOpen === false ? (
                 <span title={state.detail}>{state.detail}</span>
               ) : state.state === "active" && nextRun ? (
-                <span title={fmtExact(nextRun)}>Next scheduled run <Until iso={nextRun} /> · cadence {snapshot.policy.runCadenceMinutes} min</span>
+                <span>Next scheduled run <Until iso={nextRun} /> · cadence {snapshot.policy.runCadenceMinutes} min</span>
               ) : state.state === "active" ? (
                 <span title={`Configured cadence: every ${snapshot.policy.runCadenceMinutes} minutes.`}>
                   Running now. Planned cadence is every {snapshot.policy.runCadenceMinutes} min; the next run time is not available in this snapshot.

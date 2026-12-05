@@ -6,7 +6,7 @@ import { ArrowLeft, BookOpen, Brain, Database, GitBranch, MessageSquare, Swords,
 import type { ProposalScorecard, SocraticDecisionCase, SocraticDecisionTrace, SocraticEvidenceItem, SocraticFrameworkProposal, SocraticRagAttribution, StrategyRunRow } from "@/lib/types";
 import { ProposalScorecardBlock } from "../../components/proposal-scorecard";
 import { RagItem } from "../rag-item";
-import { fmtExact, fmtMoney, fmtPct, EM_DASH } from "../../lib/format";
+import { fmtMoney, fmtPct, EM_DASH } from "../../lib/format";
 import { authorityLabel, decisionStatusLabel, evidenceKindLabel, feedStatusLabel, frameworkStatusLabel, thesisTagLabel } from "../../lib/labels";
 import { dissentItemsForDisplay } from "../../lib/dissent";
 import { CONSOLE_PAGE_WIDTH } from "../../lib/page-width";
@@ -215,8 +215,9 @@ export default function DecisionTracePage() {
           <Chip tone="muted" title={authorityLabel(decision.authority).title || "Authority at decision time."}>
             {authorityLabel(decision.authority).label}
           </Chip>
+          {/* Ago carries its own exact-time tooltip; a Chip title would duplicate it. */}
           {decision.updatedAt && (
-            <Chip tone="muted" title={fmtExact(decision.updatedAt)}>
+            <Chip tone="muted">
               updated <Ago iso={decision.updatedAt} />
             </Chip>
           )}

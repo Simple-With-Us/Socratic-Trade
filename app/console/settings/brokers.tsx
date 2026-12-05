@@ -252,7 +252,7 @@ export function BrokerAccountsCard() {
                   aria-label="Save name"
                   disabled={busy !== null}
                   onClick={() => void saveRename(account)}
-                  className="con-icon-btn h-11 w-11"
+                  className="con-icon-btn h-11 w-11 disabled:opacity-50"
                   style={{ color: "var(--con-pos)" }}
                   title="Save the new name"
                 >
@@ -263,7 +263,7 @@ export function BrokerAccountsCard() {
                   aria-label="Cancel rename"
                   disabled={busy !== null}
                   onClick={() => setRenaming(null)}
-                  className="con-icon-btn h-11 w-11"
+                  className="con-icon-btn h-11 w-11 disabled:opacity-50"
                   title="Cancel"
                 >
                   <X className="size-4" />
@@ -279,7 +279,7 @@ export function BrokerAccountsCard() {
                   aria-label="Rename account"
                   disabled={busy !== null}
                   onClick={() => setRenaming({ id: account.id, value: account.label || "" })}
-                  className="con-icon-btn h-11 w-11 shrink-0"
+                  className="con-icon-btn h-11 w-11 shrink-0 disabled:opacity-50"
                   title="Rename this account's display name.  The broker account number is not affected."
                 >
                   <Pencil className="size-3.5" />

@@ -28,7 +28,11 @@ export function LegalCard() {
     void fetch("/api/legal-notice", { cache: "no-store" })
       .then((res) => (res.ok ? (res.json() as Promise<LegalState>) : Promise.reject(new Error("failed"))))
       .then((data) => {
-        if (!cancelled) setLegal(data);
+        if (!cancelled) {
+          setLegal(data);
+          // A successful reload clears the failure, so the warning and its Retry go away.
+          setLoadFailed(false);
+        }
       })
       .catch(() => {
         if (!cancelled) setLoadFailed(true);

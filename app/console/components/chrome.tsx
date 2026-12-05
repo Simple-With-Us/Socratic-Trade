@@ -1399,10 +1399,10 @@ export function FreshnessStrip({
           Data as of {fetchedAt ? fmtClock(fetchedAt) : EM_DASH} · {freshnessLabel} · quotes may be delayed
         </span>
         <span title={streamTitle}>{streamLabel}</span>
-        {stream.lastEventAt && stream.lastEventType && <span title={fmtExact(stream.lastEventAt.toISOString())}>Push {stream.lastEventType} <Ago iso={stream.lastEventAt.toISOString()} /></span>}
-        {scanAt && <span title={fmtExact(scanAt)}>Scan <Ago iso={scanAt} /></span>}
+        {stream.lastEventAt && stream.lastEventType && <span>Push {stream.lastEventType} <Ago iso={stream.lastEventAt.toISOString()} /></span>}
+        {scanAt && <span>Scan <Ago iso={scanAt} /></span>}
         {snapshot.marketSession && <span>Market: {snapshot.marketSession}</span>}
-        {nextRun && snapshot.policy.systemState === "active" && <span title={fmtExact(nextRun)}>Next run <Until iso={nextRun} /></span>}
+        {nextRun && snapshot.policy.systemState === "active" && <span>Next run <Until iso={nextRun} /></span>}
         <span className="con-num flex min-w-32 items-center gap-2" title="Opening orders only. Exits never consume the daily cap.">
           <ShieldCheck size={12} />
           Deployed today: {fmtMoney(spend.usedNotional)}

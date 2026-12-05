@@ -24,9 +24,15 @@ export function AuditLogPanel() {
 
   useEffect(() => {
     let cancelled = false;
+    // A reload clears the old error first, so a retry that succeeds does not leave the
+    // stale warning beside fresh rows (Kody).
+    setError(null);
     fetchAuditEvents()
       .then((rows) => {
-        if (!cancelled) setEvents(rows);
+        if (!cancelled) {
+          setEvents(rows);
+          setError(null);
+        }
       })
       .catch((err: unknown) => {
         if (!cancelled) {

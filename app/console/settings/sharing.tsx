@@ -84,7 +84,8 @@ export function DataSharingCard() {
         if (cancelled) return;
         if (poolRes.status === "fulfilled") setPool(poolRes.value);
         if (lcRes.status === "fulfilled") setLc(lcRes.value);
-        if (poolRes.status === "rejected" || lcRes.status === "rejected") setLoadFailed(true);
+        // Derive, don't accumulate: a retry whose reads all land clears the old failure.
+        setLoadFailed(poolRes.status === "rejected" || lcRes.status === "rejected");
       }
     );
     return () => {

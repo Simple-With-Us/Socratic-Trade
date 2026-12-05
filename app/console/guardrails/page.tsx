@@ -734,7 +734,7 @@ function AutonomyCard() {
           </div>
           <p className="mt-1.5 text-[length:var(--con-fs-xs)] leading-relaxed text-[color:var(--con-faint)]">
             {snapshot.policy.systemState === "active" && nextRun ? (
-              <span title={fmtExact(nextRun)}>Next scheduled run <Until iso={nextRun} /></span>
+              <span>Next scheduled run <Until iso={nextRun} /></span>
             ) : snapshot.policy.systemState === "active" ? (
               "Running; next run time not in this snapshot."
             ) : (
