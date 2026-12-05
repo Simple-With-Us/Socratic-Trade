@@ -69,7 +69,7 @@ describe("middleware — server-side admin gate over the /admin page tree", () =
     const res = await middleware(makeRequest("/admin", await sessionCookieFor("staff@example.com")));
 
     expect(res.status).toBe(307);
-    expect(res.headers.get("location")).toContain("/access-denied");
+    expect(res.headers.get("location")).toContain("/access-denied?reason=not-admin");
   });
 
   it.each([
@@ -84,7 +84,16 @@ describe("middleware — server-side admin gate over the /admin page tree", () =
     const res = await middleware(makeRequest(path, await sessionCookieFor("staff@example.com")));
 
     expect(res.status).toBe(307);
-    expect(res.headers.get("location")).toContain("/access-denied");
+    expect(res.headers.get("location")).toContain("/access-denied?reason=not-admin");
+  });
+
+  it("sends a signed-in address that is not allowlisted to /access-denied?reason=not-allowlisted", async () => {
+    armAuthWithNonAdmin();
+    const middleware = await loadMiddleware();
+    const res = await middleware(makeRequest("/console", await sessionCookieFor("stranger@example.com")));
+
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toContain("/access-denied?reason=not-allowlisted");
   });
 
   it("lets the primary operator through to /admin", async () => {

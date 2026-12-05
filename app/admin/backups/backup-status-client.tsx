@@ -395,7 +395,7 @@ export function BackupStatusClient() {
             </div>
             <p className="mt-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">
               This reads litestream&apos;s own IPC <code>/list</code> reply — it reports the database&apos;s overall
-              last-sync time. That time tracks level 0 (below) and stays fresh even when a higher compaction
+              last-sync time.{SENTENCE_GAP}That time tracks level 0 (below) and stays fresh even when a higher compaction
               level is stuck, which is exactly the gap the per-tier breakdown below exists to close.
             </p>
             {data.overall.reasons.length > 0 && (

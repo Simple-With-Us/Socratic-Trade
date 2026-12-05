@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Card, Chip, Stat, TextInput, type ChipTone } from "../../console/ui/primitives";
+import { SENTENCE_GAP } from "../../console/lib/format";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 // Mirrors src/lib/rag/retrieval-telemetry-read.ts. Aggregates only: the payloads behind this page
@@ -122,6 +123,8 @@ export function RetrievalTelemetryClient() {
 
   return (
     <div className="space-y-4">
+      {/* ST-4724: the page outline used to start at the Card's h2. */}
+      <h1 className="text-xl font-semibold">Retrieval Telemetry</h1>
       <Card
         title="Retrieval Stage Telemetry"
         action={
@@ -146,15 +149,15 @@ export function RetrievalTelemetryClient() {
         }
       >
         <p className="text-xs opacity-70">
-          Which stage of recall is eating the candidates, and how long each stage takes.{"  "}Aggregates only —
-          no query text and no document text is stored in these events, only a short query digest.{"  "}This page
+          Which stage of recall is eating the candidates, and how long each stage takes.{SENTENCE_GAP}Aggregates only —
+          no query text and no document text is stored in these events, only a short query digest.{SENTENCE_GAP}This page
           exists because these events were written on every retrieval and could not be read anywhere: a
           recall stage that silently returned nothing was invisible in-product.
         </p>
         {error ? <p className="mt-2 text-xs text-[var(--neg)]">{error}</p> : null}
         {data && data.noData ? (
           <p className="mt-3 text-xs">
-            No retrieval telemetry in this window.{"  "}That is itself a finding: check that{" "}
+            No retrieval telemetry in this window.{SENTENCE_GAP}That is itself a finding: check that{" "}
             <code className="opacity-80">RAG_RETRIEVAL_STAGE_TELEMETRY</code> is not set to{" "}
             <code className="opacity-80">off</code> and that{" "}
             <code className="opacity-80">RAG_RETRIEVAL_TELEMETRY</code> is enabled.
@@ -163,7 +166,7 @@ export function RetrievalTelemetryClient() {
         {data && data.truncated ? (
           <p className="mt-3 text-xs">
             <Chip tone="warn">capped</Chip> Read hit the row cap, so this window is a SAMPLE, not the whole
-            window.{"  "}Narrow the date range to see a complete picture.
+            window.{SENTENCE_GAP}Narrow the date range to see a complete picture.
           </p>
         ) : null}
       </Card>
@@ -200,14 +203,14 @@ export function RetrievalTelemetryClient() {
               <table className="w-full text-xs">
                 <thead>
                   <tr className="text-left opacity-70">
-                    <th className="py-1">Stage</th>
-                    <th className="py-1">Calls</th>
-                    <th className="py-1">Mean</th>
-                    <th className="py-1">P95</th>
-                    <th className="py-1">Max</th>
-                    <th className="py-1">In → Out</th>
-                    <th className="py-1">Dropped</th>
-                    <th className="py-1">Errors</th>
+                    <th scope="col" className="py-1">Stage</th>
+                    <th scope="col" className="py-1">Calls</th>
+                    <th scope="col" className="py-1">Mean</th>
+                    <th scope="col" className="py-1">P95</th>
+                    <th scope="col" className="py-1">Max</th>
+                    <th scope="col" className="py-1">In → Out</th>
+                    <th scope="col" className="py-1">Dropped</th>
+                    <th scope="col" className="py-1">Errors</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -262,11 +265,11 @@ export function RetrievalTelemetryClient() {
               <table className="w-full text-xs">
                 <thead>
                   <tr className="text-left opacity-70">
-                    <th className="py-1">Symbol</th>
-                    <th className="py-1">Traces</th>
-                    <th className="py-1">Mean wall</th>
-                    <th className="py-1">Mean final candidates</th>
-                    <th className="py-1">Empty traces</th>
+                    <th scope="col" className="py-1">Symbol</th>
+                    <th scope="col" className="py-1">Traces</th>
+                    <th scope="col" className="py-1">Mean wall</th>
+                    <th scope="col" className="py-1">Mean final candidates</th>
+                    <th scope="col" className="py-1">Empty traces</th>
                   </tr>
                 </thead>
                 <tbody>

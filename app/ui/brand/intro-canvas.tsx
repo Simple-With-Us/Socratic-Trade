@@ -3,7 +3,8 @@
 /** First-load splash: a candlestick chart that waves, breaks apart, and the candles
  *  fly straight up into the top-left header logo, which keeps ticking. Pure Canvas,
  *  responsive, any background. Plays once per tab session; skipped for
- *  prefers-reduced-motion. Click to dismiss. The original middle act — assembling a
+ *  prefers-reduced-motion. Click to dismiss while the backdrop is solid. The
+ *  original middle act — assembling a
  *  large centered SOCRATIC / TRADE wordmark before a second flight to the header —
  *  is preserved behind CENTER_WORDMARK_STEP below. Phase handoff to the header
  *  chrome (hide the real logo until the candles assemble it, mobile brand row
@@ -509,7 +510,10 @@ export function BrandIntro({ variant = "console" }: { variant?: IntroVariant }) 
     // startFade doubles as the "landed" signal: whether the candles finished
     // assembling the logo naturally or the user skipped, this is the moment the
     // real header logo may appear underneath the fading overlay.
-    const startFade = () => { fading = true; setIntroPhase("landed"); if (wrap) { wrap.style.opacity = "0"; } fadeTimer = window.setTimeout(finish, 720); };
+    // The overlay also stops taking the pointer here: it is transparent for the whole
+    // fade, and a full-viewport layer that still swallowed taps made the page's calls to
+    // action ignore the first click until the fade finished.
+    const startFade = () => { fading = true; setIntroPhase("landed"); wrap.style.pointerEvents = "none"; if (wrap) { wrap.style.opacity = "0"; } fadeTimer = window.setTimeout(finish, 720); };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" || e.key === "Enter" || e.key === " ") skip(); };
     wrap.addEventListener("click", skip);
     window.addEventListener("keydown", onKey);
@@ -532,8 +536,8 @@ export function BrandIntro({ variant = "console" }: { variant?: IntroVariant }) 
     // through beneath it). This backstop exists only for pages that never mount
     // a logo at all (e.g. the error shell): fade out eventually rather than
     // living forever. Keep it LONG — a short grace re-creates the owner-reported
-    // "logo vanishes then reappears" gap on slow first loads. Click/Esc skips
-    // instantly regardless.
+    // "logo vanishes then reappears" gap on slow first loads. Esc, or a click while
+    // the backdrop is still solid, skips instantly regardless.
     const MEASURE_WAIT = 45;
     const loop = (now: number) => {
       // Same RAF-timestamp guard as header-logo.tsx: a shim that calls back with
@@ -545,7 +549,10 @@ export function BrandIntro({ variant = "console" }: { variant?: IntroVariant }) 
       const dt = lastNow == null ? 0.016 : Math.min(0.1, (ts - lastNow) / 1000); lastNow = ts;
       // Solid backdrop holds until the first candle lifts off, then dissolves so the
       // console/page reveals behind the rising candles (the canvas stays opaque).
-      if (!dissolved && t >= model.LIFT) { dissolved = true; if (bg) bg.style.opacity = "0"; }
+      // The page is visible from this moment, so the overlay releases the pointer too:
+      // left hit-testable, the transparent layer with its pointer cursor ate every tap
+      // until the fade ended, and "Sign In" ignored the first click (WR-01).
+      if (!dissolved && t >= model.LIFT) { dissolved = true; if (bg) bg.style.opacity = "0"; wrap.style.pointerEvents = "none"; }
       // Re-measure the real logo EVERY frame (not just once) so the eased landing tracks its
       // FINAL geometry. The mobile brand row mounts its logo at a placeholder height and then
       // resizes to a width-scaled clamp (up to ~40% taller on wider phones/tablets); freezing

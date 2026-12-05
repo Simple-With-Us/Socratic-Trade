@@ -41,8 +41,10 @@ export function PublicFooter({ extra }: { extra?: ReactNode }) {
             </>
           ) : null}
         </p>
-        <p className="text-xs text-faint">
-          &copy; 2026 Socratic Trade &middot;{" "}
+        {/* The year rolls over on its own; suppressHydrationWarning absorbs
+            the one-day SSR/client mismatch around New Year. */}
+        <p className="text-xs text-faint" suppressHydrationWarning>
+          &copy; {new Date().getFullYear()} Socratic Trade &middot;{" "}
           <a href="mailto:mail@jays.services" className={LINK_CLASS}>
             mail@jays.services
           </a>

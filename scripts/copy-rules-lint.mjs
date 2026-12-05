@@ -58,8 +58,7 @@ export const PEER_LOCKED_FILES = new Set(
     "app/console/ui/primitives.tsx",
     "app/console/console.css",
     "app/console/components/nav.tsx",
-    "app/console/guardrails/page.tsx",
-    "app/admin/page.tsx"
+    "app/console/guardrails/page.tsx"
   ].map((p) => path.join(REPO_ROOT, p))
 );
 

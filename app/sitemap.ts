@@ -15,7 +15,6 @@ export default function sitemap(): MetadataRoute.Sitemap {
   // on 2026-10-19.
   return [
     { url: `${base}/welcome`, changeFrequency: "monthly", priority: 1 },
-    { url: `${base}/design/socratic-trade`, changeFrequency: "monthly", priority: 0.7 },
     ...legal
   ];
 }
