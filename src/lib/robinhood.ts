@@ -490,6 +490,11 @@ class HttpMcpRobinhoodGateway implements BrokerGateway {
     });
   }
 
+  /**
+   * Tradability by normalized symbol: a failed chunk leaves its symbols out of the result (the
+   * failed call is already recorded by `callTool`), so a missing entry is a failed lookup and
+   * `{ tradable: false }` is the only thing that means the broker said no.
+   */
   async getEquityTradability(accountNumber: string, symbols: string[]) {
     return mapRobinhoodSymbolChunks(symbols, async (chunk) => {
       try {

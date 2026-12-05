@@ -10,11 +10,13 @@ name: Shared package pin check
 # script fails if CT cannot be read, if versions diverge, or if CT
 # reintroduces an npm dependency. See scripts/check-shared-package-pin.mjs.
 #
-# Required check name: `check-pin` (ruleset main-protection). Both consumers pin a public
-# git dependency, so this job must RUN on fork PRs too -- a skipped required check is
-# treated as satisfied. Congress.Trade is public. The script reads it with the Actions
+# NOT a required check today: the main-protection ruleset requires only `verify`
+# and `gitleaks` (test/branch-protection-gate.test.ts pins that set). It still runs
+# on fork PRs -- Congress.Trade is public. The script reads it with the Actions
 # installation token first. GH_PACKAGES_TOKEN is a user PAT fallback only. Preferring
 # that PAT makes a burst of pull requests share one rate limit and fail together.
+# If `check-pin` ever becomes required again it must gain a merge_group trigger
+# first, or queued PRs would wait on a check that never reports.
 #
 # Keep this file ASCII-only (AGENTS.md) -- no em dashes / arrows near $VARs.
 
@@ -28,21 +30,19 @@ on:
 
 jobs:
   check-pin:
-    # Must run on fork PRs. GitHub treats a skipped required check as satisfied.
-    # Congress.Trade is public, so GITHUB_TOKEN can read the peer package.json.
+    # Runs on fork PRs too: Congress.Trade is public, so GITHUB_TOKEN can read
+    # the peer package.json. Not a required ruleset check today (see header).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-
-      # Keep the consumer manifest present even if cleanup from a prior job
-      # overlaps this long-lived runner workspace after the first checkout.
-      - name: Refresh checkout before reading package metadata
-        uses: actions/checkout@v7
+          # No `cache: npm` here (review fix): this job never installs from the
+          # lockfile, so its post-step could save a near-empty entry under the same
+          # lockfile-hash key ci.yml uses, and whichever job saves first owns it.
 
       - name: Compare ST / UM / CT shared-package pins
         env:

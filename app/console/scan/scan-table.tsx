@@ -349,7 +349,9 @@ export const ScanTable = memo(function ScanTable({
   // button itself still works either way (the server dedupes).
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/watchlist", { cache: "no-store" })
+    // ?symbols=1: only the star set is read here, so skip the route's broker quote work
+    // (WC-11) — that spend bought nothing this screen shows.
+    fetch("/api/watchlist?symbols=1", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`Watchlist failed (${res.status}).`))))
       .then((data: { items?: { symbol: string }[] }) => {
         if (cancelled) return;

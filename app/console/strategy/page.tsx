@@ -56,7 +56,7 @@ import { activeConnectedAccount, deriveReality, type RealityInfo } from "../lib/
 import { EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { classify, getAtPath, type FieldDef } from "../lib/policy-diff";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
-import { useAutoSave } from "../lib/useAutoSave";
+import { saveErrorRejectsValue, useAutoSave } from "../lib/useAutoSave";
 import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { useUnsavedChanges } from "../lib/useDirtyGuard";
 import { ALL_DEFS } from "../guardrails/field-defs";
@@ -738,6 +738,11 @@ function AccountScopedStrategyPage() {
 
   // Prompt: local text while typing, persist on blur (see commitPrompt below).
   const [promptDraft, setPromptDraft] = useState<string | null>(null);
+  // The retry path submits the value frozen at the failed COMMIT (the blur), never
+  // keystrokes typed after it: what the server refused was that committed text, and a
+  // retry must not persist edits the user has not blurred yet (Kody round 2).  A blur
+  // refreshes the freeze; the fallback covers the first render before any effect.
+  const lastCommittedPromptRef = useRef<string | null>(null);
   const autoSavePrompt = useAutoSave();
   // Models: each team's "Green Model(s)" / "Red Model(s)" field lives in one client state per team
   // (./seat-mode.ts): the optimistic model and list written by this page, a custom model id still
@@ -874,8 +879,18 @@ function AccountScopedStrategyPage() {
     if (promptDraft === null || promptDraft === snapshot.strategyPrompt) return;
     const next = promptDraft;
     const prev = snapshot.strategyPrompt;
-    autoSavePrompt.save(() => savePolicy({ strategyPrompt: next }, policy.connectedAccountId).then(() => refresh()), {
-      onError: () => setPromptDraft(prev),
+    lastCommittedPromptRef.current = next;
+    autoSavePrompt.save(
+      // The retry path reads the frozen commit value, not the live draft (round 2).
+      () => savePolicy({ strategyPrompt: lastCommittedPromptRef.current ?? promptDraft }, policy.connectedAccountId).then(() => refresh()),
+      {
+      // A payload-refusing answer (400/404/409/413/422 — see saveErrorRejectsValue) means the
+      // server rejected the brief or its target, so the field goes back (the owner-directed
+      // revert).  Anything else says nothing about the text: the typed brief stays, the next blur
+      // saves it again, and Retry resubmits the frozen commit value.
+      onError: (error) => {
+        if (saveErrorRejectsValue(error)) setPromptDraft(prev);
+      },
       errorTitle: "Prompt not saved"
     });
   };
@@ -1418,7 +1433,7 @@ function AccountScopedStrategyPage() {
         title="Instructions"
         collapsible
         defaultOpen
-        action={<SaveStatus status={autoSavePrompt.status} />}
+        action={<SaveStatus status={autoSavePrompt.status} onRetry={() => void autoSavePrompt.retry()} />}
       >
         <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
           Free-text brief the proposer LLM runs under: objective, selection logic, sell rules, sizing guidance, output

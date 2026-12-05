@@ -8,7 +8,8 @@ import {
   COOLIFY_WATCH_PATHS_OMITTED,
   ISSUE_2811_DOCS_ONLY_PATHS,
   isDocsOnlyChange,
-  isImageNoopChange
+  isImageNoopChange,
+  isImageNoopPath
 } from "../src/lib/deploy-image-impact";
 import { isMarketOpen } from "../src/lib/market-calendar";
 import {
@@ -274,6 +275,27 @@ describe("deploy image impact", () => {
   it("does not skip a docs/benchmarks change (Next imports those JSON files)", () => {
     expect(isImageNoopChange(["docs/benchmarks/foo.json"])).toBe(false);
     expect(isImageNoopChange(["docs/rollouts/x.md", "src/lib/strategy.ts"])).toBe(false);
+  });
+
+  it("treats the .dockerignore context exclusions as image-noop (ST-4729)", () => {
+    // .dockerignore keeps these trees out of the build context, so a commit
+    // that touches only them produces a byte-identical image and the latch
+    // must not hold a deploy for it.
+    for (const path of [
+      "graphics/icon.png",
+      "marketing/note.md",
+      "reference/spec.txt",
+      "server/code-cli-broker/broker.py",
+      "ci-pending/ci.yml"
+    ]) {
+      expect(isImageNoopPath(path), path).toBe(true);
+    }
+    // .design-sync stays in the context on purpose (Tailwind's scanner reads
+    // it during next build), so it is image-relevant.
+    expect(isImageNoopPath(".design-sync/tokens.json")).toBe(false);
+    // .design-sync/conventions.md is image-noop anyway, by the .md rule that runs
+    // before tree reasoning; tokens.json is the case that exercises the tree.
+    expect(isImageNoopPath(".design-sync/conventions.md")).toBe(true);
   });
 });
 

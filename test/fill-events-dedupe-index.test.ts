@@ -73,3 +73,62 @@ describe("fill_events (proposal_id, broker_order_id) double-fill backstop", () =
     expect(listFillEventsByProposalId(proposalId, userId)).toHaveLength(2);
   });
 });
+
+// ST-4728 (BM-08): the two hot-path fill lookups (by broker order id and by proposal) must use
+// their additive indexes (migrations 114 and 115) instead of scanning every fill the account has.
+describe("fill_events hot-path indexes (ST-4728 BM-08)", () => {
+  it("findFillEventByBrokerOrderId uses idx_fill_events_account_broker_order, not a table scan", async () => {
+    const { getDb, insertFillEvent } = await import("../src/lib/db");
+    const userId = `explain-order-${randomUUID()}`;
+    // Production keeps sqlite_stat1 fresh via the scheduled ANALYZE pass, and only with stats does
+    // the planner weigh selectivity over sort-avoidance — mirror that here with enough rows that
+    // the stats show the three-equality lookup is the selective one.
+    const accountId = randomUUID();
+    for (let i = 0; i < 40; i++) {
+      insertFillEvent({
+        userId,
+        ...baseFill({
+          accountNumber: accountId,
+          brokerOrderId: `ord-${randomUUID()}`,
+          ...(i % 2 === 0 ? { status: "filled" as const } : {}),
+          price: 200 + i
+        })
+      });
+    }
+    const db = getDb();
+    db.pragma("analysis_limit=400");
+    db.exec("ANALYZE");
+
+    // The exact statement shape findFillEventByBrokerOrderId runs (db-fills.ts).
+    const plan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT * FROM fill_events
+         WHERE user_id = ? AND account_number = ? AND broker_order_id = ?
+         ORDER BY filled_at ASC, rowid ASC
+         LIMIT 1`
+      )
+      .all(userId, accountId, "ord-1") as Array<{ detail: string }>;
+
+    expect(plan.map((row) => row.detail).join(" | ")).toContain("idx_fill_events_account_broker_order");
+  });
+
+  it("listFillEventsByProposalId's statement uses idx_fill_events_user_proposal, not a table scan", async () => {
+    const { getDb } = await import("../src/lib/db");
+    const userId = `explain-proposal-${randomUUID()}`;
+
+    const plan = getDb()
+      .prepare(`EXPLAIN QUERY PLAN SELECT * FROM fill_events WHERE proposal_id = ? AND user_id = ? ORDER BY filled_at ASC`)
+      .all(randomUUID(), userId) as Array<{ detail: string }>;
+
+    expect(plan.map((row) => row.detail).join(" | ")).toContain("idx_fill_events_user_proposal");
+  });
+
+  it("both indexes exist after migration", async () => {
+    const { getDb } = await import("../src/lib/db");
+    const names = (getDb().prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'fill_events'`).all() as Array<{ name: string }>).map(
+      (row) => row.name
+    );
+    expect(names).toContain("idx_fill_events_account_broker_order");
+    expect(names).toContain("idx_fill_events_user_proposal");
+  });
+});

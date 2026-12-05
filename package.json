@@ -26,7 +26,7 @@
     "test:e2e": "playwright test",
     "test:e2e:admin": "playwright test -c playwright.admin.config.ts",
     "test:e2e:headed": "playwright test --headed",
-    "gitleaks": "gitleaks detect --source . --verbose",
+    "gitleaks": "gitleaks git --no-banner --redact --verbose .",
     "litestream:replicate": "bash scripts/run-litestream.sh",
     "litestream:restore": "bash scripts/litestream-restore.sh",
     "litestream:dry-run": "litestream databases -config litestream.yml",

@@ -198,3 +198,97 @@ describe("console LIVE tag (board 2056ceab — #2561)", () => {
     expect(contrastRatio(DARK_ACCENT, DARK_ACCENT_CONTRAST)).toBeGreaterThanOrEqual(WCAG_AA_SMALL_TEXT);
   });
 });
+
+describe("console toasts clear the phone tab bar (ST-4725 WC-01)", () => {
+  // Sonner parks a bottom-positioned toaster 16px above the viewport edge on
+  // phones, straight over the fixed .con-tabbar, which is the only phone
+  // navigation.  The console lifts it from console.css, under lg only because the tab bar
+  // is lg:hidden.  The rule is unlayered and more specific than sonner's own
+  // [data-y-position=bottom] rule, so it wins without a prop on the root toaster.
+  it("lifts the bottom toaster above the tab bar, and only where the tab bar exists", () => {
+    const block = firstBlock(CONSOLE_CSS, "Toasts above the phone tab bar (WC-01)", ".ac-expand-toggle {");
+    expect(block).toMatch(
+      /@media \(max-width: 1023px\) \{\s*body:has\(\.console-root\) \[data-sonner-toaster\]\[data-y-position="bottom"\] \{\s*bottom: calc\(4\.5rem \+ env\(safe-area-inset-bottom, 0px\)\);\s*\}\s*\}\s*$/
+    );
+  });
+});
+
+describe("phone touch targets reach 44px (ST-4725 WC-06)", () => {
+  /** The rule block a marker starts, up to the double newline that closes it. */
+  const blockOf = (startMarker: string) => firstBlock(CONSOLE_CSS, startMarker, "\n}\n");
+
+  it("gives every checkbox row's label the coarse-pointer floor", () => {
+    expect(blockOf("Checkbox rows (ST-4725 WC-06)")).toMatch(
+      /\.console-root label:has\(> input\[type="checkbox"\]\) \{\s*min-height: 44px;\s*\}/
+    );
+  });
+
+  it("gives text-bearing chip buttons the floor, display chips none", () => {
+    expect(blockOf("Checkbox rows (ST-4725 WC-06)")).toMatch(
+      /button\.con-chip \{\s*min-height: 44px;\s*\}/
+    );
+    // A bare .con-chip (a display chip in cards and tables) is never in the floor list.
+    const coarse = CONSOLE_CSS.slice(CONSOLE_CSS.indexOf("Coarse-pointer (touch) 44px minimum target"), CONSOLE_CSS.indexOf("Checkbox rows (ST-4725 WC-06)"));
+    expect(coarse).not.toMatch(/^\s*\.con-chip \{/m);
+    expect(coarse).not.toMatch(/^\s*\.con-chip,/m);
+  });
+
+  it("gives boxed icon buttons the floor without adopting the borderless look", () => {
+    expect(blockOf("Checkbox rows (ST-4725 WC-06)")).toMatch(
+      /\.con-icon-btn-boxed \{\s*min-height: 44px;\s*min-width: 44px;\s*\}/
+    );
+  });
+
+  it("marks the shared IconButton with the floor class, keeping its box", () => {
+    const primitives = readFileSync(resolve(process.cwd(), "app/console/ui/primitives.tsx"), "utf8");
+    expect(primitives).toContain('"con-icon-btn-boxed inline-flex h-8 w-8 items-center justify-center');
+    // con-icon-btn itself is borderless; IconButton keeps its border and background.
+    const iconButton = primitives.slice(primitives.indexOf("export function IconButton"), primitives.indexOf("// ── Chip"));
+    expect(iconButton).not.toMatch(/con-icon-btn[^-]/);
+  });
+
+  it("sizes the broker rename controls as 44px icon buttons", () => {
+    const brokers = readFileSync(resolve(process.cwd(), "app/console/settings/brokers.tsx"), "utf8");
+    for (const label of ["Save name", "Cancel rename", "Rename account"]) {
+      expect(brokers, label).toMatch(new RegExp(`aria-label="${label}"[\\s\\S]{0,220}className="con-icon-btn h-11 w-11`));
+    }
+  });
+
+  it("uses the Activity tab classes for the scan tabs and the settings TOC chips", () => {
+    expect(readFileSync(resolve(process.cwd(), "app/console/scan/page.tsx"), "utf8")).toContain(
+      '"min-h-11 rounded-control px-3 text-[length:var(--con-fs-xs)] font-semibold transition-colors"'
+    );
+    // The Guardrails section chips floor both dimensions: "All" was 41px wide.
+    expect(readFileSync(resolve(process.cwd(), "app/console/guardrails/page.tsx"), "utf8")).toContain(
+      '"min-h-11 min-w-11 rounded-control px-3 text-[length:var(--con-fs-xs)] font-semibold"'
+    );
+    expect(readFileSync(resolve(process.cwd(), "app/console/settings/page.tsx"), "utf8")).toContain(
+      "inline-flex min-h-11 shrink-0 items-center rounded-full border px-3"
+    );
+  });
+
+  it("replaces the bare inline text buttons with ghost buttons", () => {
+    for (const [file, marker] of [
+      ["app/console/settings/page.tsx", "Retry"],
+      ["app/console/settings/api-keys.tsx", "Retry"],
+      ["app/console/components/readiness-checklist.tsx", "Dismiss"]
+    ] as const) {
+      const source = readFileSync(resolve(process.cwd(), file), "utf8");
+      // The marker is the text of a Btn (attributes may span lines), not a bare <button>.
+      expect(source, file).toMatch(new RegExp(`<Btn[\\s\\S]{0,200}>\\s*${marker}\\s*</Btn>`));
+      expect(source, file).not.toMatch(new RegExp(`<button[^>]*>\\s*${marker}\\s*</button>`));
+    }
+    expect(readFileSync(resolve(process.cwd(), "app/console/settings/page.tsx"), "utf8")).toMatch(
+      /<Btn\s+size="sm"\s+variant="ghost"\s+disabled=\{busy !== null\}\s+onClick=\{\(\) => void saveOne\(row\.id, null\)\}/
+    );
+  });
+
+  it("keeps the assistant's clear control and the get-a-key link at 44px", () => {
+    expect(readFileSync(resolve(process.cwd(), "app/console/assistant/chat.tsx"), "utf8")).toContain(
+      '"flex h-11 items-center gap-1 rounded-control border px-3'
+    );
+    expect(readFileSync(resolve(process.cwd(), "app/console/settings/api-keys.tsx"), "utf8")).toContain(
+      'className="inline-flex min-h-11 items-center text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-accent)] hover:underline"'
+    );
+  });
+});

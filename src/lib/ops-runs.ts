@@ -2308,9 +2308,7 @@ type CacheEntry = { expiresAt: number; value: unknown };
  *  single-flight map: the ops routes can sit in different route chunks, and a map per copy would
  *  build the same read once per copy. */
 declare global {
-  // eslint-disable-next-line no-var
   var __st4692OpsReadCache: Map<string, CacheEntry> | undefined;
-  // eslint-disable-next-line no-var
   var __st4692OpsReadInFlight: Map<string, Promise<unknown>> | undefined;
 }
 const opsReadCache: Map<string, CacheEntry> = (globalThis.__st4692OpsReadCache ??= new Map());

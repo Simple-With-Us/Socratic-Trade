@@ -194,7 +194,6 @@ const HYDE_SKIP_MAX_KEYS = 500;
 /** Pinned on `globalThis` so every copy of this module in a Next.js bundle shares one dedupe map,
  *  and a run whose deep symbols are reached from two route chunks still writes one row. */
 declare global {
-  // eslint-disable-next-line no-var
   var __st4692HydeSkipAudited: Map<string, number> | undefined;
 }
 const hydeSkipAudited: Map<string, number> = (globalThis.__st4692HydeSkipAudited ??= new Map());

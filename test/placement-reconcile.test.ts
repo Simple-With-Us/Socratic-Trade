@@ -14,8 +14,9 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
+import { normalizeSymbol } from "../src/lib/money";
 import type { BrokerGateway, EquityOrder, ExecutedOrder, MarketQuote, MarketScan, ReviewedOrder } from "../src/lib/types";
 
 vi.mock("../src/lib/vector-db", () => ({
@@ -95,6 +96,10 @@ let getEquityOrdersThrowsAfterPlacement = false;
 // conservative case (Robinhood-like, terminal inclusion unverified) sets it false so an absent order
 // stays 'placing' + uncertain instead of being wrongly declared not_placed.
 let authoritativeOrderList = true;
+// What the mocked broker's tradability lookup answers (ST-4728 BM-01): "tradable" (the default)
+// returns an explicit entry for every requested symbol, "failed" returns no entry at all (a failed
+// lookup), and "refused" returns an explicit `{ tradable: false }` verdict.
+let tradabilityOutcome: "tradable" | "failed" | "refused" = "tradable";
 
 const placeImpl = async (input: { refId: string }): Promise<ExecutedOrder> => {
   capturedRefId = input.refId;
@@ -128,8 +133,17 @@ function makeGateway() {
     getEquityPositions: async () => [],
     getEquityOrders,
     getEquityQuotes: async () => ({ AAPL: { bid: 199, ask: 200, asOf: new Date().toISOString() } }),
-    getEquityTradability: async (_acc: string, symbols: string[]) =>
-      Object.fromEntries(symbols.map((s) => [s, { tradable: true, fractional: true }])),
+    getEquityTradability: async (_acc: string, symbols: string[]) => {
+      // Real adapters key the record by normalized symbol (alpaca.ts/robinhood.ts), so the mock must
+      // too: a stored proposal whose symbol is not normalized then exercises the lookup faithfully.
+      if (tradabilityOutcome === "failed") return {};
+      if (tradabilityOutcome === "refused") {
+        return Object.fromEntries(
+          symbols.map((s) => [normalizeSymbol(s), { tradable: false, fractional: false, reason: "Symbol is not tradable on this exchange." }])
+        );
+      }
+      return Object.fromEntries(symbols.map((s) => [normalizeSymbol(s), { tradable: true, fractional: true }]));
+    },
     reviewEquityOrder: vi.fn(async (i) => echoReview(i)),
     placeEquityOrder,
     cancelEquityOrder: async () => ({ ok: true })
@@ -159,7 +173,10 @@ vi.mock("../src/lib/broker", async (importOriginal) => {
   return { ...actual, getBrokerGateway: () => makeGateway() };
 });
 
-async function seedApprovedProposal(userId: string, opts?: { stopPlan?: { style: "fixed"; rationale?: string }; omitReferencePrice?: boolean }): Promise<string> {
+async function seedApprovedProposal(
+  userId: string,
+  opts?: { stopPlan?: { style: "fixed"; rationale?: string }; omitReferencePrice?: boolean; symbol?: string }
+): Promise<string> {
   const { upsertConnectedAccount, setPolicy, insertProposal } = await import("../src/lib/db");
   upsertConnectedAccount({
     id: "acc-reconcile-test",
@@ -189,7 +206,7 @@ async function seedApprovedProposal(userId: string, opts?: { stopPlan?: { style:
     accountNumber: ACCOUNT,
     userId,
     proposal: {
-      symbol: "AAPL",
+      symbol: opts?.symbol ?? "AAPL",
       side: "buy",
       type: "market",
       quantity: 1, // 1 @ ~$200 stays under the NAV-derived $250 per-order / 25% position caps
@@ -215,6 +232,7 @@ beforeEach(() => {
   postPlacementOrders = [];
   getEquityOrdersThrowsAfterPlacement = false;
   authoritativeOrderList = true;
+  tradabilityOutcome = "tradable";
   placeEquityOrder.mockReset();
   placeEquityOrder.mockImplementation(placeImpl);
   getEquityOrders.mockReset();
@@ -222,6 +240,12 @@ beforeEach(() => {
   // Deterministic booked price for the recovered fill (the paper cost model would nudge it).
   process.env.PAPER_EXECUTION_COST_MODEL = "off";
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-placement-reconcile-${randomUUID()}.db`)}`;
+});
+
+afterEach(() => {
+  // The shared tradability override is restored right after the test that set it, not just
+  // before the next one (Kody review 4810180397).
+  tradabilityOutcome = "tradable";
 });
 
 function brokerOrder(over: Partial<EquityOrder>): EquityOrder {
@@ -933,5 +957,71 @@ describe("inline placement-error reconciliation via executeProposal", () => {
     const uncertain = notifs.find((n) => n.type === "run_failed" && (n.payload as Record<string, unknown>).reconcile === "uncertain");
     expect(uncertain).toBeTruthy();
     expect(uncertain?.title).toContain("verify with broker");
+  });
+});
+
+describe("tradability lookup: a failed read is not a broker refusal (ST-4728 BM-01)", () => {
+  it("no entry for the symbol leaves the approved card proposed, places nothing and throws retryable", async () => {
+    const userId = `tradability-failed-${randomUUID()}`;
+    const proposalId = await seedApprovedProposal(userId);
+    tradabilityOutcome = "failed";
+
+    const { executeProposal } = await import("../src/lib/strategy");
+    const { getProposal, listAudit, listNotificationEvents } = await import("../src/lib/db");
+    const { resolvePlacementOutcome } = await import("../src/lib/placement-outcome");
+
+    const thrown: Error = await executeProposal(proposalId, userId).then(
+      (v) => { throw new Error(`expected throw, got ${JSON.stringify(v)}`); },
+      (e) => e
+    );
+    // The route edges classify by this marker, exactly as for the other pre-claim broker read failures.
+    expect(thrown.message).toMatch(/safe to retry/);
+    expect(thrown.message).toMatch(/tradability lookup for AAPL failed/);
+    expect(resolvePlacementOutcome({ status: "error", reasons: [thrown.message] }).outcome).toBe("retryable");
+
+    // No status write, no block notification, no "blocked" approval audit, and nothing placed.
+    expect(getProposal(proposalId, userId)?.status).toBe("proposed");
+    expect(getProposal(proposalId, userId)?.decision).toMatchObject({ approved: true });
+    expect(placeEquityOrder).not.toHaveBeenCalled();
+    expect(listNotificationEvents(userId).some((n) => n.type === "block")).toBe(false);
+    const approvalAudits = listAudit(500, userId).filter((row) => row.kind === "proposal_approved");
+    expect(approvalAudits.map((row) => (row.payload as { result?: string }).result)).not.toContain("blocked");
+  });
+
+  it("an explicit tradable: false answer still blocks the approved card as before", async () => {
+    const userId = `tradability-refused-${randomUUID()}`;
+    const proposalId = await seedApprovedProposal(userId);
+    tradabilityOutcome = "refused";
+
+    const { executeProposal } = await import("../src/lib/strategy");
+    const { getProposal, listNotificationEvents } = await import("../src/lib/db");
+
+    await expect(executeProposal(proposalId, userId)).rejects.toThrow("Symbol is not tradable on this exchange.");
+    expect(getProposal(proposalId, userId)?.status).toBe("blocked");
+    expect(placeEquityOrder).not.toHaveBeenCalled();
+    const block = listNotificationEvents(userId).find((n) => n.type === "block");
+    expect(block?.title).toContain("AAPL blocked");
+    expect((block?.payload as Record<string, unknown> | undefined)?.reason).toBe("Symbol is not tradable on this exchange.");
+  });
+
+  // Kody review 4809593312: the tradability record is keyed by normalized symbol, so a stored
+  // proposal whose symbol is not normalized must index the lookup with normalizeSymbol — otherwise
+  // a SUCCESSFUL broker lookup reads as a retryable failure and the order never places.
+  it("a stored non-normalized symbol still finds its normalized tradability entry and places", async () => {
+    const userId = `tradability-raw-symbol-${randomUUID()}`;
+    const proposalId = await seedApprovedProposal(userId, { symbol: "aapl" });
+    getEquityOrders.mockImplementation(async () => {
+      if (!placementAttempted) return [];
+      return [brokerOrder({ clientOrderId: capturedRefId, state: "accepted" })];
+    });
+
+    const { executeProposal } = await import("../src/lib/strategy");
+    const { getProposal } = await import("../src/lib/db");
+
+    const result = await executeProposal(proposalId, userId);
+
+    expect(result.status).toBe("placed");
+    expect(getProposal(proposalId, userId)?.status).toBe("placed");
+    expect(placeEquityOrder).toHaveBeenCalledTimes(1);
   });
 });
