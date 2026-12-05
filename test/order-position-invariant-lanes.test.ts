@@ -337,4 +337,149 @@ describe("autopilot lane — a failed placement-time position read", () => {
     expect(kinds).toContain("order_not_placed_position_unverified");
     expect(kinds).not.toContain("order_blocked_live_preflight");
   }, 180_000);
+
+  // ST-4728 BM-01: same fixture as the test above, with the broker's tradability lookup answering
+  // `answer` instead of its default "every symbol tradable".
+  type TradabilityAnswer = Record<string, { tradable: boolean; fractional: boolean; reason?: string }>;
+  async function runAutopilotWithTradability(answer: TradabilityAnswer) {
+    const userId = `invariant-autopilot-tradability-${randomUUID()}`;
+    vi.stubEnv("OPENROUTER_API_KEY", "test-openai-key");
+    vi.stubEnv("GEMINI_API_KEY", "test-gemini-key");
+    vi.stubEnv("AGENTIC_TEST_FORCE_TRADING_DAY", "1");
+    const bullProposal = {
+      symbol: "AAPL",
+      side: "buy",
+      type: "market",
+      dollarAmount: 1000,
+      timeInForce: "gfd",
+      marketHours: "regular_hours",
+      rationale: "Bull thesis for AAPL — position-invariant lane test",
+      tradeThesisTag: "Momentum-Breakout",
+      confidenceScore: 85
+    };
+    const chat = (content: unknown) =>
+      new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.includes("openrouter.ai") || href.includes("api.openai.com")) {
+        const body = String(init?.body ?? "");
+        if (body.includes("Red Team Risk Agent") || body.includes("rigorously critique")) {
+          return chat({ verdict: "approve", reason: "Lane fixture looks fine." });
+        }
+        return chat({ proposals: [bullProposal] });
+      }
+      if (href.includes("nasdaq.com")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              asof: "2026-06-15",
+              table: {
+                rows: [
+                  {
+                    symbol: "AAPL",
+                    lastsale: "$200",
+                    pctchange: "1%",
+                    volume: "1000000",
+                    marketCap: "3000000000000",
+                    sector: "Technology",
+                    industry: "Consumer Electronics"
+                  }
+                ]
+              }
+            }
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const { getTestGateway } = await import("../src/lib/robinhood");
+    gatewayFactory.current = (_policy, uid) => {
+      const base = getTestGateway(uid);
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (prop === "getEquityTradability") return async () => answer;
+          return Reflect.get(target, prop, receiver);
+        }
+      });
+    };
+
+    const { setActiveConnectedAccount, setPolicy, upsertConnectedAccount, upsertUserApiKey } = await import("../src/lib/db");
+    upsertUserApiKey(userId, "openrouter", "test-openai-key", "position invariant lane fixture");
+    const accountId = randomUUID();
+    upsertConnectedAccount({
+      id: accountId,
+      userId,
+      broker: "test",
+      environment: "paper",
+      accountNumber: "TEST",
+      label: "Position invariant autopilot lane",
+      isActive: true
+    });
+    setActiveConnectedAccount(accountId, userId);
+    setPolicy(
+      {
+        ...DEFAULT_POLICY,
+        connectedAccountId: accountId,
+        accountNumber: "TEST",
+        activeBroker: "test",
+        systemState: "active",
+        strategyAuthority: "decide",
+        includedIndices: [],
+        additionalSymbols: ["AAPL"],
+        llmModel: "openai/gpt-4.1-mini",
+        redTeamLlmModel: "openai/gpt-4.1-mini",
+        maxOrderPctOfNav: 100,
+        maxDailyNotional: 400_000,
+        maxDailyPctOfNav: 0,
+        maxSymbolExposurePct: 100,
+        maxGrossExposurePct: 1000,
+        maxNetExposurePct: 1000
+      },
+      userId,
+      accountId
+    );
+
+    const { runStrategyOnce } = await import("../src/lib/strategy");
+    const run = await runStrategyOnce(userId, { manual: false, connectedAccountId: accountId });
+    return { run, userId };
+  }
+
+  it("a tradability lookup that returns no entry skips the symbol for the run and writes no blocked row (ST-4728 BM-01)", async () => {
+    const { run, userId } = await runAutopilotWithTradability({});
+    const { listAudit, listNotificationEvents, listRecentProposals } = await import("../src/lib/db");
+
+    expect(run.status).toBe("completed");
+    expect(run.proposals.find((p) => p.proposal.symbol === "AAPL")).toMatchObject({
+      status: "error",
+      reasons: [expect.stringMatching(/safe to retry.*tradability lookup for AAPL failed/)]
+    });
+    // The skipped proposal IS persisted (run-ledger doctrine: every considered proposal is recorded),
+    // so the id in the run evidence resolves (Kody review 4809519145).
+    const skippedRow = listRecentProposals("TEST", 100, userId).find((row) => row.proposal.symbol === "AAPL");
+    expect(skippedRow).toMatchObject({ id: run.proposals.find((p) => p.proposal.symbol === "AAPL")?.id, status: "error" });
+    const skipped = listAudit(500, userId).filter((entry) => entry.kind === "order_skipped_tradability_lookup_failed");
+    expect(skipped.map((entry) => (entry.payload as Record<string, unknown>).phase)).toEqual(["placement"]);
+    expect(listNotificationEvents(userId).some((n) => n.type === "block")).toBe(false);
+  }, 180_000);
+
+  it("an explicit tradable: false answer still writes the blocked run proposal", async () => {
+    const { run, userId } = await runAutopilotWithTradability({
+      AAPL: { tradable: false, fractional: false, reason: "Symbol is not tradable on this exchange." }
+    });
+    const { listAudit, listNotificationEvents, listRecentProposals } = await import("../src/lib/db");
+
+    expect(run.status).toBe("completed");
+    expect(listRecentProposals("TEST", 100, userId).find((row) => row.proposal.symbol === "AAPL")).toMatchObject({ status: "blocked" });
+    expect(run.proposals.find((p) => p.proposal.symbol === "AAPL")).toMatchObject({
+      status: "blocked",
+      reasons: ["Symbol is not tradable on this exchange."]
+    });
+    expect(listNotificationEvents(userId).some((n) => n.type === "block")).toBe(true);
+    expect(listAudit(500, userId).some((entry) => entry.kind === "order_skipped_tradability_lookup_failed")).toBe(false);
+  }, 180_000);
 });

@@ -3905,6 +3905,44 @@ const MIGRATIONS: Migration[] = [
         );
       `);
     }
+  },
+  {
+    // ST-4728 (BM-08): findFillEventByBrokerOrderId filters on user_id, account_number and
+    // broker_order_id, and every fill_events index before this one led with user_id,
+    // account_number and then execution_mode/symbol/filled_at — so the per-tick pending-fill
+    // reconcile and the stale-placement sweep read every fill the account has, row by row.
+    // Purely additive, idempotent.
+    version: 114,
+    name: "fill_events_account_broker_order_index",
+    up: (database) => {
+      if (!tableExists(database, "fill_events")) return;
+      database.exec("CREATE INDEX IF NOT EXISTS idx_fill_events_account_broker_order ON fill_events (user_id, account_number, broker_order_id)");
+    }
+  },
+  {
+    // ST-4728 (BM-08): listFillEventsByProposalId filters on user_id and proposal_id, and no
+    // earlier index carries proposal_id (the partial unique indexes cannot serve it because the
+    // query does not repeat their WHERE condition). Same hot path as v114. Purely additive,
+    // idempotent.
+    version: 115,
+    name: "fill_events_user_proposal_index",
+    up: (database) => {
+      if (!tableExists(database, "fill_events")) return;
+      database.exec("CREATE INDEX IF NOT EXISTS idx_fill_events_user_proposal ON fill_events (user_id, proposal_id, filled_at)");
+    }
+  },
+  {
+    // ST-4728 (BM-09): the provenance probe chain and the Orders dashboard's order-role match
+    // select from trade_proposals by user_id, account_number and ref_id; no earlier index carries
+    // ref_id, so both stopped on the (user_id, account_number) prefix and read every proposal the
+    // account has, per working order per tick / per dashboard refresh. Purely additive,
+    // idempotent. (Narrowing loadOrderRoleContexts to the working orders' ref ids is deferred.)
+    version: 116,
+    name: "trade_proposals_user_account_ref_index",
+    up: (database) => {
+      if (!tableExists(database, "trade_proposals")) return;
+      database.exec("CREATE INDEX IF NOT EXISTS idx_trade_proposals_user_account_ref ON trade_proposals (user_id, account_number, ref_id)");
+    }
   }
 ];
 
