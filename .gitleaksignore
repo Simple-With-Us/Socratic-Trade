@@ -119,3 +119,9 @@ ad319b35c0b9d8b1b0cf731b03ba1cf3b77af636:test/write-route-rate-limits.test.ts:ge
 becf95dd74dd006ea9d2d6a231f778f08d54a0f6:test/massive-cache-eviction.test.ts:generic-api-key:12
 becf95dd74dd006ea9d2d6a231f778f08d54a0f6:test/cache-provenance.test.ts:generic-api-key:677
 becf95dd74dd006ea9d2d6a231f778f08d54a0f6:test/macro-live-vix.test.ts:generic-api-key:248
+
+# The ignore file's own first fingerprint line contains a 40-hex commit hash, which
+# the generic-api-key rule flags at the commit that appended it (a self-referential
+# false positive; gitleaks scans the whole PR range, so a later reword does not
+# clear a finding from an earlier commit in the range).
+a8cf4d23149a6d70fda568988805b5bafab7efa8:.gitleaksignore:generic-api-key:116
