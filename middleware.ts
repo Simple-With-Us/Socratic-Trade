@@ -59,6 +59,7 @@ import { isLiveBootstrap } from "./src/lib/auth-secret-guard";
 import { landingPageEnabled } from "./src/lib/landing-page";
 import { CANONICAL_HOST, isAltDomainHost, isMarketingHost } from "./src/lib/marketing-hosts";
 import { adminHostRedirect } from "./app/admin/nav-paths";
+import { accessDeniedPath, ACCESS_DENIED_REASONS } from "./app/access-denied/reasons";
 import {
   cspEnabled,
   generateCspNonce,
@@ -633,7 +634,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
       return secure(
         pathname.startsWith("/api/")
           ? new NextResponse("Forbidden", { status: 403 })
-          : NextResponse.redirect(new URL("/access-denied?reason=not-allowlisted", req.url))
+          : NextResponse.redirect(new URL(accessDeniedPath(ACCESS_DENIED_REASONS.notAllowlisted), req.url))
       );
     }
   } else if (pathname.startsWith("/api/admin/") && (req.headers.has("x-admin-token") || (req.headers.get("authorization") ?? "").trim().toLowerCase().startsWith("bearer "))) {
@@ -674,7 +675,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
   // start without a real identity source, and the Source 3 branch above is additionally guarded by
   // `!isLiveBootstrap()`. It only preserves local development, where auth is unconfigured by design.
   if (isAdminPagePath(pathname) && !isAdminEmail(trustedEmail)) {
-    return secure(NextResponse.redirect(new URL("/access-denied?reason=not-admin", req.url)));
+    return secure(NextResponse.redirect(new URL(accessDeniedPath(ACCESS_DENIED_REASONS.notAdmin), req.url)));
   }
 
   // Strip spoofable client-supplied identity hints, then forward the resolved identity + provenance.

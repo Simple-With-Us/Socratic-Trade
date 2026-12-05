@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { AccessDeniedBody } from "./access-denied-body";
-import { AccessDeniedReasonSchema, accessDeniedView } from "./access-denied-view";
+import { accessDeniedView } from "./access-denied-view";
+import { AccessDeniedReasonSchema } from "./reasons";
 
 // ST-4724: the reason arrives in the query string, as the error code does on
 // /login, so the page is dynamic and picks its copy at request time. The view

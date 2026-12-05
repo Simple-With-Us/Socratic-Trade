@@ -1,6 +1,6 @@
-import { z } from "zod";
 import { loginErrorSentences } from "@/lib/auth/login-error";
 import { SENTENCE_GAP } from "../console/lib/format";
+import { ACCESS_DENIED_REASONS } from "./reasons";
 
 // ST-4724: the middleware sends a signed-in visitor to /access-denied for two
 // different reasons, and the page used to give both of them the allowlist
@@ -14,11 +14,6 @@ const REQUEST_ACCESS_HREF =
   "mailto:mail@jays.services?subject=Socratic%20Trade%20access";
 
 const SWITCH_ACCOUNT = { label: "Switch Account", href: "/logout" };
-
-/** ST-4724 review: only these reasons are ever in the query string, because
- *  only middleware.ts puts them there. Anything else (absent, unknown, junk)
- *  is not a reason the app issued and renders the generic default view. */
-export const AccessDeniedReasonSchema = z.enum(["not-admin", "not-allowlisted"]);
 
 export interface AccessDeniedAction {
   label: string;
@@ -34,7 +29,7 @@ export interface AccessDeniedView {
  *  The reason is unverified query data, so the copy offers exits conditionally
  *  and asserts nothing about what the visitor's account can or cannot do. */
 export function accessDeniedView(reason: unknown): AccessDeniedView {
-  if (reason === "not-admin") {
+  if (reason === ACCESS_DENIED_REASONS.notAdmin) {
     return {
       paragraph: [
         "This page is limited to operators.",

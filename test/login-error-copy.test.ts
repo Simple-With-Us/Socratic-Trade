@@ -4,7 +4,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { AccessDeniedBody } from "../app/access-denied/access-denied-body";
-import { AccessDeniedReasonSchema, accessDeniedView } from "../app/access-denied/access-denied-view";
+import { accessDeniedView } from "../app/access-denied/access-denied-view";
+import { AccessDeniedReasonSchema, ACCESS_DENIED_REASONS, accessDeniedPath } from "../app/access-denied/reasons";
 import { loginErrorSentences } from "../src/lib/auth/login-error";
 
 describe("loginErrorSentences (Auth.js ?error= on /login)", () => {
@@ -91,6 +92,22 @@ describe("access-denied page (ST-4724)", () => {
       expect(JSON.stringify(view)).not.toContain("script");
     }
   );
+
+  it("writes and reads the reasons through one shared module, so they cannot drift", () => {
+    // Middleware builds both redirects through the shared helper with the
+    // shared constants; the raw query form appears nowhere in its source.
+    const middleware = readFileSync(resolve("middleware.ts"), "utf8");
+    expect(middleware).toContain("accessDeniedPath(ACCESS_DENIED_REASONS.notAllowlisted)");
+    expect(middleware).toContain("accessDeniedPath(ACCESS_DENIED_REASONS.notAdmin)");
+    expect(middleware).not.toContain("/access-denied?reason=");
+    // The enum is exactly the two reasons the middleware can issue, and the
+    // helper renders each into the query form the page parses.
+    expect(AccessDeniedReasonSchema.options).toEqual(["not-admin", "not-allowlisted"]);
+    for (const reason of Object.values(ACCESS_DENIED_REASONS)) {
+      expect(accessDeniedPath(reason)).toBe(`/access-denied?reason=${reason}`);
+      expect(AccessDeniedReasonSchema.safeParse(reason).success).toBe(true);
+    }
+  });
 
   it("narrows only the reasons the middleware issues, so junk renders the default view", () => {
     expect(AccessDeniedReasonSchema.safeParse("not-admin").success).toBe(true);
