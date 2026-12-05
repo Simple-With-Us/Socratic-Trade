@@ -210,6 +210,13 @@ enum AppFormat {
         return sentence.prefix(1).uppercased() + String(sentence.dropFirst())
     }
 
+    /// The unit a position's quantity is spoken in — whole numbers are shares, a fractional
+    /// quantity reads "units" so VoiceOver never announces "0.5 shares" for a crypto
+    /// position (the wire's Position slice carries no instrument field to key on).
+    static func positionQuantityUnit(_ quantity: Double) -> String {
+        quantity.truncatingRemainder(dividingBy: 1) == 0 ? "shares" : "units"
+    }
+
     /// Red Team failure-kind slug → console wording (src/lib/red-team-routing.ts
     /// `describeRedTeamFailureKind`): "not configured", "provider error", …, else "unavailable".
     static func redTeamFailureKindLabel(_ failureKind: String?) -> String {

@@ -162,7 +162,7 @@ private struct PositionRow: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("\(position.symbol) position, \(AppFormat.number(position.quantity)) shares, worth \(AppFormat.money(position.marketValue))")
+        .accessibilityLabel("\(position.symbol) position, \(AppFormat.number(position.quantity)) \(AppFormat.positionQuantityUnit(position.quantity)), worth \(AppFormat.money(position.marketValue))")
         .accessibilityHint("Opens position and company details")
     }
 }
