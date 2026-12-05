@@ -1,3 +1,4 @@
+import "server-only";
 import { z } from "zod";
 import { dataSourceFetch } from "./data-source-fetch";
 import { resolveApiKeyWithSource, type ApiKeySource } from "./db";
