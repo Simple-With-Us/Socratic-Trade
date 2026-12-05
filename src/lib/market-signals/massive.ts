@@ -107,6 +107,11 @@ export function clearMassiveRestBudgetForTests(): void {
   newsCache.clear();
 }
 
+/** Test seam: live entry counts of the two TTL caches (BD-07 eviction). */
+export function massiveCacheSizeForTests(): { groupedBars: number; news: number } {
+  return { groupedBars: groupedBarsCache.size, news: newsCache.size };
+}
+
 export interface GroupedDailyBar { ticker: string; open?: number; high?: number; low?: number; close: number; volume?: number; vwap?: number }
 
 function fetchGroupedBarsLocal(date: string): GroupedDailyBar[] | null {
@@ -164,6 +169,9 @@ export async function fetchGroupedBarsRest(date: string, userId?: string): Promi
   const cached = groupedBarsCache.get(cacheKey);
   const now = Date.now();
   if (cached && cached.expiresAt > now) return cached.data;
+  // An expired entry holds a full-market bar array: drop it on the stale hit, as the query-embed
+  // cache does (BD-07).
+  if (cached) groupedBarsCache.delete(cacheKey);
   if (!reserveMassiveRestCall()) return null;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20000);
@@ -239,6 +247,8 @@ export async function fetchMassiveNews(limit = 8, userId?: string): Promise<Mark
   const cacheKey = `${userId ?? "local"}:${limit}`;
   const cached = newsCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.data;
+  // Drop the expired entry on the stale hit instead of leaving dead weight (BD-07).
+  if (cached) newsCache.delete(cacheKey);
   if (!reserveMassiveRestCall(now)) return cached?.data ?? [];
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);

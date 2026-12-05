@@ -669,7 +669,6 @@ export const OPS_AUDIT_KINDS = new Set([
   "due_jobs_intraday_sample_drain",
   "vector_store",
   "recoverable_issue",
-  "llm_cache_usage",
   // Corpus ingest/embed receipts (#2553a): a 10-K backlog drain used to open TODAY with ~30
   // "Sec filing ingest" cards plus per-cycle "Disclosure rag embed" rows before any trading
   // event. None of these carry a runId/proposalId, so each rendered as its own standalone card

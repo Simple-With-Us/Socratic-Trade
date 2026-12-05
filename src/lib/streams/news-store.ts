@@ -13,6 +13,9 @@ interface StoredNews {
 
 const MAX_HEADLINES = 5;
 const SEEN_CAP = 200;
+// The opt-in stream subscribes to the whole market and records every tagged ticker, so the map
+// needs a hard cap as well as per-entry staleness (BD-07).
+const MAX_ENTRIES = 500;
 
 const globalForNews = globalThis as unknown as { __newsStore?: Map<string, StoredNews> };
 const store: Map<string, StoredNews> = globalForNews.__newsStore ?? (globalForNews.__newsStore = new Map());
@@ -40,13 +43,35 @@ export function recordStreamedArticle(symbols: string[], headline: string, id: s
     if (entry.seen.size > SEEN_CAP) entry.seen = new Set(Array.from(entry.seen).slice(-Math.floor(SEEN_CAP / 2)));
     entry.updatedAt = now;
   }
+  enforceEntryCap();
+}
+
+/** Drop the oldest-updated entries past the cap so tickers seen once cannot live forever. */
+function enforceEntryCap(): void {
+  while (store.size > MAX_ENTRIES) {
+    let oldestKey: string | null = null;
+    let oldestAt = Infinity;
+    for (const [key, entry] of store) {
+      if (entry.updatedAt < oldestAt) {
+        oldestAt = entry.updatedAt;
+        oldestKey = key;
+      }
+    }
+    if (!oldestKey) break;
+    store.delete(oldestKey);
+  }
 }
 
 /** Fresh streamed headlines for a symbol, or undefined when absent/stale. */
 export function getStreamedHeadlines(symbol: string, maxAgeMs: number): string[] | undefined {
-  const entry = store.get(String(symbol).trim().toUpperCase());
+  const key = String(symbol).trim().toUpperCase();
+  const entry = store.get(key);
   if (!entry) return undefined;
-  if (Date.now() - entry.updatedAt > maxAgeMs) return undefined;
+  if (Date.now() - entry.updatedAt > maxAgeMs) {
+    // A stale entry is dead weight on a long-lived shared process: drop it on read (BD-07).
+    store.delete(key);
+    return undefined;
+  }
   return entry.headlines.length > 0 ? [...entry.headlines] : undefined;
 }
 

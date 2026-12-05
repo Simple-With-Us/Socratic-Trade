@@ -69,13 +69,15 @@ async function fetchFFFile(file: string): Promise<ParsedFactors | null> {
   const timeout = setTimeout(() => controller.abort(), 12000);
   try {
     const res = await fetch(`${FF_BASE}/${file}`, { cache: "no-store", signal: controller.signal });
-    clearTimeout(timeout);
     if (!res.ok) return null;
     const buf = Buffer.from(await res.arrayBuffer());
     return parseFamaFrenchDaily(unzipSingleFile(buf));
   } catch {
-    clearTimeout(timeout);
     return null;
+  } finally {
+    // The budget covers the body read too: a stalled zip download cannot hold the parse past the
+    // timeout (BD-06).
+    clearTimeout(timeout);
   }
 }
 

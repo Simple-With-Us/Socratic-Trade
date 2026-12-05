@@ -3,6 +3,7 @@ import { dataSourceFetch } from "./data-source-fetch";
 import { resolveApiKeyWithSource, type ApiKeySource } from "./db";
 import { apiCircuitBreakerShouldSkip } from "./api-circuit-breaker";
 import { logApiHealth } from "./db-health";
+import { scrubProviderErrorText } from "./provider-rate-limit";
 import { expiresAtRespectingMarketClose } from "./market-hours";
 import { BROWSER_UA } from "./web-sources/http";
 import { fetchTreasuryYieldCurve } from "./market-signals/treasury";
@@ -217,6 +218,25 @@ function writeMacroCache(scope: MacroCacheScope, userId: string | undefined, dat
 }
 
 const CACHE_TTL_MS = 24 * 60 * 60_000; // Macro data moves slowly; cache 24h
+// Short TTLs for incomplete results, so a failed or partial refresh recovers on the next caller
+// instead of being pinned for the day (BD-04).   expiresAtRespectingMarketClose may still
+// extend a short TTL across a weekend closure; a mid-week lapse uses the value below as written.
+const PARTIAL_MACRO_TTL_MS = 15 * 60_000; // some FRED series blanked
+const FAILED_MACRO_TTL_MS = 5 * 60_000; // every source failed (all blank)
+const NULL_LIVE_VIX_TTL_MS = 60_000; // failed live-VIX reading, on the lane breaker's backoff scale
+
+// The 19 FRED-suite fields a keyed fetch fills; every one non-blank marks the snapshot complete.
+const FRED_SUITE_FIELDS = [
+  "fedFundsRate", "dgs3moTreasury", "dgs2Treasury", "dgs10Treasury", "inflationExpectation10y",
+  "cpiInflation", "corePCE", "realGDPGrowth", "unemploymentRate", "initialClaims", "m2MoneySupply",
+  "m2GrowthYoY", "hyCreditSpread", "usdIndex", "wtiOil", "housingStarts", "consumerSentiment",
+  "vix", "vix3m"
+] as const satisfies readonly (keyof MacroData)[];
+
+// Concurrent cache misses share one refresh per cache scope (BD-04): the scheduler runs several
+// account runs at once, and each miss used to fan out the same ~20 FRED requests.
+const inFlightMacroFetches = new Map<string, Promise<MacroData>>();
+let inFlightLiveVix: Promise<{ vix: number | null; asOf: string | null }> | null = null;
 
 export async function fetchMacroData(userId?: string): Promise<MacroData> {
   const now = Date.now();
@@ -226,6 +246,21 @@ export async function fetchMacroData(userId?: string): Promise<MacroData> {
   const cached = readMacroCache(scope, userId, now);
   if (cached) return cached;
 
+  const flightKey = `${scope}:${userId ?? ""}`;
+  const pending = inFlightMacroFetches.get(flightKey);
+  if (pending) return pending;
+
+  const refresh = refreshMacroData(scope, userId, now);
+  inFlightMacroFetches.set(flightKey, refresh);
+  const clearFlight = () => {
+    if (inFlightMacroFetches.get(flightKey) === refresh) inFlightMacroFetches.delete(flightKey);
+  };
+  // Both handlers attach to the original promise: a rejected finally() child would be unobserved.
+  void refresh.then(clearFlight, clearFlight);
+  return refresh;
+}
+
+async function refreshMacroData(scope: MacroCacheScope, userId: string | undefined, now: number): Promise<MacroData> {
   const apiKey = resolveApiKeyWithSource("fred", userId).key;
   if (!apiKey) {
     // No FRED key for the full FRED suite — take the key-free fallback path.
@@ -337,7 +372,15 @@ export async function fetchMacroData(userId?: string): Promise<MacroData> {
       fetchedAt
     };
 
-    writeMacroCache(scope, userId, data, expiresAtRespectingMarketClose(new Date(now), CACHE_TTL_MS));
+    // A complete suite keeps the full 24h; a snapshot with blanked series gets a short TTL so the
+    // missing fields recover on the next refresh instead of staying blank all day (BD-04).
+    const completeSuite = FRED_SUITE_FIELDS.every((field) => data[field] !== "");
+    writeMacroCache(
+      scope,
+      userId,
+      data,
+      expiresAtRespectingMarketClose(new Date(now), completeSuite ? CACHE_TTL_MS : PARTIAL_MACRO_TTL_MS)
+    );
     return data;
   } catch (error) {
     console.error("[macro] failed to fetch macroeconomic data:", error);
@@ -375,7 +418,9 @@ async function fetchVixOnlyFallback(scope: MacroCacheScope, userId: string | und
   if (!anyLive) {
     // Every keyless source failed — everything blank ("unavailable") so the regime stays Unknown.
     const fallback = { ...BLANK_MACRO };
-    writeMacroCache(scope, userId, fallback, expiresAtRespectingMarketClose(new Date(now), CACHE_TTL_MS));
+    // All blank: a short TTL, so the next caller retries within minutes instead of serving the
+    // dead snapshot for the day (BD-04).
+    writeMacroCache(scope, userId, fallback, expiresAtRespectingMarketClose(new Date(now), FAILED_MACRO_TTL_MS));
     return fallback;
   }
   const fieldSources: NonNullable<MacroData["fieldSources"]> = {};
@@ -431,6 +476,8 @@ export function clearMacroCacheForTests(): void {
   sharedMacroCache.entry = null;
   privateMacroCache.clear();
   liveVixCache.entry = null;
+  inFlightMacroFetches.clear();
+  inFlightLiveVix = null;
 }
 
 // ── Keyless ^VIX cascade ──────────────────────────────────────────────────────
@@ -507,39 +554,41 @@ async function fetchVixLane(
     for (let attempt = 0; attempt < VIX_LANE_429_MAX_ATTEMPTS; attempt++) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), VIX_LANE_TIMEOUT_MS);
-      let res: Response;
       try {
-        res = await dataSourceFetch(url, {
+        const res = await dataSourceFetch(url, {
           cache: "no-store",
           signal: controller.signal,
           headers: { "user-agent": BROWSER_UA, accept }
         }, { service: lane });
+        if (res.status === 429 && attempt < VIX_LANE_429_MAX_ATTEMPTS - 1) {
+          // Intermediate 429: no health row (same posture as fetchWithRetry) — only the final
+          // attempt records so retries don't invent a hard consecutive-failure streak.
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.min(4000, VIX_LANE_429_BASE_BACKOFF_MS * 2 ** attempt))
+          );
+          continue;
+        }
+        if (!res.ok) {
+          log(false, `HTTP ${res.status}`, isSoftVixLaneStatus(lane, res.status));
+          return null;
+        }
+        const value = await parse(res);
+        // A 200 with no usable VIX value still counts against the lane's health: from this module's
+        // perspective the endpoint is not serving the reading we need.
+        log(value !== null, value === null ? "no usable VIX value in response" : undefined);
+        return value;
       } finally {
+        // The budget now also covers the body read: a server that answers and then stalls cannot
+        // hold parse() past the lane timeout (BD-06).
         clearTimeout(timeout);
       }
-      if (res.status === 429 && attempt < VIX_LANE_429_MAX_ATTEMPTS - 1) {
-        // Intermediate 429: no health row (same posture as fetchWithRetry) — only the final
-        // attempt records so retries don't invent a hard consecutive-failure streak.
-        await new Promise((resolve) =>
-          setTimeout(resolve, Math.min(4000, VIX_LANE_429_BASE_BACKOFF_MS * 2 ** attempt))
-        );
-        continue;
-      }
-      if (!res.ok) {
-        log(false, `HTTP ${res.status}`, isSoftVixLaneStatus(lane, res.status));
-        return null;
-      }
-      const value = await parse(res);
-      // A 200 with no usable VIX value still counts against the lane's health: from this module's
-      // perspective the endpoint is not serving the reading we need.
-      log(value !== null, value === null ? "no usable VIX value in response" : undefined);
-      return value;
     }
     // Unreachable in practice — every iteration above either returns or continues, and the final
     // attempt (whether 429 or otherwise) always returns — but TS can't prove that statically.
     return null;
   } catch (err) {
-    log(false, err instanceof Error ? err.message : String(err));
+    // A thrown error can quote the request URL, and the vix-fred lane's URL carries the FRED key inline.
+    log(false, scrubProviderErrorText(err instanceof Error ? err.message : String(err)));
     return null;
   }
 }
@@ -678,9 +727,24 @@ export async function fetchLiveVix(now: number = Date.now()): Promise<{ vix: num
   const cached = liveVixCache.entry;
   if (cached && cached.expiresAt > now) return { vix: cached.vix, asOf: cached.vix !== null ? cached.asOf : null };
 
+  // Concurrent callers share one cascade instead of each running the four-lane ladder (BD-04).
+  if (!inFlightLiveVix) {
+    const pending = refreshLiveVix(now);
+    inFlightLiveVix = pending;
+    const clearFlight = () => {
+      if (inFlightLiveVix === pending) inFlightLiveVix = null;
+    };
+    void pending.then(clearFlight, clearFlight);
+  }
+  return inFlightLiveVix;
+}
+
+async function refreshLiveVix(now: number): Promise<{ vix: number | null; asOf: string | null }> {
   const vix = await fetchKeylessVix();
   const asOf = new Date(now).toISOString();
-  liveVixCache.entry = { expiresAt: now + LIVE_VIX_TTL_MS, vix, asOf };
+  // A failed reading lives one minute — the lane breaker's own backoff scale — so the next caller
+  // retries soon instead of serving the miss for the full ten minutes (BD-04).
+  liveVixCache.entry = { expiresAt: now + (vix === null ? NULL_LIVE_VIX_TTL_MS : LIVE_VIX_TTL_MS), vix, asOf };
   return { vix, asOf: vix !== null ? asOf : null };
 }
 
@@ -852,13 +916,15 @@ async function fetchFredSeries(seriesId: string, apiKey: string, units?: string)
     // NOT block datacenter IPs, and proxying adds latency when the residential
     // proxy stalls (~10s observed in prod). See data-source-fetch.ts.
     const response = await dataSourceFetch(url, { cache: "no-store", signal: controller.signal }, { service: "fred" });
-    clearTimeout(timeout);
     if (!response.ok) return undefined;
     const payload = await response.json() as any;
     const value = payload?.observations?.[0]?.value;
     return value && value !== "." ? String(value) : undefined;
   } catch {
-    clearTimeout(timeout);
     return undefined;
+  } finally {
+    // The budget covers the body read too: a stalled FRED body cannot hold the series read past
+    // the timeout (BD-06).
+    clearTimeout(timeout);
   }
 }
