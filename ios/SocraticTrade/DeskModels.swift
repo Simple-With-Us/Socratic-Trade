@@ -788,6 +788,23 @@ enum DeskCopy {
         raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "__rotate__"
     }
 
+    /// The Fill Receipts heading's subtitle: "none recorded", "newest N recorded" when the
+    /// server cut the list to a window, else "N recorded".
+    static func fillReceiptsSubtitle(fillCount: Int, truncated: Bool) -> String {
+        guard fillCount > 0 else { return "none recorded" }
+        return truncated ? "newest \(fillCount) recorded" : "\(fillCount) recorded"
+    }
+
+    /// The Tax-Relevant Receipts card's opening sentence — the window wording ("the newest
+    /// tax-relevant receipts") is only honest when rows are on screen, so an empty window
+    /// reads the plain ledger line.
+    static func taxReceiptsOpening(fillCount: Int, truncated: Bool) -> String {
+        if truncated, fillCount > 0 {
+            return "Closed fills below are the newest tax-relevant receipts the desk already recorded."
+        }
+        return "Closed fills below are the tax-relevant ledger the desk already recorded."
+    }
+
     /// Same-account IRA wash sales are N/A.  Cross-account: ignored / auto / blocked.
     static func iraWashSaleRows(handling: String?) -> (sameAccount: String, crossAccount: String) {
         let normalized = handling?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

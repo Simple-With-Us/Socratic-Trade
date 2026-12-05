@@ -166,6 +166,7 @@ struct ResultsView: View {
 
     private func taxNote(_ snapshot: MobileSnapshot) -> some View {
         let accountType = snapshot.readiness.activeConnectedAccount?.capabilities?.accountType
+        let fills = snapshot.performance?.fills ?? []
         return AppCard {
             VStack(alignment: .leading, spacing: 8) {
                 SectionHeading("Tax-Relevant Receipts", subtitle: "not tax advice")
@@ -173,9 +174,7 @@ struct ResultsView: View {
                     LabeledContent("Account Type", value: AppFormat.accountTypeWord(accountType))
                 }
                 Text(
-                    (snapshot.fillsTruncated
-                        ? "Closed fills below are the newest tax-relevant receipts the desk already recorded."
-                        : "Closed fills below are the tax-relevant ledger the desk already recorded.")
+                    DeskCopy.taxReceiptsOpening(fillCount: fills.count, truncated: snapshot.fillsTruncated)
                         + "  Rates, wash-sale handling, and net-of-tax display live on Guardrails.  Figures here are broker receipts, not a filing."
                 )
                     .font(.appSubheadline)
@@ -188,12 +187,9 @@ struct ResultsView: View {
     @ViewBuilder
     private func receipts(_ snapshot: MobileSnapshot) -> some View {
         let fills = snapshot.performance?.fills ?? []
-        let subtitle = fills.isEmpty
-            ? "none recorded"
-            : snapshot.fillsTruncated ? "newest \(fills.count) recorded" : "\(fills.count) recorded"
         VStack(alignment: .leading, spacing: 10) {
-            SectionHeading("Fill Receipts", subtitle: subtitle)
-            if snapshot.fillsTruncated {
+            SectionHeading("Fill Receipts", subtitle: DeskCopy.fillReceiptsSubtitle(fillCount: fills.count, truncated: snapshot.fillsTruncated))
+            if snapshot.fillsTruncated && !fills.isEmpty {
                 // The server sends the newest fills only; the count above must not read as a total.
                 Text("The newest \(fills.count) fills are shown here.")
                     .font(.appCaption)

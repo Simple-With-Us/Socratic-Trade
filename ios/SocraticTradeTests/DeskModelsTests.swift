@@ -452,6 +452,26 @@ final class DeskModelsTests: XCTestCase {
         XCTAssertEqual(DeskCopy.modelSeatValue("m", fallbacks: [" ", ""]), "m")
     }
 
+    /// ST-4730 review: the fills window wording only speaks when rows are on screen — an
+    /// empty newest-50 window reads the plain lines, never "The newest 0 fills".
+    func testFillReceiptsCopyGatesTheWindowWordingOnFillsBeingShown() {
+        XCTAssertEqual(DeskCopy.fillReceiptsSubtitle(fillCount: 0, truncated: true), "none recorded")
+        XCTAssertEqual(DeskCopy.fillReceiptsSubtitle(fillCount: 50, truncated: true), "newest 50 recorded")
+        XCTAssertEqual(DeskCopy.fillReceiptsSubtitle(fillCount: 10, truncated: false), "10 recorded")
+        XCTAssertEqual(
+            DeskCopy.taxReceiptsOpening(fillCount: 0, truncated: true),
+            "Closed fills below are the tax-relevant ledger the desk already recorded."
+        )
+        XCTAssertEqual(
+            DeskCopy.taxReceiptsOpening(fillCount: 50, truncated: true),
+            "Closed fills below are the newest tax-relevant receipts the desk already recorded."
+        )
+        XCTAssertEqual(
+            DeskCopy.taxReceiptsOpening(fillCount: 12, truncated: false),
+            "Closed fills below are the tax-relevant ledger the desk already recorded."
+        )
+    }
+
     /// ST-4730 (IOS-07): GET /api/policy carries each team's own fallback list.
     func testPolicyDecodesEachTeamFallbackListApart() throws {
         let json = Data(#"""
