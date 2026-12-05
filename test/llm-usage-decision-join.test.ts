@@ -66,7 +66,7 @@ describe("migration 110: llm_usage decision-join columns", () => {
     for (let i = afterHistoricalPair + 1; i < versions.length; i += 1) {
       expect(versions[i], `${migrations[i]!.name} after ${migrations[i - 1]!.name}`).toBeGreaterThan(versions[i - 1]!);
     }
-    expect(versions.slice(-6)).toEqual([108, 109, 110, 111, 112, 113]);
+    expect(versions.slice(-9)).toEqual([108, 109, 110, 111, 112, 113, 114, 115, 116]);
     const byVersion = new Map(migrations.map((m) => [m.version, m.name]));
     expect(byVersion.get(108)).toBe("llm_usage_run_id");
     expect(byVersion.get(109)).toBe("audit_events_user_index");
@@ -74,10 +74,13 @@ describe("migration 110: llm_usage decision-join columns", () => {
     expect(byVersion.get(111)).toBe("model_decision_ledger");
     expect(byVersion.get(112)).toBe("openrouter_activity_daily");
     expect(byVersion.get(113)).toBe("openrouter_model_hourly");
-    expect(Math.max(...versions)).toBe(113);
+    expect(byVersion.get(114)).toBe("fill_events_account_broker_order_index");
+    expect(byVersion.get(115)).toBe("fill_events_user_proposal_index");
+    expect(byVersion.get(116)).toBe("trade_proposals_user_account_ref_index");
+    expect(Math.max(...versions)).toBe(116);
   });
 
-  it("upgrades a database that already ran main's 109 (run_id present) to 113 with every column and table", async () => {
+  it("upgrades a database that already ran main's 109 (run_id present) to 116 with every column and table", async () => {
     const { applyVersionedMigrations } = await import("../src/lib/db");
     const prod = new RawDatabase(":memory:");
     // Production as main left it: the schema-107 table plus main's 108 run_id column, and main's
@@ -100,7 +103,7 @@ describe("migration 110: llm_usage decision-join columns", () => {
       PRAGMA user_version = 109;
     `);
     for (const name of DECISION_JOIN_COLUMNS.filter((c) => c !== "run_id")) expect(columnsOf(prod, "llm_usage")).not.toContain(name);
-    expect(applyVersionedMigrations(prod)).toBe(113);
+    expect(applyVersionedMigrations(prod)).toBe(116);
     const columns = columnsOf(prod, "llm_usage");
     for (const name of DECISION_JOIN_COLUMNS) expect(columns, name).toContain(name);
     // run_id is the one main added, not a second copy (SQLite refuses a duplicate column name).
@@ -129,7 +132,7 @@ describe("migration 110: llm_usage decision-join columns", () => {
     // main's 109 index is still the only one of its name (it is not created twice).
     expect(indexNames.filter((n) => n === "idx_audit_events_user")).toHaveLength(1);
     // Running again is a no-op.
-    expect(applyVersionedMigrations(prod)).toBe(113);
+    expect(applyVersionedMigrations(prod)).toBe(116);
     prod.close();
   });
 
@@ -168,7 +171,7 @@ describe("migration 110: llm_usage decision-join columns", () => {
         VALUES ('old-1', 'u1', 'openrouter', 'google/gemini-3.7-flash', 'strategy', 'user', 0.01, '2026-08-01T00:00:00.000Z');
       PRAGMA user_version = 107;
     `);
-    expect(applyVersionedMigrations(legacy)).toBe(113);
+    expect(applyVersionedMigrations(legacy)).toBe(116);
     for (const name of DECISION_JOIN_COLUMNS) expect(columnsOf(legacy, "llm_usage"), name).toContain(name);
     // History is untouched: the old row is still there and the new columns are NULL on it.
     const old = legacy.prepare("SELECT * FROM llm_usage WHERE id = 'old-1'").get() as UsageRow;
@@ -731,11 +734,11 @@ describe("migration 112: openrouter_activity_daily", () => {
     expect(db.prepare("SELECT usage_usd, requests FROM openrouter_activity_daily WHERE date = '2026-11-28'").all()).toEqual([{ usage_usd: 1.75, requests: 12 }]);
   });
 
-  it("applies 108-113 on a blank database with no baseline tables", async () => {
+  it("applies 108-116 on a blank database with no baseline tables", async () => {
     const { applyVersionedMigrations } = await import("../src/lib/db");
     const blank = new RawDatabase(":memory:");
     expect(() => applyVersionedMigrations(blank)).not.toThrow();
-    expect(Number(blank.pragma("user_version", { simple: true }))).toBe(113);
+    expect(Number(blank.pragma("user_version", { simple: true }))).toBe(116);
     // 108 and 110 skip a missing llm_usage and 109 a missing audit_events (the baseline creates
     // both); 111, 112 and 113 create their tables.
     expect(columnsOf(blank, "llm_usage")).toEqual([]);

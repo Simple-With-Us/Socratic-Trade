@@ -1,7 +1,7 @@
 import { ServerMetricsClient } from "./server-metrics-client";
 
 export const metadata = {
-  title: "Server Stats — Socratic Trade"
+  title: "Server Stats"
 };
 
 export default function ServerMetricsPage() {

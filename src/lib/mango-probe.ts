@@ -166,7 +166,6 @@ let cachedAtMs = 0;
  * bundle, and module-local state would let each copy run its own probe.
  */
 declare global {
-  // eslint-disable-next-line no-var
   var __mangoProbeInFlight: Promise<MangoProbe> | null | undefined;
 }
 

@@ -147,7 +147,25 @@ export async function replaceStaleLimitOrderWithMarket(input: MarketReplaceInput
   }
   const executionMode: ExecutionMode = executionState.mode;
 
-  const orders = await input.gateway.getEquityOrders(input.policy.accountNumber);
+  // A failed listing must fail the row here: the guard row exists already, so an unwrapped throw would
+  // leave it `cancel_requested` with no error and the background pump would later complete the cancel
+  // and the market replacement without the live typed confirmation this manual path requires.
+  let orders: EquityOrder[];
+  try {
+    orders = await input.gateway.getEquityOrders(input.policy.accountNumber);
+  } catch (error) {
+    // The mark is best-effort: a failed guard-row write (SQLite busy/IO) must not mask the broker
+    // listing error the caller needs, and this throw is what stops the pump from completing the row.
+    try {
+      await markReplacementError(id, error instanceof Error ? error.message : String(error));
+    } catch (markError) {
+      console.error(
+        `[order-replacement] failed to mark the replacement row ${id}:`,
+        markError instanceof Error ? markError.message : String(markError)
+      );
+    }
+    throw error;
+  }
   const stale = listStaleLimitOrders(orders, input.policy, new Date(), { brokerEvidenceOnly: true })
     .find((item) => item.order.id === input.orderId);
   const original = orders.find((order) => order.id === input.orderId);

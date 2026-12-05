@@ -4,6 +4,8 @@ import { useEffect, useState, useCallback } from "react";
 import { Btn, Card, Chip, Meter, Segmented, Stat, TextInput, type ChipTone } from "../../console/ui/primitives";
 import { SymbolButton } from "../../console/ui/symbol-drilldown";
 import { describeProbeNetworkError, describeProbeStatus, type ProbeErrorDescription } from "../lib/probe-error";
+import { StatusNotice } from "../ui/status-notice";
+import { SENTENCE_GAP } from "../../console/lib/format";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -173,20 +175,6 @@ function getSourceTone(src: string): ChipTone {
 }
 
 // ── Components ────────────────────────────────────────────────────────────────
-
-function StatusNotice({ tone, title, children }: { tone: "warning" | "danger" | "info"; title: string; children: React.ReactNode }) {
-  const styles = {
-    warning: "border-[color:var(--con-warn-border)] bg-[color:var(--con-warn-soft)] text-[color:var(--con-warn)]",
-    danger: "border-[color:var(--con-neg-border)] bg-[color:var(--con-neg-soft)] text-[color:var(--con-neg)]",
-    info: "border-[color:var(--con-line)] bg-[color:var(--con-surface-2)] text-[color:var(--con-fg)]"
-  }[tone];
-  return (
-    <div className={`rounded-[var(--con-radius-sm)] border p-3 text-[length:var(--con-fs-sm)] ${styles}`}>
-      <strong>{title}</strong>
-      <div className="mt-1 opacity-90">{children}</div>
-    </div>
-  );
-}
 
 function TickerRow({ coverage }: { coverage: TickerCoverage }) {
   const maxChunks = 200; // reasonable visual scale cap
@@ -379,7 +367,7 @@ export function RagCoverageClient() {
           )}
           {((data.allVectorStoreTotalVectors ?? 0) > data.vectorStoreTotalVectors) && (
             <StatusNotice tone="warning" title="Other Pinecone Indexes Also Consume This Org's Quota">
-              This project key can see {(data.allVectorStoreTotalVectors ?? 0).toLocaleString()} vector{(data.allVectorStoreTotalVectors ?? 0) === 1 ? "" : "s"} across all Pinecone indexes, while the configured app index has {data.vectorStoreTotalVectors.toLocaleString()}. Pinecone Write Units are organization-level, so older indexes can explain quota usage that this ticker table does not show.
+              This project key can see {(data.allVectorStoreTotalVectors ?? 0).toLocaleString()} vector{(data.allVectorStoreTotalVectors ?? 0) === 1 ? "" : "s"} across all Pinecone indexes, while the configured app index has {data.vectorStoreTotalVectors.toLocaleString()}.{SENTENCE_GAP}Pinecone Write Units are organization-level, so older indexes can explain quota usage that this ticker table does not show.
             </StatusNotice>
           )}
 
@@ -407,7 +395,7 @@ export function RagCoverageClient() {
           )}
           {(data.vectorStore?.lastIngest?.budgetSkipped ?? 0) > 0 && (
             <StatusNotice tone="warning" title="RAG Ingest Budget Reached">
-              Skipped {data.vectorStore.lastIngest!.budgetSkipped} document{data.vectorStore.lastIngest!.budgetSkipped === 1 ? "" : "s"} before embedding. Current cap is {data.vectorStore.lastIngest!.budget?.limitPer24h ?? "configured"} texts per 24 hours.
+              Skipped {data.vectorStore.lastIngest!.budgetSkipped} document{data.vectorStore.lastIngest!.budgetSkipped === 1 ? "" : "s"} before embedding.{SENTENCE_GAP}Current cap is {data.vectorStore.lastIngest!.budget?.limitPer24h ?? "configured"} texts per 24 hours.
             </StatusNotice>
           )}
           {(data.vectorStore?.lastIngest?.writeUnitBudgetSkipped ?? 0) > 0 && (

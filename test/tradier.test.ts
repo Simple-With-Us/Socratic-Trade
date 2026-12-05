@@ -306,6 +306,18 @@ describe("Tradier adapter — whole-share resolution", () => {
     expect(t.AAPL).toEqual({ tradable: true, fractional: false });
     expect(t["BRK-B"]).toEqual({ tradable: true, fractional: false });
   });
+
+  // Kody review 4810016562: the record contract keys entries by normalized symbol — NOT by
+  // Tradier's wire form — so a stored dot-form symbol finds the entry Tradier answered instead of
+  // reading a successful lookup as missing.
+  it("keys the tradability record by normalized symbol, not Tradier's dot wire form", async () => {
+    await seedTradier();
+    installFetchMock([]);
+    const { getTradierGateway } = await import("../src/lib/tradier");
+    const t = await getTradierGateway("local").getEquityTradability(ACCT, ["BRK.B"]);
+    expect(t["BRK.B"]).toEqual({ tradable: true, fractional: false });
+    expect(t["BRK-B"]).toBeUndefined();
+  });
 });
 
 describe("Tradier adapter — placement response mapping", () => {

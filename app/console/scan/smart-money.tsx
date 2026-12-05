@@ -84,7 +84,9 @@ function CongressRow({ t }: { t: CongressTrade }) {
   const band = amountBand(t.amountLow, t.amountHigh);
   const buy = t.side === "buy";
   return (
-    <div className="con-row flex items-center gap-2 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)]">
+    // WC-10: the size band is what separates a token filing from a position-sized one, so it
+    // never hides below sm; the row wraps to carry it.
+    <div className="con-row flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)]">
       <Chip tone={buy ? "pos" : "neg"} title={`A disclosed ${buy ? "purchase" : "sale"} by a member of Congress.`}>
         {buy ? "BUY" : "SELL"}
       </Chip>
@@ -94,7 +96,7 @@ function CongressRow({ t }: { t: CongressTrade }) {
       </span>
       {band && (
         <span
-          className="con-num hidden whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)] sm:inline"
+          className="con-num whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]"
           title="Disclosed transaction size band — Congress reports ranges, not exact amounts."
         >
           {band}
@@ -115,7 +117,8 @@ function InsiderRow({ f }: { f: InsiderFiling }) {
   const tone = net > 0 ? "pos" : net < 0 ? "neg" : "muted";
   const word = net > 0 ? "BUY" : net < 0 ? "SELL" : "MIXED";
   return (
-    <div className="con-row flex items-center gap-2 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)]">
+    // WC-10: the buy/sell counts stay visible below sm; the row wraps to carry them.
+    <div className="con-row flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)]">
       <Chip tone={tone} title={`Net open-market direction across this insider's recent Form 4 filings: ${f.buyTx} buy / ${f.sellTx} sell transactions.`}>
         {word}
       </Chip>
@@ -124,7 +127,7 @@ function InsiderRow({ f }: { f: InsiderFiling }) {
         {f.owner}
       </span>
       <span
-        className="con-num hidden whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)] sm:inline"
+        className="con-num whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]"
         title={`${f.buyTx} open-market buy transaction${f.buyTx === 1 ? "" : "s"} and ${f.sellTx} sell${f.sellTx === 1 ? "" : "s"} reported.`}
       >
         {f.buyTx}B / {f.sellTx}S
@@ -254,13 +257,16 @@ export function SmartMoneySection({ snapshot }: { snapshot: DashboardSnapshot })
         ) : (
           <div className="flex flex-col px-2 pb-3 pt-1">
             {thirteenF.map((r, i) => (
-              <div key={`${r.ticker}-${r.filerName}-${r.periodEnd}-${i}`} className="con-row flex items-center gap-2 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)]">
+              // WC-10: the holding size stays visible below sm; the report date is formatted.
+              <div key={`${r.ticker}-${r.filerName}-${r.periodEnd}-${i}`} className="con-row flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)]">
                 <SymbolButton symbol={r.ticker} />
                 <span className="min-w-0 truncate text-[color:var(--con-muted)]">{r.filerName}</span>
-                <span className="con-num hidden whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)] sm:inline">
+                <span className="con-num whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
                   {r.shares.toLocaleString()} sh
                 </span>
-                <span className="ml-auto whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">{r.periodEnd}</span>
+                <span className="ml-auto whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]" title={`Holdings as of ${fmtDiscDate(r.periodEnd)}`}>
+                  {fmtDiscDate(r.periodEnd)}
+                </span>
               </div>
             ))}
           </div>
@@ -286,13 +292,16 @@ export function SmartMoneySection({ snapshot }: { snapshot: DashboardSnapshot })
         ) : (
           <div className="flex flex-col px-2 pb-3 pt-1">
             {ark.map((r, i) => (
-              <div key={`${r.fund}-${r.ticker}-${r.asOf}-${i}`} className="con-row flex items-center gap-2 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)]">
+              // WC-10: the ETF weight stays visible below sm; the as-of date is formatted.
+              <div key={`${r.fund}-${r.ticker}-${r.asOf}-${i}`} className="con-row flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)]">
                 <Chip tone="info">{r.fund}</Chip>
                 <SymbolButton symbol={r.ticker} />
-                <span className="con-num hidden whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)] sm:inline">
+                <span className="con-num whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
                   {r.weightPct.toFixed(2)}%
                 </span>
-                <span className="ml-auto whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">{r.asOf}</span>
+                <span className="ml-auto whitespace-nowrap text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]" title={`Holding as of ${fmtDiscDate(r.asOf)}`}>
+                  {fmtDiscDate(r.asOf)}
+                </span>
               </div>
             ))}
           </div>

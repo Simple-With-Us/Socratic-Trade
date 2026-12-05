@@ -4,7 +4,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle } from "lucide-react";
-import { Ago, Card, Chip, Empty, TextInput } from "../ui/primitives";
+import { Ago, Btn, Card, Chip, Empty, TextInput } from "../ui/primitives";
 import { SENTENCE_GAP } from "../lib/format";
 import {
   fetchAuditEvents,
@@ -19,12 +19,22 @@ export function AuditLogPanel() {
   const [error, setError] = useState<string | null>(null);
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [kindQuery, setKindQuery] = useState("");
+  // WC-08: a failed load retries from here, not from a page reload.
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
+    // A reload (the Retry button) shows loading, so stale rows never read as current.
+    setLoading(true);
+    // A reload clears the old error first, so a retry that succeeds does not leave the
+    // stale warning beside fresh rows (Kody).
+    setError(null);
     fetchAuditEvents()
       .then((rows) => {
-        if (!cancelled) setEvents(rows);
+        if (!cancelled) {
+          setEvents(rows);
+          setError(null);
+        }
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -37,7 +47,7 @@ export function AuditLogPanel() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadTick]);
 
   const visible = useMemo(() => filterAuditEvents(events, kindQuery), [events, kindQuery]);
 
@@ -59,6 +69,10 @@ export function AuditLogPanel() {
         <div className="mb-3 flex items-start gap-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>{error}</span>
+          {/* WC-08: one tap reloads the events; no full page load through the brand intro. */}
+          <Btn size="sm" variant="ghost" onClick={() => setReloadTick((tick) => tick + 1)}>
+            Retry
+          </Btn>
         </div>
       )}
       {loading ? (

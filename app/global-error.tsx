@@ -55,7 +55,7 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
           }}
         >
           <div style={{ maxWidth: 520, textAlign: "center" }}>
-            <h1 style={{ fontSize: 24, lineHeight: 1.2, margin: "0 0 10px" }}>Dashboard error</h1>
+            <h1 style={{ fontSize: 24, lineHeight: 1.2, margin: "0 0 10px" }}>Something Went Wrong</h1>
             <p className="global-error-message" style={{ margin: "0 0 18px", color: "#475569" }}>
               {message}
             </p>

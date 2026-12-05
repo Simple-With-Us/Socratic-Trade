@@ -134,15 +134,15 @@ export function EnrichmentCoverageClient() {
           </div>
 
           <div className="con-tile overflow-x-auto">
-            <h2 className="mb-3 text-sm font-semibold">Source win totals</h2>
+            <h2 className="mb-3 text-sm font-semibold">Source Win Totals</h2>
             {sourceEntries.length === 0 ? (
               <p className="text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">No field wins recorded.</p>
             ) : (
               <table className="w-full text-left text-[length:var(--con-fs-sm)]">
                 <thead>
                   <tr className="border-b border-[color:var(--con-line)] text-[color:var(--con-muted)]">
-                    <th className="py-2 pr-3 font-medium">Source</th>
-                    <th className="py-2 font-medium">Field wins</th>
+                    <th scope="col" className="py-2 pr-3 font-medium">Source</th>
+                    <th scope="col" className="py-2 font-medium">Field wins</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -159,13 +159,13 @@ export function EnrichmentCoverageClient() {
 
           {report.providerFailures.length > 0 && (
             <div className="con-tile overflow-x-auto">
-              <h2 className="mb-3 text-sm font-semibold">Provider failures this run</h2>
+              <h2 className="mb-3 text-sm font-semibold">Provider Failures This Run</h2>
               <table className="w-full text-left text-[length:var(--con-fs-sm)]">
                 <thead>
                   <tr className="border-b border-[color:var(--con-line)] text-[color:var(--con-muted)]">
-                    <th className="py-2 pr-3 font-medium">Provider</th>
-                    <th className="py-2 pr-3 font-medium">Symbols failed</th>
-                    <th className="py-2 font-medium">Error kinds</th>
+                    <th scope="col" className="py-2 pr-3 font-medium">Provider</th>
+                    <th scope="col" className="py-2 pr-3 font-medium">Symbols failed</th>
+                    <th scope="col" className="py-2 font-medium">Error kinds</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -182,14 +182,14 @@ export function EnrichmentCoverageClient() {
           )}
 
           <div className="con-tile overflow-x-auto">
-            <h2 className="mb-3 text-sm font-semibold">Per-field coverage</h2>
+            <h2 className="mb-3 text-sm font-semibold">Per-Field Coverage</h2>
             <table className="w-full text-left text-[length:var(--con-fs-sm)]">
               <thead>
                 <tr className="border-b border-[color:var(--con-line)] text-[color:var(--con-muted)]">
-                  <th className="py-2 pr-3 font-medium">Field</th>
-                  <th className="py-2 pr-3 font-medium">Fill</th>
-                  <th className="py-2 pr-3 font-medium">Most frequent source</th>
-                  <th className="py-2 font-medium">Winning sources</th>
+                  <th scope="col" className="py-2 pr-3 font-medium">Field</th>
+                  <th scope="col" className="py-2 pr-3 font-medium">Fill</th>
+                  <th scope="col" className="py-2 pr-3 font-medium">Most frequent source</th>
+                  <th scope="col" className="py-2 font-medium">Winning sources</th>
                 </tr>
               </thead>
               <tbody>

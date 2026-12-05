@@ -6,7 +6,7 @@ import { ArrowLeft, BookOpen, Brain, Database, GitBranch, MessageSquare, Swords,
 import type { ProposalScorecard, SocraticDecisionCase, SocraticDecisionTrace, SocraticEvidenceItem, SocraticFrameworkProposal, SocraticRagAttribution, StrategyRunRow } from "@/lib/types";
 import { ProposalScorecardBlock } from "../../components/proposal-scorecard";
 import { RagItem } from "../rag-item";
-import { fmtExact, fmtMoney, fmtPct, timeAgo, EM_DASH } from "../../lib/format";
+import { fmtMoney, fmtPct, EM_DASH } from "../../lib/format";
 import { authorityLabel, decisionStatusLabel, evidenceKindLabel, feedStatusLabel, frameworkStatusLabel, thesisTagLabel } from "../../lib/labels";
 import { dissentItemsForDisplay } from "../../lib/dissent";
 import { CONSOLE_PAGE_WIDTH } from "../../lib/page-width";
@@ -15,7 +15,7 @@ import { redSeatReceipt } from "../../lib/thesis";
 import { useConsoleSnapshotOptional } from "../../lib/useConsoleData";
 import { linkedProposalModelSelection } from "../../lib/model-notes";
 import { ModelNotesList } from "../../components/model-notes";
-import { Btn, Card, Chip, SignedText, TextArea } from "../../ui/primitives";
+import { Ago, Btn, Card, Chip, SignedText, TextArea } from "../../ui/primitives";
 import { ModelBadge } from "../../ui/provider-logo";
 import { SymbolButton } from "../../ui/symbol-drilldown";
 
@@ -215,9 +215,10 @@ export default function DecisionTracePage() {
           <Chip tone="muted" title={authorityLabel(decision.authority).title || "Authority at decision time."}>
             {authorityLabel(decision.authority).label}
           </Chip>
+          {/* Ago carries its own exact-time tooltip; a Chip title would duplicate it. */}
           {decision.updatedAt && (
-            <Chip tone="muted" title={fmtExact(decision.updatedAt)}>
-              updated {timeAgo(decision.updatedAt)}
+            <Chip tone="muted">
+              updated <Ago iso={decision.updatedAt} />
             </Chip>
           )}
         </div>
@@ -240,7 +241,7 @@ export default function DecisionTracePage() {
             {decision.thesisTag && <Chip tone="muted">{thesisTagLabel(decision.thesisTag)}</Chip>}
             {decision.regime && <Chip tone="muted">{decision.regime}</Chip>}
             {typeof decision.confidenceScore === "number" && <Chip tone="pos">confidence {decision.confidenceScore}</Chip>}
-            {run && <Chip tone="muted">run {timeAgo(run.startedAt)}</Chip>}
+            {run && <Chip tone="muted">run <Ago iso={run.startedAt} /></Chip>}
           </div>
         </div>
 
@@ -389,7 +390,7 @@ export default function DecisionTracePage() {
           >
             {run ? (
               <div className="mb-3 rounded-control border border-[color:var(--con-line)] bg-[color:color-mix(in_srgb,var(--con-surface-2)_80%,transparent)] p-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">
-                Source run {timeAgo(run.startedAt)} · {feedStatusLabel(run.status)} · {run.totalCount} proposal{run.totalCount === 1 ? "" : "s"}
+                Source run <Ago iso={run.startedAt} /> · {feedStatusLabel(run.status)} · {run.totalCount} proposal{run.totalCount === 1 ? "" : "s"}
                 {run.summary ? ` · ${run.summary}` : ""}
               </div>
             ) : null}

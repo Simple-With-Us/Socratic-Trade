@@ -13,7 +13,7 @@ import { Brain } from "lucide-react";
 import type { SocraticDecisionCase } from "@/lib/types";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { useConsoleSnapshotOptional } from "../lib/useConsoleData";
-import { Card } from "../ui/primitives";
+import { Btn, Card } from "../ui/primitives";
 import { DecisionsList } from "./decisions-list";
 
 type LoadState =
@@ -46,9 +46,12 @@ export default function DecisionsIndexPage() {
     }
   }, []);
 
+  // WC-08: a failed load retries from here, not from a page reload.
+  const [reloadTick, setReloadTick] = useState(0);
+
   useEffect(() => {
     queueMicrotask(() => void load());
-  }, [load]);
+  }, [load, reloadTick]);
 
   return (
     <div className={`${CONSOLE_PAGE_WIDTH} flex flex-col gap-4`}>
@@ -70,6 +73,12 @@ export default function DecisionsIndexPage() {
       {state.status === "error" && (
         <Card>
           <p className="text-[color:var(--con-warn)]">{state.message}</p>
+          {/* WC-08: one tap reloads the decisions. */}
+          <div className="mt-2">
+            <Btn size="sm" variant="ghost" onClick={() => setReloadTick((tick) => tick + 1)}>
+              Retry
+            </Btn>
+          </div>
         </Card>
       )}
 

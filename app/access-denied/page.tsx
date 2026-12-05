@@ -1,15 +1,24 @@
-export const metadata = { title: "Access denied" };
+import type { Metadata } from "next";
+import { AccessDeniedBody } from "./access-denied-body";
+import { accessDeniedView } from "./access-denied-view";
+import { AccessDeniedReasonSchema } from "./reasons";
 
-export default function AccessDeniedPage() {
-  return (
-    <main className="grid min-h-screen place-items-center bg-bg px-6 text-center">
-      <div className="max-w-md space-y-3">
-        <h1 className="text-xl font-semibold text-fg">Access denied</h1>
-        <p className="text-sm text-muted">
-          Your account isn&apos;t permitted to use this app. If you think this is a mistake, ask the owner to
-          add your email to the allowlist.
-        </p>
-      </div>
-    </main>
-  );
+// ST-4724: the reason arrives in the query string, as the error code does on
+// /login, so the page is dynamic and picks its copy at request time. The view
+// logic itself lives in access-denied-view.ts, since a page file may only
+// export the framework's keys.
+export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = { title: "Access Denied" };
+
+export default async function AccessDeniedPage({
+  searchParams
+}: {
+  searchParams?: Promise<{ reason?: string | string[] }>;
+}) {
+  const params = await searchParams;
+  // ST-4724 review: parse-and-narrow only. A reason the middleware cannot have
+  // issued renders the generic default view, not a 404.
+  const parsed = AccessDeniedReasonSchema.safeParse(params?.reason);
+  return <AccessDeniedBody {...accessDeniedView(parsed.success ? parsed.data : undefined)} />;
 }

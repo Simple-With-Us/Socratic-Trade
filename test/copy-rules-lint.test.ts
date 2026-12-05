@@ -141,7 +141,7 @@ describe("copy-rule lint — repo sweep (console + public web pages)", () => {
   const { results, totals } = lintFiles(collectFiles(["app"]));
 
   it("has ZERO sentence-gap violations outside the peer-locked files", () => {
-    // chrome.tsx, primitives.tsx, nav.tsx, guardrails/page.tsx, admin/page.tsx
+    // chrome.tsx, primitives.tsx, nav.tsx, guardrails/page.tsx
     // are owned by peer PRs #2795/#2793/#2828 right now (see CLAUDE.md scope
     // note in this PR's rollout doc) — this test enforces the fix pass
     // everywhere else in app/**, and will start failing the moment a new
@@ -155,9 +155,10 @@ describe("copy-rule lint — repo sweep (console + public web pages)", () => {
   });
 
   it("tracks the peer-locked backlog honestly and never lets it grow", () => {
-    // 46 violations across 3 of the 5 peer-locked files (chrome.tsx,
-    // guardrails/page.tsx, admin/page.tsx — nav.tsx and primitives.tsx
-    // currently carry none), as of this PR. This is not a silent pass: the
+    // 46 violations across 2 of the 5 peer-locked files (chrome.tsx: 29,
+    // guardrails/page.tsx: 17 — nav.tsx and primitives.tsx currently carry
+    // none), as of the 2026-12-04 audit wave; app/admin/page.tsx left the
+    // lock once its violations were fixed. This is not a silent pass: the
     // count is real, reported here, and in this PR's report to the caller.
     const lockedTotal = results.filter((r) => PEER_LOCKED_FILES.has(r.file)).reduce((n, r) => n + r.sentenceGap.length, 0);
     const filesWithViolations = results.filter((r) => r.sentenceGap.length > 0);

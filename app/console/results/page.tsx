@@ -29,7 +29,7 @@ import { thesisTagLabel } from "../lib/labels";
 import { modelDisplayName } from "../lib/models";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { useConsoleSnapshot } from "../lib/useConsoleData";
-import { Card, Chip, Dash, Empty, Select, SignedText, Stat } from "../ui/primitives";
+import { Btn, Card, Chip, Dash, Empty, Select, SignedText, Stat } from "../ui/primitives";
 import { SymbolButton } from "../ui/symbol-drilldown";
 import { destinationLabel } from "../components/nav";
 import { BENCHMARK_TIMING_CAVEAT, CASH_FLOW_TIMING_UNAVAILABLE, externalFlowDisplayAvailable, hasAppliedBrokerFlow } from "../lib/cash-flow-display";
@@ -45,8 +45,10 @@ type CompareState =
   | { status: "error"; message: string }
   | { status: "ready"; account: CompareAccountSummary; performance: PerformanceSummary | null; pricesUnavailable: boolean };
 
-function useComparePerformance(accountId: string | null): CompareState {
+function useComparePerformance(accountId: string | null): { state: CompareState; retryComparison: () => void } {
   const [state, setState] = useState<CompareState>({ status: "idle" });
+  // WC-08: a failed load stays until a retry, and the retry is one tap, not a page reload.
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     if (!accountId) {
@@ -76,9 +78,9 @@ function useComparePerformance(accountId: string | null): CompareState {
     return () => {
       cancelled = true;
     };
-  }, [accountId]);
+  }, [accountId, reloadTick]);
 
-  return state;
+  return { state, retryComparison: () => setReloadTick((tick) => tick + 1) };
 }
 
 /** Pick the bucket (realized/unrealized/winRate/avgReturn/curve) matching an account's
@@ -134,7 +136,7 @@ export default function ResultsPage() {
   const snapshot = useConsoleSnapshot();
   const [compareAccountId, setCompareAccountId] = useState<string | null>(null);
   const reality = useMemo(() => (snapshot ? deriveReality(snapshot) : null), [snapshot]);
-  const compareState = useComparePerformance(compareAccountId);
+  const { state: compareState, retryComparison } = useComparePerformance(compareAccountId);
   if (!snapshot || !reality) return null;
 
   const perf = snapshot.performance;
@@ -241,7 +243,12 @@ export default function ResultsPage() {
             />
           ) : compareState.status === "error" ? (
             <Card title="Comparison">
-              <Empty>{compareState.message}</Empty>
+              <Empty>
+                {compareState.message}
+                <Btn size="sm" variant="ghost" className="mt-2" onClick={retryComparison}>
+                  Retry
+                </Btn>
+              </Empty>
             </Card>
           ) : (
             <Card title="Comparison">
@@ -469,6 +476,8 @@ function SignalHealthCard() {
     { status: "loading" } | { status: "error"; message: string } | { status: "ready"; data: SignalHealthResponse }
   >({ status: "loading" });
   const [horizon, setHorizon] = useState<string>("1d");
+  // WC-08: a failed load retries from here, not from a page reload.
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -492,7 +501,7 @@ function SignalHealthCard() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadTick]);
 
   const advisoryChip = (
     <Chip tone="muted" title="Rolling rank IC of the AI's own confidence scores against matured side-adjusted outcome returns.  Advisory diagnostics — sizing only changes under the opt-in signal-health auto-throttle.">
@@ -510,7 +519,12 @@ function SignalHealthCard() {
   if (state.status === "error") {
     return (
       <Card title="Signal Health" action={advisoryChip}>
-        <Empty>{state.message}</Empty>
+        <Empty>
+          {state.message}
+          <Btn size="sm" variant="ghost" className="mt-2" onClick={() => setReloadTick((tick) => tick + 1)}>
+            Retry
+          </Btn>
+        </Empty>
       </Card>
     );
   }
@@ -640,6 +654,8 @@ function LookaheadAuditCard() {
   const [state, setState] = useState<
     { status: "loading" } | { status: "error"; message: string } | { status: "ready"; data: LookaheadAuditResponse }
   >({ status: "loading" });
+  // WC-08: a failed load retries from here, not from a page reload.
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -659,7 +675,7 @@ function LookaheadAuditCard() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadTick]);
 
   const replayChip = (
     <Chip tone="muted" title="Weekly truncated-replay audit: momentum/liquidity factors are recomputed from OHLC truncated to each decision date, and RAG evidence is re-retrieved with the as-of pin under a strict point-in-time filter.  Factors with no point-in-time source stay honestly unverifiable.  Advisory only — findings gate nothing.">
@@ -677,7 +693,12 @@ function LookaheadAuditCard() {
   if (state.status === "error") {
     return (
       <Card title="Lookahead Audit" action={replayChip}>
-        <Empty>{state.message}</Empty>
+        <Empty>
+          {state.message}
+          <Btn size="sm" variant="ghost" className="mt-2" onClick={() => setReloadTick((tick) => tick + 1)}>
+            Retry
+          </Btn>
+        </Empty>
       </Card>
     );
   }
