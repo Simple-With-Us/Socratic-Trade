@@ -135,3 +135,32 @@ Per finding (exact commands, all from the lane root):
 ## Zero-Code Findings
 
 None — every finding produced a code change.
+
+## Review Round — Kody findings on PR #5556 (2026-12-05)
+
+Three review findings on the PR head were fixed in three commits (branch pushed at
+`c3bd5f3f664678a8d2229719e4378bb5ef39f337`):
+
+- `f64e2a9b8` — budget BEFORE eviction (the real one): the BD-07 stale-entry eviction ran before
+  `reserveMassiveRestCall`, so a caller arriving with the REST budget exhausted deleted the expired
+  entry and lost the stale data the budget-exhausted fallback is supposed to serve —
+  `fetchMassiveNews` returned `[]` permanently.   Both massive caches now check the budget
+  first: budget-refused callers keep getting the stale headlines and the expired grouped-bars
+  entry survives a refused refresh; the stale data is dropped only once a refresh can proceed.  
+  Two budget-exhaustion cases were added to `test/massive-cache-eviction.test.ts`, both failing
+  against the previous ordering.
+- `adc5baf82` — `groupedBarsCache` is pinned on globalThis
+  (`__massiveGroupedBarsCache`, resolve-or-create) like the repo's other shared caches, so
+  duplicate Next.js bundle copies of the module cannot hold separate stale entries.
+- `c3bd5f3f6` — `src/lib/macro.ts` gains `import "server-only";`.   The import graph shows the
+  module is provably server-side: all seven direct importers are server lib modules (two of them
+  type-only), the only `app/` import is the type-only `MacroData` import in
+  `app/dashboard-types.ts` that the build erases, and the module imports `./db` (better-sqlite3),
+  so any client bundle containing it would fail the build that is green on every PR.
+
+Gate on the pushed head: `npx tsc --noEmit` exit 0, `npx eslint` 0 errors (pre-existing warnings
+only), and 79 targeted tests green across the massive and macro suites
+(`test/massive-cache-eviction.test.ts`, `test/cache-provenance.test.ts`,
+`test/macro-live-vix.test.ts`, `test/macro-indicators-treasury-sourcing.test.ts`,
+`test/usage-compliance-classifier.test.ts`).   STATUS.md needed no change: its entry says the
+massive caches drop expired entries without claiming an ordering, which the reorder preserves.
