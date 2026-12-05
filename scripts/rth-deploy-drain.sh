@@ -434,11 +434,19 @@ if [ "$nudge_ok" -eq 0 ] && [ -z "${COOLIFY_DEPLOY_WEBHOOK_URL:-}" ]; then
   log "warn: coolify webhook url is not configured"
 fi
 
+# curl's config parser applies escape processing inside double quotes (\\" becomes ",
+# \\\\ becomes \\), so a token or URL carrying either character would arrive corrupted
+# or terminate the value early. Both values are escaped before they reach the stdin
+# config (review fix on the drain hardening).
+curl_config_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
 if [ "$nudge_ok" -eq 0 ] && [ -n "${COOLIFY_DEPLOY_WEBHOOK_URL:-}" ]; then
   # The webhook URL itself is a secret (it can carry a token in its query), so it reaches curl
   # through stdin config and never sits on argv: `ps` prints a command line to every user on
   # the box, and the hook lookup above refuses to print a hook url for the same reason.
-  if printf 'url = "%s"\nrequest = "POST"\n' "${COOLIFY_DEPLOY_WEBHOOK_URL}" \
+  if printf 'url = "%s"\nrequest = "POST"\n' "$(curl_config_escape "${COOLIFY_DEPLOY_WEBHOOK_URL}")" \
     | curl -fsS --max-time 20 --config - >/dev/null; then
     log "posted COOLIFY_DEPLOY_WEBHOOK_URL"
     nudge_ok=1
@@ -462,8 +470,8 @@ if [ "$nudge_ok" -eq 0 ] && [ -n "${COOLIFY_DEPLOY:-}" ]; then
   # uuid), so the Authorization header reaches curl through stdin config, exactly like the
   # lever-2 webhook URL above.
   http_code="$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\nurl = "%s"\nrequest = "POST"\n' \
-    "${COOLIFY_DEPLOY}" \
-    "${DEPLOY_HOST%/}/api/v1/deploy?uuid=${APP_UUID}" \
+    "$(curl_config_escape "${COOLIFY_DEPLOY}")" \
+    "$(curl_config_escape "${DEPLOY_HOST%/}/api/v1/deploy?uuid=${APP_UUID}")" \
     | curl -sS --max-time 20 -o /tmp/rth-drain-deploy.out -w '%{http_code}' --config - || true)"
   if [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; then
     log "posted Coolify deploy API for ${APP_UUID} (http ${http_code})"

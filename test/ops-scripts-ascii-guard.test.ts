@@ -50,5 +50,10 @@ describe("ops-scripts ASCII guard", () => {
     expect(workflow).toContain(yamlPatternLiteral);
     expect(workflow).toMatch(/::error::.*non-ASCII/);
     expect(workflow).toMatch(/::warning::.*non-ASCII/);
+    // A grep that cannot scan a file (exit >= 2) fails the check instead of reading
+    // as clean, and the truncated listing tolerates SIGPIPE instead of killing the
+    // scan under pipefail (review fixes on the enforcement step).
+    expect(workflow).toMatch(/grep could not scan the file/);
+    expect(workflow).toMatch(/\| head -5 \|\| true/);
   });
 });

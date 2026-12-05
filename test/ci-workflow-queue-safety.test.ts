@@ -105,14 +105,18 @@ describe("CI queue safety", () => {
     expect(triggers).not.toMatch(/^  merge_group:/m);
   });
 
-  it("does not start jobs with nothing to do on PR close or per-PR pushes", () => {
-    // IC-16 (2026-12-04 audit): no workflow writes a PR-scoped cache any more (ci.yml
-    // saves .next/cache only on main pushes and the nightly canary), and the Sentry
-    // reporter for a non-main head has nothing to verify, so neither trigger may start
-    // a job that can only skip itself.
+  it("keeps the per-PR cache delete and the Sentry gate narrow", () => {
+    // IC-16 (2026-12-04 audit), as corrected in review: `cache: npm` on pull_request
+    // jobs DOES write a PR-scoped cache entry whenever the exact lockfile-hash key
+    // misses (a lockfile bump before main re-saves, or a merge-queue run), and
+    // scripts/prune-stale-actions-caches.py keeps the newest entry per ref, so the
+    // closed-event delete of refs/pull/<n>/merge is the only thing that reclaims
+    // them - the job stays, gated to closed PRs. The Sentry reporter for a non-main
+    // head still has nothing to verify, so its gate stays narrow.
     const cleanup = workflow("cleanup-caches.yml");
-    expect(cleanup).not.toContain("delete-pr-caches");
-    expect(topLevelBlock(cleanup, "on")).not.toMatch(/^  pull_request:/m);
+    expect(cleanup).toContain("delete-pr-caches");
+    const cleanupTriggers = topLevelBlock(cleanup, "on");
+    expect(cleanupTriggers).toMatch(/^  pull_request:\n    types: \[closed\]/m);
 
     const sentryDeploy = workflow("sentry-deploy.yml");
     const testReporter = sentryDeploy.match(/^  test-reporter:\n((?:^[ \t].*(?:\n|$))+)/m)?.[1];
@@ -137,7 +141,11 @@ describe("CI queue safety", () => {
     // IC-06 (2026-12-04 audit): `cache: npm` was dropped along with the self-hosted
     // runner (its post-action wedged the retired Mac runner). Hosted runners cache
     // fine, and each of these jobs installs from the lockfile right after setup-node.
-    for (const name of ["ci.yml", "e2e.yml", "shared-package-pin-check.yml", "rth-deploy-latch.yml"]) {
+    // shared-package-pin-check.yml is deliberately absent (review fix): it never
+    // installs from the lockfile, so its post-step could save a near-empty entry
+    // under the same lockfile-hash key ci.yml uses, and whichever job saves first
+    // owns the key - it must not claim the shared install cache.
+    for (const name of ["ci.yml", "e2e.yml", "rth-deploy-latch.yml"]) {
       const lines = workflow(name).split("\n");
       const setupNodes = lines.reduce<number[]>(
         (acc, line, index) => (line.includes("uses: actions/setup-node@") ? [...acc, index] : acc),
@@ -150,21 +158,25 @@ describe("CI queue safety", () => {
         expect(step.join("\n"), `${name} setup-node at line ${start + 1}`).toMatch(/cache:\s*npm\b/);
       }
     }
+    const pinCheck = workflow("shared-package-pin-check.yml");
+    // The file may explain the absence in a comment; the YAML key itself must be gone.
+    expect(pinCheck).not.toMatch(/^\s+cache:\s*npm\b/m);
   });
 
-  it("version-pins every npx --yes tsx call in the workflows", () => {
-    // IC-07 (2026-12-04 audit): an unpinned `npx --yes tsx` executes whatever tsx
-    // release is newest in the registry at run time — and the RTH latch step runs
-    // under contents:write. Same reason scripts/alert-deploy-freshness.sh pins
-    // DEPLOY_FRESHNESS_TSX_VERSION.
+  it("version-pins every npx tsx call in the workflows", () => {
+    // IC-07 (2026-12-04 audit): an unpinned `npx tsx` executes whatever tsx release
+    // is newest in the registry at run time — and the RTH latch step runs under
+    // contents:write. Same reason scripts/alert-deploy-freshness.sh pins
+    // DEPLOY_FRESHNESS_TSX_VERSION. Both spellings are guarded (review fix): the
+    // bare `npx tsx` in ci.yml's verify gate is pinned and the regex sees both.
     const workflowFiles = readdirSync(join(repoRoot, ".github", "workflows")).filter(
       (name) => name.endsWith(".yml") || name.endsWith(".yaml"),
     );
     let calls = 0;
     for (const name of workflowFiles) {
-      const found = workflow(name).match(/npx --yes tsx(?:@\d+\.\d+\.\d+)?\b/g) ?? [];
+      const found = workflow(name).match(/npx (?:--yes )?tsx(?:@\d+\.\d+\.\d+)?\b/g) ?? [];
       for (const call of found) {
-        expect(call, `${name}: ${call}`).toMatch(/^npx --yes tsx@\d+\.\d+\.\d+$/);
+        expect(call, `${name}: ${call}`).toMatch(/^npx (?:--yes )?tsx@\d+\.\d+\.\d+$/);
         calls++;
       }
     }

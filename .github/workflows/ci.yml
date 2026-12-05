@@ -405,7 +405,7 @@ jobs:
       # 687a5fb4, 2026-09-25). This calls the real function so a broken binding fails CI instead
       # of only failing silently in production.
       - name: Stall profiler real node:inspector bindings (integration check)
-        run: npx tsx scripts/ops/verify-stall-profiler-bindings.ts
+        run: npx --yes tsx@4.23.15 scripts/ops/verify-stall-profiler-bindings.ts
       - run: npm run lint
       - run: npx tsc --noEmit
       - run: npm test

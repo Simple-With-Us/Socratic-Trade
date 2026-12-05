@@ -1,9 +1,15 @@
 name: Cleanup Actions Caches
 
-# Daily prune only. The per-PR closed-event delete job is gone (IC-16): no workflow
-# writes a PR-scoped cache any more (ci.yml saves .next/cache only on main pushes
-# and the nightly canary), so a closed PR had a job with nothing to delete.
+# Daily prune plus the per-PR closed-event delete (IC-16 as corrected in review).
+# setup-node's `cache: npm` (ci.yml verify-hosted, rth-deploy-latch.yml) saves an
+# entry keyed by the lockfile hash, and on a pull_request run whose exact key misses
+# (a lockfile bump before main re-saves, or a merge-queue run) the entry lands on
+# refs/pull/<n>/merge; scripts/prune-stale-actions-caches.py keeps the newest entry
+# per (key prefix, ref), so a closed PR's ref-scoped entries would never be
+# reclaimed. The delete job removes them when the PR closes.
 on:
+  pull_request:
+    types: [closed]
   schedule:
     - cron: "5 3 * * *" # daily, off-peak
   workflow_dispatch: {}
@@ -17,6 +23,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  delete-pr-caches:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete this PR's merge-ref cache entries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
+        run: |
+          set -euo pipefail
+          ids="$(gh cache list --repo "$REPO" --ref "$PR_REF" --limit 100 \
+            --json id --jq '.[].id' || true)"
+          if [ -z "$ids" ]; then
+            echo "No cache entries on $PR_REF."
+            exit 0
+          fi
+          echo "Deleting cache entries on $PR_REF:"
+          while read -r id; do
+            [ -z "$id" ] && continue
+            echo "Deleting cache id $id"
+            gh cache delete "$id" --repo "$REPO" || echo "::warning::failed to delete cache $id (already gone?)"
+          done <<EOF
+          $ids
+          EOF
+
   prune-stale-caches:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
