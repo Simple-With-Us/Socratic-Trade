@@ -334,13 +334,16 @@ describe("admin connections raw-log panel (ST-4724)", () => {
     expect(html).not.toContain("No log entries");
   });
 
-  it("reloads the log only when the lane or tab changes and aborts the request it replaces", async () => {
+  it("refreshes the log on each summary poll, aborts the request it replaces, and keeps rows mounted", async () => {
     const source = readFileSync("app/admin/connections/connections-health-client.tsx", "utf8");
     const effect = source.slice(source.indexOf("function ServiceDetail("));
 
     expect(effect).toMatch(/return \(\) => controller\.abort\(\);/);
-    // asOf changes on every 30 s poll, so it is no longer a dependency of the log load.
-    expect(effect).toMatch(/\}, \[summary\.service, summary\.keySource, tab\]\);/);
-    expect(source).not.toMatch(/asOf=\{/);
+    // The poll's asOf timestamp is a dependency, so the log keeps up with the
+    // 30 s summary refresh instead of freezing after its first lane load.
+    expect(effect).toMatch(/\}, \[summary\.service, summary\.keySource, tab, asOf\]\);/);
+    expect(source).toContain("asOf={data.asOf}");
+    // The reload keeps the lane's rows on screen instead of a loading flash.
+    expect(effect).toContain("prev?.lane === lane ? prev.rows : []");
   });
 });

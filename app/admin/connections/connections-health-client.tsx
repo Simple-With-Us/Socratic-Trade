@@ -340,10 +340,13 @@ type LogState = ServiceLogState & { lane: string };
 
 function ServiceDetail({
   summary,
-  errorPatterns
+  errorPatterns,
+  asOf
 }: {
   summary: ServiceHealthSummary;
   errorPatterns: ErrorPatternRow[];
+  /** The summary poll's timestamp: bumping it refreshes the raw log. */
+  asOf: string;
 }) {
   const [tab, setTab] = useState<DrawerTab>("log");
   // Filed under the lane they belong to, so the log of a lane the operator just left is never
@@ -368,9 +371,9 @@ function ServiceDetail({
       });
     });
     return () => controller.abort();
-    // asOf is left out on purpose: the summary polls every 30 s and keying the log to it made
-    // the table vanish behind a loading row each time.
-  }, [summary.service, summary.keySource, tab]);
+    // The summary poll bumps asOf every 30 s, so the log refreshes with it; the
+    // row preservation above keeps the table mounted through that reload.
+  }, [summary.service, summary.keySource, tab, asOf]);
 
   // A lane with no log state yet is on its first load, never an empty log.
   const view: ServiceLogState =
@@ -553,6 +556,7 @@ export function ConnectionsHealthClient() {
               <ServiceDetail
                 summary={selectedSummary}
                 errorPatterns={data.errorPatterns[laneKey(selectedSummary)] ?? []}
+                asOf={data.asOf}
               />
             </Card>
           )}
