@@ -58,6 +58,8 @@ eslint_test_results.json
 /fix_*.py
 /new_protection.json
 /protection.json
+/_ragproof.ts
+/replace_slugs.py
 scratch/
 .git_diff.txt
 did.bin
