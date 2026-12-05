@@ -53,19 +53,24 @@ export interface AutoSaveController {
   save: (run: () => Promise<void>, opts?: AutoSaveOptions) => void;
   /** Run the last failed save again, through the same queue and with its own
    *  options, so a revert or a toast repeats exactly as on the first attempt.  Resolves when
-   *  that write has settled; at once when nothing failed or a later save has succeeded. */
+   *  that write has settled; at once when nothing has failed.  The entry survives a sibling
+   *  success inside an errored burst (the visible "Couldn't save" must stay a real action)
+   *  and is cleared the moment its own retry succeeds, even mid-burst. */
   retry: () => Promise<void>;
 }
 
-/** True when a failed save is the server rejecting the VALUE itself — the payload-rejection
- *  statuses [400, 413, 422] — which is what an `onError` revert exists for.  Every other
- *  failure says nothing about the value and must not revert what was typed: an unreachable
- *  network (status 0), a server failure, an edge timeout page, a failed follow-up read, a 401
- *  (the session is on its way to /login anyway) or a 429 (the rate limit, not the text). */
+/** True when a failed save is the server refusing the write for reasons tied to what was
+ *  submitted — the statuses /api/policy actually refuses with: 400 (invalid payload),
+ *  413 (too large), 422 (schema), and the target refusals 404 (the target connected account
+ *  was not found) and 409 (it changed before the update could be saved).  Those reverts
+ *  are honest: the write did not land because of the request itself.  Every other failure
+ *  says nothing about the value and must not revert what was typed: an unreachable network
+ *  (status 0), a server failure, an edge timeout page, a failed follow-up read, a 401 (the
+ *  session is on its way to /login anyway) or a 429 (the rate limit, not the text). */
 export function saveErrorRejectsValue(error: unknown): boolean {
   return (
     error instanceof ConsoleApiError &&
-    (error.status === 400 || error.status === 413 || error.status === 422)
+    (error.status === 400 || error.status === 404 || error.status === 409 || error.status === 413 || error.status === 422)
   );
 }
 
@@ -111,10 +116,16 @@ export function useAutoSave(): AutoSaveController {
         .then(async () => {
           try {
             await run();
-            // A success clears the retry entry ONLY while the whole burst is clean: inside
-            // a burst that already errored, dropping the failed run here would leave the
-            // visible "Couldn't save" and its Retry pointing at a silent no-op (Kody).
-            if (!burstErroredRef.current) lastFailedRef.current = null;
+            // The retried failure resolved by its own success: clear the entry and the
+            // burst's error flag even mid-burst, or the Retry affordance would stay armed
+            // on a failure that no longer exists (Kody round 2).  A DIFFERENT sibling's
+            // success inside an errored burst still keeps the entry (the round-1 rule).
+            if (lastFailedRef.current?.run === run) {
+              lastFailedRef.current = null;
+              burstErroredRef.current = false;
+            } else if (!burstErroredRef.current) {
+              lastFailedRef.current = null;
+            }
             if (mountedRef.current && opts?.successToast) {
               sonnerToast("pos", opts.successToast.title, opts.successToast.detail);
             }

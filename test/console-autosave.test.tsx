@@ -55,8 +55,11 @@ function flakyRun(error: unknown, failures: number) {
 const flush = () => new Promise((resolveTick) => setTimeout(resolveTick, 0));
 
 describe("saveErrorRejectsValue", () => {
-  it("is true only for the payload-rejection statuses [400, 413, 422]", () => {
-    for (const status of [400, 413, 422]) {
+  it("is true for the statuses /api/policy refuses the write with", () => {
+    // 400 invalid payload, 413 too large, 422 schema — plus the target refusals 404
+    // (target connected account not found) and 409 (it changed before the save landed),
+    // which the route really returns and a revert answers honestly (Kody round 2).
+    for (const status of [400, 404, 409, 413, 422]) {
       expect(saveErrorRejectsValue(new ConsoleApiError("rejected", status)), `status ${status}`).toBe(true);
     }
   });
@@ -69,7 +72,7 @@ describe("saveErrorRejectsValue", () => {
   });
 
   it("is false for other 4xx answers, an unreachable network, a server failure, or any other error", () => {
-    for (const status of [403, 404, 409]) {
+    for (const status of [403, 408, 410]) {
       expect(saveErrorRejectsValue(new ConsoleApiError("rejected", status)), `status ${status}`).toBe(false);
     }
     // `request` reports a rejected fetch as ConsoleApiError status 0: that is a network
@@ -155,6 +158,29 @@ describe("useAutoSave retry", () => {
     expect(later).toHaveBeenCalledTimes(1);
   });
 
+  it("clears the entry the moment its own retry succeeds mid-burst (4810250084)", async () => {
+    const controller = capturedController();
+    const failed = flakyRun(new ConsoleApiError("Service Unavailable", 503), 1);
+    let release: () => void = () => {};
+    const slow = vi.fn(() => new Promise<void>((resolveSlow) => { release = resolveSlow; }));
+    controller.save(failed, { errorTitle: "Prompt not saved" });
+    controller.save(slow);
+    await flush();
+    expect(failed).toHaveBeenCalledTimes(1);
+
+    // The retry of the failed run itself succeeds while the sibling is still in flight.
+    const retried = controller.retry();
+    await flush();
+    release();
+    await retried;
+    expect(failed).toHaveBeenCalledTimes(2);
+
+    // The failure it stood for is resolved: another Retry must not re-run it.
+    await controller.retry();
+    expect(failed).toHaveBeenCalledTimes(2);
+    expect(slow).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the retry entry while the burst is errored, even after a sibling save succeeds", async () => {
     // The visible "Couldn't save" survives a later sibling success; dropping the failed
     // run then would leave the Retry a silent no-op (Kody).
@@ -231,6 +257,16 @@ describe("SaveStatus Retry", () => {
 });
 
 describe("strategy brief keeps what was typed through a server or network failure", () => {
+  it("a retry submits the value frozen at the failed commit, never later keystrokes", () => {
+    // The Kody round-2 regression: a live-draft retry persisted edits the user had not
+    // blurred.  The commit freezes the value (lastCommittedPromptRef.current = next) and
+    // the saved run reads only that frozen value — no live draft, no live ref.
+    const source = commitPrompt();
+    expect(source).toContain("lastCommittedPromptRef.current = next;");
+    expect(source).toContain("lastCommittedPromptRef.current ?? promptDraft");
+    expect(source).not.toContain("promptDraftRef");
+  });
+
   const commitPrompt = () => {
     const page = read("app/console/strategy/page.tsx");
     const start = page.indexOf("const commitPrompt = () => {");

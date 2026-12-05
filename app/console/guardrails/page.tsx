@@ -29,7 +29,7 @@ import {
   unmanagedShortNotice,
   type UtilizationMeter
 } from "../lib/derive";
-import { cx, fmtExact, fmtMoney, fmtMoneyWhole, fmtNum, fmtPct } from "../lib/format";
+import { cx, fmtMoney, fmtMoneyWhole, fmtNum, fmtPct } from "../lib/format";
 import { isBlank } from "../lib/policy-diff";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
