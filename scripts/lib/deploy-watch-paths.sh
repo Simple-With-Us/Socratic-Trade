@@ -46,4 +46,7 @@
 # root, or the list matches nothing and git still exits 0.
 #
 # Keep this file pure ASCII (AGENTS.md: operator shell scripts, Apple bash 3.2).
+# Consumers source this file and expand WATCH_PATHS in their own git commands, so
+# ShellCheck SC2034 (appears unused) is true here and intentional.
+# shellcheck disable=SC2034
 WATCH_PATHS="Dockerfile .dockerignore package.json package-lock.json next.config.mjs postcss.config.mjs tsconfig.json middleware.ts instrumentation.ts instrumentation-client.ts sentry.server.config.ts sentry.edge.config.ts litestream.coolify.yml src app public scripts"
