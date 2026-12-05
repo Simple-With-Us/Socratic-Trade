@@ -12,6 +12,10 @@ struct CoachView: View {
     @State private var isLoading = true
     @State private var isSending = false
     @State private var loadError: String?
+    @State private var sendError: String?
+    /// The last attempt whose delivery is unknown: its idempotency key is reused if the
+    /// same question is sent again, so a timeout can never ask (and bill) twice.
+    @State private var pendingChatSend: PendingChatSend?
     @State private var lastDraft: ChatDraft?
     @State private var lastLearning: String?
 
@@ -130,6 +134,13 @@ struct CoachView: View {
 
     private var composer: some View {
         VStack(spacing: 8) {
+            if let sendError {
+                Text(sendError)
+                    .font(.appCaption)
+                    .foregroundStyle(AppPalette.negative)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if let option = selectedOption {
                 Text(option.detail)
                     .font(.appCaption2)
@@ -216,7 +227,19 @@ struct CoachView: View {
         draft = ""
         isSending = true
         defer { isSending = false }
-        let clientTurnId = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(32)
+        sendError = nil
+        // A previous attempt whose delivery is unknown keeps its idempotency key: resending
+        // the same question under a new id could ask (and bill) twice. An edited draft is a
+        // new question and gets a fresh key.
+        let pending = pendingChatSend
+        let clientTurnId = ChatSendRetry.clientTurnId(
+            pending: pending,
+            draftText: text,
+            fresh: String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(32))
+        )
+        if let pending, pending.text == text {
+            turns.removeAll { $0.id == pending.turnId }
+        }
         let optimistic = ChatTurn(
             id: "local-\(clientTurnId)",
             role: "user",
@@ -228,7 +251,7 @@ struct CoachView: View {
             let reply = try await store.sendChat(
                 message: text,
                 model: selectedModel.isEmpty ? nil : selectedModel,
-                clientTurnId: String(clientTurnId)
+                clientTurnId: clientTurnId
             )
             turns.append(
                 ChatTurn(
@@ -244,8 +267,26 @@ struct CoachView: View {
             lastDraft = reply.draft
             lastLearning = reply.learningCapture?.receipt
             loadError = nil
+            pendingChatSend = nil
         } catch {
-            loadError = error.localizedDescription
+            if MobileAPIError.isUserCancellation(error) || ChatSendDelivery.after(error: error) == .answered {
+                // Delivery resolved — the send was cancelled client-side, or the server
+                // answered: take the sent-looking bubble back and free the key.
+                turns.removeAll { $0.id == optimistic.id }
+                pendingChatSend = nil
+            } else {
+                // Delivery unknown (no verdict — a timeout, a dropped connection): keep the
+                // bubble and the key so a retry of the same question cannot ask twice.
+                pendingChatSend = PendingChatSend(
+                    clientTurnId: clientTurnId,
+                    turnId: optimistic.id,
+                    text: text
+                )
+            }
+            draft = text
+            if !MobileAPIError.isUserCancellation(error) {
+                sendError = error.localizedDescription
+            }
         }
     }
 
@@ -253,12 +294,53 @@ struct CoachView: View {
         do {
             try await store.clearChatHistory()
             turns = []
+            pendingChatSend = nil
             lastDraft = nil
             lastLearning = nil
             loadError = nil
         } catch {
             loadError = error.localizedDescription
         }
+    }
+}
+
+/// Whether a chat-send failure carries a verdict from the server, so the question's delivery
+/// is known: any response-bearing error (a status code, auth, a body the app could not
+/// decode) answered the POST. A transport failure without a verdict — a timeout, a dropped
+/// connection — leaves delivery unknown, and the send keeps its idempotency key for the retry.
+enum ChatSendDelivery {
+    case answered
+    case unknown
+
+    static func after(error: Error) -> ChatSendDelivery {
+        if let apiError = error as? MobileAPIError {
+            switch apiError {
+            case .serverError, .unauthorized, .decoding, .scanQuotesUnavailable, .deviceTokenConflict:
+                return .answered
+            case .network:
+                return .unknown
+            }
+        }
+        return .unknown
+    }
+}
+
+/// One question whose delivery is unknown: its idempotency key and optimistic turn survive a
+/// transport failure, so a retry reuses the key instead of asking (and billing) twice.
+struct PendingChatSend: Equatable {
+    let clientTurnId: String
+    let turnId: String
+    let text: String
+}
+
+/// The key a send uses: the pending attempt's key when the question is unchanged, else the
+/// fresh key for a new question (or when nothing is pending).
+enum ChatSendRetry {
+    static func clientTurnId(pending: PendingChatSend?, draftText: String, fresh: String) -> String {
+        if let pending, pending.text == draftText {
+            return pending.clientTurnId
+        }
+        return fresh
     }
 }
 

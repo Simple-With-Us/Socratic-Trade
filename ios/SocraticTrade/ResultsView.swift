@@ -166,13 +166,17 @@ struct ResultsView: View {
 
     private func taxNote(_ snapshot: MobileSnapshot) -> some View {
         let accountType = snapshot.readiness.activeConnectedAccount?.capabilities?.accountType
+        let fills = snapshot.performance?.fills ?? []
         return AppCard {
             VStack(alignment: .leading, spacing: 8) {
                 SectionHeading("Tax-Relevant Receipts", subtitle: "not tax advice")
                 if let accountType, !accountType.isEmpty {
                     LabeledContent("Account Type", value: AppFormat.accountTypeWord(accountType))
                 }
-                Text("Closed fills below are the tax-relevant ledger the desk already recorded.  Rates, wash-sale handling, and net-of-tax display live on Guardrails.  Figures here are broker receipts, not a filing.")
+                Text(
+                    DeskCopy.taxReceiptsOpening(fillCount: fills.count, truncated: snapshot.fillsTruncated)
+                        + "  Rates, wash-sale handling, and net-of-tax display live on Guardrails.  Figures here are broker receipts, not a filing."
+                )
                     .font(.appSubheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -184,7 +188,14 @@ struct ResultsView: View {
     private func receipts(_ snapshot: MobileSnapshot) -> some View {
         let fills = snapshot.performance?.fills ?? []
         VStack(alignment: .leading, spacing: 10) {
-            SectionHeading("Fill Receipts", subtitle: fills.isEmpty ? "none recorded" : "\(fills.count) recorded")
+            SectionHeading("Fill Receipts", subtitle: DeskCopy.fillReceiptsSubtitle(fillCount: fills.count, truncated: snapshot.fillsTruncated))
+            if snapshot.fillsTruncated && !fills.isEmpty {
+                // The server sends the newest fills only; the count above must not read as a total.
+                Text("The newest \(fills.count) fills are shown here.")
+                    .font(.appCaption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if fills.isEmpty {
                 EmptyStateCard(
                     title: "No Fills Yet",

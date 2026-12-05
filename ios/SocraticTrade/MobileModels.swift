@@ -56,6 +56,9 @@ struct MobileSnapshot: Decodable {
     let latestScan: MarketScanResponse?
     /// Native weekly value + momentum screens.  Missing on older payloads.
     let weeklyMarketDigest: WeeklyMarketDigest?
+    /// ST-4640: true when the ledger holds more fills than were sent (newest 50) — missing on
+    /// older payloads, which decode false.
+    let fillsTruncated: Bool
 
     /// 2026-09-20 MM comprehensive review (#3226): money-path collections (positions, orders,
     /// pendingProposals) are decoded per-item with per-item failures dropped + counted rather
@@ -100,6 +103,7 @@ struct MobileSnapshot: Decodable {
         case recentCommands
         case latestScan
         case weeklyMarketDigest
+        case fillsTruncated
         case partialDataFlag = "partialData"
         case partialReason
     }
@@ -124,23 +128,27 @@ struct MobileSnapshot: Decodable {
         readiness = try values.decode(Readiness.self, forKey: .readiness)
         policy = try values.decode(PolicySummary.self, forKey: .policy)
         marketSession = try values.decodeIfPresent(String.self, forKey: .marketSession) ?? "unknown"
-        scheduler = try values.decodeIfPresent(SchedulerSummary.self, forKey: .scheduler) ?? .empty
-        portfolio = try values.decodeIfPresent(PortfolioSummary.self, forKey: .portfolio)
-        dailyStats = try values.decodeIfPresent(DailyStats.self, forKey: .dailyStats) ?? .empty
+        // try?: display-only values must never blank the whole snapshot — readiness, policy,
+        // connectedAccounts and recentCommands stay strict because they steer commands.
+        scheduler = (try? values.decodeIfPresent(SchedulerSummary.self, forKey: .scheduler)) ?? .empty
+        portfolio = (try? values.decodeIfPresent(PortfolioSummary.self, forKey: .portfolio)) ?? nil
+        dailyStats = (try? values.decodeIfPresent(DailyStats.self, forKey: .dailyStats)) ?? .empty
         // try?: performance is display-only enrichment — a malformed sub-field (this is
         // exactly where the equity-curve date/timestamp mismatch lived) must degrade to
         // "no performance section", never blank the whole workspace.
         performance = (try? values.decodeIfPresent(PerformanceSummary.self, forKey: .performance)) ?? nil
         connectedAccounts = try values.decodeIfPresent([ConnectedAccount].self, forKey: .connectedAccounts) ?? []
-        watchlist = try values.decodeIfPresent([WatchlistItem].self, forKey: .watchlist) ?? []
-        alerts = try values.decodeIfPresent([PriceAlert].self, forKey: .alerts) ?? []
-        notifications = try values.decodeIfPresent([NotificationHistoryItem].self, forKey: .notifications) ?? []
+        watchlist = (try? values.decodeIfPresent([WatchlistItem].self, forKey: .watchlist)) ?? []
+        alerts = (try? values.decodeIfPresent([PriceAlert].self, forKey: .alerts)) ?? []
+        notifications = (try? values.decodeIfPresent([NotificationHistoryItem].self, forKey: .notifications)) ?? []
         // try?: a malformed new field must not blank the whole snapshot.
         strategyRuns = (try? values.decodeIfPresent([StrategyRunItem].self, forKey: .strategyRuns)) ?? []
         unifiedFeed = (try? values.decodeIfPresent([ActivityAuditItem].self, forKey: .unifiedFeed)) ?? []
         recentCommands = try values.decodeIfPresent([MobileCommand].self, forKey: .recentCommands) ?? []
-        latestScan = try values.decodeIfPresent(MarketScanResponse.self, forKey: .latestScan)
-        weeklyMarketDigest = try values.decodeIfPresent(WeeklyMarketDigest.self, forKey: .weeklyMarketDigest)
+        latestScan = (try? values.decodeIfPresent(MarketScanResponse.self, forKey: .latestScan)) ?? nil
+        weeklyMarketDigest = (try? values.decodeIfPresent(WeeklyMarketDigest.self, forKey: .weeklyMarketDigest)) ?? nil
+        // ST-4640: true when the ledger holds more fills than were sent (newest 50).
+        fillsTruncated = (try? values.decodeIfPresent(Bool.self, forKey: .fillsTruncated)) ?? false
 
         // 2026-09-20 MM (#3226) — money-path collections use per-item decoding.  A single
         // malformed position/order/pending-proposal drops that item (counted), the rest survive,
@@ -185,9 +193,13 @@ struct MobileSnapshot: Decodable {
         key: CodingKeys,
         collection: String
     ) -> (values: [T], dropped: Int) {
-        // decodeIfPresent returns nil for missing OR null keys — both are fine, no drops.
-        guard let raw = try? values.decodeIfPresent(type, forKey: key) else {
+        // Absent or null means the server sent no list: nothing was dropped.
+        guard values.contains(key), (try? values.decodeNil(forKey: key)) != true else {
             return ([], 0)
+        }
+        // A list that is present but cannot be read is a dropped list, never an empty book.
+        guard let raw = try? values.decode(type, forKey: key) else {
+            return ([], 1)
         }
         let values = raw.compactMap(\.value)
         let dropped = raw.count - values.count
@@ -623,6 +635,24 @@ enum AccountMetrics {
     }
 }
 
+extension AccountMetrics {
+    /// Home's Win Rate tile under the closed-lot gate Results already uses.
+    static func homeWinRate(_ performance: PerformanceSummary, live: Bool) -> Double? {
+        displayedRateMetric(
+            ledger: live ? performance.liveWinRate : performance.paperWinRate,
+            closedLotCount: live ? performance.liveClosedLotCount : performance.paperClosedLotCount
+        )
+    }
+
+    /// Home's Avg. Return tile under the same gate.
+    static func homeAverageReturn(_ performance: PerformanceSummary, live: Bool) -> Double? {
+        displayedRateMetric(
+            ledger: live ? performance.liveAverageReturnPct : performance.paperAverageReturnPct,
+            closedLotCount: live ? performance.liveClosedLotCount : performance.paperClosedLotCount
+        )
+    }
+}
+
 struct EquityOrder: Decodable, Identifiable {
     let id: String
     let symbol: String
@@ -686,6 +716,9 @@ struct Proposal: Decodable {
     let quoteProvider: String?
     let scorecard: ProposalScorecardSnippet?
     let redTeamVerdict: RedTeamVerdict?
+    /// Seat receipts — wrapped in FailableDecodable so a receipt of an unexpected shape cannot drop
+    /// the whole proposal row (which would pause approve on every card).
+    let modelSelection: FailableDecodable<ProposalModelSelection>?
     /// Per-position stop choice (server `StopPlan`).  "none" is a genuine no-stop decision and
     /// is surfaced loudly on the card; absent on legacy proposals and every exit.
     let stopPlan: ProposalStopPlan?
@@ -695,6 +728,60 @@ struct Proposal: Decodable {
     let humanReviewReasons: [HumanReviewReasonReceipt]?
     /// Deterministic repair-ladder receipts — named corrections/fallbacks, never silent edits.
     let dataAdjustments: [String]?
+}
+
+/// One team's model receipt on a proposal (server `SeatModelSelection`), as the card reads it.
+struct ProposalSeatReceipt: Decodable {
+    /// Set when the seat had no model it was allowed to use — `message` is the owner-facing sentence.
+    let unavailable: ProposalSeatUnavailable?
+    /// Red reviewed with the Green model only because no independent reviewer could run.
+    let sameModelFallback: Bool?
+}
+
+struct ProposalSeatUnavailable: Decodable {
+    let reason: String?
+    let message: String?
+}
+
+struct ProposalModelSelection: Decodable {
+    let green: ProposalSeatReceipt?
+    let red: ProposalSeatReceipt?
+}
+
+extension Proposal {
+    /// Only a receipt says so — `failureKind == "not_configured"` alone does not.
+    var redSeatUnavailable: ProposalSeatUnavailable? {
+        guard let verdict = redTeamVerdict, !verdict.available else { return nil }
+        return modelSelection?.value?.red?.unavailable
+    }
+
+    /// A finished review that Red did with the Green model — distinct from a hold (no review) and
+    /// from the owner putting both teams on one fixed model (a choice, not flagged).
+    var redUsedSameModelFallback: Bool {
+        guard let verdict = redTeamVerdict, verdict.available else { return false }
+        return modelSelection?.value?.red?.sameModelFallback == true
+    }
+
+    /// Console parity with redTeamHoldTextForDisplay and redTeamHoldReasonsForDisplay
+    /// (app/console/lib/red-team.ts) — display only, no stored text is rewritten.
+    func redHoldTextForDisplay(_ text: String, code: String?) -> String {
+        guard ["initial_red_team", "final_size_red_team"].contains(code ?? ""),
+              let message = redSeatUnavailable?.message?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !message.isEmpty,
+              text.contains("(not configured)"),
+              text.contains(message) else { return text }
+        return text.replacingOccurrences(of: "(not configured)", with: "(no independent reviewer)")
+    }
+}
+
+extension RedTeamVerdict {
+    /// Console parity with redTeamRetryOffered (app/console/lib/red-team.ts) — a review held
+    /// for want of an independent reviewer is retried (a manual retry succeeds once a set
+    /// member recovers); a Red seat with no reviewer at all is not.
+    func retryOffered(redSeatUnavailable: ProposalSeatUnavailable?) -> Bool {
+        if available { return false }
+        return failureKind != "not_configured" || redSeatUnavailable != nil
+    }
 }
 
 /// The proposal's persisted stop plan (src/lib/types.ts `StopPlan`).  Only the style and the
