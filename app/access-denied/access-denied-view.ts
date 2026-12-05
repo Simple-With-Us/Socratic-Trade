@@ -24,13 +24,15 @@ export interface AccessDeniedView {
   actions: AccessDeniedAction[];
 }
 
-/** What the page shows for the reason the middleware put in the query string. */
+/** What the page shows for the reason the middleware put in the query string.
+ *  The reason is unverified query data, so the copy offers exits conditionally
+ *  and asserts nothing about what the visitor's account can or cannot do. */
 export function accessDeniedView(reason: unknown): AccessDeniedView {
   if (reason === "not-admin") {
     return {
       paragraph: [
         "This page is limited to operators.",
-        "Your account can use the console, but not the admin area."
+        "If your account has console access, you can head back there; otherwise switch to a different account."
       ].join(SENTENCE_GAP),
       actions: [{ label: "Back to Console", href: "/console" }, SWITCH_ACCOUNT]
     };

@@ -64,6 +64,10 @@ describe("access-denied page (ST-4724)", () => {
     const view = accessDeniedView("not-admin");
     expect(view.paragraph).toContain("limited to operators");
     expect(view.paragraph).not.toContain("allowlist");
+    // The reason is unverified query data, so the copy must not state what the
+    // visitor's account can do.
+    expect(view.paragraph).toContain("If your account has console access");
+    expect(view.paragraph).not.toContain("Your account can use the console");
     expect(view.actions).toEqual([
       { label: "Back to Console", href: "/console" },
       { label: "Switch Account", href: "/logout" }
@@ -92,7 +96,7 @@ describe("access-denied page (ST-4724)", () => {
     const html = renderToStaticMarkup(createElement(AccessDeniedBody, accessDeniedView("not-admin")));
     expect(html.match(/<h1/g)).toHaveLength(1);
     expect(html).toContain(">Access Denied</h1>");
-    expect(html).toContain("limited to operators.\u00A0 Your account");
+    expect(html).toContain("limited to operators.\u00A0 If your account has console access");
     expect(html).toContain('href="/console"');
     expect(html).toMatch(/>Back to Console<\/a>/);
     expect(html).toContain('href="/logout"');
