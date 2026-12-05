@@ -43,4 +43,19 @@ final class CoachSendRetryTests: XCTestCase {
         XCTAssertEqual(ChatSendDelivery.after(error: URLError(.networkConnectionLost)), .unknown)
         XCTAssertEqual(ChatSendDelivery.after(error: CancellationError()), .unknown)
     }
+
+    /// ST-4730 review: client-side failures that never reach the wire are definitive — the
+    /// question was never asked, so a fresh send is safe and no key is retained.
+    func testConnectFailuresBeforeTheWireAreNeverSent() {
+        XCTAssertEqual(ChatSendDelivery.after(error: URLError(.cannotConnectToHost)), .neverSent)
+        XCTAssertEqual(ChatSendDelivery.after(error: URLError(.notConnectedToInternet)), .neverSent)
+        XCTAssertEqual(ChatSendDelivery.after(error: URLError(.dataNotFound)), .neverSent)
+        XCTAssertEqual(
+            ChatSendDelivery.after(error: MobileAPIError.network(URLError(.cannotConnectToHost))),
+            .neverSent
+        )
+        // Genuinely ambiguous transport failures keep the unknown-delivery retention.
+        XCTAssertEqual(ChatSendDelivery.after(error: URLError(.timedOut)), .unknown)
+        XCTAssertEqual(ChatSendDelivery.after(error: MobileAPIError.network(URLError(.networkConnectionLost))), .unknown)
+    }
 }

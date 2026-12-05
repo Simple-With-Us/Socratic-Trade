@@ -269,9 +269,11 @@ struct CoachView: View {
             loadError = nil
             pendingChatSend = nil
         } catch {
-            if MobileAPIError.isUserCancellation(error) || ChatSendDelivery.after(error: error) == .answered {
-                // Delivery resolved — the send was cancelled client-side, or the server
-                // answered: take the sent-looking bubble back and free the key.
+            let delivery = ChatSendDelivery.after(error: error)
+            if MobileAPIError.isUserCancellation(error) || delivery != .unknown {
+                // Delivery resolved — cancelled client-side, answered by the server, or
+                // never placed on the wire: take the sent-looking bubble back and free the
+                // key (a never-sent question is safe to send fresh).
                 turns.removeAll { $0.id == optimistic.id }
                 pendingChatSend = nil
             } else {
@@ -304,12 +306,13 @@ struct CoachView: View {
     }
 }
 
-/// Whether a chat-send failure carries a verdict from the server, so the question's delivery
-/// is known: any response-bearing error (a status code, auth, a body the app could not
-/// decode) answered the POST. A transport failure without a verdict — a timeout, a dropped
-/// connection — leaves delivery unknown, and the send keeps its idempotency key for the retry.
+/// Whether a chat-send failure carries a verdict from the server (the POST was answered),
+/// was never placed on the wire (a client-side connect failure — a fresh send is safe), or
+/// left delivery unknown (a transport failure with no verdict — a timeout, a dropped
+/// connection — where the send keeps its idempotency key for the retry).
 enum ChatSendDelivery {
     case answered
+    case neverSent
     case unknown
 
     static func after(error: Error) -> ChatSendDelivery {
@@ -317,11 +320,27 @@ enum ChatSendDelivery {
             switch apiError {
             case .serverError, .unauthorized, .decoding, .scanQuotesUnavailable, .deviceTokenConflict:
                 return .answered
-            case .network:
+            case .network(let underlying):
+                if let urlError = underlying as? URLError {
+                    return Self.classify(urlError.code)
+                }
                 return .unknown
             }
         }
+        if let urlError = error as? URLError {
+            return Self.classify(urlError.code)
+        }
         return .unknown
+    }
+
+    /// The client-side codes that fail before anything is written to the wire.
+    private static func classify(_ code: URLError.Code) -> ChatSendDelivery {
+        switch code {
+        case .cannotConnectToHost, .notConnectedToInternet, .dataNotFound:
+            return .neverSent
+        default:
+            return .unknown
+        }
     }
 }
 
