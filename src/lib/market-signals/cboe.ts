@@ -23,14 +23,15 @@ async function fetchCboeQuote(symbol: string): Promise<number | undefined> {
   const timeout = setTimeout(() => controller.abort(), 6000);
   try {
     const res = await fetch(`${CBOE_BASE}/${symbol}.json`, { cache: "no-store", signal: controller.signal });
-    clearTimeout(timeout);
     if (!res.ok) return undefined;
     const json = (await res.json()) as { data?: { current_price?: unknown } };
     const px = json?.data?.current_price;
     return typeof px === "number" && Number.isFinite(px) && px > 0 ? Math.round(px * 100) / 100 : undefined;
   } catch {
-    clearTimeout(timeout);
     return undefined;
+  } finally {
+    // The budget covers the body read too (BD-06).
+    clearTimeout(timeout);
   }
 }
 

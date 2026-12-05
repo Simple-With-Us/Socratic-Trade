@@ -324,14 +324,19 @@ export function meterPineconeUpsert(recordCount: number, userId?: string, estima
 // ── Read ─────────────────────────────────────────────────────────────────────
 
 /**
- * Aggregate RAG usage grouped by (userId, operation, provider, model).
+ * Aggregate RAG usage grouped by (userId, operation, provider, model); `userId` narrows the read to
+ * one user's rows, which idx_rag_usage_user (user_id, created_at) serves.
  */
-export function getRagUsageSummary(opts: { sinceIso?: string } = {}): RagUsageRow[] {
+export function getRagUsageSummary(opts: { sinceIso?: string; userId?: string } = {}): RagUsageRow[] {
   const where: string[] = [];
   const params: unknown[] = [];
   if (opts.sinceIso) {
     where.push("created_at >= ?");
     params.push(opts.sinceIso);
+  }
+  if (opts.userId) {
+    where.push("user_id = ?");
+    params.push(opts.userId);
   }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const rows = getDb()
@@ -447,9 +452,9 @@ export function hasRagIngestPointsBudget(userId: string = "local", requested: nu
 //
 // (2026-07-01 RAG backlog item R5.) Subsumes three overlapping proposals ("recall-proxy
 // telemetry", "per-chunk retrieval trace", "embed/rerank cost meter") into ONE record per
-// `retrieveContextDetailed` call, instead of three separate mechanisms. Default OFF via
-// RAG_RETRIEVAL_TELEMETRY — when unset/off this is a complete no-op (not even a hashed-query
-// computation runs), so default retrieval stays byte-for-byte unchanged.
+// `retrieveContextDetailed` call, instead of three separate mechanisms. Default ON (owner
+// enablement 2026-07-24) via RAG_RETRIEVAL_TELEMETRY — set it off and this is a complete no-op
+// (not even a hashed-query computation runs).
 //
 // IMPORTANT — these are DISTRIBUTION telemetry, NOT a recall metric. Recall/MRR is only
 // measurable against a golden set (see test/rag-retrieval-eval.test.ts); a field like

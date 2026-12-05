@@ -55,3 +55,53 @@ describe("fetchCboeVolStats", () => {
     expect(stats).toEqual({});
   });
 });
+
+// BD-06 (ST-4726): the six-second lane budget used to be cancelled after the headers and before the
+// body read, so a server that answered and stalled held res.json() past any budget.   The
+// budget must now also cut off the body.
+describe("fetchCboeVolStats body-read budget (BD-06)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** A 200 whose body stream never emits and errors only when the caller's signal aborts —
+   *  the fetch-level shape of a server that answers and then stalls. */
+  function stalledBodyFetch() {
+    return vi.fn((_url: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((resolve) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener(
+              "abort",
+              () => controller.error(init.signal?.reason ?? new Error("aborted")),
+              { once: true }
+            );
+          }
+        });
+        resolve(new Response(body));
+      })
+    );
+  }
+
+  it("gives up on a stalled quote body at the lane budget instead of reading forever", async () => {
+    const fetchMock = stalledBodyFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.useFakeTimers();
+
+    const pending = fetchCboeVolStats();
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(settled).toBe(false); // still inside the 6s budget
+    await vi.advanceTimersByTimeAsync(3_000);
+    const stats = await pending;
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(stats.skew).toBeUndefined();
+    expect(stats.vvix).toBeUndefined();
+    expect(stats.vix9d).toBeUndefined();
+    expect(stats.asOf).toBeUndefined();
+  });
+});

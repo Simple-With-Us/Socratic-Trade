@@ -60,10 +60,6 @@ import {
   writeCorpusFile
 } from "../rag/corpus-layout";
 
-export function getLocalArtifactPath(cik: string, accession: string, sequence: number, documentName: string): string {
-  return secArtifactWritePath(cik, accession, sequence, documentName);
-}
-
 export async function readLocalArtifact(cik: string, accession: string, sequence: number, documentName: string): Promise<string | null> {
   const candidates = secArtifactReadPaths(cik, accession, sequence, documentName);
   try {

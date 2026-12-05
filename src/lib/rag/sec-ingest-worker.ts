@@ -55,10 +55,6 @@ function getFtsCacheKey(taskId: string, cik: string, accession: string, sequence
   return `${taskId}:${cik}:${accession}:${sequence}`;
 }
 
-export function clearFtsRowsCacheForTests(): void {
-  ftsRowsCache.clear();
-}
-
 /** Hard cap on tasks one tick may claim+process.  Prod has ~500 running jobs; claiming
  *  5 per job let a single tick lease thousands of facts_extracted rows and hang for
  *  hours on chunkDocument, so later jobs never ran (2156 pending since 2026-08-10). */

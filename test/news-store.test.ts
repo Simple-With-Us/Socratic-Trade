@@ -45,3 +45,29 @@ describe("news-store staleness and dedup", () => {
     expect(getStreamedHeadlines("ZZZSTALE", 60_000)?.length).toBe(1);
   });
 });
+
+// BD-07 (ST-4726): the stream subscribes to the whole market and records every tagged ticker, and
+// nothing ever removed an entry.   Stale entries are now dropped on read, and the map is capped.
+describe("news-store eviction (BD-07)", () => {
+  it("deletes a symbol's entry once a read finds it stale", () => {
+    const symbol = "ZZZEVICT";
+    recordStreamedArticle([symbol], "Soon stale headline", "id-evict-1");
+    const withEntry = newsStoreSize();
+    expect(withEntry).toBeGreaterThan(0);
+    expect(getStreamedHeadlines(symbol, -1)).toBeUndefined();
+    expect(newsStoreSize()).toBe(withEntry - 1);
+    // The stale entry is really gone: a fresh read (generous window) finds nothing.
+    expect(getStreamedHeadlines(symbol, 60_000)).toBeUndefined();
+  });
+
+  it("caps the map at 500 entries by dropping the oldest-updated symbols", () => {
+    const before = newsStoreSize();
+    for (let i = 0; i < 520; i++) {
+      recordStreamedArticle([`ZZZBULK${String(i).padStart(3, "0")}`], `Bulk headline ${i}`, `id-bulk-${i}`);
+    }
+    expect(newsStoreSize()).toBeLessThanOrEqual(before + 500);
+    // The oldest bulk symbols were the ones dropped.
+    expect(getStreamedHeadlines("ZZZBULK000", 60_000)).toBeUndefined();
+    expect(getStreamedHeadlines("ZZZBULK519", 60_000)).toBeDefined();
+  });
+});

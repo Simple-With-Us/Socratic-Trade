@@ -292,3 +292,73 @@ describe("LLM budget — user_settings (not Infisical) + fail-closed ledger", ()
     expect(checkLlmDailyBudget("local").ok).toBe(true);
   });
 });
+
+describe("LLM budget — the daily sum reads one user's ledger rows (BD-02)", () => {
+  type LedgerRead = { sql: string; args: unknown[]; plan: string };
+
+  // Runs `work` with the ledger statements' `all` step wrapped, so the test sees the SQL, the bound
+  // arguments and the query plan each ledger read actually used.
+  async function captureLedgerReads<T>(work: () => T): Promise<{ result: T; reads: LedgerRead[] }> {
+    const { getDb } = await import("../src/lib/db");
+    const database = getDb();
+    const original = database.prepare.bind(database);
+    const reads: LedgerRead[] = [];
+    database.prepare = ((sql: string) => {
+      const stmt = original(sql);
+      if (/\bFROM (llm_usage lu|rag_usage)\b/.test(sql)) {
+        const inner = stmt.all.bind(stmt) as (...args: unknown[]) => unknown;
+        (stmt as unknown as Record<string, unknown>).all = (...args: unknown[]) => {
+          const plan = (original(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail?: string }>)
+            .map((row) => row.detail ?? "")
+            .join("\n");
+          reads.push({ sql, args, plan });
+          return inner(...args);
+        };
+      }
+      return stmt;
+    }) as typeof database.prepare;
+    try {
+      return { result: work(), reads };
+    } finally {
+      database.prepare = original as typeof database.prepare;
+    }
+  }
+
+  it("sums only the caller's rows on both ledgers", async () => {
+    await setTokenBudget("alice", 1_000);
+    await setTokenBudget("bob", 100_000);
+    await seedUsage("alice", 400, 0.04);
+    await seedRag("alice", 200);
+    // Another user spent far past alice's ceiling on the same day: none of it may count against her.
+    await seedUsage("bob", 5_000, 0.5);
+    await seedRag("bob", 3_000);
+    const { checkLlmDailyBudget } = await import("../src/lib/llm-budget");
+
+    const alice = checkLlmDailyBudget("alice");
+    expect(alice.ok).toBe(true);
+    expect(alice.tokensToday).toBe(600);
+    expect(checkLlmDailyBudget("bob").tokensToday).toBe(8_000);
+  });
+
+  it("asks each ledger for that one user, so the day is read through the user's index", async () => {
+    await setTokenBudget("alice", 1_000);
+    await seedUsage("alice", 100);
+    await seedRag("alice", 50);
+    const { checkLlmDailyBudget } = await import("../src/lib/llm-budget");
+
+    const { reads } = await captureLedgerReads(() => checkLlmDailyBudget("alice"));
+    const llmRead = reads.find((read) => /FROM llm_usage lu/.test(read.sql));
+    const ragRead = reads.find((read) => /FROM rag_usage/.test(read.sql));
+    expect(llmRead).toBeDefined();
+    expect(ragRead).toBeDefined();
+    // The user is bound into the statement, not filtered in JavaScript afterwards.
+    expect(llmRead!.args).toContain("alice");
+    expect(ragRead!.args).toContain("alice");
+    // Each ledger has a (user_id, created_at) index; the sum must use it rather than walk every
+    // user's day.
+    expect(llmRead!.plan).toMatch(/idx_llm_usage_user/);
+    expect(llmRead!.plan).not.toMatch(/SCAN lu\b/);
+    expect(ragRead!.plan).toMatch(/idx_rag_usage_user/);
+    expect(ragRead!.plan).not.toMatch(/SCAN rag_usage/);
+  });
+});

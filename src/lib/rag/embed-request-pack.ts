@@ -7,7 +7,6 @@
 // tokens with that denser floor, truncates or chunks each input to the budget, then packs
 // the pieces so no POST can sum past it.
 
-import { approxTokens } from "../rag-metering";
 
 /** DeepInfra/bge-m3 context.  A multi-text request at this size 400s. */
 export const EMBED_MODEL_CONTEXT_TOKENS = 8192;
@@ -257,7 +256,3 @@ export function packInWindowTexts(
   return groups;
 }
 
-/** Kept so metering tests can still see the bytes/4 estimator next to the conservative one. */
-export function embedByteTokenEstimate(texts: readonly string[]): number {
-  return approxTokens([...texts]);
-}

@@ -70,12 +70,14 @@ export async function getObject(key: string, userId?: string): Promise<Buffer | 
       signal: controller.signal,
       headers: { Authorization: authorization, "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate }
     });
-    clearTimeout(timeout);
     if (!res.ok) return null;
     return Buffer.from(await res.arrayBuffer());
   } catch {
-    clearTimeout(timeout);
     return null;
+  } finally {
+    // The budget covers the body read too: a stalled body cannot hold the download past the
+    // timeout (BD-06).
+    clearTimeout(timeout);
   }
 }
 

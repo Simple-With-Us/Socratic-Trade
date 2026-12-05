@@ -132,14 +132,6 @@ export function form4WritePath(
   return path.join(corpusKindDir("form4", env), eightKAccessionDir(accession), fileName);
 }
 
-export function form4ReadPaths(
-  accession: string,
-  fileName: Form4SidecarFile = "ownership.xml",
-  env: NodeJS.ProcessEnv = process.env
-): string[] {
-  return [form4WritePath(accession, fileName, env)];
-}
-
 export function thirteenFWritePath(
   filerCik: string,
   periodEnd: string,
@@ -147,14 +139,6 @@ export function thirteenFWritePath(
 ): string {
   const period = String(periodEnd ?? "").trim().replace(/[^0-9-]/g, "") || "unknown";
   return path.join(corpusKindDir("thirteen-f", env), padCik10(filerCik), `${period}.json`);
-}
-
-export function thirteenFReadPaths(
-  filerCik: string,
-  periodEnd: string,
-  env: NodeJS.ProcessEnv = process.env
-): string[] {
-  return [thirteenFWritePath(filerCik, periodEnd, env)];
 }
 
 export function arkWritePath(
@@ -167,13 +151,6 @@ export function arkWritePath(
   return path.join(corpusKindDir("ark", env), safeFund, `${day}.json`);
 }
 
-export function arkReadPaths(
-  fund: string,
-  asOf: string,
-  env: NodeJS.ProcessEnv = process.env
-): string[] {
-  return [arkWritePath(fund, asOf, env)];
-}
 
 /** Best-effort corpus snapshot.  Never throws into an ingest path. */
 export function persistCorpusSnapshot(filePath: string, content: string): boolean {
@@ -243,12 +220,6 @@ export async function writeCorpusFile(filePath: string, content: string): Promis
 export function writeCorpusFileSync(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, content, "utf8");
-}
-
-export function ensureCorpusKindDir(kind: CorpusKind, env: NodeJS.ProcessEnv = process.env): string {
-  const dir = corpusKindDir(kind, env);
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
 }
 
 export function listSecAccessionDirs(

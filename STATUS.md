@@ -51,6 +51,12 @@ An explicit same-model pair remains allowed.  Shared pools alone do not permit 
 
 **Next.**  Merge the PR (`Fixes ST-4718`) once `smoke` is green on its head, then confirm the next `main` push runs Smoke green.
 
+## 2026-12-04 [ZC:   RR.3.S] ST-4726: audit wave, data and LLM pipeline fixes (BD-01..BD-11)
+
+**What.**  All eleven backend-data findings from the 2026-12-04 audit wave are implemented, one commit each: the rerank HTTP call takes the caller's abort signal plus a 15 s per-attempt deadline (and a rerank provider timeout files as a timeout, not a hard connection failure); the daily LLM budget reads one user's ledger rows in SQL through the existing user indexes; provider error bodies are scrubbed and cut at the embed/rerank lanes and before any health store, alert or push; the macro snapshot refreshes single-flight and short-TTLs failed/partial results instead of pinning them 24 h; the redundant lifetime `llm_cache_usage` audit row is gone; six fetch budgets now cover the body read; the streamed-news store evicts stale entries and caps at 500, and the massive caches drop expired entries; thirteen zero-caller exports are deleted (owner-ruled stop functions and the roic catalog row untouched); per-candidate regex compilation is hoisted; two RAG headers now match their default-on code; and the strategy loop's duplicated degraded-retrieval fallback is one local helper.  Behavior-level findings have tests that fail without the change.  Rollout: `docs/rollouts/2026-12-04-zc-4726-backend-data-pipeline.md`.
+
+**Next.**  Coordinator reviews, squashes and opens the PR.  Two owner-adjacent items remain open by design: the `api_health_error_patterns` canonical fingerprint (retention design) and wiring or removing the three Alpaca stream stop functions.
+
 ## 2026-12-02 [CLAUDE] ST-4712: OPS_READ_TOKEN set in Infisical
 
 **What.**  At the owner's request, `OPS_READ_TOKEN` is now a shared secret in Infisical (`socratic-trade`, `prod`, path `/`), generated and written without the value ever being shown, so agents can read the ops routes without the diagnostic token once production has it.  No code changed; the runbook says where the token is.  Rollout: `docs/rollouts/2026-12-02-st-4712-ops-read-token.md`.
