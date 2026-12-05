@@ -393,6 +393,12 @@ describe("ST-4727 BA-10 route filters and bounds", () => {
     expect(await list("?limit=3")).toHaveLength(3);
     expect(await list("?limit=abc")).toHaveLength(200);
     expect(await list("?limit=0")).toHaveLength(200);
+    // The page cap matches the default, so a big ask returns the same 200-row page.
+    expect(await list("?limit=500")).toHaveLength(200);
+    // The SQL IN-list is capped: 26 kinds are refused with 400.
+    const tooManyKinds = Array.from({ length: 26 }, (_, i) => `ba10-kind-${i}`).join(",");
+    const capped = await GET(new Request(`http://localhost/api/audit?kind=${tooManyKinds}`));
+    expect(capped.status).toBe(400);
 
     // since filters on created_at before LIMIT, so only the newer since rows answer.
     const sinceRows = await list("?since=2027-01-01T00:00:02.000Z");
@@ -417,6 +423,11 @@ describe("ST-4727 BA-10 route filters and bounds", () => {
     const { GET } = await import("../app/api/learned-context/route");
     const { GET: pendingGet } = await import("../app/api/learned-context/pending/route");
     const { insertPendingLearnedContext } = await import("../src/lib/db");
+    const statusOf = async (path: "root" | "pending", query = ""): Promise<number> => {
+      const handler = path === "pending" ? pendingGet : GET;
+      const suffix = path === "pending" ? "/pending" : "";
+      return (await handler(new Request(`http://localhost/api/learned-context${suffix}${query}`))).status;
+    };
     const list = async (path: "root" | "pending", query = ""): Promise<unknown[]> => {
       const handler = path === "pending" ? pendingGet : GET;
       const suffix = path === "pending" ? "/pending" : "";
@@ -430,7 +441,11 @@ describe("ST-4727 BA-10 route filters and bounds", () => {
     }
     expect(await list("root")).toHaveLength(200);
     expect(await list("root", "?limit=5")).toHaveLength(5);
-    expect(await list("root", "?limit=abc")).toHaveLength(200);
+    // Strict query boundary: unusable limits and unknown keys are client mistakes (review).
+    expect(await statusOf("root", "?limit=abc")).toBe(400);
+    expect(await statusOf("root", "?limit=501")).toBe(400);
+    expect(await statusOf("root", "?limit=1.5")).toBe(400);
+    expect(await statusOf("root", "?foo=1")).toBe(400);
 
     for (const index of [0, 1, 2]) {
       insertPendingLearnedContext({
@@ -456,5 +471,7 @@ describe("ST-4727 BA-10 route filters and bounds", () => {
     }
     expect(await list("pending")).toHaveLength(3);
     expect(await list("pending", "?limit=2")).toHaveLength(2);
+    expect(await statusOf("pending", "?limit=abc")).toBe(400);
+    expect(await statusOf("pending", "?bar=1")).toBe(400);
   });
 });
