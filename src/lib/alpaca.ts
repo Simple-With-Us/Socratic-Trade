@@ -675,8 +675,19 @@ class AlpacaBrokerGateway implements BrokerGateway {
       if (isRejectedOrCanceledState(state) || state.toLowerCase() === "filled") {
         // The order was just read back: report the broker's real terminal state (lower-cased, the way
         // the Tradier adapter does), not the canned cancel acknowledgement — "cancel_requested" on an
-        // order that already filled told the owner a cancel was in flight for an executed order.
-        return { orderId, refId: crypto.randomUUID(), state: state.toLowerCase(), raw: raw ?? { reconciled: true } };
+        // order that already filled told the owner a cancel was in flight for an executed order. The
+        // executed quantity and price ride along (same extraction as the placement path) so a
+        // consumer that learns the order filled from this receipt has something to book.
+        const filledQuantity = optionalNumber(raw?.filled_qty);
+        const averagePrice = optionalNumber(raw?.filled_avg_price);
+        return {
+          orderId,
+          refId: crypto.randomUUID(),
+          state: state.toLowerCase(),
+          ...(filledQuantity !== undefined ? { filledQuantity } : {}),
+          ...(averagePrice !== undefined ? { averagePrice } : {}),
+          raw: raw ?? { reconciled: true }
+        };
       }
       return undefined;
     } catch (error) {
@@ -1036,7 +1047,7 @@ class AlpacaBrokerGateway implements BrokerGateway {
   }
 
   async getEquityTradability(accountNumber: string, symbols: string[]) {
-    const results: Record<string, { tradable: boolean; fractional: boolean }> = {};
+    const results: Record<string, { tradable: boolean; fractional: boolean; reason?: string }> = {};
     for (const symbol of symbols) {
       try {
         const asset = await this.trackHealth(() => this.alpaca.getAsset(toAlpacaSymbol(symbol)), {
@@ -1046,9 +1057,20 @@ class AlpacaBrokerGateway implements BrokerGateway {
           tradable: asset.tradable === true,
           fractional: asset.fractionable === true
         };
-      } catch {
-        // A failed asset read is not a broker verdict: leave the symbol out of the result so callers
-        // treat it as a failed lookup and retry (the failed call is already recorded by `trackHealth`).
+      } catch (error) {
+        // A 404 is the broker's terminal answer for an unknown, delisted or unsupported symbol, so it
+        // is recorded as an explicit refusal (callers block, as they did before the failed-lookup
+        // split) instead of a missing entry that would retry forever.
+        if (alpacaErrorHttpStatus(error) === 404) {
+          results[normalizeSymbol(symbol)] = {
+            tradable: false,
+            fractional: false,
+            reason: "Symbol not found at the broker."
+          };
+          continue;
+        }
+        // Any other failed asset read is not a broker verdict: leave the symbol out of the result so
+        // callers treat it as a failed lookup and retry (the failed call is already recorded by `trackHealth`).
       }
     }
     return results;

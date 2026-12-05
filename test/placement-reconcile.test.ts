@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_POLICY } from "../src/lib/defaults";
+import { normalizeSymbol } from "../src/lib/money";
 import type { BrokerGateway, EquityOrder, ExecutedOrder, MarketQuote, MarketScan, ReviewedOrder } from "../src/lib/types";
 
 vi.mock("../src/lib/vector-db", () => ({
@@ -126,13 +127,15 @@ function makeGateway() {
     getEquityOrders,
     getEquityQuotes: async () => ({ AAPL: { bid: 199, ask: 200, asOf: new Date().toISOString() } }),
     getEquityTradability: async (_acc: string, symbols: string[]) => {
+      // Real adapters key the record by normalized symbol (alpaca.ts/robinhood.ts), so the mock must
+      // too: a stored proposal whose symbol is not normalized then exercises the lookup faithfully.
       if (tradabilityOutcome === "failed") return {};
       if (tradabilityOutcome === "refused") {
         return Object.fromEntries(
-          symbols.map((s) => [s, { tradable: false, fractional: false, reason: "Symbol is not tradable on this exchange." }])
+          symbols.map((s) => [normalizeSymbol(s), { tradable: false, fractional: false, reason: "Symbol is not tradable on this exchange." }])
         );
       }
-      return Object.fromEntries(symbols.map((s) => [s, { tradable: true, fractional: true }]));
+      return Object.fromEntries(symbols.map((s) => [normalizeSymbol(s), { tradable: true, fractional: true }]));
     },
     reviewEquityOrder: vi.fn(async (i) => echoReview(i)),
     placeEquityOrder,
@@ -163,7 +166,10 @@ vi.mock("../src/lib/broker", async (importOriginal) => {
   return { ...actual, getBrokerGateway: () => makeGateway() };
 });
 
-async function seedApprovedProposal(userId: string, opts?: { stopPlan?: { style: "fixed"; rationale?: string }; omitReferencePrice?: boolean }): Promise<string> {
+async function seedApprovedProposal(
+  userId: string,
+  opts?: { stopPlan?: { style: "fixed"; rationale?: string }; omitReferencePrice?: boolean; symbol?: string }
+): Promise<string> {
   const { upsertConnectedAccount, setPolicy, insertProposal } = await import("../src/lib/db");
   upsertConnectedAccount({
     id: "acc-reconcile-test",
@@ -193,7 +199,7 @@ async function seedApprovedProposal(userId: string, opts?: { stopPlan?: { style:
     accountNumber: ACCOUNT,
     userId,
     proposal: {
-      symbol: "AAPL",
+      symbol: opts?.symbol ?? "AAPL",
       side: "buy",
       type: "market",
       quantity: 1, // 1 @ ~$200 stays under the NAV-derived $250 per-order / 25% position caps
@@ -989,5 +995,26 @@ describe("tradability lookup: a failed read is not a broker refusal (ST-4728 BM-
     const block = listNotificationEvents(userId).find((n) => n.type === "block");
     expect(block?.title).toContain("AAPL blocked");
     expect((block?.payload as Record<string, unknown> | undefined)?.reason).toBe("Symbol is not tradable on this exchange.");
+  });
+
+  // Kody review 4809593312: the tradability record is keyed by normalized symbol, so a stored
+  // proposal whose symbol is not normalized must index the lookup with normalizeSymbol — otherwise
+  // a SUCCESSFUL broker lookup reads as a retryable failure and the order never places.
+  it("a stored non-normalized symbol still finds its normalized tradability entry and places", async () => {
+    const userId = `tradability-raw-symbol-${randomUUID()}`;
+    const proposalId = await seedApprovedProposal(userId, { symbol: "aapl" });
+    getEquityOrders.mockImplementation(async () => {
+      if (!placementAttempted) return [];
+      return [brokerOrder({ clientOrderId: capturedRefId, state: "accepted" })];
+    });
+
+    const { executeProposal } = await import("../src/lib/strategy");
+    const { getProposal } = await import("../src/lib/db");
+
+    const result = await executeProposal(proposalId, userId);
+
+    expect(result.status).toBe("placed");
+    expect(getProposal(proposalId, userId)?.status).toBe("placed");
+    expect(placeEquityOrder).toHaveBeenCalledTimes(1);
   });
 });

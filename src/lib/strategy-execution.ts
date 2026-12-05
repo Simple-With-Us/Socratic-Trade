@@ -529,7 +529,10 @@ export async function executeProposal(
 
     const tradability = await gateway.getEquityTradability(policy.accountNumber, [proposal.symbol]);
     lockGuard.assertOwned();
-    const proposalTradability = tradability[proposal.symbol];
+    // The record is keyed by normalized symbol (see the BrokerGateway contract): a stored proposal
+    // whose symbol is not already normalized must still find its entry, the same way the quote
+    // fallback above does.
+    const proposalTradability = tradability[normalizeSymbol(proposal.symbol)];
     if (!proposalTradability) {
       // No entry means the lookup failed, not that the broker refused the symbol: nothing was read and
       // nothing is decided, so this throws before any status write, the card stays `proposed`, and the

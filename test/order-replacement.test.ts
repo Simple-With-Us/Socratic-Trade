@@ -340,6 +340,65 @@ describe("market replacement for stale limit orders", () => {
     expect(gateway.placeEquityOrder).not.toHaveBeenCalled();
   });
 
+  // Kody review 4809593172: a failed guard-row mark (SQLite busy/IO) must not mask the broker
+  // listing error — the caller needs the original failure, and this throw is what stops the pump
+  // from completing the row. The db mock is registered per-test with vi.doMock so the proxy exists
+  // only in this test's fresh module graph.
+  it("a failed guard-row write surfaces the original listing error, not the write failure", async () => {
+    const MARK_SQL = "SET status = 'failed', error = ?";
+    vi.doMock("../src/lib/db", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("../src/lib/db")>();
+      return {
+        ...actual,
+        getDb: () => {
+          const real = actual.getDb();
+          return new Proxy(real, {
+            get(target, prop) {
+              if (prop === "prepare") {
+                return (sql: string, ...rest: unknown[]) => {
+                  if (sql.includes(MARK_SQL)) {
+                    throw new Error("simulated sqlite busy on the mark write");
+                  }
+                  return (target.prepare as (...args: unknown[]) => unknown)(sql, ...rest);
+                };
+              }
+              return Reflect.get(target, prop, target);
+            }
+          });
+        }
+      };
+    });
+
+    try {
+      const { replaceStaleLimitOrderWithMarket } = await import("../src/lib/order-replacement");
+      const { getDb } = await import("../src/lib/db");
+      const stale = order({ id: "live-masked", side: "sell", state: "accepted", createdAt: "2026-01-01T00:00:00.000Z" });
+      const gateway = gatewayMock({ orders: [[stale]], positions: [position()] });
+      vi.mocked(gateway.getEquityOrders).mockRejectedValueOnce(new Error("broker order list unreachable"));
+
+      await expect(
+        replaceStaleLimitOrderWithMarket({
+          userId: "local",
+          policy: livePolicy(),
+          activeAccount: account("live"),
+          gateway,
+          orderId: "live-masked",
+          cancelSettleMs: 0
+        })
+      ).rejects.toThrow("broker order list unreachable");
+
+      // The mark failed, so the row's guard write did not land (logged loudly, retried by the pump's
+      // own guards) — but the CALLER saw the broker error, not the write failure.
+      const row = getDb()
+        .prepare(`SELECT status FROM order_replacements WHERE original_order_id = ?`)
+        .get("live-masked") as { status: string } | undefined;
+      expect(row?.status).toBe("cancel_requested");
+    } finally {
+      vi.doUnmock("../src/lib/db");
+      vi.resetModules();
+    }
+  });
+
   it("does not place a market order while cancel is still active at the broker", async () => {
     const { MarketReplacePreconditionError, replaceStaleLimitOrderWithMarket } = await import("../src/lib/order-replacement");
     const original = order({ id: "limit-1", state: "accepted" });

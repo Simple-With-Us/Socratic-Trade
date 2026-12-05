@@ -154,7 +154,16 @@ export async function replaceStaleLimitOrderWithMarket(input: MarketReplaceInput
   try {
     orders = await input.gateway.getEquityOrders(input.policy.accountNumber);
   } catch (error) {
-    await markReplacementError(id, error instanceof Error ? error.message : String(error));
+    // The mark is best-effort: a failed guard-row write (SQLite busy/IO) must not mask the broker
+    // listing error the caller needs, and this throw is what stops the pump from completing the row.
+    try {
+      await markReplacementError(id, error instanceof Error ? error.message : String(error));
+    } catch (markError) {
+      console.error(
+        `[order-replacement] failed to mark the replacement row ${id}:`,
+        markError instanceof Error ? markError.message : String(markError)
+      );
+    }
     throw error;
   }
   const stale = listStaleLimitOrders(orders, input.policy, new Date(), { brokerEvidenceOnly: true })

@@ -8,7 +8,7 @@
  *
  * Runs the REAL gateway class over a mocked Alpaca SDK, like test/alpaca-paper-gateway-feed.test.ts.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrokerGateway } from "../src/lib/types";
 
 const mockGetConnectedAccount = vi.fn();
@@ -48,6 +48,11 @@ const { getAlpacaGateway } = await import("../src/lib/alpaca");
 beforeEach(() => {
   vi.clearAllMocks();
   mockGetConnectedAccount.mockReturnValue(undefined);
+});
+
+afterEach(() => {
+  // Restore process-wide globals immediately after each test, not before the next one
+  // (Kody review 4809902134).
   vi.unstubAllGlobals();
 });
 
@@ -82,6 +87,24 @@ describe("Alpaca gateway getEquityTradability: a failed lookup is not a refusal 
     expect(result).toEqual({ MSFT: { tradable: false, fractional: false } });
     expect(mockLogApiHealth).not.toHaveBeenCalledWith(expect.objectContaining({ ok: false }));
   });
+
+  // Kody reviews 4809518714 + 4809438094: a 404 asset lookup is the broker's TERMINAL answer for an
+  // unknown/delisted symbol — it must come back as an explicit refusal (callers block, as they did
+  // before the failed-lookup split), not as a missing entry that retries forever.
+  it("answers an explicit nontradable refusal for a 404 asset lookup", async () => {
+    mockGetAsset.mockImplementation(async (symbol: string) => {
+      if (symbol === "MSFT") {
+        throw Object.assign(new Error("Alpaca HTTP 404"), { status: 404 });
+      }
+      return { symbol, tradable: true, fractionable: true };
+    });
+    const gateway = getAlpacaGateway("local");
+
+    const result = await gateway.getEquityTradability("PA33IDTHMFK9", ["AAPL", "MSFT"]);
+
+    expect(result.MSFT).toEqual({ tradable: false, fractional: false, reason: "Symbol not found at the broker." });
+    expect(result.AAPL).toEqual({ tradable: true, fractional: true });
+  });
 });
 
 // ST-4728 BM-12: the post-cancel reconcile read reports the broker's real terminal state instead
@@ -114,14 +137,22 @@ describe("Alpaca gateway cancelEquityOrder: the reconcile read reports the broke
     return getAlpacaGateway("local", "ap-mcp");
   }
 
-  it("a reconcile read that reports filled returns state filled, not cancel_requested", async () => {
-    mockGetOrder.mockResolvedValue({ id: "ord-1", symbol: "AAPL", status: "filled", filled_avg_price: "200" });
+  it("a reconcile read that reports filled returns state filled with the executed quantity and price", async () => {
+    mockGetOrder.mockResolvedValue({
+      id: "ord-1",
+      symbol: "AAPL",
+      status: "filled",
+      filled_qty: "3",
+      filled_avg_price: "201.25"
+    });
     const gateway = mcpGateway();
 
     const result = await gateway.cancelEquityOrder("PA33IDTHMFK9", "ord-1");
 
     expect(result.state).toBe("filled");
     expect(result.orderId).toBe("ord-1");
+    expect(result.filledQuantity).toBe(3);
+    expect(result.averagePrice).toBe(201.25);
     expect((result.raw as Record<string, unknown>).status).toBe("filled");
     // The reconcile answered, so no REST fallback cancel was sent for an already-executed order.
     expect(mockCancelOrder).not.toHaveBeenCalled();

@@ -505,16 +505,27 @@ export async function convergePlacedProposals(ctx: BrokerTruthContext): Promise<
   if (!sweepDue(`proposals|${ctx.userId}|${ctx.accountNumber}`, PROPOSAL_CONVERGE_INTERVAL_MS, ctx.ignoreThrottle)) return;
   // Newest first (ST-4728 BM-10): rows that never converge (no order id, an unreconcilable receipt,
   // a broker that no longer returns the order) stay `placed` forever, and an oldest-first window
-  // would spend every pass re-examining the same 200 of them while newer placed proposals were
-  // never reconciled. Legacy rows placed before the placed_at column keep NULL — COALESCE falls
-  // back to created_at so they still sort into (and remain examinable from) the window.
+  // would spend every pass re-examining the same oldest 200 of them while newer placed proposals
+  // were never reconciled. A newest-only window has the mirrored starvation (Kody review 4809901972):
+  // once 200 newer rows exist, the oldest stuck rows — the legacy NULL-placed_at ones the COALESCE
+  // comment promises to keep examinable — fall outside every sweep and a late fill for one of them is
+  // never booked. The sweep therefore covers bounded slices from BOTH ends (100 newest + 100 oldest).
+  // Legacy rows placed before the placed_at column keep NULL — COALESCE falls back to created_at.
   const rows = getDb()
     .prepare(
-      `SELECT id, order_id, proposal, execution_mode FROM trade_proposals
-       WHERE user_id = ? AND account_number = ? AND status = 'placed'
-       ORDER BY COALESCE(placed_at, created_at) DESC, created_at DESC LIMIT 200`
+      `WITH newest AS (
+         SELECT id FROM trade_proposals
+         WHERE user_id = ? AND account_number = ? AND status = 'placed'
+         ORDER BY COALESCE(placed_at, created_at) DESC, created_at DESC LIMIT 100
+       ), oldest AS (
+         SELECT id FROM trade_proposals
+         WHERE user_id = ? AND account_number = ? AND status = 'placed'
+         ORDER BY COALESCE(placed_at, created_at) ASC, created_at ASC LIMIT 100
+       )
+       SELECT id, order_id, proposal, execution_mode FROM trade_proposals
+       WHERE id IN (SELECT id FROM newest UNION SELECT id FROM oldest)`
     )
-    .all(ctx.userId, ctx.accountNumber) as PlacedProposalRow[];
+    .all(ctx.userId, ctx.accountNumber, ctx.userId, ctx.accountNumber) as PlacedProposalRow[];
   for (const row of rows) {
     try {
       await convergeOneProposal(ctx, row);

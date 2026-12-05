@@ -4425,7 +4425,21 @@ export async function runStrategyOnce(
         const lookupEntry = tradability[normalizedProposal.symbol];
         if (!lookupEntry) {
           // No entry means the lookup failed, not that the broker refused the symbol: skip it for this
-          // run with an audit row and no terminal `blocked` proposal (the next run looks again).
+          // run with an audit row and no terminal `blocked` proposal (the next run looks again). The
+          // ledger row is still persisted with the same id so the run evidence resolves, per the
+          // run-ledger doctrine (every proposal considered for placement is recorded).
+          const lookupFailedReason = `Order not placed (safe to retry): the broker's tradability lookup for ${normalizedProposal.symbol} failed.`;
+          insertRunProposal({
+            userId,
+            executionMode,
+            promptVersion: STRATEGY_PROMPT_VERSION,
+            id: proposalId,
+            runId,
+            accountNumber: policy.accountNumber,
+            proposal: normalizedProposal,
+            decision: { approved: false, reasons: [lookupFailedReason] },
+            status: "error"
+          });
           audit(
             "order_skipped_tradability_lookup_failed",
             { runId, proposalId, symbol: normalizedProposal.symbol, side: normalizedProposal.side, phase: "placement" },
@@ -4436,7 +4450,7 @@ export async function runStrategyOnce(
             id: proposalId,
             proposal: normalizedProposal,
             status: "error",
-            reasons: [`Order not placed (safe to retry): the broker's tradability lookup for ${normalizedProposal.symbol} failed.`]
+            reasons: [lookupFailedReason]
           });
           continue;
         }

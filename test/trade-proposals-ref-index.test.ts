@@ -10,10 +10,22 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
+
+const originalDatabaseUrl = process.env.DATABASE_URL;
 
 beforeEach(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-tp-ref-index-${randomUUID()}.db`)}`;
+});
+
+afterAll(() => {
+  // Restore the process-wide override so it cannot leak into later test files
+  // (Kody review 4809902134).
+  if (originalDatabaseUrl === undefined) {
+    delete process.env.DATABASE_URL;
+  } else {
+    process.env.DATABASE_URL = originalDatabaseUrl;
+  }
 });
 
 describe("trade_proposals (user_id, account_number, ref_id) index (ST-4728 BM-09)", () => {

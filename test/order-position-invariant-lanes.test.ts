@@ -458,8 +458,10 @@ describe("autopilot lane — a failed placement-time position read", () => {
       status: "error",
       reasons: [expect.stringMatching(/safe to retry.*tradability lookup for AAPL failed/)]
     });
-    // Nothing was placed and nothing terminal was written: the run's audit row is the only record.
-    expect(listRecentProposals("TEST", 100, userId)).toHaveLength(0);
+    // The skipped proposal IS persisted (run-ledger doctrine: every considered proposal is recorded),
+    // so the id in the run evidence resolves (Kody review 4809519145).
+    const skippedRow = listRecentProposals("TEST", 100, userId).find((row) => row.proposal.symbol === "AAPL");
+    expect(skippedRow).toMatchObject({ id: run.proposals.find((p) => p.proposal.symbol === "AAPL")?.id, status: "error" });
     const skipped = listAudit(500, userId).filter((entry) => entry.kind === "order_skipped_tradability_lookup_failed");
     expect(skipped.map((entry) => (entry.payload as Record<string, unknown>).phase)).toEqual(["placement"]);
     expect(listNotificationEvents(userId).some((n) => n.type === "block")).toBe(false);
