@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { loginErrorSentences } from "@/lib/auth/login-error";
 import { SENTENCE_GAP } from "../console/lib/format";
 
@@ -13,6 +14,11 @@ const REQUEST_ACCESS_HREF =
   "mailto:mail@jays.services?subject=Socratic%20Trade%20access";
 
 const SWITCH_ACCOUNT = { label: "Switch Account", href: "/logout" };
+
+/** ST-4724 review: only these reasons are ever in the query string, because
+ *  only middleware.ts puts them there. Anything else (absent, unknown, junk)
+ *  is not a reason the app issued and renders the generic default view. */
+export const AccessDeniedReasonSchema = z.enum(["not-admin", "not-allowlisted"]);
 
 export interface AccessDeniedAction {
   label: string;

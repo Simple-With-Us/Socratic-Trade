@@ -4,7 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { AccessDeniedBody } from "../app/access-denied/access-denied-body";
-import { accessDeniedView } from "../app/access-denied/access-denied-view";
+import { AccessDeniedReasonSchema, accessDeniedView } from "../app/access-denied/access-denied-view";
 import { loginErrorSentences } from "../src/lib/auth/login-error";
 
 describe("loginErrorSentences (Auth.js ?error= on /login)", () => {
@@ -91,6 +91,16 @@ describe("access-denied page (ST-4724)", () => {
       expect(JSON.stringify(view)).not.toContain("script");
     }
   );
+
+  it("narrows only the reasons the middleware issues, so junk renders the default view", () => {
+    expect(AccessDeniedReasonSchema.safeParse("not-admin").success).toBe(true);
+    expect(AccessDeniedReasonSchema.safeParse("not-allowlisted").success).toBe(true);
+    // Junk of every shape the query string can produce misses the enum.
+    expect(AccessDeniedReasonSchema.safeParse("not-admin ").success).toBe(false);
+    expect(AccessDeniedReasonSchema.safeParse(["not-admin"]).success).toBe(false);
+    expect(AccessDeniedReasonSchema.safeParse(undefined).success).toBe(false);
+    expect(accessDeniedView("not-admin")).not.toEqual(accessDeniedView(undefined));
+  });
 
   it("renders one Title Case heading, the sentence gap and a named link per action", () => {
     const html = renderToStaticMarkup(createElement(AccessDeniedBody, accessDeniedView("not-admin")));
