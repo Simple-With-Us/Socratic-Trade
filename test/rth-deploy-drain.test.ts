@@ -155,11 +155,29 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
       '      n="$(cat "$COUNT_FILE" 2>/dev/null || echo 0)"',
       '      n=$((n + 1))',
       '      printf "%s" "$n" > "$COUNT_FILE"',
-      '      if [ "$n" -gt 1 ] && [ -n "${DRAIN_HEALTH_JSON_AFTER:-}" ]; then',
-      '        printf "%s" "$DRAIN_HEALTH_JSON_AFTER"',
-      "      else",
-      '        printf "%s" "${DRAIN_HEALTH_JSON:-}"',
-      "      fi",
+      '      if [ "$n" -gt 1 ]; then',
+      '        body="${DRAIN_HEALTH_JSON_AFTER:-${DRAIN_HEALTH_JSON:-}}"',
+      '        code="${DRAIN_HEALTH_CODE_AFTER:-200}"',
+      '        if [ "$n" -eq 2 ] && [ -n "${DRAIN_HEALTH_JSON_PROBE2:-}" ]; then',
+      '          body="${DRAIN_HEALTH_JSON_PROBE2}"',
+      '          code="${DRAIN_HEALTH_CODE_PROBE2:-200}"',
+      '        fi',
+      '      else',
+      '        body="${DRAIN_HEALTH_JSON:-}"',
+      '        code="${DRAIN_HEALTH_CODE:-200}"',
+      '      fi',
+      '      out=""',
+      '      prev=""',
+      '      for farg in "$@"; do',
+      '        if [ "$prev" = "-o" ]; then out="$farg"; fi',
+      '        prev="$farg"',
+      '      done',
+      '      if [ -n "$out" ]; then',
+      '        printf "%s" "$body" > "$out"',
+      '        printf "%s" "$code"',
+      '      else',
+      '        printf "%s" "$body"',
+      '      fi',
       "      exit 0;;",
       "  esac",
       "done",
@@ -221,6 +239,24 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
       "    exit 0;;",
       "esac",
       "exit 1",
+      ""
+    ].join("\n")
+  );
+
+  // mktemp is delegated to the real tool, except when a case asks it to fail
+  // (MKTEMP_FAIL=1), so the drain's guarded assignment can be exercised without a
+  // broken environment.
+  writeExecutable(
+    join(bin, "mktemp"),
+    [
+      "#!/bin/sh",
+      'if [ -n "${MKTEMP_FAIL:-}" ]; then',
+      '  echo "mktemp: cannot create a file" >&2',
+      "  exit 1",
+      "fi",
+      'if [ -x /usr/bin/mktemp ]; then exec /usr/bin/mktemp "$@"; fi',
+      'if [ -x /bin/mktemp ]; then exec /bin/mktemp "$@"; fi',
+      "exit 127",
       ""
     ].join("\n")
   );
@@ -600,6 +636,121 @@ describe("rth-deploy-drain.sh trigger evidence (OPS-1150)", () => {
   });
 });
 
+describe("rth-deploy-drain.sh health answers (OPS-1150)", () => {
+  it("keeps polling through a structurally invalid probe answer", () => {
+    // Jet's finding on #5553: {"checks":null} crashed the parser outside its try, and under
+    // set -e the probe assignment killed the drain before the next probe could run.  The
+    // parser now prints nothing for a wrong-shaped body, and the loop keeps polling until a
+    // probe identifies the expected revision.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: {
+        DRAIN_HEALTH_JSON_PROBE2: '{"checks":null}',
+        DRAIN_HEALTH_JSON_AFTER: JSON.stringify({ checks: { release: { sha: fixture.docsHead } } }),
+        DRAIN_VERIFY_TIMEOUT_SECONDS: "3",
+        DRAIN_VERIFY_INTERVAL_SECONDS: "1"
+      }
+    });
+    expect(result.stderr).not.toContain("Traceback");
+    expect(result.stderr).toContain("the deploy landed");
+    expect(result.status).toBe(0);
+    // The control: three probes were served (upfront, the malformed one, the expected one),
+    // so the case cannot pass with the malformed fixture ignored.
+    expect(readFileSync(join(fixture.countDir, "health.count"), "utf8").trim()).toBe("3");
+  });
+
+  it("holds when the upfront answer is degraded but still identifies the revision", () => {
+    // Jet's finding on #5553: the upfront curl used -f, so a 503 body carrying
+    // checks.release.sha was discarded and read as "did not answer".  The body is now kept
+    // the way the proof loop keeps its probes, the baseline revision it names is preserved,
+    // and a degraded answer is an explicit hold instead of a misleading one.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_CODE: "503" }
+    });
+    expect(result.stderr).toContain("hold: production answers http 503 while identifying");
+    expect(result.stderr).toContain(fixture.serving);
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
+
+  it("fails closed when a degraded answer names no sha", () => {
+    // Unknown SHAs stay fail-closed: a degraded body without a usable release identity is
+    // an error, not a hold, and nothing reaches the trigger.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_CODE: "503", DRAIN_HEALTH_JSON: '{"oops":1}' }
+    });
+    expect(result.stderr).toContain("live release sha is missing (http 503)");
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
+
+  it("fails closed when the upfront answer is structurally invalid", () => {
+    // The parser prints nothing for a wrong-shaped body; without a baseline revision the
+    // drain cannot compute the range, so it fails closed instead of nudging blind.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_JSON: '{"checks":null}' }
+    });
+    expect(result.stderr).toContain("live release sha is missing");
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
+
+  it("fails closed when the upfront answer names a non-string sha", () => {
+    // A sha that is not a string (an array, a number) is not an identity: the parser
+    // narrows it away, and the drain fails closed instead of carrying junk forward.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_JSON: '{"checks":{"release":{"sha":[]}}}' }
+    });
+    expect(result.stderr).toContain("live release sha is missing");
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
+
+  it("names the http code when health does not answer", () => {
+    // curl answers 000 when the host itself is unreachable; the message says so instead of
+    // a bare "did not answer".
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_CODE: "000", DRAIN_HEALTH_JSON: "" }
+    });
+    expect(result.stderr).toContain("did not answer (http 000)");
+    expect(result.status).toBe(1);
+  });
+
+  it("fails closed when the upfront answer names a value that is not a git object id", () => {
+    // Kody's finding on the health-body pass: whatever the parser survives reaches git as
+    // an ARGUMENT (cat-file, fetch, diff, merge-base), and git parses a value that begins
+    // with "-" as an option there rather than a revision -- so the parser narrows the
+    // identity to a 7-64 hex string, and anything else is a missing identity.  Both
+    // failures land in the same fail-closed error, before the value can reach git.
+    const fixture = makeFixture("3", "0");
+    const injection = runDrain(fixture, "--upload-pack=touch /tmp/pwn", fixture.docsHead);
+    expect(injection.stderr).toContain("live release sha is missing");
+    expect(injection.triggers).toBe("");
+    expect(injection.status).toBe(1);
+    const nonHex = runDrain(fixture, "not-a-sha", fixture.docsHead);
+    expect(nonHex.stderr).toContain("live release sha is missing");
+    expect(nonHex.triggers).toBe("");
+    expect(nonHex.status).toBe(1);
+  });
+
+  it("logs and fails closed when it cannot create its health temp file", () => {
+    // Kody's finding on the health-body pass: the mktemp assignment was the one failure
+    // path that aborted under set -e without a drain log line, and the log of a failed
+    // scheduled run is what a human diagnoses from.  The assignment is guarded now.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { MKTEMP_FAIL: "1" }
+    });
+    expect(result.stderr).toContain("cannot create a temporary file for the health answer");
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
+});
 describe("rth-deploy-drain.sh secret transport (lever 2/3 curl)", () => {
   it("passes the deploy token to curl on stdin, never on argv", () => {
     // `ps` prints a command line to every user on the box, so the deploy token's

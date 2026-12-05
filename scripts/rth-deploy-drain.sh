@@ -61,6 +61,7 @@ if ! command -v npx >/dev/null 2>&1; then
   log "error: npx is required to evaluate the latch"
   exit 1
 fi
+command -v mktemp >/dev/null 2>&1 || { log "error: mktemp is required"; exit 1; }
 
 HOST="${DEPLOY_VERIFY_HOST:-https://socratictrade.com}"
 # tsx is version-pinned to the lockfile's version (the same rule scripts/alert-deploy-freshness.sh
@@ -76,14 +77,29 @@ LIVE_SHA=""
 
 # read_release_sha <health json> -> the live release sha, or nothing.
 # The payload is untrusted input: a malformed body must print nothing, not fail the caller.
+# Every extraction step stays inside the try, because a body that is valid JSON with the
+# wrong shape ({"checks":null}, checks as a list, release as a string) raises OUTSIDE the
+# json.load failure, and a raise here would kill the caller under set -e before the next
+# probe.  (Jet's finding on #5553.)  The result is narrowed to a hex object id of 7-64
+# characters, because whatever survives is handed to git as an ARGUMENT (cat-file, fetch,
+# diff, merge-base), and git parses a value that begins with "-" as an option there rather
+# than a revision -- so only a string of hex characters can be an identity.  (Kody's
+# finding on the health-body pass.)
 read_release_sha() {
   printf '%s' "$1" | python3 -c 'import json,sys
 try:
     body=json.load(sys.stdin)
+    checks=body.get("checks") if isinstance(body, dict) else None
+    release=checks.get("release") if isinstance(checks, dict) else None
+    sha=release.get("sha") if isinstance(release, dict) else None
+    if isinstance(sha, str):
+        sha=sha.strip()
+        if len(sha) < 7 or len(sha) > 64 or any(c not in "0123456789abcdefABCDEF" for c in sha):
+            sha=None
+    else:
+        sha=None
 except Exception:
     sys.exit(0)
-release=body.get("checks",{}).get("release") or {}
-sha=release.get("sha") if isinstance(release, dict) else None
 print(sha or "")'
 }
 
@@ -138,14 +154,37 @@ if ! git rev-parse --verify "$EXPECTED_REF" >/dev/null 2>&1; then
 fi
 EXPECTED_SHA="$(git rev-parse "$EXPECTED_REF")"
 
-HEALTH_JSON="$(curl -fsS --max-time 20 "${HOST%/}/api/health" || true)"
+# The upfront answer is read the way the proof loop reads its probes: the body is kept
+# whatever the HTTP code, because /api/health answers 503 with a full JSON body when a
+# dependency is degraded and that body still carries the release identity (the same rule as
+# scripts/verify-deploy-sha.sh).  The code decides what the drain says about the answer.
+# The mktemp assignment is guarded, not bare: it was the one failure path that aborted under
+# set -e without a drain log line, and the log of a failed scheduled run is what a human
+# diagnoses from.  (Kody's finding on the health-body pass.)
+if ! HEALTH_FILE="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rth-drain-health.XXXXXX")"; then
+  log "error: cannot create a temporary file for the health answer; not nudging Coolify"
+  exit 1
+fi
+trap 'rm -f "$HEALTH_FILE"' EXIT
+# curl's -sS diagnostic reaches the log on purpose: it names DNS, TLS or timeout, which is
+# the only why a failed scheduled run carries, and it carries the public URL only.
+HEALTH_CODE="$(curl -sS --max-time 20 -o "$HEALTH_FILE" -w '%{http_code}' "${HOST%/}/api/health" || true)"
+HEALTH_JSON="$(cat "$HEALTH_FILE" 2>/dev/null || true)"
 if [ -z "$HEALTH_JSON" ]; then
-  log "error: ${HOST%/}/api/health did not answer; not nudging Coolify"
+  log "error: ${HOST%/}/api/health did not answer (http ${HEALTH_CODE:-none}); not nudging Coolify"
   exit 1
 fi
 LIVE_SHA="$(read_release_sha "$HEALTH_JSON")"
 if [ -z "$LIVE_SHA" ]; then
-  log "error: live release sha is missing; not nudging Coolify"
+  log "error: live release sha is missing (http ${HEALTH_CODE:-none}); not nudging Coolify"
+  exit 1
+fi
+if [ "$HEALTH_CODE" != "200" ]; then
+  # A degraded app still identifies its revision, so the baseline above is the real serving
+  # one.  Hold rather than nudge on top of it: a rebuild is refused or stacked on a
+  # half-serving container, and the state a human should look at is not the drain's to fix.
+  # Fail-closed, so Sentry pages.  (Jet's finding on #5553.)
+  log "hold: production answers http ${HEALTH_CODE} while identifying ${LIVE_SHA}; not nudging Coolify on top of it"
   exit 1
 fi
 # A live sha this repo cannot resolve is fetched once, but it is not fatal here: the pending
