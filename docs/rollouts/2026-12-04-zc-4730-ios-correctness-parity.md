@@ -74,6 +74,17 @@ The completed Kody review of the PR head posted nine findings on this lane's fil
 Finding 10 of the review (src/lib/rag/embed-rev-backfill.ts) is out of this lane's diff and needed no action.
 
 Verification: `npx vitest run test/policy-ios-contract-fixture.test.ts` green (10 passed) after the DeskModels.swift changes, with the generated fixture byte-identical; `git diff --check` clean per edit; the first compile of all nine fixes is hosted `ios-build`.
+
+### Second review round (Kody, PR #5554 head `07f9d76d2`)
+
+Three findings, fixed in three commits (`0bf212a81`, `1e36af2fb`, `42f232791`):
+
+1. The repeated-consent-failure test asserted only final values, which could pass on the old behavior — a stale first error never produces the nil→message transition the old onChange needed.  It now observes `store.consentError` across both attempts through `withObservationTracking` and asserts two emissions.
+2. Coach send delivery gains a `neverSent` verdict for the client-side codes that fail before anything is written to the wire (`cannotConnectToHost`, `notConnectedToInternet`, `dataNotFound`): the optimistic turn comes back and the idempotency key is NOT retained, because a fresh send is safe.  Genuinely ambiguous failures (a timeout after connect, a dropped connection, a 5xx) keep the unknown-delivery retention unchanged.
+3. The consent cover is scoped to consent failures only: the store keeps a `consentError` outlet — cleared at the start of every attempt, set only in the acceptAppConsent catch with the same wording `applyAuthAwareError` stores — so a failed post-consent reload and a stale cancellation leftover can never appear on the cover.  The cover reads the outlet after each attempt and dropped its `onChange(of: store.error)` watcher.
+
+Verification: `npx vitest run test/policy-ios-contract-fixture.test.ts` green after the round; the first compile of all three fixes is hosted `ios-build`.
+
 ## Zero-Code Findings
 
 Report-only, no code change (evidence at `MobileStore.swift` `proposalActionFeedback` / `MoneyActionResult.classify` / `approveResult` / `isRetryableSignal`, and `AppComponents.swift` `placementApproveMessage` / `placementStatusLabel`): the phone never reads a placement `outcome` string directly.  For a placement result whose `status` the phone does not know (for example `outcome: "uncertain"` with an unknown status), the card shows an accent-colored info strip titled by title-casing the raw status ("Uncertain"), and the blocking alert offers "Try Approve Again" when the reasons text matches a retryable needle, else "Approve Failed".  If the sibling server change instead sends a known `status` with only the `outcome` changed, the phone shows the known status's copy and ignores the outcome — a "Try Approve Again" prompt on a broker-accepted order is the case a native follow-up should schedule.
