@@ -15,13 +15,12 @@ import type { PriceAlert, WatchlistItem } from "@/lib/types";
 import { DEEP_LINK_FOCUS_CLASS, readSymbolQuery, scrollDeepLinkTarget, symbolElementId } from "../lib/deep-link-focus";
 import { useIsDesktopConsole } from "../lib/use-media-query";
 import { redirectToLogin } from "../lib/api";
-import { cx, fmtMoney, paperDelayNote, EM_DASH, SENTENCE_GAP } from "../lib/format";
+import { cx, fmtMoney, paperDelayNote, EM_DASH } from "../lib/format";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { sonnerToast } from "../lib/sonner-toast";
 import { Ago, Btn, Card, Chip, Dash, Empty, Field, NumInput, Select, TextInput } from "../ui/primitives";
 import { SymbolButton } from "../ui/symbol-drilldown";
-import { QuoteStamp, quoteStamp, type WatchlistQuote } from "./quote-stamp";
-import { useNow } from "../lib/use-now";
+import { QuoteStamp, WatchlistPriceCell, type WatchlistQuote } from "./quote-stamp";
 
 interface WatchlistData {
   items: WatchlistItem[];
@@ -535,9 +534,6 @@ function WatchlistRow({
   onAlert: () => void;
   onRemove: () => void;
 }) {
-  // The shared clock keeps the cell's tooltip in step with the counting Ago (Kody).
-  const now = useNow();
-  const stamp = quoteStamp(quote, now);
 
   if (layout === "card") {
     return (
@@ -580,19 +576,8 @@ function WatchlistRow({
       <td className="con-mono font-semibold">
         <SymbolButton symbol={item.symbol} />
       </td>
-      <td
-        className="num con-num"
-        title={
-          typeof quote?.price === "number"
-            ? `${item.symbol}: ${fmtMoney(quote.price)}${quote.provider ? ` via ${quote.provider}` : ""}${priceDelay ? `.${SENTENCE_GAP}${paperDelayNote(priceDelay)}` : `.${SENTENCE_GAP}Quotes may be delayed.`}${stamp ? `${SENTENCE_GAP}As of: ${stamp}.` : ""}`
-            : "No quote available — quotes come from the active account's data source and may be delayed."
-        }
-      >
-        <div className="flex flex-col items-end gap-0.5">
-          <span>{typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}</span>
-          <QuoteStamp quote={quote} />
-        </div>
-      </td>
+      {/* The cell is a leaf that owns the shared clock: ticks re-render only it (Kody). */}
+      <WatchlistPriceCell item={item} quote={quote} priceDelay={priceDelay} />
       <td className="num con-num" title={armed > 0 ? `${armed} armed alert${armed === 1 ? "" : "s"} on ${item.symbol} — listed below.` : `No armed alerts on ${item.symbol}.`}>
         {armed > 0 ? armed : <Dash />}
       </td>

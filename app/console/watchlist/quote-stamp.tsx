@@ -4,8 +4,9 @@
  *  page module may only export its default. */
 
 import { Chip, Ago } from "../ui/primitives";
-import { timeAgo, EM_DASH } from "../lib/format";
+import { fmtMoney, paperDelayNote, timeAgo, EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { delayedFallbackStampLabel, delayedFallbackStampTitle } from "@/lib/proposal-price-review";
+import { useNow } from "../lib/use-now";
 
 export interface WatchlistQuote {
   symbol: string;
@@ -34,6 +35,37 @@ export function quoteStamp(quote: WatchlistQuote | undefined, now: number): stri
   if (age !== EM_DASH) parts.push(age);
   if (quote.delayedFallback) parts.push(delayedFallbackStampLabel());
   return parts.join(" · ");
+}
+
+/** The desktop price cell (Kody 4810250331): the shared clock is read HERE — a leaf that
+ *  owns the "As of" tooltip — so a clock tick re-renders only this cell, not the whole row's
+ *  subtree (SymbolButton, actions, quote cells) for every watched symbol. */
+export function WatchlistPriceCell({
+  item,
+  quote,
+  priceDelay
+}: {
+  item: { symbol: string };
+  quote: WatchlistQuote | undefined;
+  priceDelay?: { label: "15-min delayed"; asOf: string };
+}) {
+  const now = useNow();
+  const stamp = quoteStamp(quote, now);
+  return (
+    <td
+      className="num con-num"
+      title={
+        typeof quote?.price === "number"
+          ? `${item.symbol}: ${fmtMoney(quote.price)}${quote.provider ? ` via ${quote.provider}` : ""}${priceDelay ? `.${SENTENCE_GAP}${paperDelayNote(priceDelay)}` : `.${SENTENCE_GAP}Quotes may be delayed.`}${stamp ? `${SENTENCE_GAP}As of: ${stamp}.` : ""}`
+          : "No quote available — quotes come from the active account's data source and may be delayed."
+      }
+    >
+      <div className="flex flex-col items-end gap-0.5">
+        <span>{typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}</span>
+        <QuoteStamp quote={quote} />
+      </div>
+    </td>
+  );
 }
 
 /** The stamp rendered beside a price: the counting age, plus the approval cards' warn chip
