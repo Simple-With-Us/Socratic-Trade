@@ -52,7 +52,10 @@ beforeEach(() => {
 
 afterEach(() => {
   // Restore process-wide globals immediately after each test, not before the next one
-  // (Kody review 4809902134).
+  // (Kody review 4809902134), and reset mock IMPLEMENTATIONS too — clearAllMocks in
+  // beforeEach only clears call history, so an installed return value would otherwise
+  // leak into later tests (Kody review 4810568060).
+  vi.resetAllMocks();
   vi.unstubAllGlobals();
 });
 
