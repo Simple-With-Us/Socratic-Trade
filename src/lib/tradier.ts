@@ -113,7 +113,6 @@ type TradierProbeCategory =
 type TradierProbeCacheEntry = { at: number; ok: boolean; reason?: string; category: TradierProbeCategory; streak: number };
 // Pinned on globalThis so separate Next.js bundle copies share one throttle and cannot each probe.
 declare global {
-  // eslint-disable-next-line no-var
   var __stTradierProbeCache: Map<string, TradierProbeCacheEntry> | undefined;
 }
 const tradierProbeCache = (globalThis.__stTradierProbeCache ??= new Map<string, TradierProbeCacheEntry>());

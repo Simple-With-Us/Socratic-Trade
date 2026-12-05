@@ -55,8 +55,8 @@ COPY package.json package-lock.json ./
 RUN npm ci
 
 COPY . .
-# scripts/eval/* imports test/fixtures (dockerignored). Next typecheck includes
-# **/*.ts and would fail the image build. Drop eval runners before build.
+# scripts/eval/* imports test/fixtures, so .dockerignore keeps both out of the
+# image.  The type check below includes **/*.ts and would fail on them.
 # --ignore-scripts on prune: avoid re-extracting glibc-2.38 prebuilds.
 # Then wipe any prebuild/build residue and compile better-sqlite3 from source
 # with a real node-gyp (installed globally so prune cannot remove it).
@@ -65,12 +65,20 @@ COPY . .
 # production build (prod down, build log 4658).  Never trust next build's
 # exit code for type validity again:
 # - `npx tsc --noEmit` is the same gate CI runs (ci.yml) and fails the RUN on
-#   any TS error.  Runs AFTER the rm above so this checks exactly the tree
-#   the image sees.
+#   any TS error.  It checks exactly the tree the image ships: the non-runtime
+#   trees (.git, test, ios, scripts/eval, and docs except its benchmarks -
+#   .dockerignore re-includes docs/benchmarks because Next imports that JSON
+#   at build time) are left out by .dockerignore, never removed here.
 # - `test -f .next/BUILD_ID` fails the build if Next ever again completes
 #   without emitting a production build, whatever the cause.
-RUN rm -rf scripts/eval test \
-  && npx tsc --noEmit \
+# One `&&` chain and no `||`: a failed step fails the RUN.  The old
+# chain's trailing `|| true` parsed as `(a && b) || true && c`: POSIX evaluates
+# left to right, so the guards ran and their failures were masked - a type
+# check can pass while `next build` again exits 0 without emitting,
+# `test -f .next/BUILD_ID` then fails, and the list still exits 0 and ships
+# (ST-4729).
+# test/dockerfile-build-guards.test.ts pins this.
+RUN npx tsc --noEmit \
   && npm run build \
   && test -f .next/BUILD_ID \
   && npm prune --omit=dev --ignore-scripts \
@@ -80,8 +88,6 @@ RUN rm -rf scripts/eval test \
   && test -f node_modules/better-sqlite3/build/Release/better_sqlite3.node \
   && node -e "const Database=require('better-sqlite3'); const db=new Database(':memory:'); console.log('better-sqlite3 ok', db.prepare('select 1 as x').get()); db.close();" \
   && rm -rf .next/cache \
-  && rm -rf ios pdf_pages .git .github \
-  && find docs -mindepth 1 -maxdepth 1 ! -name benchmarks -exec rm -rf {} + 2>/dev/null || true \
   && rm -rf node_modules/.cache
 
 FROM node:26.13.1-bookworm-slim AS runtime

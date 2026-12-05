@@ -58,7 +58,6 @@ interface Trip {
 
 // Pinned on globalThis so duplicate Next.js bundles share one hold map.
 declare global {
-  // eslint-disable-next-line no-var
   var __socraticApiCircuitTrippedUntil: Map<string, Trip> | undefined;
 }
 const trippedUntil: Map<string, Trip> =
