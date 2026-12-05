@@ -96,7 +96,7 @@ final class ConsentSaveFailureTests: XCTestCase {
         observeConsentError()
         await store.acceptAppConsent()
 
-        XCTAssertEqual(emissions.count, 2)
+        XCTAssertEqual(emissions, 2)
         XCTAssertEqual(store.consentError, "Saving did not land")
         XCTAssertEqual(store.error, "Saving did not land")
         XCTAssertTrue(store.needsAppConsent)
