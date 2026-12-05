@@ -149,7 +149,7 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
       '      n=$((n + 1))',
       '      printf "%s" "$n" > "$COUNT_FILE"',
       '      if [ "$n" -gt 1 ]; then',
-      '        body="${DRAIN_HEALTH_JSON_AFTER:-${DRAIN_HEALTH_JSON:-}}"',,
+      '        body="${DRAIN_HEALTH_JSON_AFTER:-${DRAIN_HEALTH_JSON:-}}"',
       '        code="${DRAIN_HEALTH_CODE_AFTER:-200}"',
       '        if [ "$n" -eq 2 ] && [ -n "${DRAIN_HEALTH_JSON_PROBE2:-}" ]; then',
       '          body="${DRAIN_HEALTH_JSON_PROBE2}"',
