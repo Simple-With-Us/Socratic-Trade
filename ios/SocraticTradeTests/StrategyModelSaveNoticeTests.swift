@@ -66,6 +66,19 @@ final class StrategyModelSaveNoticeTests: XCTestCase {
         XCTAssertEqual(StrategyModelSaveNotice.message(for: saved), "Model settings saved.")
     }
 
+    /// ST-4730 review: the warning tint keys on the current message being the drop notice,
+    /// never on the stored receipt — a failed save's error keeps the quiet tint.
+    func testOnlyTheDropNoticeTintsWarning() throws {
+        XCTAssertFalse(StrategyModelSaveNotice.isDropNotice(nil))
+        XCTAssertFalse(StrategyModelSaveNotice.isDropNotice("Model settings saved."))
+        XCTAssertFalse(StrategyModelSaveNotice.isDropNotice("The selected account changed.  Reload to verify its saved settings."))
+        XCTAssertFalse(StrategyModelSaveNotice.isDropNotice("Couldn’t reach Socratic Trade"))
+        let notice = StrategyModelSaveNotice.message(for: try receipt(
+            droppedEntries: #"[{"field":"llmRotationModels","entry":"a","reason":"duplicate"}]"#
+        ))
+        XCTAssertTrue(StrategyModelSaveNotice.isDropNotice(notice))
+    }
+
     func testNoticeFieldsOfTheWrongShapeStillDecodeTheReceipt() throws {
         let saved = try receipt(droppedEntries: "\"later\"", droppedTotal: "\"41\"")
         XCTAssertTrue(saved.droppedEntries.isEmpty)

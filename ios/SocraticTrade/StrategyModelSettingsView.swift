@@ -52,6 +52,13 @@ enum StrategyModelSaveNotice {
         "redTeamFallbackModels": "Red Team Fallback Models"
     ]
 
+    /// Whether a message line is the drop notice, keyed on the heading the builder writes —
+    /// the tint reads the CURRENT message, so a failed save's error can never inherit the
+    /// previous save's warning tint from the stored receipt.
+    static func isDropNotice(_ message: String?) -> Bool {
+        message?.hasPrefix("Left Out When Saving") == true
+    }
+
     /// A hand-typed entry is named without its `custom:` marker — the old draw marker is never shown.
     static func entryName(_ entry: String) -> String {
         var text = entry.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -171,7 +178,7 @@ struct StrategyModelSettingsView: View {
             if let message {
                 Section {
                     Text(message)
-                        .foregroundStyle(receipt?.droppedEntries.isEmpty == false ? AppPalette.warning : Color.secondary)
+                        .foregroundStyle(StrategyModelSaveNotice.isDropNotice(message) ? AppPalette.warning : Color.secondary)
                 }
             }
         }
