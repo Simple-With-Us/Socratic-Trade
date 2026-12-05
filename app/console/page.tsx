@@ -24,7 +24,7 @@ import { PositionsCard } from "./components/positions";
 import { ReadinessChecklistHero } from "./components/readiness-checklist";
 import { FrameworkProposalList } from "./lessons/framework-proposals";
 import { deriveDayPnl, deriveMarkToMarket, deriveReality, deriveRiskUtilization, deriveSpend, deriveStateInfo, selectEquityWindow } from "./lib/derive";
-import { cx, EM_DASH, fmtDay, fmtExact, fmtMoney, fmtMoneyWhole, fmtPct, fmtSignedMoney, SENTENCE_GAP, timeUntil } from "./lib/format";
+import { cx, EM_DASH, fmtDay, fmtExact, fmtMoney, fmtMoneyWhole, fmtPct, fmtSignedMoney, SENTENCE_GAP } from "./lib/format";
 import { describeLastRun } from "./lib/last-run";
 import {
   decisionStatusLabel,
@@ -48,7 +48,8 @@ import {
   toneFromSocratic
 } from "./lib/evidence-rows";
 import { destinationLabel } from "./components/nav";
-import { Ago, Btn, Card, Chip, Dash, Meter, SignedText, Stat } from "./ui/primitives";
+import { Ago, Btn, Card, Chip, Dash, Meter, SignedText, Stat, Until } from "./ui/primitives";
+import { CoachNoteStatus } from "./coach-note-status";
 import { SymbolButton } from "./ui/symbol-drilldown";
 import { isExecutedStatus, isNotPlacedStatus, isProposalRowApprovable, proposalChipTone, sideVerb } from "./lib/action-verbs";
 import { TypedConfirm } from "./components/chrome";
@@ -206,7 +207,7 @@ export default function ConsoleHomePage() {
         )}
         {state.state === "active" && nextRun && (
           <span className="text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">
-            Next {timeUntil(nextRun)} · {snapshot.policy.runCadenceMinutes}m cadence
+            Next <Until iso={nextRun} /> · {snapshot.policy.runCadenceMinutes}m cadence
           </span>
         )}
         <span className="ml-auto flex items-center gap-1.5 text-[length:var(--con-fs-xs)]">
@@ -463,7 +464,7 @@ export default function ConsoleHomePage() {
               {state.state === "active" && state.marketOpen === false ? (
                 <span title={state.detail}>{state.detail}</span>
               ) : state.state === "active" && nextRun ? (
-                <span title={fmtExact(nextRun)}>Next scheduled run {timeUntil(nextRun)} · cadence {snapshot.policy.runCadenceMinutes} min</span>
+                <span title={fmtExact(nextRun)}>Next scheduled run <Until iso={nextRun} /> · cadence {snapshot.policy.runCadenceMinutes} min</span>
               ) : state.state === "active" ? (
                 <span title={`Configured cadence: every ${snapshot.policy.runCadenceMinutes} minutes.`}>
                   Running now. Planned cadence is every {snapshot.policy.runCadenceMinutes} min; the next run time is not available in this snapshot.
@@ -1177,7 +1178,9 @@ function withBlockReasons(rationale: string, status: string, reasons: string[]):
 function CoachNoteForm({ decision, refresh }: { decision?: SocraticDecisionCase; refresh: () => Promise<void> }) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  // WC-09: a failed send is a failure, not "Saved."'s twin — the two states render apart.
   const [message, setMessage] = useState<string | null>(null);
+  const [noteFailed, setNoteFailed] = useState(false);
   const noteRef = useRef<HTMLTextAreaElement>(null);
   if (!decision) return null;
 
@@ -1195,6 +1198,7 @@ function CoachNoteForm({ decision, refresh }: { decision?: SocraticDecisionCase;
         if (!trimmed) return;
         setBusy(true);
         setMessage(null);
+        setNoteFailed(false);
         try {
           const res = await fetch(`/api/socratic/decisions/${encodeURIComponent(decision.id)}/coach`, {
             method: "POST",
@@ -1206,6 +1210,9 @@ function CoachNoteForm({ decision, refresh }: { decision?: SocraticDecisionCase;
           setMessage("Saved.");
           await refresh();
         } catch (error) {
+          // The raw body can be a proxy error page; it is truncated to one line, and the
+          // whole thing stays on the title.%%The typed note survives, so Retry is a press away.
+          setNoteFailed(true);
           setMessage(error instanceof Error ? error.message : "Could not save note.");
         } finally {
           setBusy(false);
@@ -1214,14 +1221,11 @@ function CoachNoteForm({ decision, refresh }: { decision?: SocraticDecisionCase;
     >
       <div className="flex flex-wrap gap-2">
         {COACH_NOTE_CHIPS.map((chip) => (
-          <button
-            key={chip.id}
-            type="button"
-            className="con-chip con-chip-muted cursor-pointer"
-            onClick={() => applyChip(chip.prefill)}
-          >
+          // Ghost buttons, not display chips: 44px on a phone (WC-06), and the old chip
+          // tone was never defined in the stylesheet.
+          <Btn key={chip.id} type="button" variant="ghost" size="sm" onClick={() => applyChip(chip.prefill)}>
             {chip.label}
-          </button>
+          </Btn>
         ))}
       </div>
       <textarea
@@ -1231,12 +1235,13 @@ function CoachNoteForm({ decision, refresh }: { decision?: SocraticDecisionCase;
         value={note}
         onChange={(event) => setNote(event.target.value)}
         placeholder="What should Socratic Trade learn from this decision?"
+        aria-label="Note to coach"
       />
       <div className="flex flex-wrap items-center gap-2">
         <button type="submit" className="con-btn con-btn-primary con-btn-sm" disabled={busy || !note.trim()}>
           <MessageSquare size={14} /> Save Note
         </button>
-        {message && <span className="text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">{message}</span>}
+        <CoachNoteStatus message={message} failed={noteFailed} />
       </div>
     </form>
   );

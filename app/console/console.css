@@ -461,6 +461,27 @@ html[data-theme="dark"] .console-root,
   }
 }
 
+/* Checkbox rows (ST-4725 WC-06): the label is the tap target — a 16px checkbox
+   inside a text-height label is a wrong-selection tap waiting to happen, so the
+   whole row (guardrails universes, order types, notification events, approvals
+   selection) gets the 44px floor wherever a checkbox is its first control. */
+@media (pointer: coarse) {
+  .console-root label:has(> input[type="checkbox"]) {
+    min-height: 44px;
+  }
+  /* Text-bearing chip buttons (coach note prefills): height floor only, so a
+     display chip keeps its size. */
+  button.con-chip {
+    min-height: 44px;
+  }
+  /* Boxed icon buttons (IconButton, 8x8 on a pointer): touch floor without
+     adopting con-icon-btn's borderless look. */
+  .con-icon-btn-boxed {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
 /* Chrome bar icon/square controls — visual size can stay compact; touch floor
    comes from the coarse-pointer block above. Scope selector keeps flex width. */
 .con-bar-ctl {
@@ -1070,6 +1091,18 @@ body.con-overlay-open {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
     background: transparent;
+  }
+}
+/* ── Toasts above the phone tab bar (WC-01) ──
+ * Toasts render through the root-layout sonner toaster, which parks a bottom-positioned
+ * stack 16px above the viewport edge on phones: straight over the fixed .con-tabbar, the
+ * only phone navigation.  The console stack this engine replaced cleared the bar, so lift the
+ * toaster the same way wherever the tab bar exists (under lg).  Unlayered and more specific than
+ * sonner's own [data-y-position=bottom] rule, so it wins.  The bar is ~3.9rem of content; 4.5rem
+ * leaves a small gap, and the safe-area inset is added back the way .ac-actions does. */
+@media (max-width: 1023px) {
+  body:has(.console-root) [data-sonner-toaster][data-y-position="bottom"] {
+    bottom: calc(4.5rem + env(safe-area-inset-bottom, 0px));
   }
 }
 .ac-expand-toggle {

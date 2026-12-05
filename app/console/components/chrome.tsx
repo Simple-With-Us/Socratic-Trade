@@ -11,7 +11,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
-import { Check, ChevronDown, LogOut, Monitor, Moon, MoreHorizontal, OctagonMinus, Play, Search, ShieldCheck, SlidersHorizontal, Sun, UserRound } from "lucide-react";
+import { Check, ChevronDown, LogOut, Monitor, Moon, MoreHorizontal, OctagonMinus, Play, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Sun, UserRound } from "lucide-react";
 import type { ConnectedAccount } from "@/lib/types";
 // llm-required is PURE (no node/server imports — see its header), so its message constants are
 // safe to import here: classifyRunFailure matches the server's own 412 summary strings.
@@ -37,7 +37,7 @@ import {
   startStrategy,
   stopEverything
 } from "../lib/api";
-import { cx, fmtClock, fmtMoney, fmtMoneyWhole, timeAgo, timeUntil, EM_DASH, fmtExact, SENTENCE_GAP } from "../lib/format";
+import { cx, fmtClock, fmtMoney, fmtMoneyWhole, EM_DASH, fmtExact, SENTENCE_GAP } from "../lib/format";
 import { loginProviderLabel } from "../lib/labels";
 import type { ConsoleStreamHealth } from "../lib/useConsoleData";
 import { useConsoleActions } from "../lib/useConsoleData";
@@ -47,7 +47,7 @@ import type { ConsoleTheme } from "../lib/useConsoleTheme";
 import { sonnerToast } from "../lib/sonner-toast";
 import { BREAKER_FIRED_NOTE } from "@/lib/guardrail-copy";
 import { runSummaryWithoutNotes } from "@/lib/run-summary-notes";
-import { Btn, Chip, Dot, Meter, TextInput } from "../ui/primitives";
+import { Ago, Btn, Chip, Dot, Meter, TextInput, Until } from "../ui/primitives";
 import { Sheet } from "../ui/sheet";
 import { useAnchoredMenu, useMenuInitialFocus } from "../ui/use-anchored-menu";
 
@@ -1192,11 +1192,14 @@ export function BarOverflowMenu({
 
 // ── Freshness strip ──────────────────────────────────────────────────────────
 
-/** Freshness label shared by the desktop strip and the mobile bar: "delayed"
+/** Freshness label shared by the desktop strip and the mobile bar: "stale"
  *  while the last refresh errored, "loading" before the first fetch lands,
- *  "aging" while the push stream is reconnecting, otherwise "fresh". */
+ *  "aging" while the push stream is reconnecting, otherwise "fresh".  A
+ *  failing refresh is "stale", never "delayed": that word is the console's
+ *  for 15-minute-delayed quotes, a property of the market data rather than of
+ *  this screen. */
 function deriveFreshnessLabel(fetchedAt: Date | null, error: string | null, stream: ConsoleStreamHealth): string {
-  return error ? "delayed"
+  return error ? "stale"
     : fetchedAt == null ? "loading"
     : stream.status === "reconnecting" ? "aging"
     : "fresh";
@@ -1215,6 +1218,49 @@ function OfflineBanner() {
   );
 }
 
+/** Why the phone freshness bar says refresh is failing, with a way to try now
+ *  (ST-4725 WC-03).  The bar renders it through a portal: Sheet paints inline,
+ *  and inside the sticky top bar it would sit under the phone tab bar. */
+export function RefreshFailingSheet({
+  error,
+  fetchedAt,
+  onClose,
+  onRetry
+}: {
+  error: string;
+  fetchedAt: Date | null;
+  onClose: () => void;
+  onRetry: () => void;
+}) {
+  return (
+    <Sheet open onClose={onClose} title="Refresh failing">
+      <div className="flex flex-col gap-3 text-[length:var(--con-fs-sm)]">
+        {/* role="alert" on the message only: an alert should carry text, not the Retry button. */}
+        <p className="break-words text-[color:var(--con-fg)]" role="alert">
+          {error}
+        </p>
+        <p className="text-[color:var(--con-muted)]">
+          Showing the last good data{fetchedAt ? ` from ${fmtExact(fetchedAt.toISOString())}` : ""}.{SENTENCE_GAP}
+          The console keeps retrying on its own.
+        </p>
+        <div>
+          <Btn
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              onClose();
+              onRetry();
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden />
+            Retry now
+          </Btn>
+        </div>
+      </div>
+    </Sheet>
+  );
+}
+
 export function MobileFreshnessBar({
   snapshot,
   fetchedAt,
@@ -1230,11 +1276,21 @@ export function MobileFreshnessBar({
 }) {
   const spend = deriveSpend(snapshot);
   const freshnessLabel = deriveFreshnessLabel(fetchedAt, error, stream);
+  // The reason a refresh is failing, and its Retry, live one tap away (ST-4725 WC-03).
+  const [reasonOpen, setReasonOpen] = useState(false);
+  const { refresh } = useConsoleActions();
   // PR-E3: when healthy, collapse to one short line (Fresh · Today) instead of
   // repeating clock + label + spend + delayed chip. Unhealthy keeps the detail.
   const healthy = online && !error && freshnessLabel === "fresh" && fetchedAt != null;
   return (
-    <div className="flex items-center gap-3 border-t border-[color:var(--con-line)] bg-[color:var(--con-surface)] px-4 py-1.5 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)] lg:hidden">
+    // A failing refresh adds the age and a "Refresh failing" control, which no longer fit one
+    // 390px line: only that state wraps.  Every other state lays out exactly as before.
+    <div
+      className={cx(
+        "flex items-center gap-3 border-t border-[color:var(--con-line)] bg-[color:var(--con-surface)] px-4 py-1.5 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)] lg:hidden",
+        error && "flex-wrap"
+      )}
+    >
       {healthy ? (
         <span
           className="flex min-w-0 flex-1 items-center gap-2 truncate"
@@ -1250,20 +1306,51 @@ export function MobileFreshnessBar({
       ) : (
         <>
           <span title="When this console last fetched data. It refreshes about every 15 seconds.">
-            Data as of {fetchedAt ? fmtClock(fetchedAt) : EM_DASH} · {freshnessLabel}
+            Data as of {fetchedAt ? fmtClock(fetchedAt) : EM_DASH}
+            {/* While refreshes fail the age is the honest number: it keeps counting (Ago), the clock does not. */}
+            {error && fetchedAt && (
+              <>
+                {" "}
+                (<Ago iso={fetchedAt.toISOString()} />)
+              </>
+            )}{" "}
+            · {freshnessLabel}
           </span>
-          <span className="con-num ml-auto flex items-center gap-1.5" title="Opening orders only. Exits never consume the daily cap.">
+          <span
+            className={cx("con-num", !error && "ml-auto", "flex items-center gap-1.5")}
+            title="Opening orders only. Exits never consume the daily cap."
+          >
             <ShieldCheck size={12} />
             Deployed today: {fmtMoney(spend.usedNotional)}
           </span>
           {!online && <OfflineBanner />}
           {error && (
-            <span className="shrink-0 font-semibold text-[color:var(--con-warn)]" title={error}>
-              delayed
-            </span>
+            <Btn
+              variant="ghost"
+              size="sm"
+              className="-my-1.5 ml-auto shrink-0 font-semibold"
+              style={{ color: "var(--con-warn)" }}
+              aria-haspopup="dialog"
+              aria-expanded={reasonOpen}
+              onClick={() => setReasonOpen(true)}
+            >
+              Refresh failing
+            </Btn>
           )}
         </>
       )}
+      {/* Portaled out of the sticky top bar (its own z-50 stacking context), so the sheet
+          and its scrim cover the tab bar like every other console sheet. */}
+      {error && reasonOpen && typeof document !== "undefined" &&
+        createPortal(
+          <RefreshFailingSheet
+            error={error}
+            fetchedAt={fetchedAt}
+            onClose={() => setReasonOpen(false)}
+            onRetry={refresh}
+          />,
+          document.querySelector(".console-root") ?? document.body
+        )}
     </div>
   );
 }
@@ -1312,10 +1399,10 @@ export function FreshnessStrip({
           Data as of {fetchedAt ? fmtClock(fetchedAt) : EM_DASH} · {freshnessLabel} · quotes may be delayed
         </span>
         <span title={streamTitle}>{streamLabel}</span>
-        {stream.lastEventAt && stream.lastEventType && <span title={fmtExact(stream.lastEventAt.toISOString())}>Push {stream.lastEventType} {timeAgo(stream.lastEventAt.toISOString())}</span>}
-        {scanAt && <span title={fmtExact(scanAt)}>Scan {timeAgo(scanAt)}</span>}
+        {stream.lastEventAt && stream.lastEventType && <span title={fmtExact(stream.lastEventAt.toISOString())}>Push {stream.lastEventType} <Ago iso={stream.lastEventAt.toISOString()} /></span>}
+        {scanAt && <span title={fmtExact(scanAt)}>Scan <Ago iso={scanAt} /></span>}
         {snapshot.marketSession && <span>Market: {snapshot.marketSession}</span>}
-        {nextRun && snapshot.policy.systemState === "active" && <span title={fmtExact(nextRun)}>Next run {timeUntil(nextRun)}</span>}
+        {nextRun && snapshot.policy.systemState === "active" && <span title={fmtExact(nextRun)}>Next run <Until iso={nextRun} /></span>}
         <span className="con-num flex min-w-32 items-center gap-2" title="Opening orders only. Exits never consume the daily cap.">
           <ShieldCheck size={12} />
           Deployed today: {fmtMoney(spend.usedNotional)}

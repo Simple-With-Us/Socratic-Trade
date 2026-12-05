@@ -15,18 +15,12 @@ import type { PriceAlert, WatchlistItem } from "@/lib/types";
 import { DEEP_LINK_FOCUS_CLASS, readSymbolQuery, scrollDeepLinkTarget, symbolElementId } from "../lib/deep-link-focus";
 import { useIsDesktopConsole } from "../lib/use-media-query";
 import { redirectToLogin } from "../lib/api";
-import { cx, fmtMoney, paperDelayNote, EM_DASH, SENTENCE_GAP } from "../lib/format";
+import { cx, fmtMoney, paperDelayNote, timeAgo, EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { sonnerToast } from "../lib/sonner-toast";
 import { Ago, Btn, Card, Chip, Dash, Empty, Field, NumInput, Select, TextInput } from "../ui/primitives";
 import { SymbolButton } from "../ui/symbol-drilldown";
-
-interface WatchlistQuote {
-  symbol: string;
-  price?: number;
-  asOf?: string;
-  provider?: string;
-}
+import { QuoteStamp, quoteStamp, type WatchlistQuote } from "./quote-stamp";
 
 interface WatchlistData {
   items: WatchlistItem[];
@@ -540,6 +534,8 @@ function WatchlistRow({
   onAlert: () => void;
   onRemove: () => void;
 }) {
+  const stamp = quoteStamp(quote);
+
   if (layout === "card") {
     return (
       <div
@@ -556,8 +552,11 @@ function WatchlistRow({
               added <Ago iso={item.addedAt} />
             </span>
           </div>
-          <div className="con-num text-right text-[length:var(--con-fs-md)] font-semibold">
-            {typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}
+          <div className="flex flex-col items-end gap-0.5">
+            <div className="con-num text-right text-[length:var(--con-fs-md)] font-semibold">
+              {typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}
+            </div>
+            <QuoteStamp quote={quote} />
           </div>
         </div>
         <div className="flex items-center justify-between gap-2">
@@ -582,11 +581,14 @@ function WatchlistRow({
         className="num con-num"
         title={
           typeof quote?.price === "number"
-            ? `${item.symbol}: ${fmtMoney(quote.price)}${quote.provider ? ` via ${quote.provider}` : ""}${priceDelay ? `.${SENTENCE_GAP}${paperDelayNote(priceDelay)}` : `.${SENTENCE_GAP}Quotes may be delayed.`}`
+            ? `${item.symbol}: ${fmtMoney(quote.price)}${quote.provider ? ` via ${quote.provider}` : ""}${priceDelay ? `.${SENTENCE_GAP}${paperDelayNote(priceDelay)}` : `.${SENTENCE_GAP}Quotes may be delayed.`}${stamp ? `${SENTENCE_GAP}As of: ${stamp}.` : ""}`
             : "No quote available — quotes come from the active account's data source and may be delayed."
         }
       >
-        {typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}
+        <div className="flex flex-col items-end gap-0.5">
+          <span>{typeof quote?.price === "number" ? fmtMoney(quote.price) : EM_DASH}</span>
+          <QuoteStamp quote={quote} />
+        </div>
       </td>
       <td className="num con-num" title={armed > 0 ? `${armed} armed alert${armed === 1 ? "" : "s"} on ${item.symbol} — listed below.` : `No armed alerts on ${item.symbol}.`}>
         {armed > 0 ? armed : <Dash />}

@@ -5,7 +5,7 @@
  *  not re-prompt once the current version is stored. */
 
 import { useEffect, useState } from "react";
-import { Card } from "../ui/primitives";
+import { Btn, Card } from "../ui/primitives";
 import { fmtExact } from "../lib/format";
 import { LEGAL_NOTICE_SENTENCE, LEGAL_PRIVACY_PATH, LEGAL_TERMS_PATH } from "@/lib/legal-notice";
 
@@ -20,6 +20,8 @@ interface LegalState {
 export function LegalCard() {
   const [legal, setLegal] = useState<LegalState | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  // WC-08: a failed load retries from here, not from a page reload.
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -34,7 +36,7 @@ export function LegalCard() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadTick]);
 
   const acceptedLabel =
     legal?.accepted && legal.acceptedAt
@@ -50,9 +52,15 @@ export function LegalCard() {
         {acceptedLabel}
       </p>
       {loadFailed && (
-        <p className="mb-2 text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-warn)]">
-          Legal acceptance could not be loaded.  Reload to retry.
-        </p>
+        <div className="mb-2 flex items-center gap-2">
+          <p className="text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-warn)]">
+            Legal acceptance could not be loaded.
+          </p>
+          {/* WC-08: one tap reloads the notice; no full page load through the brand intro. */}
+          <Btn size="sm" variant="ghost" onClick={() => setReloadTick((tick) => tick + 1)}>
+            Retry
+          </Btn>
+        </div>
       )}
       <p className="text-[length:var(--con-fs-xs)] leading-relaxed text-[color:var(--con-muted)]">
         <a href={LEGAL_TERMS_PATH} className="underline underline-offset-2">

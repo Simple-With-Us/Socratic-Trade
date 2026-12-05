@@ -56,7 +56,7 @@ import { activeConnectedAccount, deriveReality, type RealityInfo } from "../lib/
 import { EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { classify, getAtPath, type FieldDef } from "../lib/policy-diff";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
-import { useAutoSave } from "../lib/useAutoSave";
+import { saveErrorRejectsValue, useAutoSave } from "../lib/useAutoSave";
 import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { useUnsavedChanges } from "../lib/useDirtyGuard";
 import { ALL_DEFS } from "../guardrails/field-defs";
@@ -875,7 +875,12 @@ function AccountScopedStrategyPage() {
     const next = promptDraft;
     const prev = snapshot.strategyPrompt;
     autoSavePrompt.save(() => savePolicy({ strategyPrompt: next }, policy.connectedAccountId).then(() => refresh()), {
-      onError: () => setPromptDraft(prev),
+      // A 4xx answer means the server rejected the brief itself, so the field goes back (the
+      // owner-directed revert).  A server failure or an unreachable network says nothing about the
+      // text: the typed brief stays, the next blur saves it again, and Retry does so on demand.
+      onError: (error) => {
+        if (saveErrorRejectsValue(error)) setPromptDraft(prev);
+      },
       errorTitle: "Prompt not saved"
     });
   };
@@ -1418,7 +1423,7 @@ function AccountScopedStrategyPage() {
         title="Instructions"
         collapsible
         defaultOpen
-        action={<SaveStatus status={autoSavePrompt.status} />}
+        action={<SaveStatus status={autoSavePrompt.status} onRetry={() => void autoSavePrompt.retry()} />}
       >
         <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
           Free-text brief the proposer LLM runs under: objective, selection logic, sell rules, sizing guidance, output
