@@ -6,8 +6,9 @@
  *  deploy restart, a 524 edge timeout, a flaky phone network) erased a long typed brief.
  *
  *  The contract now:
- *   - `saveErrorRejectsValue` tells a rejected value (a 4xx answer) from a server or network
- *     failure; only the first is the owner-directed "OPTIMISTIC with revert" case.
+ *   - `saveErrorRejectsValue` tells a rejected value (the payload-rejection statuses
+ *     [400, 413, 422]) from any other failure; only the first is the owner-directed
+ *     "OPTIMISTIC with revert" case.  A 401 or 429 never reverts the field.
  *   - the hook keeps the last failed run, and `retry()` sends it through the same queue with
  *     its own options, so the toast and any revert repeat exactly.
  *   - `SaveStatus` offers that retry as a button beside "Couldn't save".
@@ -54,13 +55,23 @@ function flakyRun(error: unknown, failures: number) {
 const flush = () => new Promise((resolveTick) => setTimeout(resolveTick, 0));
 
 describe("saveErrorRejectsValue", () => {
-  it("is true only for a 4xx answer, the case an onError revert exists for", () => {
-    for (const status of [400, 401, 403, 404, 409, 413, 422, 429]) {
+  it("is true only for the payload-rejection statuses [400, 413, 422]", () => {
+    for (const status of [400, 413, 422]) {
       expect(saveErrorRejectsValue(new ConsoleApiError("rejected", status)), `status ${status}`).toBe(true);
     }
   });
 
-  it("is false for an unreachable network, a server failure, an edge page, or any other error", () => {
+  it("is false for a 401 or 429, which say nothing about the value", () => {
+    // A 401 means the session is gone (the browser is on its way to /login) and a 429
+    // means the rate limit, not the text: neither may revert what the user typed.
+    expect(saveErrorRejectsValue(new ConsoleApiError("Unauthorized", 401))).toBe(false);
+    expect(saveErrorRejectsValue(new ConsoleApiError("Too Many Requests", 429))).toBe(false);
+  });
+
+  it("is false for other 4xx answers, an unreachable network, a server failure, or any other error", () => {
+    for (const status of [403, 404, 409]) {
+      expect(saveErrorRejectsValue(new ConsoleApiError("rejected", status)), `status ${status}`).toBe(false);
+    }
     // `request` reports a rejected fetch as ConsoleApiError status 0: that is a network
     // failure, not a validation error, so the typed value must survive it.
     expect(saveErrorRejectsValue(new ConsoleApiError("Network error — the server could not be reached.", 0))).toBe(false);
@@ -142,6 +153,24 @@ describe("useAutoSave retry", () => {
     await controller.retry();
     expect(failed).toHaveBeenCalledTimes(1);
     expect(later).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the retry entry while the burst is errored, even after a sibling save succeeds", async () => {
+    // The visible "Couldn't save" survives a later sibling success; dropping the failed
+    // run then would leave the Retry a silent no-op (Kody).
+    const controller = capturedController();
+    const failed = flakyRun(new ConsoleApiError("Bad Request", 400), 1);
+    const sibling = vi.fn(async () => {});
+    controller.save(failed, { errorTitle: "Prompt not saved" });
+    controller.save(sibling);
+    await flush();
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(sibling).toHaveBeenCalledTimes(1);
+
+    await controller.retry();
+    expect(failed).toHaveBeenCalledTimes(2);
+    expect(sibling).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledTimes(1);
   });
 
   it("is a no-op when nothing has failed", async () => {

@@ -738,6 +738,14 @@ function AccountScopedStrategyPage() {
 
   // Prompt: local text while typing, persist on blur (see commitPrompt below).
   const [promptDraft, setPromptDraft] = useState<string | null>(null);
+  // The retry of a failed brief save must submit what the field shows NOW, not the value
+  // captured when the write was first queued (Kody; also the Sentry 4809674513 thread: after
+  // a rejected-value revert the retry sends exactly the reverted text).  The ref is kept
+  // current by effect and read at execution time.
+  const promptDraftRef = useRef<string | null>(null);
+  useEffect(() => {
+    promptDraftRef.current = promptDraft;
+  }, [promptDraft]);
   const autoSavePrompt = useAutoSave();
   // Models: each team's "Green Model(s)" / "Red Model(s)" field lives in one client state per team
   // (./seat-mode.ts): the optimistic model and list written by this page, a custom model id still
@@ -872,9 +880,12 @@ function AccountScopedStrategyPage() {
   // Prompt: skip the write if blur leaves it unchanged from the saved copy.
   const commitPrompt = () => {
     if (promptDraft === null || promptDraft === snapshot.strategyPrompt) return;
-    const next = promptDraft;
     const prev = snapshot.strategyPrompt;
-    autoSavePrompt.save(() => savePolicy({ strategyPrompt: next }, policy.connectedAccountId).then(() => refresh()), {
+    autoSavePrompt.save(
+      // Read the LIVE draft at execution time (the ref), falling back to the commit-time
+      // value for the first render before any effect has run.
+      () => savePolicy({ strategyPrompt: promptDraftRef.current ?? promptDraft }, policy.connectedAccountId).then(() => refresh()),
+      {
       // A 4xx answer means the server rejected the brief itself, so the field goes back (the
       // owner-directed revert).  A server failure or an unreachable network says nothing about the
       // text: the typed brief stays, the next blur saves it again, and Retry does so on demand.

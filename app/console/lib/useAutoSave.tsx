@@ -57,12 +57,16 @@ export interface AutoSaveController {
   retry: () => Promise<void>;
 }
 
-/** True when a failed save is the server rejecting the value itself (a 4xx answer),
- *  which is what an `onError` revert exists for.  An unreachable network (status 0), a
- *  server failure, an edge timeout page, or a failed follow-up read says nothing about the
- *  value, so the caller keeps what was typed. */
+/** True when a failed save is the server rejecting the VALUE itself — the payload-rejection
+ *  statuses [400, 413, 422] — which is what an `onError` revert exists for.  Every other
+ *  failure says nothing about the value and must not revert what was typed: an unreachable
+ *  network (status 0), a server failure, an edge timeout page, a failed follow-up read, a 401
+ *  (the session is on its way to /login anyway) or a 429 (the rate limit, not the text). */
 export function saveErrorRejectsValue(error: unknown): boolean {
-  return error instanceof ConsoleApiError && error.status >= 400 && error.status < 500;
+  return (
+    error instanceof ConsoleApiError &&
+    (error.status === 400 || error.status === 413 || error.status === 422)
+  );
 }
 
 /** `saver` is the async persistence call for one field change — e.g.
@@ -107,7 +111,10 @@ export function useAutoSave(): AutoSaveController {
         .then(async () => {
           try {
             await run();
-            lastFailedRef.current = null;
+            // A success clears the retry entry ONLY while the whole burst is clean: inside
+            // a burst that already errored, dropping the failed run here would leave the
+            // visible "Couldn't save" and its Retry pointing at a silent no-op (Kody).
+            if (!burstErroredRef.current) lastFailedRef.current = null;
             if (mountedRef.current && opts?.successToast) {
               sonnerToast("pos", opts.successToast.title, opts.successToast.detail);
             }
