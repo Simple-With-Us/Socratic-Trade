@@ -46,10 +46,11 @@ final class CoachSendRetryTests: XCTestCase {
 
     /// ST-4730 review: client-side failures that never reach the wire are definitive — the
     /// question was never asked, so a fresh send is safe and no key is retained.
+    /// (`dataNotFound` is a CFNetwork result code, not a URLError.Code — it cannot be
+    /// constructed here and was dropped with the round-three fix's compile correction.)
     func testConnectFailuresBeforeTheWireAreNeverSent() {
         XCTAssertEqual(ChatSendDelivery.after(error: URLError(.cannotConnectToHost)), .neverSent)
         XCTAssertEqual(ChatSendDelivery.after(error: URLError(.notConnectedToInternet)), .neverSent)
-        XCTAssertEqual(ChatSendDelivery.after(error: URLError(.dataNotFound)), .neverSent)
         XCTAssertEqual(
             ChatSendDelivery.after(error: MobileAPIError.network(URLError(.cannotConnectToHost))),
             .neverSent

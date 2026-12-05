@@ -334,9 +334,11 @@ enum ChatSendDelivery {
     }
 
     /// The client-side codes that fail before anything is written to the wire.
+    /// (`dataNotFound` is a CFNetwork result code, not a `URLError.Code`, so it is
+    /// intentionally absent — Kody's round-three finding named it incorrectly.)
     private static func classify(_ code: URLError.Code) -> ChatSendDelivery {
         switch code {
-        case .cannotConnectToHost, .notConnectedToInternet, .dataNotFound:
+        case .cannotConnectToHost, .notConnectedToInternet:
             return .neverSent
         default:
             return .unknown
