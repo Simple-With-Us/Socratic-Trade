@@ -57,6 +57,23 @@ If `ios-build` flags a compile error, the finding, file and line are in the comm
 
 Held for the owner (not implemented here): IOS-12 per-team model notes, and the report's "Controversial / needs an owner decision" and "Deliberately not reported" items.
 
+## Review Fixes (Kody review of PR #5554)
+
+The completed Kody review of the PR head posted nine findings on this lane's files; all nine are fixed, one commit each, on top of the squashed wave.
+
+1. A repeated identical consent failure shows the cover's error: the button's task reads `store.error` after each attempt (onChange cannot fire on a repeated value) — `802688943`, with a store-contract test for two identical failures.
+2. The notification row's spoken name no longer leads with the Mark as Read button's wording: the row carries an explicit label built from title, read state, body, channel, time and account — `ca9482aa0`.
+3. The fills window caption and the tax card's "newest tax-relevant receipts" wording gate on truncated AND rows on screen, decided in `DeskCopy.fillReceiptsSubtitle` / `DeskCopy.taxReceiptsOpening` — `a1b0f01e4`, with a copy-gate test.
+4. The fallback chain drops stored rotation sentinels (case-insensitive) and names hand-typed entries without their custom: marker, as the console's `setMemberModelId` shows them; everything else stays exactly as stored — `cf1b76a20`, with a filter test; the two pinned join tests hold unchanged.
+5. The nested scan recovery catch applies the same cancellation rule as the outer load, returning before the did-attempt flag so the next visit still refreshes — `29c555ecc`.
+6. The save notice tint keys on the current message being the drop notice (`StrategyModelSaveNotice.isDropNotice`), never on the stored receipt — `b5d9c25e9`, with a tint test.
+7. Each droppedEntries element decodes independently through FailableDecodable: a malformed element drops itself, the entries that decode stay — `c7b3a4f9f`, with an element-level test.
+8. A Coach send whose delivery is unknown (transport failure, no verdict) keeps its idempotency key and its optimistic turn in `PendingChatSend`, and resending the same question reuses the key so a timeout cannot ask (and bill) twice; a response-bearing failure or a cancellation resolves the attempt exactly as before, an edited draft is a new question, and success or Clear Conversation releases the key — `ab70db14a`, with `CoachSendRetryTests` on the key reuse and the delivery classification.  Money-adjacent: deliberately minimal, no retry UI, no automatic resend.
+9. The position row's spoken unit derives from the quantity (`AppFormat.positionQuantityUnit`): whole numbers are shares, fractional quantities read units, so VoiceOver never says "0.5 shares"; the wire's Position slice carries no instrument field, so fractionality is the only derivable signal — `3d9e166f9`, with a unit test.
+
+Finding 10 of the review (src/lib/rag/embed-rev-backfill.ts) is out of this lane's diff and needed no action.
+
+Verification: `npx vitest run test/policy-ios-contract-fixture.test.ts` green (10 passed) after the DeskModels.swift changes, with the generated fixture byte-identical; `git diff --check` clean per edit; the first compile of all nine fixes is hosted `ios-build`.
 ## Zero-Code Findings
 
 Report-only, no code change (evidence at `MobileStore.swift` `proposalActionFeedback` / `MoneyActionResult.classify` / `approveResult` / `isRetryableSignal`, and `AppComponents.swift` `placementApproveMessage` / `placementStatusLabel`): the phone never reads a placement `outcome` string directly.  For a placement result whose `status` the phone does not know (for example `outcome: "uncertain"` with an unknown status), the card shows an accent-colored info strip titled by title-casing the raw status ("Uncertain"), and the blocking alert offers "Try Approve Again" when the reasons text matches a retryable needle, else "Approve Failed".  If the sibling server change instead sends a known `status` with only the `outcome` changed, the phone shows the known status's copy and ignores the outcome — a "Try Approve Again" prompt on a broker-accepted order is the case a native follow-up should schedule.
