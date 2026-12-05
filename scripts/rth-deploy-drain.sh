@@ -63,6 +63,11 @@ if ! command -v npx >/dev/null 2>&1; then
 fi
 
 HOST="${DEPLOY_VERIFY_HOST:-https://socratictrade.com}"
+# tsx is version-pinned to the lockfile's version (the same rule scripts/alert-deploy-freshness.sh
+# follows with DEPLOY_FRESHNESS_TSX_VERSION): an unpinned tsx call installs and executes whatever
+# release is newest in the registry at run time, under this job's credentials.  Bump this in the
+# same commit as the lockfile's tsx.
+TSX_VERSION="4.23.15"
 # How long to wait for a nudged deploy to land.  Builds serialize on the box, so the window is
 # deliberately generous -- the same reasoning as scripts/verify-deploy-sha.sh.
 VERIFY_TIMEOUT_SECONDS="${DRAIN_VERIFY_TIMEOUT_SECONDS:-1500}"
@@ -99,7 +104,7 @@ resolve_live_commit() {
 }
 
 set +e
-LATCH_OUT="$(npx --yes tsx scripts/assert-rth-deploy-latch.ts 2>&1)"
+LATCH_OUT="$(npx --yes "tsx@${TSX_VERSION}" scripts/assert-rth-deploy-latch.ts 2>&1)"
 LATCH_RC=$?
 set -e
 log "$LATCH_OUT"
@@ -166,7 +171,7 @@ if [ -z "$PENDING_FILES" ]; then
   exit 0
 fi
 set +e
-NOOP_OUT="$(CHANGED_FILES="$PENDING_FILES" npx --yes tsx scripts/assert-rth-deploy-latch.ts 2>&1)"
+NOOP_OUT="$(CHANGED_FILES="$PENDING_FILES" npx --yes "tsx@${TSX_VERSION}" scripts/assert-rth-deploy-latch.ts 2>&1)"
 NOOP_RC=$?
 set -e
 if [ "$NOOP_RC" -eq 3 ]; then
@@ -290,7 +295,7 @@ print("%s|%s|%s" % (pl.get("ref") or "", pl.get("after") or "", pl.get("before")
       continue
     fi
     set +e
-    DELIVERY_OUT="$(CHANGED_FILES="$DELIVERY_FILES" npx --yes tsx scripts/assert-rth-deploy-latch.ts 2>&1)"
+    DELIVERY_OUT="$(CHANGED_FILES="$DELIVERY_FILES" npx --yes "tsx@${TSX_VERSION}" scripts/assert-rth-deploy-latch.ts 2>&1)"
     DELIVERY_RC=$?
     set -e
     if [ "$DELIVERY_RC" -eq 3 ]; then

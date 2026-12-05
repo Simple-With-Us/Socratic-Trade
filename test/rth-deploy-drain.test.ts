@@ -81,6 +81,8 @@ interface Fixture {
   triggerLog: string;
   /** Where the stubbed gh records its calls. */
   ghLog: string;
+  /** Where the stubbed npx records the latch evaluator's calls. */
+  npxLog: string;
   /** Where the stubs count their calls. */
   countDir: string;
   /** The stubbed latch's exit code for the HEAD evaluation. */
@@ -108,6 +110,7 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
   const countDir = join(dir, "counts");
   const triggerLog = join(dir, "trigger.log");
   const ghLog = join(dir, "gh.log");
+  const npxLog = join(dir, "npx.log");
   mkdirSync(bin, { recursive: true });
   mkdirSync(countDir, { recursive: true });
   mkdirSync(join(dir, "scripts"), { recursive: true });
@@ -121,6 +124,7 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
     join(bin, "npx"),
     [
       "#!/bin/sh",
+      'printf "%s\\n" "$*" >> "${DRAIN_NPX_LOG:?}"',
       'COUNT_FILE="${DRAIN_LATCH_COUNT_FILE:?}"',
       'n="$(cat "$COUNT_FILE" 2>/dev/null || echo 0)"',
       'n=$((n + 1))',
@@ -233,6 +237,7 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
     bin,
     triggerLog,
     ghLog,
+    npxLog,
     countDir,
     headRc,
     pendingRc,
@@ -245,7 +250,7 @@ function runDrain(
   liveSha: string,
   expectedSha: string,
   options: RunOptions = {}
-): { status: number; stderr: string; triggers: string; ghLog: string } {
+): { status: number; stderr: string; triggers: string; ghLog: string; npxCalls: string } {
   const result = run(`bash scripts/rth-deploy-drain.sh ${expectedSha}`, fixture.dir, {
     PATH: `${fixture.bin}:${process.env.PATH ?? ""}`,
     DEPLOY_VERIFY_NO_FETCH: "1",
@@ -257,6 +262,7 @@ function runDrain(
     DRAIN_LATCH_COUNT_FILE: join(fixture.countDir, "latch.count"),
     DRAIN_TRIGGER_LOG: fixture.triggerLog,
     DRAIN_GH_LOG: fixture.ghLog,
+    DRAIN_NPX_LOG: fixture.npxLog,
     DRAIN_HEAD_RC: fixture.headRc,
     DRAIN_PENDING_RC: fixture.pendingRc,
     DRAIN_DELIVERY_RCS: fixture.deliveryRcs,
@@ -277,7 +283,13 @@ function runDrain(
   } catch {
     ghLog = "";
   }
-  return { status: result.status, stderr: result.stderr, triggers, ghLog };
+  let npxCalls = "";
+  try {
+    npxCalls = readFileSync(fixture.npxLog, "utf8");
+  } catch {
+    npxCalls = "";
+  }
+  return { status: result.status, stderr: result.stderr, triggers, ghLog, npxCalls };
 }
 
 describe("rth-deploy-drain.sh range detection (OPS-1150)", () => {
@@ -557,5 +569,39 @@ describe("rth-deploy-drain.sh trigger evidence (OPS-1150)", () => {
     expect(result.triggers).toContain("/deliveries/1002/attempts");
     expect(result.triggers).not.toContain("stub.invalid/hook");
     expect(result.status).toBe(0);
+  });
+});
+
+describe("rth-deploy-drain.sh latch evaluator pin (IC-07)", () => {
+  it("runs every latch evaluation through the lockfile's pinned tsx", () => {
+    // An unpinned `npx --yes tsx` installs and executes whatever tsx release is newest in the
+    // registry at run time, under the drain job's credentials (IC-07, 2026-12-04 audit).  The
+    // drain evaluates the latch on the head and on the pending range (plus once per candidate
+    // delivery), so every recorded npx call must carry the pinned version, the script's pin
+    // variable must equal the lockfile's version, and no unpinned call may remain in the file.
+    const lock = JSON.parse(readFileSync(join(repoRoot, "package-lock.json"), "utf8")) as {
+      packages?: Record<string, { version?: string }>;
+    };
+    const version = lock.packages?.["node_modules/tsx"]?.version;
+    if (version === undefined) {
+      throw new Error("package-lock.json has no node_modules/tsx entry");
+    }
+    expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+
+    const source = readFileSync(join(repoRoot, "scripts/rth-deploy-drain.sh"), "utf8");
+    expect(source).not.toMatch(/npx --yes tsx(?!@)/);
+    expect(source).toContain(`TSX_VERSION="${version}"`);
+
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      healthAfter: JSON.stringify({ checks: { release: { sha: fixture.docsHead } } })
+    });
+    expect(result.status).toBe(0);
+    const calls = result.npxCalls.trim() ? result.npxCalls.trim().split("\n") : [];
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    const pinPattern = new RegExp(`--yes tsx@${version.replace(/\./g, "\\.")}\\b`);
+    for (const call of calls) {
+      expect(call, `npx call: ${call}`).toMatch(pinPattern);
+    }
   });
 });
