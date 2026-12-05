@@ -473,7 +473,9 @@ describe("Alpaca MCP gateway adapter", () => {
       cancelCalls += 1;
     };
     const result = await gateway.cancelEquityOrder("MCP_ACC_1", "ord-already-canceled");
-    expect(result.state).toBe("cancel_requested");
+    // The reconcile read reports the broker's real terminal state (ST-4728 BM-12), not the canned
+    // cancel acknowledgement — but no REST cancel is sent for the already-terminal order.
+    expect(result.state).toBe("canceled");
     expect(cancelCalls).toBe(0);
   });
 });

@@ -22,6 +22,12 @@
 
 An explicit same-model pair remains allowed.  Shared pools alone do not permit first-choice self-review.  A configured proposer-line reviewer can serve only at the end of the eligible Red chain, with the result labelled.  No eligible reviewer still means human approval.  Local tests, types, lint and build passed; hosted checks and protected review are next.  [Rollout](docs/rollouts/2026-12-03-independent-red-team-review.md).
 
+## 2026-12-04 [ZC:   RR.3.S] ST-4728: broker execution correctness fixes from the app-wide audit
+
+**What.**  Implemented the money-path findings BM-01, BM-02, BM-05, BM-08, BM-09 (index only) and BM-10, plus BM-12, from the app-wide audit (reports/backend-money.md) in lane zc/4728-broker-execution, one commit each on zc/4728-broker-execution (7 commits, base 7d23d30d6), each with tests that fail on the unfixed source.  BM-03, BM-04, BM-06, BM-07 and BM-11 are held for the owner as scoped.  Migration versions used: 114, 115 (fill_events indexes) and 116 (trade_proposals ref index).
+
+**Next.**  Coordinator review, squash and push; this lane never pushes and opened no PR.  BM-01's approval-lane throw is designed for the sibling approve-route PR's 409 placement_not_confirmed catch, so land them together.  Details, verification receipts and the report-only BM-03 answer: docs/rollouts/2026-12-04-zc-4728-broker-execution.md.
+
 ## 2026-12-03 [ZC] ST-4720: the phone web console's run-state control carries a word from 390px
 
 **What.**  ST-4667 item 5, taken after the owner's Dec 2 ruling.  The console's STOP / START / RESUME control is icon-only on the phone web, and an icon alone does not say what it does.  From 390px the control now carries a one-frame word above the icon, absolutely positioned so it costs height and not width and the account scope keeps its room; in the band the button takes 50px of height and 46px of width so the word and the icon have a real gap and the longest word fits inside the button (both from Kody's findings on #5547).  Below 390px nothing changes (the accessibility spec allows an icon-only STOP there, 5.2 rule 2), and from 640px the full "Stop Agent" label already shows.  The word is aria-hidden, so the button's accessible name is still "Stop Agent".  Test: test/console-stop-microlabel.test.tsx.  Rollout: docs/rollouts/2026-12-03-zc-stop-microlabel.md.

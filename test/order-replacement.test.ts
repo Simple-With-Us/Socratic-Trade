@@ -301,6 +301,45 @@ describe("market replacement for stale limit orders", () => {
     expect(gateway.placeEquityOrder).not.toHaveBeenCalled();
   });
 
+  it("a failed order listing fails the row instead of leaving it for the pump to complete unconfirmed (ST-4728 BM-02)", async () => {
+    const { replaceStaleLimitOrderWithMarket, autoRemediateStaleExitOrders } = await import("../src/lib/order-replacement");
+    const { getDb } = await import("../src/lib/db");
+    const stale = order({ id: "live-unlisted", side: "sell", state: "accepted", createdAt: "2026-01-01T00:00:00.000Z" });
+    const gateway = gatewayMock({ orders: [[stale]], positions: [position()] });
+    vi.mocked(gateway.getEquityOrders).mockRejectedValueOnce(new Error("broker order list unreachable"));
+
+    // The listing fails on the manual path BEFORE any cancel or typed-confirmation check.
+    await expect(
+      replaceStaleLimitOrderWithMarket({
+        userId: "local",
+        policy: livePolicy(),
+        activeAccount: account("live"),
+        gateway,
+        orderId: "live-unlisted",
+        cancelSettleMs: 0
+      })
+    ).rejects.toThrow("broker order list unreachable");
+
+    // The guard row must be `failed`, not a silent `cancel_requested` the pump would finish.
+    const row = getDb()
+      .prepare(`SELECT status, error FROM order_replacements WHERE original_order_id = ?`)
+      .get("live-unlisted") as { status: string; error: string | null };
+    expect(row.status).toBe("failed");
+    expect(row.error).toContain("broker order list unreachable");
+
+    // A following pump run must send no cancel and no order for that row.
+    const out = await autoRemediateStaleExitOrders({
+      userId: "local",
+      policy: livePolicy(),
+      activeAccount: account("live"),
+      gateway,
+      orders: [stale]
+    });
+    expect(out.attempted).toBe(0);
+    expect(gateway.cancelEquityOrder).not.toHaveBeenCalled();
+    expect(gateway.placeEquityOrder).not.toHaveBeenCalled();
+  });
+
   it("does not place a market order while cancel is still active at the broker", async () => {
     const { MarketReplacePreconditionError, replaceStaleLimitOrderWithMarket } = await import("../src/lib/order-replacement");
     const original = order({ id: "limit-1", state: "accepted" });

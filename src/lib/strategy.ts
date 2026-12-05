@@ -4065,6 +4065,8 @@ export async function runStrategyOnce(
     // "Sell-to-Fund" so the execution loop can route propose-mode ones correctly.
 
     const sellToFundExcludedOpenings = new Set<TradeProposal>();
+    // Openings whose tradability lookup failed in planning: dropped from this run (see gatedProposals).
+    const tradabilityLookupSkipped = new Set<TradeProposal>();
     if (sellToFundMode !== "off") {
       const correlationKept = new Set(correlationGatedBaseProposals);
       const planningOpenings = debatedProposals.filter((proposal) =>
@@ -4081,10 +4083,21 @@ export async function runStrategyOnce(
         const planningHourly = notionalInLastMinutes(policy.accountNumber, 60, new Date(), userId);
         for (const proposal of planningOpenings) {
           proposal.symbol = normalizeSymbol(proposal.symbol);
-          const proposalTradability = tradability[proposal.symbol] ?? {
-            tradable: false,
-            reason: "Symbol is not tradable."
-          };
+          const proposalTradability = tradability[proposal.symbol];
+          if (!proposalTradability) {
+            // No entry means the lookup failed, not that the broker refused the symbol: skip it for this
+            // run with an audit row and no terminal `blocked` proposal, and raise no funding sell for it
+            // because whether it can trade at all is still unknown.
+            audit(
+              "order_skipped_tradability_lookup_failed",
+              { runId, symbol: proposal.symbol, side: proposal.side, phase: "planning" },
+              userId,
+              connectedAccountId
+            );
+            sellToFundExcludedOpenings.add(proposal);
+            tradabilityLookupSkipped.add(proposal);
+            continue;
+          }
           if (!proposalTradability.tradable) {
             preparedBrokerShapes.set(proposal, { tradability: proposalTradability });
             sellToFundExcludedOpenings.add(proposal);
@@ -4237,7 +4250,7 @@ export async function runStrategyOnce(
       }
     }
 
-    const gatedProposals = [...fundingSells, ...correlationGatedBaseProposals];
+    const gatedProposals = [...fundingSells, ...correlationGatedBaseProposals.filter((proposal) => !tradabilityLookupSkipped.has(proposal))];
 
     // Advisory correlation/stress/earnings-proximity receipts on the final opening proposal set —
     // receipts only, never a gate. See applyRiskReceipts's doc comment for the flag semantics.
@@ -4409,10 +4422,25 @@ export async function runStrategyOnce(
           [normalizedProposal.symbol]
         );
         lockGuard.assertOwned();
-        proposalTradability = tradability[normalizedProposal.symbol] ?? {
-          tradable: false,
-          reason: "Symbol is not tradable."
-        };
+        const lookupEntry = tradability[normalizedProposal.symbol];
+        if (!lookupEntry) {
+          // No entry means the lookup failed, not that the broker refused the symbol: skip it for this
+          // run with an audit row and no terminal `blocked` proposal (the next run looks again).
+          audit(
+            "order_skipped_tradability_lookup_failed",
+            { runId, proposalId, symbol: normalizedProposal.symbol, side: normalizedProposal.side, phase: "placement" },
+            userId,
+            connectedAccountId
+          );
+          results.push({
+            id: proposalId,
+            proposal: normalizedProposal,
+            status: "error",
+            reasons: [`Order not placed (safe to retry): the broker's tradability lookup for ${normalizedProposal.symbol} failed.`]
+          });
+          continue;
+        }
+        proposalTradability = lookupEntry;
       }
       if (!proposalTradability.tradable) {
         const decision = {

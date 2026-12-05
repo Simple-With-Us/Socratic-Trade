@@ -46,6 +46,9 @@ const broker = vi.hoisted(() => ({
   placeError: null as Error | null,
   // When set, cancelEquityOrder throws (the cancel call failed at the broker).
   cancelError: null as Error | null,
+  // What getEquityTradability answers (ST-4728 BM-01): every symbol tradable, no entry at all (a
+  // failed lookup), or an explicit refusal.
+  tradability: "tradable" as "tradable" | "failed" | "refused",
   gatewayPolicies: [] as Array<{ connectedAccountId?: string; activeBroker?: string; accountNumber?: string }>
 }));
 
@@ -67,9 +70,15 @@ vi.mock("../src/lib/broker", () => ({
         return broker.orders;
       },
       getEquityQuotes: async () => broker.quotes,
-      getEquityTradability: async (_accountNumber: string, symbols: string[]) => Object.fromEntries(
-        symbols.map((symbol) => [symbol, { tradable: true, fractional: true }])
-      ),
+      getEquityTradability: async (_accountNumber: string, symbols: string[]) => {
+        if (broker.tradability === "failed") return {};
+        if (broker.tradability === "refused") {
+          return Object.fromEntries(
+            symbols.map((symbol) => [symbol, { tradable: false, fractional: false, reason: "Symbol is not tradable on this exchange." }])
+          );
+        }
+        return Object.fromEntries(symbols.map((symbol) => [symbol, { tradable: true, fractional: true }]));
+      },
       placeEquityOrder: async (order: { side: string; quantity: number; symbol: string; refId: string; type?: string; marketHours?: string; limitPrice?: number; trailPercent?: number }) => {
         broker.placed.push(order);
         if (broker.placeError) throw broker.placeError;
@@ -169,6 +178,7 @@ describe("runSyntheticStopMonitor (orchestration)", () => {
     broker.ordersError = null;
     broker.placeError = null;
     broker.gatewayPolicies = [];
+    broker.tradability = "tradable";
   });
 
   afterEach(() => {
@@ -186,6 +196,14 @@ describe("runSyntheticStopMonitor (orchestration)", () => {
     return rows
       .map((r) => JSON.parse(r.payload) as Record<string, unknown>)
       .filter((p) => p.symbol === symbol);
+  }
+
+  /** Audit payloads of one kind written since `since` (ISO), for cases that share this file's database. */
+  function auditPayloadsSince(kind: string, since: string): Array<Record<string, unknown>> {
+    const rows = getDb()
+      .prepare("SELECT payload FROM audit_events WHERE kind = ? AND created_at >= ? ORDER BY created_at ASC")
+      .all(kind, since) as Array<{ payload: string }>;
+    return rows.map((r) => JSON.parse(r.payload) as Record<string, unknown>);
   }
 
   it("uses the policy-targeted Account A context when Account B is UI-active", async () => {
@@ -363,6 +381,56 @@ describe("runSyntheticStopMonitor (orchestration)", () => {
     expect(result.triggered).toBe(1);
     expect(result.exited).toBe(0);
     expect(broker.placed).toHaveLength(0);
+  });
+
+  it("a failed tradability lookup holds the exit back, keeps the stop armed and tells the owner (ST-4728 BM-01)", async () => {
+    const account = "SYN-TRADABILITY-FAILED";
+    broker.positions = [{ symbol: "AAPL", quantity: 10, averageCost: 100, marketValue: 1000 }];
+    broker.quotes = { AAPL: { price: 90 } };
+    broker.tradability = "failed";
+    connectTestAccount(account);
+    const since = new Date().toISOString();
+
+    const result = await runSyntheticStopMonitor("local", policyFor(account), true);
+
+    // No exit order was sent for a symbol nobody refused, and the stop is still armed for the next tick.
+    expect(result.triggered).toBe(1);
+    expect(result.exited).toBe(0);
+    expect(broker.placed).toHaveLength(0);
+    const [armedStop] = listSyntheticStops(account, "local");
+    expect(armedStop).toBeTruthy();
+    expect(listSyntheticStops(account, "local", "triggered")).toHaveLength(0);
+    // The owner is told through the module's protective-exit error path, and it is not booked as a refusal.
+    expect(auditPayloadsSince("synthetic_stop_error", since)).toEqual([
+      expect.objectContaining({ symbol: "AAPL", error: expect.stringMatching(/tradability could not be read from the broker/) })
+    ]);
+    expect(auditPayloadsSince("synthetic_stop_blocked", since)).toHaveLength(0);
+    await new Promise((resolve) => setImmediate(resolve));
+    const { listNotificationEvents } = await import("../src/lib/db");
+    const alert = listNotificationEvents("local").find(
+      (n) => n.type === "protective_exit_failing" && (n.payload as Record<string, unknown> | undefined)?.stopId === armedStop?.id
+    );
+    expect(alert?.title).toContain("AAPL");
+    expect((alert?.payload as Record<string, unknown> | undefined)?.error).toMatch(/tradability could not be read from the broker/);
+  });
+
+  it("an explicit tradable: false answer still blocks the exit as a refusal, without the failing alert", async () => {
+    const account = "SYN-TRADABILITY-REFUSED";
+    broker.positions = [{ symbol: "AAPL", quantity: 10, averageCost: 100, marketValue: 1000 }];
+    broker.quotes = { AAPL: { price: 90 } };
+    broker.tradability = "refused";
+    connectTestAccount(account);
+    const since = new Date().toISOString();
+
+    const result = await runSyntheticStopMonitor("local", policyFor(account), true);
+
+    expect(result.exited).toBe(0);
+    expect(broker.placed).toHaveLength(0);
+    expect(listSyntheticStops(account, "local")).toHaveLength(1);
+    expect(auditPayloadsSince("synthetic_stop_blocked", since)).toEqual([
+      expect.objectContaining({ symbol: "AAPL", reason: "Symbol is not tradable on this exchange." })
+    ]);
+    expect(auditPayloadsSince("synthetic_stop_error", since)).toHaveLength(0);
   });
 
   it("does NOT auto-register a synthetic stop when a broker-held stop already rests for the symbol", async () => {

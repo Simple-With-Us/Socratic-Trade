@@ -1119,7 +1119,19 @@ async function reconcileBrokerProtectiveStopsCore(
       }
       try {
         await gateway.cancelEquityOrder(accountNumber, row.brokerOrderId);
-        deleteBrokerProtectiveStop(row.id, userId);
+        // A successful cancel doesn't mean nothing filled first — a GTC stop can partially execute
+        // before the cancel reaches the broker, and the broker still accepts the cancel for the
+        // remainder. Book any executed fill ATOMICALLY with deleting this row (same as the sibling
+        // cancel paths), and defer this symbol's same-call re-placement since `positions` predates
+        // the fill.
+        const preCancelOrder = orders.find((o) => o.id === row.brokerOrderId);
+        if (preCancelOrder && hadExecutedFill(preCancelOrder)) {
+          deleteAndBookBrokerStopFill(row, preCancelOrder);
+          filledRecoverySymbols.add(rowSym);
+          out.filledRecoverySymbols.push(rowSym);
+        } else {
+          deleteBrokerProtectiveStop(row.id, userId);
+        }
         // Mark only after the broker confirms the live cancel. A thrown cancel
         // or terminal no-fill recovery must not authorize new protection while
         // halted. Record the cancelled stop's trigger as the floor so the same-tick
@@ -1182,7 +1194,15 @@ async function reconcileBrokerProtectiveStopsCore(
     if (!livePositions.has(normalizeSymbol(row.symbol))) {
       try {
         await gateway.cancelEquityOrder(accountNumber, row.brokerOrderId);
-        deleteBrokerProtectiveStop(row.id, userId);
+        // A successful cancel doesn't mean nothing filled first — book any executed fill ATOMICALLY
+        // with deleting this row, exactly like every other cancel path in this reconciler.
+        const preCancelOrder = orders.find((o) => o.id === row.brokerOrderId);
+        if (preCancelOrder && hadExecutedFill(preCancelOrder)) {
+          deleteAndBookBrokerStopFill(row, preCancelOrder);
+          out.filledRecoverySymbols.push(normalizeSymbol(row.symbol));
+        } else {
+          deleteBrokerProtectiveStop(row.id, userId);
+        }
         out.cancelled++;
         out.cancelledOrderIds.push(row.brokerOrderId);
       } catch (err) {

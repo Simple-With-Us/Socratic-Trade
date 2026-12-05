@@ -673,7 +673,10 @@ class AlpacaBrokerGateway implements BrokerGateway {
       );
       const state = String(raw?.status ?? "");
       if (isRejectedOrCanceledState(state) || state.toLowerCase() === "filled") {
-        return { orderId, refId: crypto.randomUUID(), state: "cancel_requested", raw: raw ?? { reconciled: true } };
+        // The order was just read back: report the broker's real terminal state (lower-cased, the way
+        // the Tradier adapter does), not the canned cancel acknowledgement — "cancel_requested" on an
+        // order that already filled told the owner a cancel was in flight for an executed order.
+        return { orderId, refId: crypto.randomUUID(), state: state.toLowerCase(), raw: raw ?? { reconciled: true } };
       }
       return undefined;
     } catch (error) {
@@ -1043,8 +1046,9 @@ class AlpacaBrokerGateway implements BrokerGateway {
           tradable: asset.tradable === true,
           fractional: asset.fractionable === true
         };
-      } catch (error) {
-        results[normalizeSymbol(symbol)] = { tradable: false, fractional: false };
+      } catch {
+        // A failed asset read is not a broker verdict: leave the symbol out of the result so callers
+        // treat it as a failed lookup and retry (the failed call is already recorded by `trackHealth`).
       }
     }
     return results;
@@ -1336,10 +1340,18 @@ class AlpacaBrokerGateway implements BrokerGateway {
       await this.trackHealth(() => this.alpaca.cancelOrder(orderId), { deadlineMs: ALPACA_BROKER_IO_DEADLINE_MS });
       return { orderId, refId: crypto.randomUUID(), state: "cancel_requested", raw: {} };
     };
+    // A reconcile result already carries the broker's real state, so it must pass through the
+    // normalizer below untouched (otherwise the reconciled "filled" would be re-canned to
+    // "cancel_requested" and the fix would be a no-op).
+    let reconciled: ExecutedOrder | undefined;
     return this.callMcp<any>("cancel_order", { order_id: orderId }, restCancel, {
       mode: "write",
-      reconcile: () => this.reconcileCanceledOrder(orderId)
+      reconcile: async () => {
+        reconciled = await this.reconcileCanceledOrder(orderId);
+        return reconciled;
+      }
     }).then((res: any) => {
+      if (reconciled) return reconciled;
       if (res && typeof res === "object") {
         return { orderId, refId: crypto.randomUUID(), state: "cancel_requested", raw: res };
       }

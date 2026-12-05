@@ -88,6 +88,10 @@ let getEquityOrdersThrowsAfterPlacement = false;
 // conservative case (Robinhood-like, terminal inclusion unverified) sets it false so an absent order
 // stays 'placing' + uncertain instead of being wrongly declared not_placed.
 let authoritativeOrderList = true;
+// What the mocked broker's tradability lookup answers (ST-4728 BM-01): "tradable" (the default)
+// returns an explicit entry for every requested symbol, "failed" returns no entry at all (a failed
+// lookup), and "refused" returns an explicit `{ tradable: false }` verdict.
+let tradabilityOutcome: "tradable" | "failed" | "refused" = "tradable";
 
 const placeImpl = async (input: { refId: string }): Promise<ExecutedOrder> => {
   capturedRefId = input.refId;
@@ -121,8 +125,15 @@ function makeGateway() {
     getEquityPositions: async () => [],
     getEquityOrders,
     getEquityQuotes: async () => ({ AAPL: { bid: 199, ask: 200, asOf: new Date().toISOString() } }),
-    getEquityTradability: async (_acc: string, symbols: string[]) =>
-      Object.fromEntries(symbols.map((s) => [s, { tradable: true, fractional: true }])),
+    getEquityTradability: async (_acc: string, symbols: string[]) => {
+      if (tradabilityOutcome === "failed") return {};
+      if (tradabilityOutcome === "refused") {
+        return Object.fromEntries(
+          symbols.map((s) => [s, { tradable: false, fractional: false, reason: "Symbol is not tradable on this exchange." }])
+        );
+      }
+      return Object.fromEntries(symbols.map((s) => [s, { tradable: true, fractional: true }]));
+    },
     reviewEquityOrder: vi.fn(async (i) => echoReview(i)),
     placeEquityOrder,
     cancelEquityOrder: async () => ({ ok: true })
@@ -208,6 +219,7 @@ beforeEach(() => {
   postPlacementOrders = [];
   getEquityOrdersThrowsAfterPlacement = false;
   authoritativeOrderList = true;
+  tradabilityOutcome = "tradable";
   placeEquityOrder.mockReset();
   placeEquityOrder.mockImplementation(placeImpl);
   getEquityOrders.mockReset();
@@ -932,5 +944,50 @@ describe("inline placement-error reconciliation via executeProposal", () => {
     const uncertain = notifs.find((n) => n.type === "run_failed" && (n.payload as Record<string, unknown>).reconcile === "uncertain");
     expect(uncertain).toBeTruthy();
     expect(uncertain?.title).toContain("verify with broker");
+  });
+});
+
+describe("tradability lookup: a failed read is not a broker refusal (ST-4728 BM-01)", () => {
+  it("no entry for the symbol leaves the approved card proposed, places nothing and throws retryable", async () => {
+    const userId = `tradability-failed-${randomUUID()}`;
+    const proposalId = await seedApprovedProposal(userId);
+    tradabilityOutcome = "failed";
+
+    const { executeProposal } = await import("../src/lib/strategy");
+    const { getProposal, listAudit, listNotificationEvents } = await import("../src/lib/db");
+    const { resolvePlacementOutcome } = await import("../src/lib/placement-outcome");
+
+    const thrown: Error = await executeProposal(proposalId, userId).then(
+      (v) => { throw new Error(`expected throw, got ${JSON.stringify(v)}`); },
+      (e) => e
+    );
+    // The route edges classify by this marker, exactly as for the other pre-claim broker read failures.
+    expect(thrown.message).toMatch(/safe to retry/);
+    expect(thrown.message).toMatch(/tradability lookup for AAPL failed/);
+    expect(resolvePlacementOutcome({ status: "error", reasons: [thrown.message] }).outcome).toBe("retryable");
+
+    // No status write, no block notification, no "blocked" approval audit, and nothing placed.
+    expect(getProposal(proposalId, userId)?.status).toBe("proposed");
+    expect(getProposal(proposalId, userId)?.decision).toMatchObject({ approved: true });
+    expect(placeEquityOrder).not.toHaveBeenCalled();
+    expect(listNotificationEvents(userId).some((n) => n.type === "block")).toBe(false);
+    const approvalAudits = listAudit(500, userId).filter((row) => row.kind === "proposal_approved");
+    expect(approvalAudits.map((row) => (row.payload as { result?: string }).result)).not.toContain("blocked");
+  });
+
+  it("an explicit tradable: false answer still blocks the approved card as before", async () => {
+    const userId = `tradability-refused-${randomUUID()}`;
+    const proposalId = await seedApprovedProposal(userId);
+    tradabilityOutcome = "refused";
+
+    const { executeProposal } = await import("../src/lib/strategy");
+    const { getProposal, listNotificationEvents } = await import("../src/lib/db");
+
+    await expect(executeProposal(proposalId, userId)).rejects.toThrow("Symbol is not tradable on this exchange.");
+    expect(getProposal(proposalId, userId)?.status).toBe("blocked");
+    expect(placeEquityOrder).not.toHaveBeenCalled();
+    const block = listNotificationEvents(userId).find((n) => n.type === "block");
+    expect(block?.title).toContain("AAPL blocked");
+    expect((block?.payload as Record<string, unknown> | undefined)?.reason).toBe("Symbol is not tradable on this exchange.");
   });
 });

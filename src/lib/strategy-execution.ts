@@ -529,8 +529,15 @@ export async function executeProposal(
 
     const tradability = await gateway.getEquityTradability(policy.accountNumber, [proposal.symbol]);
     lockGuard.assertOwned();
-    if (!tradability[proposal.symbol]?.tradable) {
-      const reason = tradability[proposal.symbol]?.reason ?? "Symbol is not tradable.";
+    const proposalTradability = tradability[proposal.symbol];
+    if (!proposalTradability) {
+      // No entry means the lookup failed, not that the broker refused the symbol: nothing was read and
+      // nothing is decided, so this throws before any status write, the card stays `proposed`, and the
+      // approval can be retried like the other pre-claim broker read failures above.
+      throw new Error([`Order not placed (safe to retry): the broker's tradability lookup for ${proposal.symbol} failed.`].join(" "));
+    }
+    if (!proposalTradability.tradable) {
+      const reason = proposalTradability.reason ?? "Symbol is not tradable.";
       const tradabilityDecision: PolicyDecision = { approved: false, reasons: [reason] };
       updateProposalStatus(proposalId, "blocked", undefined, undefined, undefined, userId, undefined, undefined, tradabilityDecision);
       audit("proposal_approved", { proposalId, symbol: proposal.symbol, side: proposal.side, action: "approval", result: "blocked", reason }, userId, policy.connectedAccountId);

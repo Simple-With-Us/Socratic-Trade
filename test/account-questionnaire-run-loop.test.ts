@@ -102,6 +102,12 @@ const accountState: {
   positions: Array<{ symbol: string; quantity: number; averageCost: number; marketValue: number }>;
 } = { buyingPower: 100, cash: 100, positions: [] };
 
+// What the mocked broker's tradability lookup answers for a symbol (ST-4728 BM-01): a symbol in
+// `tradabilityMissing` gets no entry at all (a failed lookup), a symbol in `tradabilityRefused` gets
+// an explicit `{ tradable: false }` verdict, and every other symbol is tradable.
+const tradabilityMissing = new Set<string>();
+const tradabilityRefused = new Set<string>();
+
 function gateway(): BrokerGateway {
   return {
     getAccounts: async () => [{ accountNumber: ACCOUNT, label: "Questionnaire loop test", agenticAllowed: true }],
@@ -123,7 +129,16 @@ function gateway(): BrokerGateway {
         ])
       ),
     getEquityTradability: async (_account, symbols) =>
-      Object.fromEntries(symbols.map((symbol) => [symbol, { tradable: true, fractional: true }])),
+      Object.fromEntries(
+        symbols
+          .filter((symbol) => !tradabilityMissing.has(symbol))
+          .map((symbol) => [
+            symbol,
+            tradabilityRefused.has(symbol)
+              ? { tradable: false, fractional: false, reason: "Symbol is not tradable on this exchange." }
+              : { tradable: true, fractional: true }
+          ])
+      ),
     reviewEquityOrder,
     placeEquityOrder,
     cancelEquityOrder: async () => ({ orderId: randomUUID(), refId: randomUUID(), state: "cancelled", raw: {} })
@@ -149,6 +164,8 @@ beforeEach(() => {
   accountState.cash = 100;
   accountState.positions = [];
   marketState.symbols = ["AAPL"];
+  tradabilityMissing.clear();
+  tradabilityRefused.clear();
   debateProposal.mockResolvedValue({
     verdict: "approve",
     rejected: false,
@@ -390,6 +407,54 @@ describe("account-questionnaire hold versus sell-to-fund and manual runs", () =>
     expect(listAudit(100, userId).some((event) => event.kind === "sell_to_fund_plan")).toBe(false);
     expect(placeEquityOrder.mock.calls.map((call) => (call[0] as { symbol: string }).symbol)).not.toContain("MSFT");
     expect(placeEquityOrder.mock.calls.map((call) => (call[0] as { symbol: string }).symbol)).toContain("AAPL");
+  }, 300_000);
+
+  it("a failed tradability lookup in planning drops the opening for the run: no blocked row, no funding sell for it (ST-4728 BM-01)", async () => {
+    seedFundingScenario();
+    acceptEverything();
+    tradabilityMissing.add("AAPL");
+    const userId = `questionnaire-tradability-failed-${randomUUID()}`;
+    await configureAutonomousAccount(userId, { sellToFundBuy: "automated" });
+
+    const { runStrategyOnce } = await import("../src/lib/strategy");
+    const { listAudit, listNotificationEvents, listRecentProposals } = await import("../src/lib/db");
+    const result = await runStrategyOnce(userId);
+
+    expect(result.status, result.summary).toBe("completed");
+    // AAPL is skipped for this run with an audit row: no terminal `blocked` proposal, no card, no alert.
+    expect(listRecentProposals(ACCOUNT, 20, userId).some((row) => row.proposal.symbol === "AAPL")).toBe(false);
+    expect(result.proposals.some((entry) => entry.proposal.symbol === "AAPL")).toBe(false);
+    const skipped = listAudit(100, userId).filter((event) => event.kind === "order_skipped_tradability_lookup_failed");
+    expect(skipped.map((event) => (event.payload as Record<string, unknown>)).map((payload) => [payload.symbol, payload.phase])).toEqual([["AAPL", "planning"]]);
+    expect(listNotificationEvents(userId).some((n) => n.type === "block")).toBe(false);
+    // Its unknown tradability raises no funding sell: GOOG fits buying power alone, so MSFT is untouched.
+    expect(listAudit(100, userId).some((event) => event.kind === "sell_to_fund_plan")).toBe(false);
+    expect(placeEquityOrder.mock.calls.map((call) => (call[0] as { symbol: string }).symbol)).toEqual(["GOOG"]);
+  }, 300_000);
+
+  it("an explicit tradable: false answer in planning still blocks the opening at placement", async () => {
+    seedFundingScenario();
+    acceptEverything();
+    tradabilityRefused.add("AAPL");
+    const userId = `questionnaire-tradability-refused-${randomUUID()}`;
+    await configureAutonomousAccount(userId, { sellToFundBuy: "automated" });
+
+    const { runStrategyOnce } = await import("../src/lib/strategy");
+    const { listAudit, listNotificationEvents, listRecentProposals } = await import("../src/lib/db");
+    const result = await runStrategyOnce(userId);
+
+    expect(result.status, result.summary).toBe("completed");
+    expect(listRecentProposals(ACCOUNT, 20, userId).find((row) => row.proposal.symbol === "AAPL")).toMatchObject({ status: "blocked" });
+    expect(result.proposals.find((entry) => entry.proposal.symbol === "AAPL")).toMatchObject({
+      status: "blocked",
+      reasons: ["Symbol is not tradable on this exchange."]
+    });
+    const block = listNotificationEvents(userId).find((n) => n.type === "block");
+    expect((block?.payload as { decision?: { reasons?: string[] } } | undefined)?.decision?.reasons).toEqual([
+      "Symbol is not tradable on this exchange."
+    ]);
+    expect(listAudit(100, userId).some((event) => event.kind === "order_skipped_tradability_lookup_failed")).toBe(false);
+    expect(placeEquityOrder.mock.calls.map((call) => (call[0] as { symbol: string }).symbol)).toEqual(["GOOG"]);
   }, 300_000);
 
   it("a manual Run once is not blocked by the hold: the card goes through as the human-approval probe", async () => {
