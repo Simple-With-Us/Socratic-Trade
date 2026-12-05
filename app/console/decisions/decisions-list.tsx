@@ -2,9 +2,8 @@
 
 import Link from "next/link";
 import type { SocraticDecisionCase } from "@/lib/types";
-import { fmtExact, timeAgo } from "../lib/format";
 import { decisionStatusLabel, thesisTagLabel } from "../lib/labels";
-import { Card, Chip, Empty } from "../ui/primitives";
+import { Ago, Card, Chip, Empty } from "../ui/primitives";
 import { SymbolButton } from "../ui/symbol-drilldown";
 
 const SIDE_LABEL: Record<string, string> = { buy: "BUY", sell: "SELL", short: "SHORT", cover: "COVER" };
@@ -99,11 +98,9 @@ export function DecisionsList({
                     </Chip>
                   )}
                   <Chip tone={statusTone(decision.status)}>{decisionStatusLabel(decision.status)}</Chip>
-                  <span
-                    className="relative z-[1] text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]"
-                    title={fmtExact(decision.createdAt)}
-                  >
-                    {timeAgo(decision.createdAt)}
+                  {/* Ago carries its own exact-time tooltip; a wrapper title duplicates it. */}
+                  <span className="relative z-[1] text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+                    <Ago iso={decision.createdAt} />
                   </span>
                 </span>
               </div>

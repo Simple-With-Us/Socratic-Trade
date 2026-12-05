@@ -13,9 +13,24 @@ import {
   setAlertConditionMute,
   ConsoleApiError
 } from "../lib/api";
+import Link from "next/link";
 import { cx, SENTENCE_GAP } from "../lib/format";
 import { notificationStatusLabel, notificationTypeLabel } from "../lib/labels";
 import { useConsoleActions } from "../lib/useConsoleData";
+import { useNow } from "../lib/use-now";
+import { ALERTS_CENTER_HREF } from "./notification-inbox";
+
+/** What a maxItems preview hides: zero when there is no cap or nothing over it. */
+export function computeTruncatedCount(
+  activeRows: AlertCenterRow[],
+  maxItems: number | undefined,
+  filter: AlertCenterFilter,
+  normalizedQuery: string
+): number {
+  if (typeof maxItems !== "number") return 0;
+  const filtered = activeRows.filter((row) => matchesFilter(row.event, filter) && matchesQuery(row, normalizedQuery));
+  return Math.max(0, filtered.length - maxItems);
+}
 import { Ago, Btn, Card, Chip, Empty, TextInput } from "../ui/primitives";
 import { SymbolButton } from "../ui/symbol-drilldown";
 import { useSymbolDrawer } from "../ui/symbol-drawer";
@@ -227,12 +242,8 @@ export function AlertCenter({
   const [showMuted, setShowMuted] = useState(false);
   const [mutingKeys, setMutingKeys] = useState<Set<string>>(new Set());
   // Mute expiries are 24h-granular; a minute-level clock keeps lapsed mutes surfacing
-  // without an impure Date.now() inside render (same pattern as orders/page.tsx).
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const interval = setInterval(() => setNowMs(Date.now()), 60_000);
-    return () => clearInterval(interval);
-  }, []);
+  // without an impure Date.now() inside render.
+  const nowMs = useNow(60_000);
   const { refresh } = useConsoleActions();
   useEffect(() => {
     let alive = true;
@@ -264,6 +275,12 @@ export function AlertCenter({
     const filtered = activeRows.filter((row) => matchesFilter(row.event, filter) && matchesQuery(row, normalizedQuery));
     return typeof maxItems === "number" ? filtered.slice(0, maxItems) : filtered;
   }, [activeRows, filter, normalizedQuery, maxItems]);
+  // WC-12: when the preview truncates, say so and link onward — the chips above still count
+  // every alert, so "Attention 12" over eight rows needs its door to the other four.
+  const truncatedCount = useMemo(
+    () => computeTruncatedCount(activeRows, maxItems, filter, normalizedQuery),
+    [activeRows, maxItems, filter, normalizedQuery]
+  );
   // Muted rows matching the same filter/query — hidden behind the visible "muted N" affordance.
   const mutedVisibleRows = useMemo(
     () => mutedRows.filter((row) => matchesFilter(row.event, filter) && matchesQuery(row, normalizedQuery)),
@@ -486,6 +503,15 @@ export function AlertCenter({
                 />
               ))}
           </div>
+        )}
+        {truncatedCount > 0 && (
+          <Link
+            href={ALERTS_CENTER_HREF}
+            className="self-start text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-accent)] hover:underline"
+            title="Opens the full Alerts Center on Activity."
+          >
+            View all {visibleRows.length + truncatedCount} alerts
+          </Link>
         )}
       </div>
     </Card>

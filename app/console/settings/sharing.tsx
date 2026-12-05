@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from "react";
 import { sonnerToast } from "../lib/sonner-toast";
-import { Card, Toggle } from "../ui/primitives";
+import { Btn, Card, Toggle } from "../ui/primitives";
 
 interface PoolConsentState {
   accepted: boolean;
@@ -74,6 +74,8 @@ export function DataSharingCard() {
   const [lc, setLc] = useState<LcSharingState | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
+  // WC-08: a failed load retries from here, not from a page reload.
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -82,13 +84,14 @@ export function DataSharingCard() {
         if (cancelled) return;
         if (poolRes.status === "fulfilled") setPool(poolRes.value);
         if (lcRes.status === "fulfilled") setLc(lcRes.value);
-        if (poolRes.status === "rejected" || lcRes.status === "rejected") setLoadFailed(true);
+        // Derive, don't accumulate: a retry whose reads all land clears the old failure.
+        setLoadFailed(poolRes.status === "rejected" || lcRes.status === "rejected");
       }
     );
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadTick]);
 
   const setLcSharing = async (patch: Partial<LcSharingState>) => {
     if (busy || lc === null) return;
@@ -120,10 +123,15 @@ export function DataSharingCard() {
         to you, always.
       </p>
       {loadFailed && (
-        <p className="mb-2 text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-warn)]">
-          Sharing state could not be loaded — the affected controls stay locked rather than showing a
-          guess.  Reload to retry.
-        </p>
+        <div className="mb-2 flex items-center gap-2">
+          <p className="text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-warn)]">
+            Sharing state could not be loaded — the affected controls stay locked rather than showing a guess.
+          </p>
+          {/* WC-08: one tap reloads the sharing state. */}
+          <Btn size="sm" variant="ghost" onClick={() => setReloadTick((tick) => tick + 1)}>
+            Retry
+          </Btn>
+        </div>
       )}
       <div className="flex flex-col gap-1">
         <div className="con-row rounded-control px-1.5 py-1.5">

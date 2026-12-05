@@ -8,8 +8,19 @@
 
 import { Check, Loader2, TriangleAlert } from "lucide-react";
 import type { AutoSaveStatus } from "../lib/useAutoSave";
+import { Btn } from "./primitives";
 
-export function SaveStatus({ status, className }: { status: AutoSaveStatus; className?: string }) {
+/** `onRetry`: re-runs the last failed save (`useAutoSave().retry`).  Shown only in the error
+ *  state, beside "Couldn't save", for the fields a failed write does not put back. */
+export function SaveStatus({
+  status,
+  className,
+  onRetry
+}: {
+  status: AutoSaveStatus;
+  className?: string;
+  onRetry?: () => void;
+}) {
   if (status === "idle") return null;
   const base = "inline-flex items-center gap-1 text-[length:var(--con-fs-xs)] font-semibold";
   if (status === "saving") {
@@ -31,9 +42,18 @@ export function SaveStatus({ status, className }: { status: AutoSaveStatus; clas
       className={`${base} text-[color:var(--con-neg)] ${className ?? ""}`}
       role="status"
       aria-live="polite"
-      title="The last change could not be saved — it was put back.  See the error notice; try again."
+      title={
+        onRetry
+          ? "The last change could not be saved.\u00A0 See the error notice; Retry sends it again."
+          : "The last change could not be saved — it was put back.  See the error notice; try again."
+      }
     >
       <TriangleAlert size={12} /> Couldn&apos;t save
+      {onRetry && (
+        <Btn size="sm" variant="ghost" onClick={onRetry}>
+          Retry
+        </Btn>
+      )}
     </span>
   );
 }

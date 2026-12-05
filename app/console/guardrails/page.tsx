@@ -29,12 +29,12 @@ import {
   unmanagedShortNotice,
   type UtilizationMeter
 } from "../lib/derive";
-import { cx, fmtExact, fmtMoney, fmtMoneyWhole, fmtNum, fmtPct, timeUntil } from "../lib/format";
+import { cx, fmtMoney, fmtMoneyWhole, fmtNum, fmtPct } from "../lib/format";
 import { isBlank } from "../lib/policy-diff";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { sonnerToast } from "../lib/sonner-toast";
-import { Btn, Card, Chip, Dash, Field, Meter, Select, TextInput } from "../ui/primitives";
+import { Btn, Card, Chip, Dash, Field, Meter, Select, TextInput, Until } from "../ui/primitives";
 import { deriveRunBlock, RunStateButton, TypedConfirm } from "../components/chrome";
 import { orderTypeLabel } from "../orders/lib";
 import {
@@ -262,7 +262,9 @@ function AccountScopedGuardrailsPage() {
             type="button"
             onClick={() => setSection(s.id)}
             className={cx(
-              "min-h-11 rounded-control px-3 text-[length:var(--con-fs-xs)] font-semibold",
+              // min-w-11 too: the one-letter "All" chip otherwise sits at 41px wide,
+              // short of the 44px target in both dimensions with 4px gaps (WC-06).
+              "min-h-11 min-w-11 rounded-control px-3 text-[length:var(--con-fs-xs)] font-semibold",
               section === s.id
                 ? "bg-[color:var(--con-accent-soft)] text-[color:var(--con-accent)]"
                 : "text-[color:var(--con-muted)] hover:text-[color:var(--con-fg)]"
@@ -732,7 +734,7 @@ function AutonomyCard() {
           </div>
           <p className="mt-1.5 text-[length:var(--con-fs-xs)] leading-relaxed text-[color:var(--con-faint)]">
             {snapshot.policy.systemState === "active" && nextRun ? (
-              <span title={fmtExact(nextRun)}>Next scheduled run {timeUntil(nextRun)}</span>
+              <span>Next scheduled run <Until iso={nextRun} /></span>
             ) : snapshot.policy.systemState === "active" ? (
               "Running; next run time not in this snapshot."
             ) : (
