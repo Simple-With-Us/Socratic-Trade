@@ -433,12 +433,35 @@ final class DeskModelsTests: XCTestCase {
         XCTAssertEqual(DeskCopy.modelSeatValue(" __ROTATE__ "), "rotate models")
         XCTAssertEqual(
             DeskCopy.modelSeatValue("__rotate__", fallbacks: ["google/gemini-3.7-flash"]),
-            "rotate models"
+            "rotate models, then google/gemini-3.7-flash"
         )
         XCTAssertEqual(DeskCopy.modelSeatValue("claude-sonnet-5"), "claude-sonnet-5")
         XCTAssertEqual(DeskCopy.modelSeatValue(nil), "—")
         XCTAssertFalse(DeskCopy.modelSeatValue("__rotate__").contains("_"))
         XCTAssertFalse(DeskCopy.modelSeatValue("__rotate__").contains("rotate__"))
+    }
+
+    /// ST-4730 (IOS-07): the seat value leads and the fallback chain follows in run order.
+    func testModelSeatValueJoinsTheFallbackChainInTheOrderARunTriesIt() {
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("gpt-x", fallbacks: ["gpt-y", "gpt-z"]),
+            "gpt-x, then gpt-y, gpt-z"
+        )
+        XCTAssertEqual(DeskCopy.modelSeatValue("__rotate__", fallbacks: ["a"]), "rotate models, then a")
+        XCTAssertEqual(DeskCopy.modelSeatValue("m"), "m")
+        XCTAssertEqual(DeskCopy.modelSeatValue("m", fallbacks: [" ", ""]), "m")
+    }
+
+    /// ST-4730 (IOS-07): GET /api/policy carries each team's own fallback list.
+    func testPolicyDecodesEachTeamFallbackListApart() throws {
+        let json = Data(#"""
+        {"llmFallbackModels":["gpt-y"],"redTeamFallbackModels":["gpt-z"]}
+        """#.utf8)
+        let policy = try JSONDecoder().decode(FullPolicy.self, from: json)
+        XCTAssertEqual(policy.llmFallbackModels, ["gpt-y"])
+        XCTAssertEqual(policy.redTeamFallbackModels, ["gpt-z"])
+        let absent = try JSONDecoder().decode(FullPolicy.self, from: Data("{}".utf8))
+        XCTAssertNil(absent.redTeamFallbackModels)
     }
 
     func testJoinedListAndYesNoAreSentenceCaseValues() {

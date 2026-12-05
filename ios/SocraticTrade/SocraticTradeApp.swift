@@ -305,6 +305,7 @@ private struct LaunchStateView: View {
 
 struct LegalConsentSheet: View {
     @Environment(MobileStore.self) private var store
+    @State private var acceptError: String?
 
     var body: some View {
         NavigationStack {
@@ -333,7 +334,14 @@ struct LegalConsentSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
+                if let acceptError {
+                    Text(acceptError)
+                        .font(.appSubheadline)
+                        .foregroundStyle(AppPalette.negative)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Button {
+                    acceptError = nil
                     Task { await store.acceptAppConsent() }
                 } label: {
                     Text(store.isAcceptingConsent ? "Saving…" : "Accept & Continue")
@@ -347,5 +355,11 @@ struct LegalConsentSheet: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .interactiveDismissDisabled()
+        // The shell's error toast sits under this cover and is dismissed at once
+        // (StoreTransientAlerts), so a save that did not land is said here instead.
+        .onChange(of: store.error) { _, message in
+            guard store.needsAppConsent, let message, !message.isEmpty else { return }
+            acceptError = message
+        }
     }
 }

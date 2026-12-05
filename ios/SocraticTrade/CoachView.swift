@@ -12,6 +12,7 @@ struct CoachView: View {
     @State private var isLoading = true
     @State private var isSending = false
     @State private var loadError: String?
+    @State private var sendError: String?
     @State private var lastDraft: ChatDraft?
     @State private var lastLearning: String?
 
@@ -130,6 +131,13 @@ struct CoachView: View {
 
     private var composer: some View {
         VStack(spacing: 8) {
+            if let sendError {
+                Text(sendError)
+                    .font(.appCaption)
+                    .foregroundStyle(AppPalette.negative)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if let option = selectedOption {
                 Text(option.detail)
                     .font(.appCaption2)
@@ -216,6 +224,7 @@ struct CoachView: View {
         draft = ""
         isSending = true
         defer { isSending = false }
+        sendError = nil
         let clientTurnId = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(32)
         let optimistic = ChatTurn(
             id: "local-\(clientTurnId)",
@@ -245,7 +254,12 @@ struct CoachView: View {
             lastLearning = reply.learningCapture?.receipt
             loadError = nil
         } catch {
-            loadError = error.localizedDescription
+            // The question did not go out: take the sent-looking bubble back and return the text.
+            turns.removeAll { $0.id == optimistic.id }
+            draft = text
+            if !MobileAPIError.isUserCancellation(error) {
+                sendError = error.localizedDescription
+            }
         }
     }
 

@@ -200,6 +200,16 @@ enum AppFormat {
         return String(display)
     }
 
+    /// A broker state as the owner reads it, sentence case for a value: "partially_filled"
+    /// becomes "Partially filled" (ActivityView's Title Case pill is a different surface).
+    static func brokerStateLabel(_ raw: String) -> String {
+        let sentence = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: " ")
+            .lowercased()
+        guard !sentence.isEmpty else { return "—" }
+        return sentence.prefix(1).uppercased() + String(sentence.dropFirst())
+    }
+
     /// Red Team failure-kind slug → console wording (src/lib/red-team-routing.ts
     /// `describeRedTeamFailureKind`): "not configured", "provider error", …, else "unavailable".
     static func redTeamFailureKindLabel(_ failureKind: String?) -> String {
@@ -1138,9 +1148,9 @@ private struct SnapshotStatusBanner: View {
 
 /// 2026-09-23 MM (held-batch): surfaces the partial-decode state from the most recent
 /// snapshot decode so the user understands why Owner Approve is disabled.  Renders only when
-/// `store.partialData == true` (the parent view guards the insert).  Drops are item-level,
-/// not whole-collection — every money-path collection that lost an item is listed in the
-/// message so the user can judge whether to refresh-and-retry or back off.
+/// `store.partialData == true` (the parent view guards the insert), and names every money-path
+/// collection that lost an item or could not be read as a list, so the user can judge whether
+/// to refresh-and-retry or back off.
 private struct PartialDataBanner: View {
     @Environment(MobileStore.self) private var store
     let dropCounts: MobileSnapshot.PartialDropCounts
@@ -1198,7 +1208,7 @@ private struct PartialDataBanner: View {
             return "\(reason)\u{00A0} Owner Approve is paused until a complete refresh lands."
         }
         let which = parts.isEmpty ? "snapshot items" : parts.joined(separator: ", ")
-        return "\(which) were dropped during decode. Owner Approve is paused until a clean refresh lands — a pending proposal might not be visible right now."
+        return "\(which) \(dropCounts.total == 1 ? "was" : "were") dropped or could not be read.\u{00A0} Owner Approve is paused until a clean refresh lands — a pending proposal might not be visible right now."
     }
 }
 

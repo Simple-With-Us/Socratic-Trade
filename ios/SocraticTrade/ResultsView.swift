@@ -172,7 +172,12 @@ struct ResultsView: View {
                 if let accountType, !accountType.isEmpty {
                     LabeledContent("Account Type", value: AppFormat.accountTypeWord(accountType))
                 }
-                Text("Closed fills below are the tax-relevant ledger the desk already recorded.  Rates, wash-sale handling, and net-of-tax display live on Guardrails.  Figures here are broker receipts, not a filing.")
+                Text(
+                    (snapshot.fillsTruncated
+                        ? "Closed fills below are the newest tax-relevant receipts the desk already recorded."
+                        : "Closed fills below are the tax-relevant ledger the desk already recorded.")
+                        + "  Rates, wash-sale handling, and net-of-tax display live on Guardrails.  Figures here are broker receipts, not a filing."
+                )
                     .font(.appSubheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -183,8 +188,18 @@ struct ResultsView: View {
     @ViewBuilder
     private func receipts(_ snapshot: MobileSnapshot) -> some View {
         let fills = snapshot.performance?.fills ?? []
+        let subtitle = fills.isEmpty
+            ? "none recorded"
+            : snapshot.fillsTruncated ? "newest \(fills.count) recorded" : "\(fills.count) recorded"
         VStack(alignment: .leading, spacing: 10) {
-            SectionHeading("Fill Receipts", subtitle: fills.isEmpty ? "none recorded" : "\(fills.count) recorded")
+            SectionHeading("Fill Receipts", subtitle: subtitle)
+            if snapshot.fillsTruncated {
+                // The server sends the newest fills only; the count above must not read as a total.
+                Text("The newest \(fills.count) fills are shown here.")
+                    .font(.appCaption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if fills.isEmpty {
                 EmptyStateCard(
                     title: "No Fills Yet",

@@ -515,7 +515,7 @@ private struct ProposalCard: View {
                                         .font(.appCaption.weight(.semibold))
                                 }
                                 if let summary = reason.summary, !summary.isEmpty {
-                                    Text(summary)
+                                    Text(proposal.proposal.redHoldTextForDisplay(summary, code: reason.code))
                                         .font(.appCaption)
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -538,6 +538,8 @@ private struct ProposalCard: View {
                 if let verdict = proposal.proposal.redTeamVerdict {
                     RedTeamReview(
                         verdict: verdict,
+                        redSeatUnavailable: proposal.proposal.redSeatUnavailable,
+                        redUsedSameModelFallback: proposal.proposal.redUsedSameModelFallback,
                         retryBusy: retryBusy,
                         retryDisabled: retryDisabled || actionInFlight,
                         retry: retryRedTeam
@@ -723,6 +725,8 @@ private struct ProposalCard: View {
                 if let verdict = proposal.proposal.redTeamVerdict {
                     RedTeamReview(
                         verdict: verdict,
+                        redSeatUnavailable: proposal.proposal.redSeatUnavailable,
+                        redUsedSameModelFallback: proposal.proposal.redUsedSameModelFallback,
                         retryBusy: retryBusy,
                         retryDisabled: retryDisabled || actionInFlight,
                         retry: retryRedTeam
@@ -1033,16 +1037,22 @@ private enum RedTeamHeadline {
 
 private struct RedTeamReview: View {
     let verdict: RedTeamVerdict
+    var redSeatUnavailable: ProposalSeatUnavailable? = nil
+    var redUsedSameModelFallback: Bool = false
     let retryBusy: Bool
     let retryDisabled: Bool
     let retry: () -> Void
 
     private var canRetry: Bool {
-        !verdict.available && verdict.failureKind != "not_configured"
+        verdict.retryOffered(redSeatUnavailable: redSeatUnavailable)
     }
 
     private var title: String {
         guard verdict.available else {
+            if redSeatUnavailable != nil {
+                // A reviewer is configured — none independent of the proposer could run.
+                return "Red Team failed (no independent reviewer)"
+            }
             // Console parity: "Red Team failed (provider error)" — the failure kind is
             // decision-critical when no verdict exists (src/lib/red-team-routing.ts wording).
             if let failureKind = verdict.failureKind, !failureKind.isEmpty {
@@ -1075,6 +1085,13 @@ private struct RedTeamReview: View {
                 Text("Reviewed by \(model)")
                     .font(.appCaption2)
                     .foregroundStyle(.secondary)
+            }
+            if redUsedSameModelFallback {
+                // The console's own sentence (src/lib/model-note-lines.ts).
+                Text("Red used the Green model as a last resort because no independent reviewer could run.")
+                    .font(.appCaption)
+                    .foregroundStyle(AppPalette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if verdict.humanOverrideApplied == true {
                 StatusPill("Human override applied", color: AppPalette.warning, systemImage: "person.badge.shield.checkmark")

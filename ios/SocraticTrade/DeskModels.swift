@@ -436,6 +436,7 @@ struct FullPolicy: Decodable {
     let llmModel: String?
     let redTeamLlmModel: String?
     let llmFallbackModels: [String]?
+    let redTeamFallbackModels: [String]?
     let sellToFundBuy: String?
     let socraticOverrideMode: String?
     let stopLossPct: Double?
@@ -462,6 +463,7 @@ struct FullPolicy: Decodable {
         llmModel = try values.decodeIfPresent(String.self, forKey: .llmModel)
         redTeamLlmModel = try values.decodeIfPresent(String.self, forKey: .redTeamLlmModel)
         llmFallbackModels = try values.decodeIfPresent([String].self, forKey: .llmFallbackModels)
+        redTeamFallbackModels = (try? values.decodeIfPresent([String].self, forKey: .redTeamFallbackModels)) ?? nil
         sellToFundBuy = try values.decodeIfPresent(String.self, forKey: .sellToFundBuy)
         socraticOverrideMode = try values.decodeIfPresent(String.self, forKey: .socraticOverrideMode)
         let riskRules = try? values.nestedContainer(keyedBy: RiskRulesCodingKeys.self, forKey: .riskRules)
@@ -480,7 +482,8 @@ struct FullPolicy: Decodable {
         case runDuringExtendedHours, maxOrderNotional, maxOrderPctOfNav
         case maxDailyNotional, maxDailyPctOfNav, maxDailyOrders
         case requireTypedConfirmation, includedIndices, additionalSymbols, blocklist
-        case llmModel, redTeamLlmModel, llmFallbackModels, sellToFundBuy, socraticOverrideMode
+        case llmModel, redTeamLlmModel, llmFallbackModels, redTeamFallbackModels
+        case sellToFundBuy, socraticOverrideMode
         case riskRules
         case taxSettings
     }
@@ -758,13 +761,21 @@ enum DeskCopy {
     }
 
     /// Never show the `__rotate__` seat sentinel.  Owner: lowercase "rotate models".
-    static func modelSeatValue(_ raw: String?, fallbacks _: [String] = []) -> String {
+    /// The fallbacks follow in the order a run tries them; none are shown when the list is empty.
+    static func modelSeatValue(_ raw: String?, fallbacks: [String] = []) -> String {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let seat: String
         if isRotationSentinel(trimmed) {
-            return "rotate models"
+            seat = "rotate models"
+        } else if trimmed.isEmpty {
+            seat = "—"
+        } else {
+            seat = trimmed.lowercased()
         }
-        if trimmed.isEmpty { return "—" }
-        return trimmed.lowercased()
+        let named = fallbacks
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return named.isEmpty ? seat : "\(seat), then \(named.joined(separator: ", "))"
     }
 
     static func isRotationSentinel(_ raw: String?) -> Bool {

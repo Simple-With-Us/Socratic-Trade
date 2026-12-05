@@ -162,7 +162,7 @@ private struct PositionRow: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("\(position.symbol) position")
+        .accessibilityLabel("\(position.symbol) position, \(AppFormat.number(position.quantity)) shares, worth \(AppFormat.money(position.marketValue))")
         .accessibilityHint("Opens position and company details")
     }
 }
@@ -243,7 +243,7 @@ private struct OrderRow: View {
                     }
                     StatusPill(order.side.uppercased(), color: sideColor)
                     Spacer()
-                    StatusPill(order.state.capitalized, color: statusColor)
+                    StatusPill(AppFormat.brokerStateLabel(order.state), color: statusColor)
                 }
                 HStack {
                     Text(orderDescription)

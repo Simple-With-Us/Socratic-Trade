@@ -287,6 +287,12 @@ struct ScanView: View {
             }
             didAttemptLiveRefresh = true
         } catch let error as MobileAPIError {
+            if ScanLoadOutcome.after(error: error) == .cancelled {
+                // Leaving the tab cancelled the request; that is not a failed refresh, so
+                // the next visit loads again.
+                didAttemptLiveRefresh = false
+                return
+            }
             priceAgeNote = nil
             staleScanNote = nil
             if case .scanQuotesUnavailable(let failed) = error {
@@ -298,6 +304,10 @@ struct ScanView: View {
             )
             didAttemptLiveRefresh = true
         } catch {
+            if ScanLoadOutcome.after(error: error) == .cancelled {
+                didAttemptLiveRefresh = false
+                return
+            }
             priceAgeNote = nil
             staleScanNote = nil
             loadError = DeskCopy.scanRefreshFailedBanner(
@@ -306,6 +316,18 @@ struct ScanView: View {
             )
             didAttemptLiveRefresh = true
         }
+    }
+}
+
+/// What a failed scan load means — leaving the tab cancels the in-flight request, which is
+/// not a failed refresh (InsightsView treats the same error the same way), so the next visit
+/// loads again instead of stopping at the did-attempt gate.
+enum ScanLoadOutcome {
+    case cancelled
+    case failed
+
+    static func after(error: Error) -> ScanLoadOutcome {
+        MobileAPIError.isUserCancellation(error) ? .cancelled : .failed
     }
 }
 
@@ -370,7 +392,7 @@ private struct ScanRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(candidate.symbol) company info")
+                .accessibilityHint("Opens company details")
 
                 Button {
                     toggleWatch()

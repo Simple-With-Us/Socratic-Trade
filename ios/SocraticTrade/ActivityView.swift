@@ -386,7 +386,6 @@ private struct NotificationHistoryRow: View {
         }
         .opacity(item.read ? 0.72 : 1)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.title), \(item.readLabel), \(AppFormat.dateTime(item.createdAt))")
     }
 }
 
@@ -494,7 +493,6 @@ private struct StrategyRunRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Strategy Run, \(statusLabel)")
     }
 
     private var metaLine: String {
@@ -581,7 +579,7 @@ private struct FillActivityRow: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("\(fill.symbol) \(fill.side) fill")
+        .accessibilityLabel("\(fill.symbol) \(fill.side) fill, \(AppFormat.number(fill.quantity)) at \(AppFormat.money(fill.price))")
         .accessibilityHint("Opens fill and company details")
     }
 
@@ -669,6 +667,5 @@ private struct AuditLogRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(item.title)
     }
 }
