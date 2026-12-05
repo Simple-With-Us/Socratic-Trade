@@ -65,7 +65,6 @@ describe("ST-4561 audit_events composite index", () => {
   it("plans the halt-branch statement against the composite index, without a sort b-tree", () => {
     const { sql, params } = latestHaltBranch(ACCOUNT);
     const details = planDetails(sql, params);
-    // eslint-disable-next-line no-console
     console.log("PLAN WITH INDEX:", details.join(" | "));
     expect(details.join(" | ")).toContain(INDEX);
     expect(details.join(" | ")).not.toMatch(/TEMP B-TREE FOR ORDER BY/i);
@@ -84,7 +83,6 @@ describe("ST-4561 audit_events composite index", () => {
     try {
       const { sql, params } = latestHaltBranch(ACCOUNT);
       const details = planDetails(sql, params);
-      // eslint-disable-next-line no-console
       console.log("PLAN WITHOUT INDEX:", details.join(" | "));
       expect(details.join(" | ")).not.toContain(INDEX);
       expect(details.join(" | ")).not.toContain(EXISTS_INDEX);

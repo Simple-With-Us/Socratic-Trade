@@ -694,7 +694,6 @@ describe("ops performance snapshot — query cost against a synthetic DB", () =>
     // Generous bound so this is a smoke check, not a flaky micro-benchmark — the actual measured
     // duration on the seed hardware is recorded in docs/rollouts/2026-09-24-st-ops-performance.md.
     expect(elapsedMs).toBeLessThan(5000);
-    // eslint-disable-next-line no-console
     console.log(`[ops-performance query-cost] 300 round trips / 500 proposals / 200 snapshots -> ${elapsedMs}ms`);
   });
 });
@@ -786,7 +785,6 @@ describe("ops performance snapshot — unfiltered, multi-account path (event-loo
 
       // Generous smoke bound, not a micro-benchmark — matches the single-account query-cost test above.
       expect(elapsedMs).toBeLessThan(15_000);
-      // eslint-disable-next-line no-console
       console.log(
         `[ops-performance query-cost] unfiltered, ${ACCOUNT_COUNT} accounts x ${ROUND_TRIPS_PER_ACCOUNT} round trips -> ${elapsedMs}ms, ${yieldSpy.mock.calls.length} yields`
       );

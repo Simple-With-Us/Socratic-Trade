@@ -49,6 +49,38 @@ An explicit same-model pair remains allowed.  Shared pools alone do not permit 
 
 Lockfile-only bump of the dev-only `cross-spawn` (under eslint) from 7.0.6 to 7.1.2, for Dependabot alert 84 (Windows command injection).  7.1.2 rather than the alert's 7.1.0, because 7.1.0 still has a second high-severity Windows injection.  Dependabot had already bumped it on Dec 1 (#5519); Renovate lock file maintenance (#5521) undid that the same day.  No app behavior change.  **Next:** review, `verify` and `gitleaks`, merge, then confirm the alert reads fixed and the deploy landed.  See [rollout](docs/rollouts/2026-12-02-st-4719-cross-spawn-7-1-2.md).
 
+## 2026-12-04 [ZC:   RR.3.S] ST-4729: CI and Docker hygiene
+
+**What.**  The audit lane for infra/CI landed nine findings as one branch of small commits. 
+The Dockerfile's guarded RUN no longer ends in `|| true` (which short-circuited every fail-closed
+build guard since 2026-10-17) and drops three cleanup lines that removed trees .dockerignore never
+sends; `test/dockerfile-build-guards.test.ts` pins the guards, and five trees nothing in the image
+build or at run time reads (graphics, reference, server/code-cli-broker, marketing, ci-pending) are
+out of the build context.  .design-sync stays in on purpose: Tailwind's class scanner reads it
+during next build and excluding it drops three rules from the production stylesheet. 
+verify-deploy-sha.sh now compares production with the newest first-parent commit that touches a
+Coolify watched path, from one shared list (scripts/lib/deploy-watch-paths.sh) the deploy-freshness
+watchdog also sources, so an ios-only or CI-only tip no longer polls 25 minutes and exits 3
+(41 of the last 400 first-parent commits); the selftest gains four cases and the drift test covers
+both scripts.  test/document-summarizer.test.ts owns a temp SQLite file instead of opening the
+checkout's real data/app.db.  land.sh, githooks/pre-push and githooks/pre-commit derive the main
+integration worktree from `git worktree list --porcelain` (the hardcoded paths were dead on every
+host) and the pre-commit regex covers `zc/`; land.sh runs the suite as plain `npm test`.  Eight
+unreferenced root debris files are deleted with their .gitignore shapes; next.config.mjs sets
+`poweredByHeader: false`; the gitleaks hook rev matches CI (v8.24.3) and the npm script redacts. 
+Lint: react/display-name and @next/next/no-html-link-for-pages are errors (zero violations), the
+unused-vars backlog excludes the `_unused` convention, 25 eslint-disable directives that disabled
+nothing are gone, the brand splash lists its effect dependencies, and exhaustive-deps is an error
+for app/**.  Measured: `npx eslint . --no-cache` 916 warnings before, 728 after, 0 errors
+throughout.  Rollout: docs/rollouts/2026-12-04-zc-4729-ci-docker-hygiene.md.
+
+**Next.**  The lane is not pushed; ZC's audit coordinator opens the PR, and `verify` plus the
+ops-scripts ShellCheck gate are the real checks (the Dockerfile guards only compile in CI's image
+build, so the first image build after merge is the live verification).  After merge, confirm the
+deploy lands with `bash scripts/verify-deploy-sha.sh` on an ios-only tip - the false BEHIND is the
+bug this fixes.  Held for the owner: .design-sync exclusion (needs a rendered CSS check), and the
+8 pre-existing historical gitleaks findings (redacted test fixtures) the npm script now surfaces.
+
 ## 2026-11-29 [CLAUDE] ST-4692 model classes, model sets, permanent decision ledger, decision memory and OpenRouter records
 
 **What.**  One class registry (`src/lib/model-classes.ts`) now groups every model id under a stable class (Gemini Pro holds 2.5 Pro, 3.1 Pro, Argon, Carbon and Neon; Gemini Flash holds every Flash version and Hydrogen); `gemini-4-carbon` is the one new offered row.  The model stats drawer opens on By Class (hover shows what each figure is made of) above Individual Models, and one All Time / 90 Days / 30 Days selector windows every figure; Red latency under step `red` is read again.  Each team has one Green Model(s) or Red Model(s) field (owner rulings of Dec 2): one model saves as a single model, two or more are drawn with Equal odds or Favor less-used models (the default, shown on screen when nothing is saved); a failed call tries the other chosen models first, then the named fallback models in the owner's order, the chain starts at the named fallbacks when no chosen model can run, and nothing else is ever used (ruling 7).  Every skip is now recorded on the proposal's receipt and shown as Model Notes (approval card, decision page, Home, run list), the receipt and the per-run ops view say whether a chosen model or a named fallback served (`servedFrom`), and a settings save reports the entries it left out (`droppedEntries`, shared with the iOS contract fixture).  New permanent `model_decision_ledger` (model, class, options, verdict, final status, outcome, counterfactual), Green and Red timing, run, seat, effort and attempt on every usage row, decision memory rebuilt with verdict and outcome first plus read-time enrichment of every historical card (prompt `agentic-strategy@2.20.0`), OpenRouter's records copied into our own tables with a reconciliation card, and BYOK calls now recorded at the real charge.  Migrations 110 to 113 (they follow main's ST-4693 migration 108, `llm_usage_run_id`, and ST-4667 migration 109, `audit_events_user_index`).  Evidence: `docs/reports/2026-11-29-llm-model-records-audit.md`.  Rollout: `docs/rollouts/2026-11-29-st-4692-model-classes-sets-ledger.md`.

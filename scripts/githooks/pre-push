@@ -8,7 +8,8 @@
 #   1. Any push that would land commits on refs/heads/main at the remote
 #      (covers both "git push origin main" and "git push origin feature:main")
 #   2. Any push originating from the main integration worktree
-#      (~/Code/Agentic Trading) — that worktree is for human review/merge only
+#      (the first `worktree` entry of `git worktree list --porcelain`) — that
+#      worktree is for human review/merge only
 #
 # ALLOWS:
 #   - Any push to agent/* or other non-main branches
@@ -24,7 +25,24 @@ die()  { echo -e "${RED}[pre-push] BLOCKED: $*${RESET}" >&2; exit 1; }
 warn() { echo -e "${YELLOW}[pre-push] WARN: $*${RESET}" >&2; }
 
 REMOTE="${1:-origin}"
-MAIN_INTEGRATION_WORKTREE="$HOME/Code/Agentic Trading"
+# The main integration worktree is what git says it is: the first `worktree`
+# entry of `git worktree list --porcelain`, which git lists first by
+# definition.  A hardcoded path went dead when the repo moved and the guard
+# silently stopped firing (ST-4729).
+MAIN_INTEGRATION_WORKTREE="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}' || true)"
+# A repo with no linked worktrees has no separate main integration tree: the
+# only porcelain entry is the checkout itself, and treating it as the review
+# base would block honest standalone clones.  A lane or the integration tree
+# always carries at least two entries, so their guard is untouched (ST-4729).
+# shellcheck disable=SC2016  # the awk count is single-quoted on purpose
+if [ "$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{n++} END{print n+0}')" -le 1 ]; then
+  MAIN_INTEGRATION_WORKTREE=""
+  # Not silent: an operator should see why the guard stood down.
+  warn "single-worktree repo (standalone clone): the main-integration-tree guard is disabled here."
+fi
+#
+# The integration tree is for human review and merges only; agents push from
+# their own worktrees.
 
 # ── guard 1: refuse pushes from the main integration worktree ──────────────
 if [[ -z "${HOOKS_ALLOW_MAIN_PUSH:-}" ]]; then
@@ -32,8 +50,10 @@ if [[ -z "${HOOKS_ALLOW_MAIN_PUSH:-}" ]]; then
   RESOLVED_CURRENT="$(cd "$CURRENT_WORKTREE" 2>/dev/null && pwd -P 2>/dev/null || echo "")"
   RESOLVED_MAIN="$(cd "$MAIN_INTEGRATION_WORKTREE" 2>/dev/null && pwd -P 2>/dev/null || echo "__not_found__")"
 
-  if [[ "$RESOLVED_CURRENT" == "$RESOLVED_MAIN" ]]; then
-    die "You are pushing from '~/Code/Agentic Trading' (the main integration worktree).
+  # An empty derivation cannot match anything: skip the guard rather than
+  # block on two empty comparisons.
+  if [[ -n "$MAIN_INTEGRATION_WORKTREE" && "$RESOLVED_CURRENT" == "$RESOLVED_MAIN" ]]; then
+    die "You are pushing from '${RESOLVED_MAIN}' (the main integration worktree).
   That worktree is for human/Cursor review and merges only.
   Agents: push from your own worktree instead:
     Claude      → ~/apps/trading-claude   (branch agent/claude)

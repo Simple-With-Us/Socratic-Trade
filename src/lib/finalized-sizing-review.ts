@@ -86,7 +86,6 @@ export function redTeamSizingFromSnapshot(snapshot: ProposalSizingSnapshot): Red
  *  the copy is made where the run sizes it (./strategy, ./strategy-execution) and read by the
  *  review (./red-team), and a map per module copy would make the reader miss what the writer set. */
 declare global {
-  // eslint-disable-next-line no-var
   var __st4692PriorReviewerByReviewCopy: WeakMap<TradeProposal, { model: string; available: boolean }> | undefined;
 }
 const priorReviewerByReviewCopy: WeakMap<TradeProposal, { model: string; available: boolean }> =
