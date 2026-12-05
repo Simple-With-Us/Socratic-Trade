@@ -762,8 +762,10 @@ enum DeskCopy {
 
     /// Never show the `__rotate__` seat sentinel.  Owner: lowercase "rotate models".
     /// The fallbacks follow in the order a run tries them; none are shown when the list
-    /// is empty, and a team with no model chosen shows the placeholder alone — its named
-    /// list never runs (review fixes: a fallback id is displayed exactly as stored, and
+    /// is empty or holds only entries that never run (a stored rotation sentinel, or a
+    /// bare custom: marker), a hand-typed entry is named without its custom: marker as the
+    /// console shows it, and a team with no model chosen shows the placeholder alone — its
+    /// named list never runs (a fallback id is otherwise displayed exactly as stored, and
     /// the placeholder never grows a chain).
     static func modelSeatValue(_ raw: String?, fallbacks: [String] = []) -> String {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -777,6 +779,14 @@ enum DeskCopy {
         }
         let named = fallbacks
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !isRotationSentinel($0) }
+            .map { entry -> String in
+                var text = entry
+                while text.hasPrefix("custom:") {
+                    text = String(text.dropFirst("custom:".count)).trimmingCharacters(in: .whitespaces)
+                }
+                return text
+            }
             .filter { !$0.isEmpty }
         if named.isEmpty || seat == "—" {
             return seat

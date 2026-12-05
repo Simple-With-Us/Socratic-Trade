@@ -452,6 +452,32 @@ final class DeskModelsTests: XCTestCase {
         XCTAssertEqual(DeskCopy.modelSeatValue("m", fallbacks: [" ", ""]), "m")
     }
 
+    /// ST-4730 review: a stored rotation sentinel never renders raw in the chain and a
+    /// hand-typed entry is named without its custom: marker (console parity); everything
+    /// else shows exactly as stored.
+    func testModelSeatValueFiltersSentinelsAndCustomMarkersFromTheFallbackChain() {
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("m", fallbacks: ["__rotate__", "gpt-y"]),
+            "m, then gpt-y"
+        )
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("m", fallbacks: ["custom: My Pick", "gpt-y"]),
+            "m, then My Pick, gpt-y"
+        )
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("m", fallbacks: [" __ROTATE__ ", "custom:"]),
+            "m"
+        )
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("__rotate__", fallbacks: ["__rotate__"]),
+            "rotate models"
+        )
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("gpt-x", fallbacks: ["GPT-Y"]),
+            "gpt-x, then GPT-Y"
+        )
+    }
+
     /// ST-4730 review: the fills window wording only speaks when rows are on screen — an
     /// empty newest-50 window reads the plain lines, never "The newest 0 fills".
     func testFillReceiptsCopyGatesTheWindowWordingOnFillsBeingShown() {
