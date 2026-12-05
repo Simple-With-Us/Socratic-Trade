@@ -63,6 +63,11 @@ if ! command -v npx >/dev/null 2>&1; then
 fi
 
 HOST="${DEPLOY_VERIFY_HOST:-https://socratictrade.com}"
+# tsx is version-pinned to the lockfile's version (the same rule scripts/alert-deploy-freshness.sh
+# follows with DEPLOY_FRESHNESS_TSX_VERSION): an unpinned tsx call installs and executes whatever
+# release is newest in the registry at run time, under this job's credentials.  Bump this in the
+# same commit as the lockfile's tsx.
+TSX_VERSION="4.23.15"
 # How long to wait for a nudged deploy to land.  Builds serialize on the box, so the window is
 # deliberately generous -- the same reasoning as scripts/verify-deploy-sha.sh.
 VERIFY_TIMEOUT_SECONDS="${DRAIN_VERIFY_TIMEOUT_SECONDS:-1500}"
@@ -99,7 +104,7 @@ resolve_live_commit() {
 }
 
 set +e
-LATCH_OUT="$(npx --yes tsx scripts/assert-rth-deploy-latch.ts 2>&1)"
+LATCH_OUT="$(npx --yes "tsx@${TSX_VERSION}" scripts/assert-rth-deploy-latch.ts 2>&1)"
 LATCH_RC=$?
 set -e
 log "$LATCH_OUT"
@@ -166,7 +171,7 @@ if [ -z "$PENDING_FILES" ]; then
   exit 0
 fi
 set +e
-NOOP_OUT="$(CHANGED_FILES="$PENDING_FILES" npx --yes tsx scripts/assert-rth-deploy-latch.ts 2>&1)"
+NOOP_OUT="$(CHANGED_FILES="$PENDING_FILES" npx --yes "tsx@${TSX_VERSION}" scripts/assert-rth-deploy-latch.ts 2>&1)"
 NOOP_RC=$?
 set -e
 if [ "$NOOP_RC" -eq 3 ]; then
@@ -290,7 +295,7 @@ print("%s|%s|%s" % (pl.get("ref") or "", pl.get("after") or "", pl.get("before")
       continue
     fi
     set +e
-    DELIVERY_OUT="$(CHANGED_FILES="$DELIVERY_FILES" npx --yes tsx scripts/assert-rth-deploy-latch.ts 2>&1)"
+    DELIVERY_OUT="$(CHANGED_FILES="$DELIVERY_FILES" npx --yes "tsx@${TSX_VERSION}" scripts/assert-rth-deploy-latch.ts 2>&1)"
     DELIVERY_RC=$?
     set -e
     if [ "$DELIVERY_RC" -eq 3 ]; then
@@ -429,8 +434,20 @@ if [ "$nudge_ok" -eq 0 ] && [ -z "${COOLIFY_DEPLOY_WEBHOOK_URL:-}" ]; then
   log "warn: coolify webhook url is not configured"
 fi
 
+# curl's config parser applies escape processing inside double quotes (\\" becomes ",
+# \\\\ becomes \\), so a token or URL carrying either character would arrive corrupted
+# or terminate the value early. Both values are escaped before they reach the stdin
+# config (review fix on the drain hardening).
+curl_config_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
 if [ "$nudge_ok" -eq 0 ] && [ -n "${COOLIFY_DEPLOY_WEBHOOK_URL:-}" ]; then
-  if curl -fsS --max-time 20 -X POST "$COOLIFY_DEPLOY_WEBHOOK_URL" >/dev/null; then
+  # The webhook URL itself is a secret (it can carry a token in its query), so it reaches curl
+  # through stdin config and never sits on argv: `ps` prints a command line to every user on
+  # the box, and the hook lookup above refuses to print a hook url for the same reason.
+  if printf 'url = "%s"\nrequest = "POST"\n' "$(curl_config_escape "${COOLIFY_DEPLOY_WEBHOOK_URL}")" \
+    | curl -fsS --max-time 20 --config - >/dev/null; then
     log "posted COOLIFY_DEPLOY_WEBHOOK_URL"
     nudge_ok=1
   else
@@ -449,11 +466,13 @@ if [ "$nudge_ok" -eq 0 ] && [ -n "${COOLIFY_DEPLOY:-}" ]; then
     exit 0
   fi
   DEPLOY_HOST="${COOLIFY_API_HOST:-https://host.jays.services}"
-  http_code="$(curl -sS --max-time 20 -o /tmp/rth-drain-deploy.out -w '%{http_code}' \
-    -X POST \
-    -H "Authorization: Bearer ${COOLIFY_DEPLOY}" \
-    -H "Accept: application/json" \
-    "${DEPLOY_HOST%/}/api/v1/deploy?uuid=${APP_UUID}" || true)"
+  # The deploy token must never sit on argv either (the URL carries only the non-secret app
+  # uuid), so the Authorization header reaches curl through stdin config, exactly like the
+  # lever-2 webhook URL above.
+  http_code="$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\nurl = "%s"\nrequest = "POST"\n' \
+    "$(curl_config_escape "${COOLIFY_DEPLOY}")" \
+    "$(curl_config_escape "${DEPLOY_HOST%/}/api/v1/deploy?uuid=${APP_UUID}")" \
+    | curl -sS --max-time 20 -o /tmp/rth-drain-deploy.out -w '%{http_code}' --config - || true)"
   if [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; then
     log "posted Coolify deploy API for ${APP_UUID} (http ${http_code})"
     nudge_ok=1
