@@ -83,6 +83,8 @@ interface Fixture {
   ghLog: string;
   /** Where the stubbed npx records the latch evaluator's calls. */
   npxLog: string;
+  /** Where the stubbed curl records the stdin config of --config - calls. */
+  stdinLog: string;
   /** Where the stubs count their calls. */
   countDir: string;
   /** The stubbed latch's exit code for the HEAD evaluation. */
@@ -111,6 +113,7 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
   const triggerLog = join(dir, "trigger.log");
   const ghLog = join(dir, "gh.log");
   const npxLog = join(dir, "npx.log");
+  const stdinLog = join(dir, "stdin.log");
   mkdirSync(bin, { recursive: true });
   mkdirSync(countDir, { recursive: true });
   mkdirSync(join(dir, "scripts"), { recursive: true });
@@ -161,6 +164,16 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
       "  esac",
       "done",
       'printf "%s\\n" "$*" >> "${DRAIN_TRIGGER_LOG:?}"',
+      "# A --config - call carries its secret (a webhook url or an Authorization header) on",
+      "# stdin, never on argv: the stdin config is recorded in its own log so a case can",
+      "# assert the secret moved off the command line.",
+      'case " $* " in',
+      '  *" --config -"*|*" -K "*)',
+      '    config="$(cat)"',
+      '    printf "%s\\n" "$config" >> "${DRAIN_STDIN_LOG:?}"',
+      "    ;;",
+      "esac",
+      'printf "%s" "${DRAIN_CURL_HTTP_CODE:-200}"',
       "exit 0",
       ""
     ].join("\n")
@@ -238,6 +251,7 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
     triggerLog,
     ghLog,
     npxLog,
+    stdinLog,
     countDir,
     headRc,
     pendingRc,
@@ -250,7 +264,7 @@ function runDrain(
   liveSha: string,
   expectedSha: string,
   options: RunOptions = {}
-): { status: number; stderr: string; triggers: string; ghLog: string; npxCalls: string } {
+): { status: number; stderr: string; triggers: string; ghLog: string; npxCalls: string; stdins: string } {
   const result = run(`bash scripts/rth-deploy-drain.sh ${expectedSha}`, fixture.dir, {
     PATH: `${fixture.bin}:${process.env.PATH ?? ""}`,
     DEPLOY_VERIFY_NO_FETCH: "1",
@@ -263,6 +277,7 @@ function runDrain(
     DRAIN_TRIGGER_LOG: fixture.triggerLog,
     DRAIN_GH_LOG: fixture.ghLog,
     DRAIN_NPX_LOG: fixture.npxLog,
+    DRAIN_STDIN_LOG: fixture.stdinLog,
     DRAIN_HEAD_RC: fixture.headRc,
     DRAIN_PENDING_RC: fixture.pendingRc,
     DRAIN_DELIVERY_RCS: fixture.deliveryRcs,
@@ -289,7 +304,13 @@ function runDrain(
   } catch {
     npxCalls = "";
   }
-  return { status: result.status, stderr: result.stderr, triggers, ghLog, npxCalls };
+  let stdins = "";
+  try {
+    stdins = readFileSync(fixture.stdinLog, "utf8");
+  } catch {
+    stdins = "";
+  }
+  return { status: result.status, stderr: result.stderr, triggers, ghLog, npxCalls, stdins };
 }
 
 describe("rth-deploy-drain.sh range detection (OPS-1150)", () => {
@@ -302,7 +323,10 @@ describe("rth-deploy-drain.sh range detection (OPS-1150)", () => {
     });
     expect(result.stderr).toContain("deciding on the pending range instead");
     expect(result.stderr).toContain("nudging Coolify");
-    expect(result.triggers).toContain("stub.invalid/hook");
+    // The webhook URL is a secret (it can carry a token), so lever 2 must hand it to curl on
+    // stdin, and it must not appear anywhere on the command line (`ps` prints argv).
+    expect(result.stdins).toContain("stub.invalid/hook");
+    expect(result.triggers).not.toContain("stub.invalid/hook");
     expect(result.status).toBe(0);
   });
 
@@ -371,7 +395,8 @@ describe("rth-deploy-drain.sh trigger evidence (OPS-1150)", () => {
     // drain must not report a recovery: it fails, so Sentry pages.
     const fixture = makeFixture("3", "0");
     const result = runDrain(fixture, fixture.serving, fixture.docsHead);
-    expect(result.triggers).toContain("stub.invalid/hook");
+    expect(result.stdins).toContain("stub.invalid/hook");
+    expect(result.triggers).not.toContain("stub.invalid/hook");
     expect(result.stderr).toContain("the deploy did not land");
     expect(result.stderr).not.toContain("the deploy landed");
     expect(result.status).toBe(1);
@@ -522,7 +547,8 @@ describe("rth-deploy-drain.sh trigger evidence (OPS-1150)", () => {
     );
     expect(result.stderr).toContain("could not read the push payload of delivery 1003 (rc 2)");
     expect(result.stderr).toContain("posted COOLIFY_DEPLOY_WEBHOOK_URL");
-    expect(result.triggers).toContain("stub.invalid/hook");
+    expect(result.stdins).toContain("stub.invalid/hook");
+    expect(result.triggers).not.toContain("stub.invalid/hook");
     expect(result.triggers).not.toContain("/attempts");
     expect(result.stderr).toContain("the deploy landed");
     expect(result.status).toBe(0);
@@ -547,6 +573,7 @@ describe("rth-deploy-drain.sh trigger evidence (OPS-1150)", () => {
     expect(result.stderr).toContain("redelivered GitHub push delivery 1002");
     expect(result.triggers).toContain("/deliveries/1002/attempts");
     expect(result.triggers).not.toContain("stub.invalid/hook");
+    expect(result.stdins).not.toContain("stub.invalid/hook");
     expect(result.status).toBe(0);
   });
 
@@ -568,7 +595,35 @@ describe("rth-deploy-drain.sh trigger evidence (OPS-1150)", () => {
     expect(result.stderr).toContain("redelivered GitHub push delivery 1002");
     expect(result.triggers).toContain("/deliveries/1002/attempts");
     expect(result.triggers).not.toContain("stub.invalid/hook");
+    expect(result.stdins).not.toContain("stub.invalid/hook");
     expect(result.status).toBe(0);
+  });
+});
+
+describe("rth-deploy-drain.sh secret transport (lever 2/3 curl)", () => {
+  it("passes the deploy token to curl on stdin, never on argv", () => {
+    // `ps` prints a command line to every user on the box, so the deploy token's
+    // Authorization header reaches curl through `--config -` on stdin (the URL carries only
+    // the non-secret app uuid and rides the same config).  The recorded argv must hold only
+    // flags: neither the token nor the deploy endpoint may appear in it.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: {
+        DRAIN_HOOKS_RC: "3",
+        COOLIFY_DEPLOY_WEBHOOK_URL: "",
+        COOLIFY_DEPLOY: "testtoken123",
+        COOLIFY_ST_APP_UUID: "stub-app-uuid"
+      }
+    });
+    expect(result.stderr).toContain("hook redelivery unavailable: could not list repository webhooks");
+    expect(result.stderr).toContain("coolify webhook url is not configured");
+    expect(result.stderr).toContain("posted Coolify deploy API for stub-app-uuid (http 200)");
+    expect(result.stdins).toContain('header = "Authorization: Bearer testtoken123"');
+    expect(result.stdins).toContain("api/v1/deploy?uuid=stub-app-uuid");
+    expect(result.triggers).not.toContain("testtoken123");
+    expect(result.triggers).not.toContain("api/v1/deploy");
+    expect(result.stderr).toContain("the deploy did not land");
+    expect(result.status).toBe(1);
   });
 });
 

@@ -435,7 +435,11 @@ if [ "$nudge_ok" -eq 0 ] && [ -z "${COOLIFY_DEPLOY_WEBHOOK_URL:-}" ]; then
 fi
 
 if [ "$nudge_ok" -eq 0 ] && [ -n "${COOLIFY_DEPLOY_WEBHOOK_URL:-}" ]; then
-  if curl -fsS --max-time 20 -X POST "$COOLIFY_DEPLOY_WEBHOOK_URL" >/dev/null; then
+  # The webhook URL itself is a secret (it can carry a token in its query), so it reaches curl
+  # through stdin config and never sits on argv: `ps` prints a command line to every user on
+  # the box, and the hook lookup above refuses to print a hook url for the same reason.
+  if printf 'url = "%s"\nrequest = "POST"\n' "${COOLIFY_DEPLOY_WEBHOOK_URL}" \
+    | curl -fsS --max-time 20 --config - >/dev/null; then
     log "posted COOLIFY_DEPLOY_WEBHOOK_URL"
     nudge_ok=1
   else
@@ -454,11 +458,13 @@ if [ "$nudge_ok" -eq 0 ] && [ -n "${COOLIFY_DEPLOY:-}" ]; then
     exit 0
   fi
   DEPLOY_HOST="${COOLIFY_API_HOST:-https://host.jays.services}"
-  http_code="$(curl -sS --max-time 20 -o /tmp/rth-drain-deploy.out -w '%{http_code}' \
-    -X POST \
-    -H "Authorization: Bearer ${COOLIFY_DEPLOY}" \
-    -H "Accept: application/json" \
-    "${DEPLOY_HOST%/}/api/v1/deploy?uuid=${APP_UUID}" || true)"
+  # The deploy token must never sit on argv either (the URL carries only the non-secret app
+  # uuid), so the Authorization header reaches curl through stdin config, exactly like the
+  # lever-2 webhook URL above.
+  http_code="$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\nurl = "%s"\nrequest = "POST"\n' \
+    "${COOLIFY_DEPLOY}" \
+    "${DEPLOY_HOST%/}/api/v1/deploy?uuid=${APP_UUID}" \
+    | curl -sS --max-time 20 -o /tmp/rth-drain-deploy.out -w '%{http_code}' --config - || true)"
   if [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; then
     log "posted Coolify deploy API for ${APP_UUID} (http ${http_code})"
     nudge_ok=1
