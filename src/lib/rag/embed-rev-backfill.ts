@@ -277,17 +277,31 @@ export function planEmbedRevScope(input: {
  * Whether a scoped run finished its scope.  An EMPTY scope is not a finished campaign: it matched
  * no corpus rows at all, so nothing was embedded and nothing was covered (Kody's finding on #5548).
  *
- * The verdict is the run's VISITED candidates, not the pre-run embed count: the run's own count of
- * embedded plus reused rows is what it actually covered, and the pre-run count can be stale (a
- * filing committed after the measurement) and cannot distinguish a scope that was already in the
- * embedding space from one that was genuinely embedded (Kody's finding on #5545).
+ * The verdict is the run's COVERED candidates, each counted once, not the pre-run embed count: the
+ * pre-run count can be stale (a filing committed after the measurement), and it cannot distinguish
+ * a scope that was already in the embedding space from one that was genuinely embedded (Kody's
+ * finding on #5545).
+ *
+ * `visited` is NOT the sum of the run's `embedded` and `reused` totals.  A scoped run never resumes
+ * from a watermark, so each of its slices rescans the scope from the start and a later slice
+ * reports the rows an earlier one already covered a second time.  On 2026-12-04 two partial scans
+ * of an 18,604-row scope summed to 18,605 and the script printed COMPLETE while its own measurement
+ * said 7,342 rows still needed an embed.  `visited` therefore comes from
+ * `embedRevScopeRowsCovered`, which keeps the furthest scan of each docType.
+ *
+ * A run is never COMPLETE while the FURTHEST scan of one of its docTypes ended on an error
+ * (`EmbedRevRunOutcome.abortedDocTypes`), whatever its coverage says: that scan stopped wherever the
+ * error struck, so nothing says it reached the end of that docType's candidate list, and the
+ * operator rule takes a receipt that names `scan-aborted=` as unfinished (Kody's and Sentry's
+ * findings on #5552).  The argument is optional only for a caller that has no aborted list to
+ * pass; the operator script always passes the run's.
  */
 export function embedRevScopeCompleted(
   plan: EmbedRevScopePlan,
-  embedded: number,
-  reused: number
+  visited: number,
+  scanAborted: readonly string[] = []
 ): boolean {
-  return plan.scopeRows > 0 && embedded + reused >= plan.scopeRows;
+  return plan.scopeRows > 0 && visited >= plan.scopeRows && scanAborted.length === 0;
 }
 
 /**
@@ -307,12 +321,17 @@ export function embedRevScopeCompleted(
 export function formatEmbedRevScopeReceipt(input: {
   /** The scope the run covered. */
   plan: EmbedRevScopePlan;
-  /** Candidates the run visited (embedded plus reused). */
+  /** Rows the run COVERED, each counted once (`embedRevScopeRowsCovered`).  It is deliberately not
+   *  `embedded + reused`: those are the invocation's totals, and in a run of more than one slice
+   *  they count a row once for every slice that visited it. */
   visited: number;
-  /** Rows the run embedded. */
+  /** Rows the run embedded: the invocation's total across its slices. */
   embedded: number;
-  /** Rows the run found already embedded in the target space. */
+  /** Rows the run found already embedded in the target space: the invocation's total across its
+   *  slices. */
   reused: number;
+  /** How many driver slices the invocation ran.  Printed only when given. */
+  slices?: number;
   /** Wall-clock milliseconds of the embedding run itself. */
   elapsedMs: number;
   /** Wall-clock milliseconds of the whole invocation, including the scope measurement. */
@@ -325,15 +344,22 @@ export function formatEmbedRevScopeReceipt(input: {
   terminalRecordPersisted?: boolean;
   /** Why the run stopped (the driver's own reason). */
   reason?: string;
+  /** docTypes whose furthest scan ended on an error rather than on its candidate list
+   *  (`EmbedRevRunOutcome.abortedDocTypes`).  Printed only when the list is not empty, because a
+   *  scan that stopped early can have left rows of the scope unreached whatever the totals say. */
+  scanAborted?: string[];
 }): string {
   const elapsedMs = Math.max(0, Math.floor(input.elapsedMs));
   const minutes = elapsedMs / 60_000;
   // A run with no measurable time has no rate to report: zero is honest, Infinity is not.
   const textsPerMinute = minutes > 0 ? Math.round(input.embedded / minutes) : 0;
   // The receipt and the exit code must agree: the exit code is 0 only when the scope was
-  // covered AND the terminal record landed, so the verdict is exactly that.
+  // covered AND the terminal record landed AND no furthest scan was cut short, so the verdict is
+  // exactly that.  The abort term is repeated here so that no caller can print COMPLETE on a line
+  // that also names an aborted scan.
   const terminalRecordPersisted = input.terminalRecordPersisted ?? true;
-  const clean = input.complete && terminalRecordPersisted;
+  const scanAborted = input.scanAborted ?? [];
+  const clean = input.complete && terminalRecordPersisted && scanAborted.length === 0;
   const parts = [
     `scope ${clean ? "COMPLETE" : "INCOMPLETE"}`,
     `symbols=${input.plan.symbols.join(",")}`,
@@ -346,11 +372,17 @@ export function formatEmbedRevScopeReceipt(input: {
     `elapsedMs=${elapsedMs}`,
     `textsPerMinute=${textsPerMinute}`
   ];
+  if (input.slices !== undefined) {
+    parts.push(`slices=${Math.max(0, Math.floor(input.slices))}`);
+  }
   if (input.invocationMs !== undefined) {
     parts.push(`invocationMs=${Math.max(0, Math.floor(input.invocationMs))}`);
   }
   parts.push(`terminalRecord=${terminalRecordPersisted ? "persisted" : "missing"}`);
   if (input.reason !== undefined) parts.push(`reason=${input.reason}`);
+  if (input.scanAborted !== undefined && input.scanAborted.length > 0) {
+    parts.push(`scan-aborted=${input.scanAborted.join(",")}`);
+  }
   return parts.join(" ");
 }
 
@@ -417,6 +449,12 @@ export interface EmbedRevSliceResult {
   completed: boolean;
   stoppedForBudget: boolean;
   stoppedForCap?: boolean;
+  /** Rows ONE continuous scan classified as embedded or already in the target space, per docType.
+   *  A runner whose scan can stop before the end of a docType's candidate list reports it here, so
+   *  the driver can tell what a slice covered from what the run's totals added up to. */
+  coveredByDocType?: Record<string, number>;
+  /** docTypes whose scan in THIS slice ended on an error rather than on its candidate list. */
+  abortedDocTypes?: string[];
 }
 
 /** `(maxDocs, remainingDocs) => Promise<sliceResult | null>`; returning null means the durable
@@ -482,6 +520,35 @@ export interface EmbedRevRunOutcome {
    *  database kept the write lock. The run still reports its reason; the operator script exits
    *  non-zero, because the receipt is exactly that watermark and that audit row. */
   terminalRecordPersisted: boolean;
+  /** For each docType, the FURTHEST single slice's covered-row count: a per-key maximum across the
+   *  slices, never a sum.  A scoped run never resumes from a watermark, so every slice rescans the
+   *  scope from the start and the run's `embedded` and `reused` totals count a row once per slice
+   *  that visited it.  Only the furthest continuous scan of a docType is what the run covered, so
+   *  `embedRevScopeRowsCovered` sums these and a completion verdict must never use the totals.
+   *  Empty when no slice reported one (a dry run, a lease-busy stop, a runner that predates the
+   *  field). */
+  coveredByDocType: Record<string, number>;
+  /** docTypes whose FURTHEST scan ended on an error rather than on its candidate list, sorted and
+   *  unique.  The flag belongs to the same scan as the coverage: an earlier slice's aborted scan
+   *  says nothing about a docType that a later slice scanned to the end of its list, so a docType
+   *  is listed only when the scan that got furthest into it stopped on an error (a tie between an
+   *  aborted scan and one that ended on its list goes to the one that ended on its list).  Such a
+   *  docType can have rows of the scope unreached whatever the totals say. */
+  abortedDocTypes: string[];
+}
+
+/**
+ * The rows a run COVERED, each counted once: the per-docType coverage of the run, summed over its
+ * docTypes. Falls back to the run's `embedded + reused` totals only when no slice reported a
+ * per-docType coverage at all (the runner returned null because the lease was busy, or it predates
+ * the field), because then those totals are everything the run knows.
+ */
+export function embedRevScopeRowsCovered(
+  outcome: Pick<EmbedRevRunOutcome, "coveredByDocType" | "embedded" | "reused">
+): number {
+  const covered = Object.values(outcome.coveredByDocType);
+  if (covered.length === 0) return outcome.embedded + outcome.reused;
+  return covered.reduce((sum, rows) => sum + rows, 0);
 }
 
 /**
@@ -552,7 +619,9 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
       rowsConsumed: 0, estimatedTokensConsumed: 0,
       watermark: readEmbedRevWatermark(watermarkKey),
       finalPlan: plan,
-      terminalRecordPersisted: true
+      terminalRecordPersisted: true,
+      coveredByDocType: {},
+      abortedDocTypes: []
     };
   }
 
@@ -571,6 +640,24 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     lastReason: reasonStr,
     updatedAt: new Date().toISOString()
   });
+
+  // What the run COVERED, per docType, kept apart from the totals above. A scoped run never
+  // resumes from a watermark (src/lib/rag/corpus-reembed.ts, `priorIsCurrentRevision`), so each
+  // slice rescans the scope from the start and reports the rows an earlier slice already covered
+  // again: on 2026-12-04 two partial scans of an 18,604-row scope summed to 18,605 "visited" rows
+  // and the scope was called COMPLETE while 7,342 of its rows had never been reached. The run
+  // covered the FURTHEST continuous scan of each docType, so each docType keeps a per-key MAXIMUM.
+  // The aborted flag belongs to that same scan: an earlier slice's aborted scan says nothing about
+  // a docType that a later slice scanned to the end of its candidate list, so the flag is replaced
+  // together with the coverage, and a tie goes to the scan that ended on its list.
+  const coverage = new Map<string, { covered: number; aborted: boolean }>();
+  const coverageOutcome = (): Pick<EmbedRevRunOutcome, "coveredByDocType" | "abortedDocTypes"> => {
+    const entries = [...coverage].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return {
+      coveredByDocType: Object.fromEntries(entries.map(([docType, scan]) => [docType, scan.covered])),
+      abortedDocTypes: entries.filter(([, scan]) => scan.aborted).map(([docType]) => docType)
+    };
+  };
 
   for (;;) {
     if (plan.coverableStaleRows === 0) {
@@ -663,6 +750,15 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     embedded += slice.embedded;
     reused += slice.reused;
     failed += slice.failed;
+    const sliceAborted = new Set(slice.abortedDocTypes ?? []);
+    for (const [docType, rows] of Object.entries(slice.coveredByDocType ?? {})) {
+      const covered = Math.max(0, Math.floor(rows));
+      const aborted = sliceAborted.has(docType);
+      const furthest = coverage.get(docType);
+      if (!furthest || covered > furthest.covered || (covered === furthest.covered && !aborted)) {
+        coverage.set(docType, { covered, aborted });
+      }
+    }
     opts.onSlice?.({ slice: slices, result: slice, rowsConsumedThisSlice, plan });
 
     await persistWithBusyRetry(
@@ -741,6 +837,7 @@ export async function runEmbedRevBackfill(opts: RunEmbedRevBackfillOptions): Pro
     estimatedTokensConsumed,
     watermark: readEmbedRevWatermark(watermarkKey),
     finalPlan: plan,
-    terminalRecordPersisted: terminalPersisted && audited
+    terminalRecordPersisted: terminalPersisted && audited,
+    ...coverageOutcome()
   };
 }
