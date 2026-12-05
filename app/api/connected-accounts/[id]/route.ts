@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 // fail validation with HTTP 400 instead of being silently dropped. Only `label` is renameable.
 const RenameConnectedAccountBodySchema = z.object({ label: z.string() }).strict();
 
-const IdParamsSchema = z.object({ id: z.string().min(1) });
+const IdParamsSchema = z.strictObject({ id: z.string().min(1) });
 
 // Both handlers resolve identity before doing anything, and both 404s are plain returns, so a
 // thrown error here is always a server fault: it surfaces as a 500, never a 400 with internal

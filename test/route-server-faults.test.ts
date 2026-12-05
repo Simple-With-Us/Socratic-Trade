@@ -244,6 +244,30 @@ describe("ST-4727 BA-02 server faults escape instead of answering 400", () => {
     await expect(res.json()).resolves.toEqual({ error: "bad_request", message: "Invalid route id." });
   });
 
+  it("rejects route ids carrying undeclared keys with 400 (review round 4)", async () => {
+    const { DELETE } = await import("../app/api/learned-context/[id]/route");
+    const res = await DELETE(new Request("http://localhost/api/learned-context/row-1", { method: "DELETE" }), {
+      params: Promise.resolve({ id: "row-1", extra: "x" } as { id: string })
+    });
+    expect(res.status).toBe(400);
+    await expect(res.json()).resolves.toEqual({ error: "bad_request", message: "Invalid route id." });
+  });
+
+  it("profiles/[id] copy answers a non-string account id and unknown body keys with 400 (review round 4)", async () => {
+    const { POST } = await import("../app/api/profiles/[id]/copy/route");
+    const numeric = await POST(
+      post("http://localhost/api/profiles/row-1/copy", JSON.stringify({ connectedAccountId: 5 })),
+      params
+    );
+    expect(numeric.status).toBe(400);
+    await expect(numeric.text()).resolves.toBe("connectedAccountId is required.");
+    const extra = await POST(
+      post("http://localhost/api/profiles/row-1/copy", JSON.stringify({ connectedAccountId: "acct", extra: true })),
+      params
+    );
+    expect(extra.status).toBe(400);
+  });
+
   it("rejects an empty route id on profiles copy with 400 (review)", async () => {
     const { POST } = await import("../app/api/profiles/[id]/copy/route");
     const res = await POST(post("http://localhost/api/profiles//copy", JSON.stringify({ connectedAccountId: "acct" })), {

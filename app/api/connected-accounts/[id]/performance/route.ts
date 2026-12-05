@@ -4,7 +4,7 @@ import { getPerformanceSummary } from "@/lib/performance";
 import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
 import { NextResponse } from "next/server";
 
-const IdParamsSchema = z.object({ id: z.string().min(1) });
+const IdParamsSchema = z.strictObject({ id: z.string().min(1) });
 
 export const dynamic = "force-dynamic";
 

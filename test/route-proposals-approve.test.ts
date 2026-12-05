@@ -211,6 +211,11 @@ describe("POST /api/proposals/[id]/approve", () => {
     }
   });
 
+  it("names the refusal error for serializers (review round 4)", async () => {
+    const { ProposalApprovalRefusedError } = await import("../src/lib/strategy-execution");
+    expect(new ProposalApprovalRefusedError("refused").name).toBe("ProposalApprovalRefusedError");
+  });
+
   it("keeps a terminal broker rejection off the success status", async () => {
     executeProposal.mockResolvedValue({
       status: "error",

@@ -9,7 +9,7 @@ import { executeProposal, LiveApprovalConfirmationError, ProposalApprovalRefused
 import { z } from "zod";
 import { PayloadTooLargeError, PROPOSAL_APPROVE_MAX_BYTES, readBodyWithLimit } from "@/lib/bounded-body";
 
-const IdParamsSchema = z.object({ id: z.string().min(1) });
+const IdParamsSchema = z.strictObject({ id: z.string().min(1) });
 
 export const dynamic = "force-dynamic";
 

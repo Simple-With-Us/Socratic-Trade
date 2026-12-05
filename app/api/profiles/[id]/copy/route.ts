@@ -3,7 +3,9 @@ import { z } from "zod";
 import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
 import { NextResponse } from "next/server";
 
-const IdParamsSchema = z.object({ id: z.string().min(1) });
+const IdParamsSchema = z.strictObject({ id: z.string().min(1) });
+
+const CopyBodySchema = z.object({ connectedAccountId: z.string() }).strict();
 
 export const dynamic = "force-dynamic";
 
@@ -24,8 +26,13 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   // not a bad request carrying internal text. (ST-4727 BA-02)
   const userId = resolveRequestUserIdOrResponse(request);
   if (userId instanceof Response) return userId;
-  const body = (await request.json().catch(() => ({}))) as { connectedAccountId?: string };
-  const connectedAccountId = body.connectedAccountId?.trim();
+  // Strict body boundary: a non-string account id or an unknown key is a client mistake
+  // answered 400 instead of escaping as a 500. (review, ST-4727)
+  const parsedBody = CopyBodySchema.safeParse(await request.json().catch(() => ({})));
+  if (!parsedBody.success) {
+    return new NextResponse("connectedAccountId is required.", { status: 400 });
+  }
+  const connectedAccountId = parsedBody.data.connectedAccountId.trim();
   if (!connectedAccountId) {
     return new NextResponse("connectedAccountId is required.", { status: 400 });
   }

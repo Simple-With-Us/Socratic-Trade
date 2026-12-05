@@ -102,7 +102,12 @@ export class LiveApprovalConfirmationError extends Error {
  * 400/409 with the message; anything NOT of this class escaping executeProposal is a
  * server fault and must surface as a 500. (ST-4727 BA-01)
  */
-export class ProposalApprovalRefusedError extends Error {}
+export class ProposalApprovalRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProposalApprovalRefusedError";
+  }
+}
 export type PlacementReconcileOutcome =
   | { kind: "placed"; orderId: string; state: string; fillStatus: ReconciledFillStatus; fill?: FillEvent; alreadyBooked: boolean }
   | { kind: "declined"; orderId: string; state: string }
