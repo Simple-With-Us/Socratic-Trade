@@ -25,8 +25,10 @@ import { describeProbeNetworkError, describeProbeStatus, type ProbeErrorDescript
 
 // ST-4724 review: the route's JSON is boundary data, so the page reads only
 // values a schema checked. The keys mirror app/api/admin/transcript/route.ts ->
-// listAllTurns' rows (mapChatTurn) exactly.
-export const TranscriptTurnSchema = z.strictObject({
+// listAllTurns' rows (mapChatTurn). Unknown server-owned keys are stripped, so
+// a field the server adds later never flips the panel to its error state;
+// every declared field is still required and type-checked.
+export const TranscriptTurnSchema = z.object({
   id: z.string(),
   userId: z.string(),
   role: z.enum(["user", "assistant"]),
@@ -42,7 +44,7 @@ export const TranscriptTurnSchema = z.strictObject({
 
 export type Turn = z.infer<typeof TranscriptTurnSchema>;
 
-export const TranscriptResponseSchema = z.strictObject({ turns: z.array(TranscriptTurnSchema) });
+export const TranscriptResponseSchema = z.object({ turns: z.array(TranscriptTurnSchema) });
 
 /** A reply outside the schema is a server-side fault, not a connection failure. */
 const UNEXPECTED_REPLY_ERROR: ProbeErrorDescription = {

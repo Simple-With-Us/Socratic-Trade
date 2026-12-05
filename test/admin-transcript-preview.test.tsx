@@ -116,7 +116,7 @@ describe("admin transcript window (ST-4724)", () => {
     expect(client).not.toContain("eslint-disable");
   });
 
-  it("parses the route reply through the strict schemas", () => {
+  it("parses the route reply through the schemas", () => {
     const turn = {
       id: "t1",
       userId: "u1",
@@ -132,10 +132,16 @@ describe("admin transcript window (ST-4724)", () => {
     };
     expect(TranscriptTurnSchema.safeParse(turn).success).toBe(true);
     expect(TranscriptResponseSchema.safeParse({ turns: [turn] }).success).toBe(true);
-    // Unknown keys anywhere, or a wrong role, fail instead of passing through.
-    expect(TranscriptTurnSchema.safeParse({ ...turn, surprise: 1 }).success).toBe(false);
-    expect(TranscriptResponseSchema.safeParse({ turns: [turn], extra: true }).success).toBe(false);
+    // A field the server adds later is stripped, not rejected: the page keeps
+    // rendering instead of flipping to its error state.
+    const withNewField = TranscriptTurnSchema.parse({ ...turn, sentiment: 0.7 });
+    expect("sentiment" in withNewField).toBe(false);
+    expect(withNewField.text).toBe("hello");
+    expect(TranscriptResponseSchema.parse({ turns: [turn], meta: "x" }).turns).toHaveLength(1);
+    // Declared fields keep their validation: a wrong role or a missing turns
+    // list still fails.
     expect(TranscriptTurnSchema.safeParse({ ...turn, role: "system" }).success).toBe(false);
     expect(TranscriptResponseSchema.safeParse({}).success).toBe(false);
+    expect(TranscriptResponseSchema.safeParse({ turns: [{ id: "only" }] }).success).toBe(false);
   });
 });
