@@ -230,7 +230,7 @@ export default function OperatorDashboard() {
       {/* Page Header */}
       <div className="flex items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold tracking-tight">Operator Overview</h1>
+          <h1 className="text-xl font-bold tracking-tight">Overview</h1>
           <p className="mt-1 text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">
             Real-time status, diagnostics, and metrics across the Socratic Trade environment.
           </p>

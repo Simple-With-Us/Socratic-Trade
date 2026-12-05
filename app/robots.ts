@@ -57,7 +57,7 @@ export default function robots(): MetadataRoute.Robots {
     rules: [
       {
         userAgent: "*",
-        allow: ["/welcome", "/design/socratic-trade", "/privacy-policy", "/terms-and-conditions"],
+        allow: ["/welcome", "/privacy-policy", "/terms-and-conditions"],
         disallow: ["/", "/api/", "/access-denied", "/framework"]
       },
       ...aiRules

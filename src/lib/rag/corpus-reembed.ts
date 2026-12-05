@@ -268,12 +268,6 @@ interface DocTypeRunState {
   completed: boolean;
   watermark: unknown;
   decodeRetries?: EarningsCallsDecodeRetry[];
-  /** Set only when this docType's scan ended on an error (the generic branch of the per-docType
-   *  catch): the scan stopped wherever the error struck, so its counts describe a PREFIX of the
-   *  candidate list, not the whole of it. A caller that resumes from watermarks can carry on
-   *  regardless; a stateless (symbol-scoped) caller cannot, because nothing records where the scan
-   *  stopped. It is reported on the docType's result and never persisted. */
-  abortedReason?: string;
 }
 
 function freshDocTypeRunState(docType: CorpusReembedDocType, initialWatermark: unknown): DocTypeRunState {
@@ -286,8 +280,7 @@ function freshDocTypeRunState(docType: CorpusReembedDocType, initialWatermark: u
     stoppedForBudget: false,
     stoppedForCap: false,
     completed: false,
-    watermark: initialWatermark ?? null,
-    abortedReason: undefined
+    watermark: initialWatermark ?? null
   };
 }
 
@@ -1067,13 +1060,6 @@ export interface CorpusReembedDocTypeResult {
   failed: number;
   completed: boolean;
   stoppedForBudget: boolean;
-  /** Present only when this docType's scan ended on an error rather than on its candidate list
-   *  (`database is locked` and the like): the error message the run logged. `embedded` and
-   *  `reusedInSpace` then describe a prefix of the candidate list. `completed` is false in that
-   *  case, but false alone cannot tell an error from a budget stop, a document cap or a model
-   *  drift, and the run does NOT stop for it: the other docTypes still run, so a caller that
-   *  decides completion from these counts has to know the scan was cut short. */
-  abortedReason?: string;
 }
 
 export interface CorpusReembedRunResult {
@@ -1291,15 +1277,9 @@ async function runCorpusReembedLocked(
         audit("corpus_reembed_error", { docType, error: error.message }, userId);
       } else {
         throwIfOperationLeaseCancelled(signal); // rethrow lease loss immediately, unmasked
-        const message = error instanceof Error ? error.message : String(error);
-        console.error(`[corpus-reembed] ${docType} run failed:`, message);
+        console.error(`[corpus-reembed] ${docType} run failed:`, error instanceof Error ? error.message : String(error));
         state.failed += 1;
-        // The scan stopped HERE, wherever the error struck, so this docType's counters describe a
-        // PREFIX of its candidate list. The loop deliberately carries on to the next docType (a
-        // full-corpus run resumes this one from its watermark), so the reason is what lets a caller
-        // tell that prefix from a scan that reached the end of its list.
-        state.abortedReason = message;
-        audit("corpus_reembed_error", { docType, error: message }, userId);
+        audit("corpus_reembed_error", { docType, error: error instanceof Error ? error.message : String(error) }, userId);
       }
     }
 
@@ -1311,9 +1291,7 @@ async function runCorpusReembedLocked(
       reusedInSpace: state.reusedInSpace,
       failed: state.failed,
       completed: state.completed,
-      stoppedForBudget: state.stoppedForBudget,
-      // Only when defined, so a result that ended normally keeps the shape it always had.
-      ...(state.abortedReason !== undefined ? { abortedReason: state.abortedReason } : {})
+      stoppedForBudget: state.stoppedForBudget
     });
 
     // Shared daily fuses / invocation cap / model drift — stop the whole run, not just this docType.

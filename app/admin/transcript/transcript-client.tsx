@@ -6,13 +6,20 @@
 //
 // This deliberately does NOT read /api/chat-history. That endpoint is the per-caller Coach history
 // shared with the console assistant and iOS, so it only ever returned the viewing admin's own turns
-// while this page's nav promised "every chat turn". Each turn now carries its userId so a turn from
+// instead of the cross-user record this page shows. Each turn now carries its userId so a turn from
 // another account is attributable rather than silently blended in.
 
 import { useCallback, useEffect, useState } from "react";
 import { Btn, Card } from "../../console/ui/primitives";
+import { StatusNotice } from "../ui/status-notice";
 import { Markdown } from "./markdown";
-import { describeLongTurn } from "./long-turn";
+import {
+  DEFAULT_TURN_WINDOW,
+  MAX_TURN_WINDOW,
+  describeLongTurn,
+  transcriptLimitNotice,
+  turnTextTruncated
+} from "./long-turn";
 import { describeProbeNetworkError, describeProbeStatus, type ProbeErrorDescription } from "../lib/probe-error";
 
 interface Turn {
@@ -30,24 +37,29 @@ export function TranscriptClient() {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ProbeErrorDescription | null>(null);
+  const [limit, setLimit] = useState(DEFAULT_TURN_WINDOW);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/admin/transcript?limit=200");
-      if (!res.ok) {
-        setError(describeProbeStatus(res.status));
-        return;
+  const load = useCallback(
+    async (nextLimit: number = limit) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(`/api/admin/transcript?limit=${nextLimit}`);
+        if (!res.ok) {
+          setError(describeProbeStatus(res.status));
+          return;
+        }
+        const body = (await res.json()) as { turns: Turn[] };
+        setTurns(body.turns ?? []);
+        setLimit(nextLimit);
+      } catch {
+        setError(describeProbeNetworkError());
+      } finally {
+        setLoading(false);
       }
-      const body = (await res.json()) as { turns: Turn[] };
-      setTurns(body.turns ?? []);
-    } catch {
-      setError(describeProbeNetworkError());
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [limit]
+  );
 
   useEffect(() => {
     void load();
@@ -58,14 +70,30 @@ export function TranscriptClient() {
       <div className="flex items-start justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold">Chat Transcript</h1>
-          <p className="mt-1 text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">Every chat turn, with the model that produced each assistant reply.</p>
+          {/* ST-4724: this page fetches a window, not the whole conversation;
+              the copy states the window instead of claiming every turn. */}
+          <p className="mt-1 text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">
+            The newest {limit} turns, with the model that produced each assistant reply.
+          </p>
         </div>
-        <Btn variant="outline" size="sm" onClick={() => void load()}>
-          Refresh
-        </Btn>
+        <div className="flex shrink-0 gap-2">
+          {!loading && !error && turns.length >= limit && limit < MAX_TURN_WINDOW && (
+            <Btn variant="outline" size="sm" onClick={() => void load(MAX_TURN_WINDOW)}>
+              Load 500
+            </Btn>
+          )}
+          <Btn variant="outline" size="sm" onClick={() => void load()}>
+            Refresh
+          </Btn>
+        </div>
       </div>
 
       {loading && <p className="text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">Loading…</p>}
+      {!loading && !error && turns.length >= limit && (
+        <StatusNotice tone="info" title="Transcript Window">
+          {transcriptLimitNotice(turns.length, limit)}
+        </StatusNotice>
+      )}
       {error && (
         <p className="text-[length:var(--con-fs-sm)] text-[color:var(--con-neg)]" title={error.rawLabel}>
           {error.message}
@@ -99,6 +127,13 @@ export function TranscriptClient() {
                 <span className="con-chip con-mono" title="Account this turn belongs to">{t.userId}</span>
                 {t.role === "assistant" && (
                   <span className="con-chip con-mono">{t.model ?? "—"}</span>
+                )}
+                {/* ST-4724: a turn at the storage cap had its text cut, so say so
+                    instead of letting a mid-sentence end read as complete. */}
+                {turnTextTruncated(t.text) && (
+                  <span className="con-chip con-mono" title="Stored text was cut at the 4000-character cap">
+                    Truncated
+                  </span>
                 )}
                 {t.intent && <span className="text-[color:var(--con-muted)]">· {t.intent}</span>}
                 {t.redacted && <span className="text-[color:var(--con-neg)]">· redacted</span>}

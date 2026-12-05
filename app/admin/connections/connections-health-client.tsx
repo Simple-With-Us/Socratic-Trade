@@ -155,6 +155,7 @@ function ServiceCard({
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={selected}
       className={cx(
         "w-full rounded-[var(--con-radius)] border p-4 text-left shadow-[var(--con-shadow)] transition-colors",
         selected
@@ -216,29 +217,142 @@ function ServiceCard({
 
 type DrawerTab = "log" | "errors";
 
+type LaneSummary = Pick<ServiceHealthSummary, "service" | "keySource">;
+
+/** Identifies one lane in the service list and in the detail panel's own state. */
+function laneKey(s: LaneSummary): string {
+  return `${s.service}:${s.keySource ?? ""}`;
+}
+
+export type ServiceLogLoad =
+  | { kind: "rows"; rows: HealthLogRow[] }
+  | { kind: "error"; error: ProbeErrorDescription };
+
+/** Loads one lane's raw log and resolves to null when the request was aborted, so the panel never
+ *  hears about a lane the operator has already left. Exported for unit tests. */
+export async function loadServiceLog(
+  summary: LaneSummary,
+  signal: AbortSignal,
+  fetchImpl: typeof fetch = fetch
+): Promise<ServiceLogLoad | null> {
+  const ksParam = summary.keySource !== null ? `&keySource=${encodeURIComponent(summary.keySource)}` : "&keySource=";
+  try {
+    const r = await fetchImpl(
+      `/api/admin/connections-health?service=${encodeURIComponent(summary.service)}&limit=100${ksParam}`,
+      { signal }
+    );
+    if (!r.ok) return { kind: "error", error: describeProbeStatus(r.status) };
+    const data = (await r.json()) as { log?: unknown } | null;
+    // A reply without a log list is an empty log, not a failure.
+    const log = data?.log;
+    return { kind: "rows", rows: Array.isArray(log) ? (log as HealthLogRow[]) : [] };
+  } catch {
+    return signal.aborted ? null : { kind: "error", error: describeProbeNetworkError() };
+  }
+}
+
+export interface ServiceLogState {
+  loading: boolean;
+  rows: HealthLogRow[];
+  error: ProbeErrorDescription | null;
+}
+
+/** The raw-log panel for one state, kept free of hooks so a unit test can render each state. */
+export function ServiceLogBody({ state }: { state: ServiceLogState }) {
+  if (state.error) {
+    return (
+      <div
+        role="alert"
+        className="border-b border-[color:var(--con-neg-border)] bg-[color:var(--con-neg-soft)] p-3 text-[length:var(--con-fs-sm)] text-[color:var(--con-neg)]"
+        title={state.error.rawLabel}
+      >
+        {state.error.message}
+      </div>
+    );
+  }
+  if (state.rows.length === 0) {
+    return (
+      <div className="py-8 text-center text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">
+        {state.loading ? "Loading…" : "No log entries"}
+      </div>
+    );
+  }
+  return (
+    <table className="con-table">
+      <thead>
+        <tr>
+          <th scope="col">Time</th>
+          <th scope="col">Status</th>
+          <th scope="col" className="num">Latency</th>
+          <th scope="col">Error</th>
+        </tr>
+      </thead>
+      <tbody>
+        {state.rows.map((row) => (
+          <tr key={row.id}>
+            <td className="whitespace-nowrap text-[color:var(--con-faint)]">{relTime(row.ts)}</td>
+            <td>
+              {row.ok ? (
+                <Chip tone="pos">OK</Chip>
+              ) : (
+                <Chip tone="neg">FAIL</Chip>
+              )}
+            </td>
+            <td className="num text-[color:var(--con-muted)]">
+              {row.latency_ms !== null ? `${row.latency_ms}ms` : "—"}
+            </td>
+            <td className="max-w-xs truncate text-[color:var(--con-neg)]">
+              {row.error_text ?? "—"}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+/** The panel's own copy of the log, filed under the lane it belongs to. */
+type LogState = ServiceLogState & { lane: string };
+
 function ServiceDetail({
   summary,
-  errorPatterns,
-  asOf,
+  errorPatterns
 }: {
   summary: ServiceHealthSummary;
   errorPatterns: ErrorPatternRow[];
-  asOf: string;
 }) {
   const [tab, setTab] = useState<DrawerTab>("log");
-  const [log, setLog] = useState<HealthLogRow[]>([]);
-  const [loadingLog, setLoadingLog] = useState(false);
+  // Filed under the lane they belong to, so the log of a lane the operator just left is never
+  // shown under the lane selected next.
+  const [logState, setLogState] = useState<LogState | null>(null);
 
   useEffect(() => {
     if (tab !== "log") return;
-    setLoadingLog(true);
-    const ksParam = summary.keySource !== null ? `&keySource=${encodeURIComponent(summary.keySource)}` : "&keySource=";
-    fetch(`/api/admin/connections-health?service=${encodeURIComponent(summary.service)}&limit=100${ksParam}`)
-      .then((r) => r.json())
-      .then((data) => setLog(data.log ?? []))
-      .catch(() => setLog([]))
-      .finally(() => setLoadingLog(false));
-  }, [summary.service, summary.keySource, tab, asOf]);
+    const laneSummary: LaneSummary = { service: summary.service, keySource: summary.keySource };
+    const lane = laneKey(laneSummary);
+    const controller = new AbortController();
+    // Rows already on screen for this lane stay there while it reloads.
+    setLogState((prev) => ({ lane, loading: true, rows: prev?.lane === lane ? prev.rows : [], error: null }));
+    loadServiceLog(laneSummary, controller.signal).then((result) => {
+      // An aborted request was replaced by a newer one, which owns the panel.
+      if (!result) return;
+      setLogState({
+        lane,
+        loading: false,
+        rows: result.kind === "rows" ? result.rows : [],
+        error: result.kind === "error" ? result.error : null
+      });
+    });
+    return () => controller.abort();
+    // asOf is left out on purpose: the summary polls every 30 s and keying the log to it made
+    // the table vanish behind a loading row each time.
+  }, [summary.service, summary.keySource, tab]);
+
+  // A lane with no log state yet is on its first load, never an empty log.
+  const view: ServiceLogState =
+    logState?.lane === laneKey(summary)
+      ? logState
+      : { loading: true, rows: [], error: null };
 
   return (
     <div className="flex flex-col gap-3">
@@ -262,42 +376,7 @@ function ServiceDetail({
 
       {tab === "log" && (
         <div className="overflow-x-auto rounded-[var(--con-radius-sm)] border border-[color:var(--con-line)]">
-          {loadingLog ? (
-            <div className="py-8 text-center text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">Loading…</div>
-          ) : log.length === 0 ? (
-            <div className="py-8 text-center text-[length:var(--con-fs-xs)] text-[color:var(--con-muted)]">No log entries</div>
-          ) : (
-            <table className="con-table">
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Status</th>
-                  <th className="num">Latency</th>
-                  <th>Error</th>
-                </tr>
-              </thead>
-              <tbody>
-                {log.map((row) => (
-                  <tr key={row.id}>
-                    <td className="whitespace-nowrap text-[color:var(--con-faint)]">{relTime(row.ts)}</td>
-                    <td>
-                      {row.ok ? (
-                        <Chip tone="pos">OK</Chip>
-                      ) : (
-                        <Chip tone="neg">FAIL</Chip>
-                      )}
-                    </td>
-                    <td className="num text-[color:var(--con-muted)]">
-                      {row.latency_ms !== null ? `${row.latency_ms}ms` : "—"}
-                    </td>
-                    <td className="max-w-xs truncate text-[color:var(--con-neg)]">
-                      {row.error_text ?? "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+          <ServiceLogBody state={view} />
         </div>
       )}
 
@@ -309,10 +388,10 @@ function ServiceDetail({
             <table className="con-table">
               <thead>
                 <tr>
-                  <th>Error</th>
-                  <th className="num">Count</th>
-                  <th>First seen</th>
-                  <th>Last seen</th>
+                  <th scope="col">Error</th>
+                  <th scope="col" className="num">Count</th>
+                  <th scope="col">First seen</th>
+                  <th scope="col">Last seen</th>
                 </tr>
               </thead>
               <tbody>
@@ -364,7 +443,6 @@ export function ConnectionsHealthClient() {
     return () => clearInterval(interval);
   }, [fetch_]);
 
-  const laneKey = (s: ServiceHealthSummary) => `${s.service}:${s.keySource ?? ""}`;
   const selectedSummary = data?.services.find((s) => laneKey(s) === selected) ?? null;
   // Split rather than one flat "N stopped": a lane tripped by the soft "no success yet this hour"
   // heuristic (one cold failure is enough) is not the same event as a lane that failed five calls in
@@ -451,7 +529,6 @@ export function ConnectionsHealthClient() {
               <ServiceDetail
                 summary={selectedSummary}
                 errorPatterns={data.errorPatterns[laneKey(selectedSummary)] ?? []}
-                asOf={data.asOf}
               />
             </Card>
           )}

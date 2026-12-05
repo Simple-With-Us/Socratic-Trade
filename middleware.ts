@@ -58,6 +58,7 @@ import { getSessionIdentity } from "./src/lib/auth/session-edge";
 import { isLiveBootstrap } from "./src/lib/auth-secret-guard";
 import { landingPageEnabled } from "./src/lib/landing-page";
 import { CANONICAL_HOST, isAltDomainHost, isMarketingHost } from "./src/lib/marketing-hosts";
+import { adminHostRedirect } from "./app/admin/nav-paths";
 import {
   cspEnabled,
   generateCspNonce,
@@ -115,7 +116,6 @@ const PUBLIC_PREFIXES = [
   // so ad-blocked clients can still deliver envelopes. Matcher also excludes it.
   "/monitoring",
   "/how-it-works",
-  "/design/socratic-trade",
   "/privacy-policy",
   "/terms-and-conditions",
   "/api/mobile/auth/apple",
@@ -445,12 +445,12 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
 
   // Host-level routing: admin.socratictrade.com / admin.socratic.trade
   if (host === "admin.socratictrade.com" || host === "admin.socratic.trade") {
-    if (pathname === "/") {
-      return NextResponse.redirect(new URL("/admin", req.url));
-    }
-    const adminSubroutes = ["/server", "/connections", "/llm-usage", "/rag-coverage", "/transcript"];
-    if (adminSubroutes.includes(pathname)) {
-      return NextResponse.redirect(new URL(`/admin${pathname}`, req.url));
+    // ST-4724: every admin page serves its short path on this host (the list is
+    // shared with the shell via app/admin/nav-paths.ts), and this redirect goes
+    // out through withSecurityHeaders like every other one.
+    const adminPath = adminHostRedirect(pathname);
+    if (adminPath) {
+      return secure(NextResponse.redirect(new URL(adminPath, req.url)));
     }
   }
 
@@ -458,7 +458,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
   // PWA retired (owner 2026-08-16/17) — send this host to the website console.
   if (host === "mobile.socratictrade.com" || host === "mobile.socratic.trade") {
     if (pathname === "/" || pathname === "/mobile" || pathname.startsWith("/mobile/")) {
-      return NextResponse.redirect(new URL("/console", req.url));
+      return secure(NextResponse.redirect(new URL("/console", req.url)));
     }
     if (
       !pathname.startsWith("/console") &&
@@ -467,7 +467,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
       !pathname.startsWith("/favicon") &&
       !isLoginPath(pathname)
     ) {
-      return NextResponse.redirect(new URL(`/console${pathname}`, req.url));
+      return secure(NextResponse.redirect(new URL(`/console${pathname}`, req.url)));
     }
   }
 
@@ -489,7 +489,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
   // Host-level routing: console.socratictrade.com / console.socratic.trade
   if (host === "console.socratictrade.com" || host === "console.socratic.trade") {
     if (pathname === "/") {
-      return NextResponse.redirect(new URL("/console", req.url));
+      return secure(NextResponse.redirect(new URL("/console", req.url)));
     }
     if (
       !pathname.startsWith("/console") &&
@@ -498,7 +498,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
       !pathname.startsWith("/favicon") &&
       !isLoginPath(pathname)
     ) {
-      return NextResponse.redirect(new URL(`/console${pathname}`, req.url));
+      return secure(NextResponse.redirect(new URL(`/console${pathname}`, req.url)));
     }
   }
 
@@ -633,7 +633,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
       return secure(
         pathname.startsWith("/api/")
           ? new NextResponse("Forbidden", { status: 403 })
-          : NextResponse.redirect(new URL("/access-denied", req.url))
+          : NextResponse.redirect(new URL("/access-denied?reason=not-allowlisted", req.url))
       );
     }
   } else if (pathname.startsWith("/api/admin/") && (req.headers.has("x-admin-token") || (req.headers.get("authorization") ?? "").trim().toLowerCase().startsWith("bearer "))) {
@@ -674,7 +674,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
   // start without a real identity source, and the Source 3 branch above is additionally guarded by
   // `!isLiveBootstrap()`. It only preserves local development, where auth is unconfigured by design.
   if (isAdminPagePath(pathname) && !isAdminEmail(trustedEmail)) {
-    return secure(NextResponse.redirect(new URL("/access-denied", req.url)));
+    return secure(NextResponse.redirect(new URL("/access-denied?reason=not-admin", req.url)));
   }
 
   // Strip spoofable client-supplied identity hints, then forward the resolved identity + provenance.

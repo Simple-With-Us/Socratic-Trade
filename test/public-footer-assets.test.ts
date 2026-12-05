@@ -13,6 +13,12 @@ describe("public footer assets", () => {
     for (const src of sources) expect(existsSync(join(root, "public", src))).toBe(true);
   });
 
+  it("renders the copyright year dynamically so it rolls over on its own (ST-4724)", () => {
+    expect(footer).toContain("new Date().getFullYear()");
+    expect(footer).toContain("suppressHydrationWarning");
+    expect(footer).not.toMatch(/&copy; 20\d\d/);
+  });
+
   it("keeps the attribution transparent, bounded, and theme-aware", () => {
     expect(footer).not.toContain("bg-white");
     expect(footer).toContain("dark:hidden");

@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { AccessDeniedBody } from "../app/access-denied/access-denied-body";
+import { accessDeniedView } from "../app/access-denied/access-denied-view";
 import { loginErrorSentences } from "../src/lib/auth/login-error";
 
 describe("loginErrorSentences (Auth.js ?error= on /login)", () => {
@@ -50,5 +54,48 @@ describe("login page wiring (PR #3396 review findings)", () => {
   it("does not gate on x-authenticated-user-email (stripped on the public /login path)", () => {
     expect(page).not.toContain("AUTHENTICATED_EMAIL_HEADER");
     expect(page).not.toMatch(/headers\(\)/);
+  });
+});
+
+describe("access-denied page (ST-4724)", () => {
+  const notAllowlisted = accessDeniedView("not-allowlisted");
+
+  it("tells an allowlisted non-admin that the admin area is off limits, not that the address is missing", () => {
+    const view = accessDeniedView("not-admin");
+    expect(view.paragraph).toContain("limited to operators");
+    expect(view.paragraph).not.toContain("allowlist");
+    expect(view.actions).toEqual([
+      { label: "Back to Console", href: "/console" },
+      { label: "Switch Account", href: "/logout" }
+    ]);
+  });
+
+  it("keeps the allowlist sentences for a not-allowlisted address and links a way out", () => {
+    expect(notAllowlisted.paragraph).toBe(loginErrorSentences("AccessDenied")!.join("\u00A0 "));
+    // /console sends this visitor straight back here, so it is not offered.
+    expect(notAllowlisted.actions).toEqual([
+      { label: "Switch Account", href: "/logout" },
+      { label: "Request Access", href: expect.stringMatching(/^mailto:/) }
+    ]);
+  });
+
+  it.each([undefined, "", "not-admin ", ["not-admin"], "<script>alert(1)</script>"])(
+    "falls back to the allowlist copy for reason %j and never echoes it",
+    (reason) => {
+      const view = accessDeniedView(reason);
+      expect(view).toEqual(notAllowlisted);
+      expect(JSON.stringify(view)).not.toContain("script");
+    }
+  );
+
+  it("renders one Title Case heading, the sentence gap and a named link per action", () => {
+    const html = renderToStaticMarkup(createElement(AccessDeniedBody, accessDeniedView("not-admin")));
+    expect(html.match(/<h1/g)).toHaveLength(1);
+    expect(html).toContain(">Access Denied</h1>");
+    expect(html).toContain("limited to operators.\u00A0 Your account");
+    expect(html).toContain('href="/console"');
+    expect(html).toMatch(/>Back to Console<\/a>/);
+    expect(html).toContain('href="/logout"');
+    expect(html).toMatch(/>Switch Account<\/a>/);
   });
 });

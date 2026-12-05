@@ -219,6 +219,7 @@ describe("the read path exists and is read-only", () => {
     const { join } = await import("node:path");
     expect(existsSync(join(process.cwd(), "app/admin/retrieval-telemetry/page.tsx"))).toBe(true);
     const shell = readFileSync(join(process.cwd(), "app/admin/admin-shell.tsx"), "utf8");
-    expect(shell).toContain('href: "/admin/retrieval-telemetry"');
+    // The href comes from the shared app/admin/nav-paths.ts module (ST-4724).
+    expect(shell).toContain("ADMIN_PATHS.retrievalTelemetry");
   });
 });
