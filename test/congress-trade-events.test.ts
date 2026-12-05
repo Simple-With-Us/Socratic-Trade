@@ -1007,9 +1007,17 @@ describe("webhook endpoint (POST) — trade.retract", () => {
 describe("webhook endpoint (POST) — unauth audit budget", () => {
   it("bounds rotating-IP rejection floods in aggregate while audit rows stay capped", async () => {
     useCongressWebhookSecret();
-    const rejectedRows = () =>
-      (getDb().prepare("SELECT COUNT(*) AS count FROM audit_events WHERE kind = 'congress_webhook_rejected'").get() as { count: number }).count;
-    const before = rejectedRows();
+    try {
+      await runBudgetTest();
+    } finally {
+      // The secret override must not outlive this test.
+      delete process.env.CONGRESS_WEBHOOK_SECRET;
+    }
+
+    async function runBudgetTest(): Promise<void> {
+      const rejectedRows = () =>
+        (getDb().prepare("SELECT COUNT(*) AS count FROM audit_events WHERE kind = 'congress_webhook_rejected'").get() as { count: number }).count;
+      const before = rejectedRows();
 
     const budget = RATE_LIMITS.congressWebhookUnauthAggregate.limit;
     for (let i = 0; i < budget; i++) {
@@ -1027,19 +1035,20 @@ describe("webhook endpoint (POST) — unauth audit budget", () => {
     }
     expect(rejectedRows() - before).toBe(budget);
 
-    // Past the budget, fresh claimed IPs keep their proper 401s with no new audit rows.
-    for (let i = 0; i < 5; i++) {
-      const res = await postCongressWebhook(new Request("https://b.example/api/webhooks/congress", {
-        method: "POST",
-        headers: {
-          authorization: "Bearer wrong-token",
-          "content-type": "application/json",
-          "cf-connecting-ip": `203.0.113.${200 + i}`
-        },
-        body: "{}"
-      }));
-      expect(res.status).toBe(401);
+      // Past the budget, fresh claimed IPs keep their proper 401s with no new audit rows.
+      for (let i = 0; i < 5; i++) {
+        const res = await postCongressWebhook(new Request("https://b.example/api/webhooks/congress", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer wrong-token",
+            "content-type": "application/json",
+            "cf-connecting-ip": `203.0.113.${200 + i}`
+          },
+          body: "{}"
+        }));
+        expect(res.status).toBe(401);
+      }
+      expect(rejectedRows() - before).toBe(budget);
     }
-    expect(rejectedRows() - before).toBe(budget);
   });
 });

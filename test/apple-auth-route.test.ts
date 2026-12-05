@@ -17,8 +17,14 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { issueAppleSignInNonce } from "../src/lib/auth/apple-signin-nonce";
 
 const mocks = vi.hoisted(() => ({
+  // Plain capture array: the resolver is pinned on globalThis, so the recorded call must
+  // survive vi.clearAllMocks and module-cache reuse across tests.
+  jwksArgs: [] as unknown[],
   createRemoteJWKSet: vi.fn(
-    (url: URL, options?: Record<string, unknown>) => "JWKS_SENTINEL" as unknown as ReturnType<typeof import("jose").createRemoteJWKSet>
+    (url: URL, options?: Record<string, unknown>) => {
+      mocks.jwksArgs.push([url, options]);
+      return "JWKS_SENTINEL" as unknown as ReturnType<typeof import("jose").createRemoteJWKSet>;
+    }
   ),
   appleNonce: "",
   // Declared with explicit (token, jwks) params so mock.calls is typed as a 2-tuple — the
@@ -296,31 +302,41 @@ describe("POST /api/mobile/auth/apple", () => {
     const { POST } = await import("../app/api/mobile/auth/apple/route");
     const { appleSignInNonceDigest } = await import("../src/lib/auth/apple-signin-nonce");
     const issued = issueAppleSignInNonce();
+    const previousNonce = mocks.appleNonce;
     mocks.appleNonce = appleSignInNonceDigest(issued);
-    // A cold key fetch or a network blip fails verification while the token itself is fine.
-    mocks.jwtVerify.mockRejectedValueOnce(new Error("JWKS request timed out"));
-    expect((await POST(strictSignIn(issued, "203.0.113.71"))).status).toBe(401);
-    // The nonce was never spent, so the client can send the same token and nonce again.
-    const retry = await POST(strictSignIn(issued, "203.0.113.71"));
-    expect(retry.status).toBe(200);
+    try {
+      // A cold key fetch or a network blip fails verification while the token itself is fine.
+      mocks.jwtVerify.mockRejectedValueOnce(new Error("JWKS request timed out"));
+      expect((await POST(strictSignIn(issued, "203.0.113.71"))).status).toBe(401);
+      // The nonce was never spent, so the client can send the same token and nonce again.
+      const retry = await POST(strictSignIn(issued, "203.0.113.71"));
+      expect(retry.status).toBe(200);
+    } finally {
+      mocks.appleNonce = previousNonce;
+    }
   });
 
   it("consumes the nonce once a sign-in succeeds, so a replay of the same token is refused", async () => {
     const { POST } = await import("../app/api/mobile/auth/apple/route");
     const { appleSignInNonceDigest } = await import("../src/lib/auth/apple-signin-nonce");
     const issued = issueAppleSignInNonce();
+    const previousNonce = mocks.appleNonce;
     mocks.appleNonce = appleSignInNonceDigest(issued);
-    expect((await POST(strictSignIn(issued, "203.0.113.72"))).status).toBe(200);
-    const replay = await POST(strictSignIn(issued, "203.0.113.72"));
-    expect(replay.status).toBe(401);
-    await expect(replay.json()).resolves.toEqual({ error: "Invalid or expired nonce" });
+    try {
+      expect((await POST(strictSignIn(issued, "203.0.113.72"))).status).toBe(200);
+      const replay = await POST(strictSignIn(issued, "203.0.113.72"));
+      expect(replay.status).toBe(401);
+      await expect(replay.json()).resolves.toEqual({ error: "Invalid or expired nonce" });
+    } finally {
+      mocks.appleNonce = previousNonce;
+    }
   });
 
   it("bounds the Apple key fetch with an explicit five second timeout", async () => {
-    // A fresh import re-runs the module-scope resolver, whose call record beforeEach clears.
-    vi.resetModules();
-    await import("../app/api/mobile/auth/apple/route");
-    const [jwksUrl, jwksOptions] = mocks.createRemoteJWKSet.mock.calls[0];
+    // The resolver is pinned on globalThis (review), so the file's first import built it and
+    // its recorded arguments are asserted without resetting modules.
+    expect(mocks.jwksArgs.length).toBeGreaterThan(0);
+    const [jwksUrl, jwksOptions] = mocks.jwksArgs[0] as [URL, Record<string, unknown>];
     expect(jwksUrl.href).toBe("https://appleid.apple.com/auth/keys");
     expect(jwksOptions).toEqual({ timeoutDuration: 5000 });
   });

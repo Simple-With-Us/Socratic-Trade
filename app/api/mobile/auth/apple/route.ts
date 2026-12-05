@@ -33,9 +33,16 @@ import {
 // re-fetches https://appleid.apple.com/auth/keys on every sign-in.
 // The key fetch is bounded so a stalled Apple endpoint cannot hold the request open.
 // jose already defaults to five seconds; stating it keeps that bound if the default moves.
-const APPLE_JWKS = createRemoteJWKSet(new URL("https://appleid.apple.com/auth/keys"), {
-  timeoutDuration: 5000,
-});
+const globalForAppleJwks = globalThis as typeof globalThis & {
+  __appleSignInJwks?: ReturnType<typeof createRemoteJWKSet>;
+};
+// Pinned on globalThis: App Router and route bundles can load separate copies of this module,
+// and per-copy resolvers would each fetch and cache Apple's keys independently (the same
+// reason the rate limiter and the dashboard event bus pin their state).
+const APPLE_JWKS = (globalForAppleJwks.__appleSignInJwks ??= createRemoteJWKSet(
+  new URL("https://appleid.apple.com/auth/keys"),
+  { timeoutDuration: 5000 },
+));
 
 export async function POST(request: Request) {
   // The limiter key is the client address only when it parses as one IP (and, under the origin
