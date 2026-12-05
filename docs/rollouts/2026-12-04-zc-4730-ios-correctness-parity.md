@@ -4,7 +4,7 @@ Lane: `zc/4730-ios-correctness-parity` (branch `zc/4730-ios-correctness-parity`,
 
 ## Context & Objective
 
-The Dec 4 app-wide audit (report at `/home/jay/zc-work/app-audit-2026-12-04/reports/ios.md`, workspace scratch outside the repo) listed fourteen iOS findings.  This lane implements the thirteen this Linux seat can make compile-safe blind, one commit each, with an XCTest per behavior change, and holds IOS-12 (per-team model notes, a coordinator hold) plus every item the report lists under "Controversial / needs an owner decision" and "Deliberately not reported".  ST-4730 also advances ST-4708 (Red Team reviewer parity leads 1, 3, 4 and 5).
+The Dec 4 app-wide audit (its iOS report lives in the coordinator's workspace scratch, outside the repository) listed fourteen iOS findings.  This lane implements the thirteen this Linux seat can make compile-safe blind, one commit each, with an XCTest per behavior change, and holds IOS-12 (per-team model notes, a coordinator hold) plus every item the report lists under "Controversial / needs an owner decision" and "Deliberately not reported".  ST-4730 also advances ST-4708 (Red Team reviewer parity leads 1, 3, 4 and 5).
 
 ## Changes Made
 

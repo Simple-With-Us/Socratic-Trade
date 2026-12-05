@@ -1194,21 +1194,18 @@ private struct PartialDataBanner: View {
     }
 
     private var message: String {
-        var parts: [String] = []
-        if dropCounts.positions > 0 {
-            parts.append("\(dropCounts.positions) position\(dropCounts.positions == 1 ? "" : "s")")
-        }
-        if dropCounts.orders > 0 {
-            parts.append("\(dropCounts.orders) order\(dropCounts.orders == 1 ? "" : "s")")
-        }
-        if dropCounts.pendingProposals > 0 {
-            parts.append("\(dropCounts.pendingProposals) pending proposal\(dropCounts.pendingProposals == 1 ? "" : "s")")
-        }
-        if parts.isEmpty, let reason = store.snapshot?.partialReason, !reason.isEmpty {
+        // One count cannot tell "one item dropped" from "the whole list was unreadable"
+        // (decodeEach reports a list-level failure as 1), so the banner names the
+        // affected lists and says both possibilities instead of quoting a count.
+        var affected: [String] = []
+        if dropCounts.positions > 0 { affected.append("positions") }
+        if dropCounts.orders > 0 { affected.append("orders") }
+        if dropCounts.pendingProposals > 0 { affected.append("pending proposals") }
+        if affected.isEmpty, let reason = store.snapshot?.partialReason, !reason.isEmpty {
             return "\(reason)\u{00A0} Owner Approve is paused until a complete refresh lands."
         }
-        let which = parts.isEmpty ? "snapshot items" : parts.joined(separator: ", ")
-        return "\(which) \(dropCounts.total == 1 ? "was" : "were") dropped or could not be read.\u{00A0} Owner Approve is paused until a clean refresh lands — a pending proposal might not be visible right now."
+        let which = affected.isEmpty ? "the snapshot" : affected.joined(separator: ", ")
+        return "Data for \(which) may be incomplete: items may have been dropped, or a whole list could not be read.\u{00A0} Owner Approve is paused until a clean refresh lands — a pending proposal might not be visible right now."
     }
 }
 
