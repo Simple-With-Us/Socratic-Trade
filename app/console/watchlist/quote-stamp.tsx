@@ -24,8 +24,9 @@ export interface WatchlistQuote {
 /** What a quote's own stamp says, as one line: how old it is and whether it came off the
  *  delayed fallback tape (ST-4725 WC-05).  Empty when there is nothing honest to say.  The
  *  visible age renders as a counting <Ago>; this text feeds the desktop cell's tooltip and the
- *  unit test. */
-export function quoteStamp(quote: WatchlistQuote | undefined, now = Date.now()): string {
+ *  unit test.  Callers pass the shared clock (useNow) — reading Date.now() during
+ *  render would make the tooltip disagree with the counting Ago beside it (Kody). */
+export function quoteStamp(quote: WatchlistQuote | undefined, now: number): string {
   if (!quote) return "";
   const parts: string[] = [];
   const iso = quote.fetchedAt ?? quote.asOf;

@@ -15,12 +15,13 @@ import type { PriceAlert, WatchlistItem } from "@/lib/types";
 import { DEEP_LINK_FOCUS_CLASS, readSymbolQuery, scrollDeepLinkTarget, symbolElementId } from "../lib/deep-link-focus";
 import { useIsDesktopConsole } from "../lib/use-media-query";
 import { redirectToLogin } from "../lib/api";
-import { cx, fmtMoney, paperDelayNote, timeAgo, EM_DASH, SENTENCE_GAP } from "../lib/format";
+import { cx, fmtMoney, paperDelayNote, EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { sonnerToast } from "../lib/sonner-toast";
 import { Ago, Btn, Card, Chip, Dash, Empty, Field, NumInput, Select, TextInput } from "../ui/primitives";
 import { SymbolButton } from "../ui/symbol-drilldown";
 import { QuoteStamp, quoteStamp, type WatchlistQuote } from "./quote-stamp";
+import { useNow } from "../lib/use-now";
 
 interface WatchlistData {
   items: WatchlistItem[];
@@ -534,7 +535,9 @@ function WatchlistRow({
   onAlert: () => void;
   onRemove: () => void;
 }) {
-  const stamp = quoteStamp(quote);
+  // The shared clock keeps the cell's tooltip in step with the counting Ago (Kody).
+  const now = useNow();
+  const stamp = quoteStamp(quote, now);
 
   if (layout === "card") {
     return (

@@ -70,6 +70,16 @@ function renderStrip({ error = null, fetchedAt = FIVE_MINUTES_AGO() }: BarState 
  *  so calling it like a function returns the tree a render would produce.   */
 type TreeElement = ReactElement<{ children?: ReactNode; onClick?: () => void }>;
 
+/** A React element whose props carry the fields this test drives (children, an optional
+ *  handler) — narrowing instead of an `as` cast that would accept any object (Kody). */
+function isTreeElement(node: ReactNode): node is TreeElement {
+  if (!isValidElement(node)) return false;
+  const props = node.props as { children?: unknown; onClick?: unknown } | null;
+  if (props === null || typeof props !== "object") return false;
+  if (props.onClick !== undefined && typeof props.onClick !== "function") return false;
+  return true;
+}
+
 function findElement(node: ReactNode, matches: (element: TreeElement) => boolean): TreeElement | null {
   if (Array.isArray(node)) {
     for (const child of node) {
@@ -78,10 +88,9 @@ function findElement(node: ReactNode, matches: (element: TreeElement) => boolean
     }
     return null;
   }
-  if (!isValidElement(node)) return null;
-  const element = node as TreeElement;
-  if (matches(element)) return element;
-  return findElement(element.props.children, matches);
+  if (!isTreeElement(node)) return null;
+  if (matches(node)) return node;
+  return findElement(node.props.children, matches);
 }
 
 describe("phone freshness bar while a refresh is failing", () => {

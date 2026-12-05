@@ -33,8 +33,29 @@ function alert(id: string, createdAt = "2026-12-04T21:00:00.000Z"): Notification
 }
 
 describe("computeTruncatedCount", () => {
-  // Rows, not raw events: the helper takes the AlertCenterRow shape.
-  const rows = Array.from({ length: 12 }, (_, i) => ({ event: alert(`a${i}`) })) as never;
+  // Rows, not raw events, and typed like the component's own AlertCenterRow (which is
+  // module-private) instead of an `as never` cast that would accept anything (Kody).
+  type PreviewRow = {
+    event: NotificationEvent;
+    title: string;
+    detail: string;
+    tone: "neg" | "warn" | "accent" | "muted";
+    repeatCount: number;
+    firstAt: string;
+    eventIds: string[];
+  };
+  const rows: PreviewRow[] = Array.from({ length: 12 }, (_, i) => {
+    const event = alert(`a${i}`);
+    return {
+      event,
+      title: `Alert a${i}`,
+      detail: "",
+      tone: "neg",
+      repeatCount: 1,
+      firstAt: event.createdAt,
+      eventIds: [event.id]
+    };
+  });
 
   it("counts what maxItems hides", () => {
     expect(computeTruncatedCount(rows, 8, "attention", "")).toBe(4);
