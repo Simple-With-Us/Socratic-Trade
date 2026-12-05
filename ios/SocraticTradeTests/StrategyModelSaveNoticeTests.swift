@@ -36,7 +36,7 @@ final class StrategyModelSaveNoticeTests: XCTestCase {
         )
         XCTAssertEqual(
             StrategyModelSaveNotice.message(for: saved),
-            "Left Out When Saving\nRed Model(s): an old setting (not a model) was removed because it is no longer allowed in a model list.\nGreen Team Fallback Models: my pick was left out.\nmysteryField: x was left out."
+            "Left Out When Saving\nRed Team Fallback Models: an old setting (not a model) was removed because it is no longer allowed in a model list.\nGreen Team Fallback Models: my pick was left out.\nmysteryField: x was left out."
         )
     }
 
