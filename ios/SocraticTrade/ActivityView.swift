@@ -386,6 +386,18 @@ private struct NotificationHistoryRow: View {
         }
         .opacity(item.read ? 0.72 : 1)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityRowLabel)
+    }
+
+    /// The row's spoken name — title, read state, body, channel, time and account — so the
+    /// Mark as Read button's wording, which the combined children carry, never leads it.
+    private var accessibilityRowLabel: String {
+        var parts = [item.title, item.readLabel]
+        if !item.body.isEmpty { parts.append(item.body) }
+        if let channel = item.channel, !channel.isEmpty { parts.append(channel) }
+        parts.append(AppFormat.dateTime(item.createdAt))
+        if let account = item.accountLabel, !account.isEmpty { parts.append(account) }
+        return parts.joined(separator: ", ")
     }
 }
 
