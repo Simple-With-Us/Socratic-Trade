@@ -226,6 +226,24 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
     ].join("\n")
   );
 
+  // mktemp is delegated to the real tool, except when a case asks it to fail
+  // (MKTEMP_FAIL=1), so the drain's guarded assignment can be exercised without a
+  // broken environment.
+  writeExecutable(
+    join(bin, "mktemp"),
+    [
+      "#!/bin/sh",
+      'if [ -n "${MKTEMP_FAIL:-}" ]; then',
+      '  echo "mktemp: cannot create a file" >&2',
+      "  exit 1",
+      "fi",
+      'if [ -x /usr/bin/mktemp ]; then exec /usr/bin/mktemp "$@"; fi',
+      'if [ -x /bin/mktemp ]; then exec /bin/mktemp "$@"; fi',
+      "exit 127",
+      ""
+    ].join("\n")
+  );
+
   must("git init -q -b main . && git config user.email zc@example.com && git config user.name zc", dir);
   must("mkdir -p src/lib && printf 'base\\n' > src/lib/app.ts && git add -A && git commit -q -m 'serving base'", dir);
   const serving = must("git rev-parse HEAD", dir);
@@ -660,6 +678,36 @@ describe("rth-deploy-drain.sh health answers (OPS-1150)", () => {
       env: { DRAIN_HEALTH_CODE: "000", DRAIN_HEALTH_JSON: "" }
     });
     expect(result.stderr).toContain("did not answer (http 000)");
+    expect(result.status).toBe(1);
+  });
+
+  it("fails closed when the upfront answer names a value that is not a git object id", () => {
+    // Kody's finding on the health-body pass: whatever the parser survives reaches git as
+    // an ARGUMENT (cat-file, fetch, diff, merge-base), and git parses a value that begins
+    // with "-" as an option there rather than a revision -- so the parser narrows the
+    // identity to a 7-64 hex string, and anything else is a missing identity.  Both
+    // failures land in the same fail-closed error, before the value can reach git.
+    const fixture = makeFixture("3", "0");
+    const injection = runDrain(fixture, "--upload-pack=touch /tmp/pwn", fixture.docsHead);
+    expect(injection.stderr).toContain("live release sha is missing");
+    expect(injection.triggers).toBe("");
+    expect(injection.status).toBe(1);
+    const nonHex = runDrain(fixture, "not-a-sha", fixture.docsHead);
+    expect(nonHex.stderr).toContain("live release sha is missing");
+    expect(nonHex.triggers).toBe("");
+    expect(nonHex.status).toBe(1);
+  });
+
+  it("logs and fails closed when it cannot create its health temp file", () => {
+    // Kody's finding on the health-body pass: the mktemp assignment was the one failure
+    // path that aborted under set -e without a drain log line, and the log of a failed
+    // scheduled run is what a human diagnoses from.  The assignment is guarded now.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { MKTEMP_FAIL: "1" }
+    });
+    expect(result.stderr).toContain("cannot create a temporary file for the health answer");
+    expect(result.triggers).toBe("");
     expect(result.status).toBe(1);
   });
 });

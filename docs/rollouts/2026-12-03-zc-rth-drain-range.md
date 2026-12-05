@@ -158,6 +158,19 @@ npx tsc --noEmit                                                      # exit 0, 
 
 As in every earlier pass, the full `npm test`, `npm run build` and the whole-repo `npm run lint` were not run, and nothing was exercised against the real GitHub API, Coolify or production.
 
+Seventh pass (2026-12-05, on Kody's completed review of the sixth pass): two findings, both fixed, and they are the two the sixth pass left open.  The critical one: the sixth pass narrowed `release.sha` to a nonblank string but not to an OBJECT ID, and whatever survives the parser is handed to git as an argument (`git cat-file -e`, `git fetch origin <sha>`, `git diff <sha>..`, `git merge-base --is-ancestor <sha>`); git parses a value that begins with `-` as an option there, so a health body naming `--upload-pack=...` could have altered the fetch and `--output=<path>` could have written a file.  The parser now narrows the identity to a 7-64 character hex string, so only a string of hex characters can pass, and anything else reads as a missing identity and fails closed at the same place the non-string sha now does.  The low one: the `mktemp` assignment was the one failure path that aborted under `set -e` without a drain log line, so `mktemp` joins the prerequisite guard and the assignment is wrapped, logging `cannot create a temporary file for the health answer` before exiting.  Two regression cases were added (24 total): the option-injection body and a non-hex value both fail closed with `live release sha is missing`, and a failing `mktemp` stub (the fixture's stub delegates to the real tool unless `MKTEMP_FAIL=1`) produces the logged failure.  Both new cases fail against the sixth-pass script (control run before this push).
+
+Verification (seventh pass):
+
+```
+npx vitest run test/rth-deploy-drain.test.ts                          # 24 passed (24)
+bash -n scripts/rth-deploy-drain.sh                                   # ok
+grep -nP '[^\x00-\x7F]' scripts/rth-deploy-drain.sh                   # no output
+npx tsc --noEmit                                                      # exit 0, no errors
+```
+
+As in every earlier pass, the full `npm test`, `npm run build` and the whole-repo `npm run lint` were not run, and nothing was exercised against the real GitHub API, Coolify or production.
+
 ### Next Steps & Blockers
 
 - The drain still has no working deployment credential, and that is credential administration, the owner's task on OPS-1150.  The Dec 3 findings, none of them addressed here: lever 1 needs `GH_PAT` with `admin:repo_hook`, `COOLIFY_DEPLOY_WEBHOOK_URL` is unset, and lever 3's `COOLIFY_DEPLOY` answers 401.  Until one lever works, every scheduled run that has a runtime change to deliver ends in exit 1 without deploying: `could not nudge Coolify` when no lever accepts the nudge, or the proof loop's `the deploy did not land` when one accepts it and production never moves.  The proof loop has therefore never run against production, and its 1500 s window has never been measured against a real build.
