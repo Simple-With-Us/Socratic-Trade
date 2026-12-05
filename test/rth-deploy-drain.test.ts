@@ -148,11 +148,29 @@ function makeFixture(headRc: string, pendingRc: string, deliveryRcs = "0"): Fixt
       '      n="$(cat "$COUNT_FILE" 2>/dev/null || echo 0)"',
       '      n=$((n + 1))',
       '      printf "%s" "$n" > "$COUNT_FILE"',
-      '      if [ "$n" -gt 1 ] && [ -n "${DRAIN_HEALTH_JSON_AFTER:-}" ]; then',
-      '        printf "%s" "$DRAIN_HEALTH_JSON_AFTER"',
-      "      else",
-      '        printf "%s" "${DRAIN_HEALTH_JSON:-}"',
-      "      fi",
+      '      if [ "$n" -gt 1 ]; then',
+      '        body="${DRAIN_HEALTH_JSON_AFTER:-}"',
+      '        code="${DRAIN_HEALTH_CODE_AFTER:-200}"',
+      '        if [ "$n" -eq 2 ] && [ -n "${DRAIN_HEALTH_JSON_PROBE2:-}" ]; then',
+      '          body="${DRAIN_HEALTH_JSON_PROBE2}"',
+      '          code="${DRAIN_HEALTH_CODE_PROBE2:-200}"',
+      '        fi',
+      '      else',
+      '        body="${DRAIN_HEALTH_JSON:-}"',
+      '        code="${DRAIN_HEALTH_CODE:-200}"',
+      '      fi',
+      '      out=""',
+      '      prev=""',
+      '      for farg in "$@"; do',
+      '        if [ "$prev" = "-o" ]; then out="$farg"; fi',
+      '        prev="$farg"',
+      '      done',
+      '      if [ -n "$out" ]; then',
+      '        printf "%s" "$body" > "$out"',
+      '        printf "%s" "$code"',
+      '      else',
+      '        printf "%s" "$body"',
+      '      fi',
       "      exit 0;;",
       "  esac",
       "done",
@@ -557,5 +575,76 @@ describe("rth-deploy-drain.sh trigger evidence (OPS-1150)", () => {
     expect(result.triggers).toContain("/deliveries/1002/attempts");
     expect(result.triggers).not.toContain("stub.invalid/hook");
     expect(result.status).toBe(0);
+  });
+});
+
+describe("rth-deploy-drain.sh health answers (OPS-1150)", () => {
+  it("keeps polling through a structurally invalid probe answer", () => {
+    // Jet's finding on #5553: {"checks":null} crashed the parser outside its try, and under
+    // set -e the probe assignment killed the drain before the next probe could run.  The
+    // parser now prints nothing for a wrong-shaped body, and the loop keeps polling until a
+    // probe identifies the expected revision.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: {
+        DRAIN_HEALTH_JSON_PROBE2: '{"checks":null}',
+        DRAIN_HEALTH_JSON_AFTER: JSON.stringify({ checks: { release: { sha: fixture.docsHead } } }),
+        DRAIN_VERIFY_TIMEOUT_SECONDS: "3",
+        DRAIN_VERIFY_INTERVAL_SECONDS: "1"
+      }
+    });
+    expect(result.stderr).not.toContain("Traceback");
+    expect(result.stderr).toContain("the deploy landed");
+    expect(result.status).toBe(0);
+  });
+
+  it("holds when the upfront answer is degraded but still identifies the revision", () => {
+    // Jet's finding on #5553: the upfront curl used -f, so a 503 body carrying
+    // checks.release.sha was discarded and read as "did not answer".  The body is now kept
+    // the way the proof loop keeps its probes, the baseline revision it names is preserved,
+    // and a degraded answer is an explicit hold instead of a misleading one.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_CODE: "503" }
+    });
+    expect(result.stderr).toContain("hold: production answers http 503 while identifying");
+    expect(result.stderr).toContain(fixture.serving);
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
+
+  it("fails closed when a degraded answer names no sha", () => {
+    // Unknown SHAs stay fail-closed: a degraded body without a usable release identity is
+    // an error, not a hold, and nothing reaches the trigger.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_CODE: "503", DRAIN_HEALTH_JSON: '{"oops":1}' }
+    });
+    expect(result.stderr).toContain("live release sha is missing (http 503)");
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
+
+  it("fails closed when the upfront answer is structurally invalid", () => {
+    // The parser prints nothing for a wrong-shaped body; without a baseline revision the
+    // drain cannot compute the range, so it fails closed instead of nudging blind.
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_JSON: '{"checks":null}' }
+    });
+    expect(result.stderr).toContain("live release sha is missing");
+    expect(result.triggers).toBe("");
+    expect(result.status).toBe(1);
+  });
+
+  it("names the http code when health does not answer", () => {
+    // curl answers 000 when the host itself is unreachable; the message says so instead of
+    // a bare "did not answer".
+    const fixture = makeFixture("3", "0");
+    const result = runDrain(fixture, fixture.serving, fixture.docsHead, {
+      env: { DRAIN_HEALTH_CODE: "000", DRAIN_HEALTH_JSON: "" }
+    });
+    expect(result.stderr).toContain("did not answer (http 000)");
+    expect(result.status).toBe(1);
   });
 });

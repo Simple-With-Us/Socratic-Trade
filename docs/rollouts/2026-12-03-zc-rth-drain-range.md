@@ -132,6 +132,19 @@ npx tsc --noEmit                                                      # exit 0, 
 
 ShellCheck is not installed on this host, so the CI job stays authoritative for the shell lint.  As in every earlier pass, the full `npm test`, `npm run build` and the whole-repo `npm run lint` were not run, and nothing was exercised against the real GitHub API, Coolify or production.
 
+Fifth pass (2026-12-05, Jet's two review findings on the merged head): the first finding was the upfront health fetch.  It used `curl -f`, so a 503 answer that carries a full JSON body - which `/api/health` does whenever a dependency is degraded, and which still names the release - was discarded and read as "did not answer".  The fetch now keeps the body whatever the code, in one call that also captures the code, so the baseline revision a degraded body names is preserved in the log; a non-200 that still identifies itself is an explicit hold (exit 1, no nudge, the code and the revision both in the message), and a non-200 without a usable identity keeps the fail-closed "sha is missing" error with the code named.  The second finding was the parser: `read_release_sha` promised that a malformed body prints nothing, but its extraction ran outside the try, so `{"checks":null}` raised `AttributeError` inside the caller's `set -e` and killed the drain before the next probe.  Every step now stays inside the try and each level is type-checked, so a wrong-shaped body prints nothing wherever the parser is called: the proof loop keeps polling, and the upfront fetch fails closed on the missing sha.
+
+Verification (fifth pass):
+
+```
+npx vitest run test/rth-deploy-drain.test.ts                          # 21 passed (21)
+bash -n scripts/rth-deploy-drain.sh                                   # ok
+grep -nP '[^\x00-\x7F]' scripts/rth-deploy-drain.sh                   # no output
+npx tsc --noEmit                                                      # exit 0, no errors
+```
+
+The five new cases pin both findings: the proof loop survives one `{"checks":null}` probe answer and lands on the next, a degraded 503 that names the serving revision holds with the code and the revision in the message, a degraded 503 without a usable identity fails closed, a structurally invalid upfront answer fails closed, and an unreachable host names its code.  The curl stub answers with `-o`/`-w` codes now, so the tests model the status line the real call carries.  The five fail against the fourth-pass script (verified by control run before this push).  As in every earlier pass, the full `npm test`, `npm run build` and the whole-repo `npm run lint` were not run, and nothing was exercised against the real GitHub API, Coolify or production.
+
 ### Next Steps & Blockers
 
 - The drain still has no working deployment credential, and that is credential administration, the owner's task on OPS-1150.  The Dec 3 findings, none of them addressed here: lever 1 needs `GH_PAT` with `admin:repo_hook`, `COOLIFY_DEPLOY_WEBHOOK_URL` is unset, and lever 3's `COOLIFY_DEPLOY` answers 401.  Until one lever works, every scheduled run that has a runtime change to deliver ends in exit 1 without deploying: `could not nudge Coolify` when no lever accepts the nudge, or the proof loop's `the deploy did not land` when one accepts it and production never moves.  The proof loop has therefore never run against production, and its 1500 s window has never been measured against a real build.
