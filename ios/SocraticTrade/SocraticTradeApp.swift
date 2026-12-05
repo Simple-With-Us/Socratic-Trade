@@ -344,12 +344,11 @@ struct LegalConsentSheet: View {
                     acceptError = nil
                     Task {
                         await store.acceptAppConsent()
-                        // store.error is set on every failed attempt — even when the
-                        // message repeats the previous one, which onChange cannot fire on —
-                        // so read it here instead of only watching it.
-                        if store.needsAppConsent, let message = store.error, !message.isEmpty {
-                            acceptError = message
-                        }
+                        // The consent outlet is cleared at the attempt's start and set on
+                        // every failed attempt, so a repeated identical failure still lands
+                        // here — and unrelated errors (a failed post-consent reload, a
+                        // stale leftover) never surface on the cover.
+                        acceptError = store.consentError
                     }
                 } label: {
                     Text(store.isAcceptingConsent ? "Saving…" : "Accept & Continue")
@@ -363,11 +362,5 @@ struct LegalConsentSheet: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .interactiveDismissDisabled()
-        // The shell's error toast sits under this cover and is dismissed at once
-        // (StoreTransientAlerts), so a save that did not land is said here instead.
-        .onChange(of: store.error) { _, message in
-            guard store.needsAppConsent, let message, !message.isEmpty else { return }
-            acceptError = message
-        }
     }
 }

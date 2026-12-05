@@ -2,7 +2,9 @@ import XCTest
 @testable import SocraticTrade
 
 /// ST-4730 (IOS-03): a consent save that did not land leaves `needsAppConsent` true and the
-/// store's error set — the words the consent cover now shows instead of failing silently.
+/// store's consent outlet set — the words the consent cover now shows instead of failing
+/// silently.  ST-4730 review: the outlet is the consent save's own failure wording, so a
+/// failed post-consent reload or a stale unrelated store error never appears on the cover.
 private final class ConsentStubURLProtocol: URLProtocol {
     static var handler: ((URLRequest) throws -> (Int, Data))?
 
@@ -36,7 +38,7 @@ private final class ConsentStubURLProtocol: URLProtocol {
 
 final class ConsentSaveFailureTests: XCTestCase {
     @MainActor
-    func testAFailedConsentSaveKeepsTheCoverAndSetsTheError() async throws {
+    private func failingStore(message: String) throws -> MobileStore {
         let json = #"""
         {"readiness":{"hasAccount":true,"hasUniverse":true,"systemState":"active","strategyAuthority":"decide","needsAppConsent":true,"commandBacklog":{"queued":0,"running":0}},
          "policy":{"systemState":"active","strategyAuthority":"decide"}}
@@ -44,49 +46,40 @@ final class ConsentSaveFailureTests: XCTestCase {
         let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(json.utf8))
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ConsentStubURLProtocol.self]
-        ConsentStubURLProtocol.handler = { _ in
-            (400, Data(#"{"error":"Saving did not land"}"#.utf8))
-        }
-        defer { ConsentStubURLProtocol.handler = nil }
+        let body = Data("{\"error\":\"\(message)\"}".utf8)
+        ConsentStubURLProtocol.handler = { _ in (400, body) }
         let client = MobileAPIClient(
             baseURL: URL(string: "https://socratictrade.com")!,
             session: URLSession(configuration: configuration)
         )
-        let store = MobileStore(client: client, previewSnapshot: snapshot)
+        return MobileStore(client: client, previewSnapshot: snapshot)
+    }
+
+    @MainActor
+    func testAFailedConsentSaveKeepsTheCoverAndSetsTheError() async throws {
+        let store = try failingStore(message: "Saving did not land")
+        defer { ConsentStubURLProtocol.handler = nil }
 
         XCTAssertTrue(store.needsAppConsent)
         await store.acceptAppConsent()
 
         XCTAssertNotNil(store.error)
         XCTAssertEqual(store.error, "Saving did not land")
+        XCTAssertEqual(store.consentError, "Saving did not land")
         XCTAssertTrue(store.needsAppConsent)
     }
 
-    /// ST-4730 review: a second, identical failure sets store.error again — the contract the
-    /// consent cover reads after each attempt relies on, since onChange cannot fire on a
-    /// repeated value.
+    /// ST-4730 review: a second, identical failure sets the consent outlet again — the attempt
+    /// clears it first, so the nil→message transition happens twice.
     @MainActor
     func testARepeatedIdenticalConsentFailureKeepsSettingTheError() async throws {
-        let json = #"""
-        {"readiness":{"hasAccount":true,"hasUniverse":true,"systemState":"active","strategyAuthority":"decide","needsAppConsent":true,"commandBacklog":{"queued":0,"running":0}},
-         "policy":{"systemState":"active","strategyAuthority":"decide"}}
-        """#
-        let snapshot = try JSONDecoder().decode(MobileSnapshot.self, from: Data(json.utf8))
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [ConsentStubURLProtocol.self]
-        ConsentStubURLProtocol.handler = { _ in
-            (400, Data(#"{"error":"Saving did not land"}"#.utf8))
-        }
+        let store = try failingStore(message: "Saving did not land")
         defer { ConsentStubURLProtocol.handler = nil }
-        let client = MobileAPIClient(
-            baseURL: URL(string: "https://socratictrade.com")!,
-            session: URLSession(configuration: configuration)
-        )
-        let store = MobileStore(client: client, previewSnapshot: snapshot)
 
         await store.acceptAppConsent()
         await store.acceptAppConsent()
 
+        XCTAssertEqual(store.consentError, "Saving did not land")
         XCTAssertEqual(store.error, "Saving did not land")
         XCTAssertTrue(store.needsAppConsent)
     }
