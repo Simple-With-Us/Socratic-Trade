@@ -15,6 +15,12 @@ export async function GET(request: Request) {
   const userId = resolveRequestUserIdOrResponse(request);
   if (userId instanceof Response) return userId;
   const items = listWatchlist(userId);
+  // Symbols-only (ST-4725 WC-11): callers that want the star set — the Scan table — pass
+  // ?symbols=1 and get the list alone.  No broker quotes, no cascade, no rate-limit spend:
+  // every existing caller without the parameter gets the exact response it gets today.
+  if (new URL(request.url).searchParams.get("symbols") === "1") {
+    return NextResponse.json({ items, quotes: {} });
+  }
   if (items.length === 0) {
     return NextResponse.json({ items, quotes: {} });
   }

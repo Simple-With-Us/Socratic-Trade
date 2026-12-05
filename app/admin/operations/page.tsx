@@ -1,7 +1,7 @@
 import { OperationsClient } from "./operations-client";
 
 export const metadata = {
-  title: "Operations — Socratic Trade"
+  title: "Operations"
 };
 
 export default function OperationsPage() {

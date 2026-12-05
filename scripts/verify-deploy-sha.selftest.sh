@@ -13,6 +13,11 @@
 # check that reports success on absent data - this whole effort is about eliminating, so the case
 # is pinned here permanently.
 #
+# The matrix also pins the watched-path rule (ST-4729).  Coolify `watch_paths` is an
+# allow list, so a commit that touched only `ios`, `test`, `.github` or `docs` never
+# deploys; the gate must compare production with the newest watched commit below it,
+# not with the tip itself, and a real gap must still answer 3.
+#
 # Usage: bash scripts/verify-deploy-sha.selftest.sh
 # Keep this file pure ASCII (AGENTS.md: operator shell scripts, Apple bash 3.2).
 set -uo pipefail
@@ -60,7 +65,16 @@ REPO="${WORK}/repo"
 mkdir -p "$REPO"
 git init -q "$REPO"
 gitc() { git -C "$REPO" -c user.email=selftest@example.invalid -c user.name=selftest "$@"; }
-mkcommit() { echo "$1" > "${REPO}/file.txt"; gitc add file.txt; gitc commit -q -m "$1"; gitc rev-parse HEAD; }
+# $1 message, $2 path (optional).  The default path is outside Coolify's watch_paths,
+# so the original thirteen cases keep a history with no watched commit at all.
+mkcommit() {
+  local msg="$1" path="${2:-file.txt}"
+  mkdir -p "${REPO}/$(dirname "$path")"
+  echo "$msg" > "${REPO}/${path}"
+  gitc add "$path"
+  gitc commit -q -m "$msg"
+  gitc rev-parse HEAD
+}
 
 C1="$(mkcommit c1)"
 C2="$(mkcommit c2)"
@@ -70,8 +84,25 @@ gitc checkout -q -b sidebranch "$C1"
 D="$(mkcommit d)"
 gitc checkout -q "$C3"
 
+# ST-4729 fixtures.  W is the newest commit that touches a watched path
+# (src/app.ts).  N sits on top of it and touches only `ios`, like the ios-only
+# merge a90524624: Coolify owes no deployment for N, so N is never live.
+W="$(mkcommit w src/app.ts)"
+N="$(mkcommit n ios/SocraticTrade/App.swift)"
+mkdir -p "${REPO}/sub"
+
 PASSES=0
 FAILURES=0
+
+# The directory the script under test runs from, relative to the fixture repo.
+# Empty means the repo root.  Git resolves a pathspec against the working
+# directory, so a run from a subdirectory proves the gate anchors to the root.
+RUN_CWD=""
+# A directory prepended to PATH for one run (a git shim).  Empty means none.
+EXTRA_PATH=""
+# A substring the run must print.  Empty means no check.  Several guards exit 1,
+# so the exit code alone cannot show which one fired.
+EXPECT_OUTPUT=""
 
 # $1 name, $2 expected exit, $3 expected-ref argument, $4 stub http status, $5 stub body
 run_case() {
@@ -91,20 +122,37 @@ run_case() {
   port="$(cat "$portfile")"
 
   local out code
-  out="$(cd "$REPO" && DEPLOY_VERIFY_HOST="http://127.0.0.1:${port}" DEPLOY_VERIFY_TIMEOUT_SECONDS=0 \
-    DEPLOY_VERIFY_NO_FETCH=1 bash "$UNDER_TEST" "$expect_ref" 2>&1)"
+  local cwd="$REPO"
+  [ -n "$RUN_CWD" ] && cwd="${REPO}/${RUN_CWD}"
+  local path="${PATH}"
+  [ -n "$EXTRA_PATH" ] && path="${EXTRA_PATH}:${PATH}"
+  out="$(cd "$cwd" && PATH="$path" DEPLOY_VERIFY_HOST="http://127.0.0.1:${port}" \
+    DEPLOY_VERIFY_TIMEOUT_SECONDS=0 DEPLOY_VERIFY_NO_FETCH=1 bash "$UNDER_TEST" "$expect_ref" 2>&1)"
   code=$?
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
 
-  if [ "$code" = "$want" ]; then
-    echo "PASS  ${name} (exit ${code})"
-    PASSES=$((PASSES + 1))
-  else
+  if [ "$code" != "$want" ]; then
     echo "FAIL  ${name} (exit ${code}, wanted ${want})"
     printf '%s\n' "$out" | sed 's/^/      /'
     FAILURES=$((FAILURES + 1))
+    return
   fi
+  # A case pattern, not `printf | grep -q`: grep quits at the first match, and
+  # under pipefail a writer that then takes SIGPIPE would fail the case.
+  if [ -n "$EXPECT_OUTPUT" ]; then
+    case "$out" in
+      *"$EXPECT_OUTPUT"*) ;;
+      *)
+        echo "FAIL  ${name} (exit ${code}, output missing '${EXPECT_OUTPUT}')"
+        printf '%s\n' "$out" | sed 's/^/      /'
+        FAILURES=$((FAILURES + 1))
+        return
+        ;;
+    esac
+  fi
+  echo "PASS  ${name} (exit ${code})"
+  PASSES=$((PASSES + 1))
 }
 
 payload() {
@@ -131,6 +179,46 @@ run_case "commit unknown to this repo"     5 "$C3" 200 "$(payload '"0123456789ab
 run_case "degraded 503 body still parsed"  0 "$C3" 503 "$(payload "\"${C3}\"" 50)"
 run_case "non-JSON edge error page"        1 "$C3" 200 '<html>502 Bad Gateway</html>'
 run_case "expected ref unresolvable"       1 "no-such-ref" 200 "$(payload "\"${C3}\"" 9000)"
+
+# ST-4729.  A tip that touches no watched path never deploys, so production is
+# current once the newest watched commit below it is live.  The gate used to
+# narrow with an exclusion list (only `docs`), took N itself as image-affecting,
+# polled the whole window for it and exited 3 with "no deploy ever started".
+run_case "non-watched tip above a LIVE watched commit" 0 "$N" 200 "$(payload "\"${W}\"" 9000)"
+# The narrowing must not go too far: W is unlive, so the gap is real and the
+# verdict stays behind.
+run_case "non-watched tip above an UNLIVE watched commit" 3 "$N" 200 "$(payload "\"${C3}\"" 9000)"
+# The first case again, from a subdirectory.  Without anchoring to the repository
+# root the pathspec matches nothing, the tip stays expected, and the gate answers 3.
+RUN_CWD="sub"
+run_case "non-watched tip above a LIVE watched commit, run from a subdirectory" 0 "$N" 200 "$(payload "\"${W}\"" 9000)"
+RUN_CWD=""
+
+# A git failure while narrowing is an operational error, not a quieter gate,
+# and it exits 6 - not the generic 1 - so the watchdog cannot read it as
+# reachable-site-down and swallow it into the unreachable-OK path.  The rule
+# this replaced swallowed the exit status (2>/dev/null || true), so a git that
+# could not read the history left the tip as the expected commit and the gate
+# answered 3 for a gap that did not exist.  The shim fails only for `git log`;
+# the other git calls run for real.
+REAL_GIT="$(command -v git)"
+mkdir -p "${WORK}/shim-log"
+cat > "${WORK}/shim-log/git" <<SH
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = "log" ]; then
+    echo "fatal: simulated git log failure" >&2
+    exit 128
+  fi
+done
+exec "${REAL_GIT}" "\$@"
+SH
+chmod +x "${WORK}/shim-log/git"
+EXTRA_PATH="${WORK}/shim-log"
+EXPECT_OUTPUT="git log failed while finding the newest commit"
+run_case "a git failure while narrowing exits the dedicated code" 6 "$N" 200 "$(payload "\"${W}\"" 9000)"
+EXPECT_OUTPUT=""
+EXTRA_PATH=""
 
 echo "---- ${PASSES} passed, ${FAILURES} failed ----"
 [ "$FAILURES" = "0" ]

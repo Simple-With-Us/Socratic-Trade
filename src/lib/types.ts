@@ -3092,6 +3092,11 @@ export interface BrokerGateway {
   getOptionPositions?(accountNumber: string): Promise<OptionPosition[]>;
   getEquityOrders(accountNumber: string, options?: GetEquityOrdersOptions): Promise<EquityOrder[]>;
   getEquityQuotes(accountNumber: string, symbols: string[], options?: { signal?: AbortSignal }): Promise<Record<string, BrokerQuote>>;
+  /**
+   * Tradability by normalized symbol: an entry is the broker's verdict, where `{ tradable: false }`
+   * is a refusal that blocks the order, while a missing entry means the lookup failed for that
+   * symbol and callers must treat it as a failed read (retry or skip), never as a refusal.
+   */
   getEquityTradability(accountNumber: string, symbols: string[]): Promise<Record<string, { tradable: boolean; fractional: boolean; reason?: string }>>;
   reviewEquityOrder(input: EquityOrderInput): Promise<ReviewedOrder>;
   placeEquityOrder(input: EquityOrderInput & { refId: string }): Promise<ExecutedOrder>;

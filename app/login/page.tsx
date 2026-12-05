@@ -12,6 +12,7 @@ import { sanitizeCallbackUrl } from "../../src/lib/auth/callback-url";
 import { loginErrorSentences } from "../../src/lib/auth/login-error";
 import { SENTENCE_GAP } from "../console/lib/format";
 import { HeaderLogo } from "../console/ui/header-logo";
+import { SubmitButton } from "./submit-button";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Sign in" };
@@ -53,6 +54,10 @@ export default async function LoginPage(props: {
           <HeaderLogo height={30} />
         </div>
 
+        {/* ST-4724: the page had no heading at all; this one names it for a
+            screen reader without moving a pixel of the visual layout. */}
+        <h1 className="sr-only">Sign In</h1>
+
         <ul className="mx-auto max-w-sm space-y-2.5 rounded-md border border-line bg-surface px-4 py-3.5 text-left">
           {LOGIN_VALUE_BULLETS.map((text) => (
             <li key={text} className="flex items-start gap-2.5 text-sm text-fg">
@@ -85,12 +90,12 @@ export default async function LoginPage(props: {
                   await signIn("google", { redirectTo: callbackUrl });
                 }}
               >
-                <button type="submit" className="login-provider-btn">
+                <SubmitButton className="login-provider-btn">
                   <span className="login-provider-mark">
                     <GoogleIcon />
                   </span>
                   Sign in with Google
-                </button>
+                </SubmitButton>
               </form>
             )}
             {githubConfigured && (
@@ -100,12 +105,12 @@ export default async function LoginPage(props: {
                   await signIn("github", { redirectTo: callbackUrl });
                 }}
               >
-                <button type="submit" className="login-provider-btn">
+                <SubmitButton className="login-provider-btn">
                   <span className="login-provider-mark login-provider-mark--github">
                     <GitHubIcon />
                   </span>
                   Sign in with GitHub
-                </button>
+                </SubmitButton>
               </form>
             )}
             {twitterConfigured && (
@@ -115,12 +120,12 @@ export default async function LoginPage(props: {
                   await signIn("twitter", { redirectTo: callbackUrl });
                 }}
               >
-                <button type="submit" className="login-provider-btn">
+                <SubmitButton className="login-provider-btn">
                   <span className="login-provider-mark">
                     <XIcon />
                   </span>
                   Sign in with X
-                </button>
+                </SubmitButton>
               </form>
             )}
             {appleConfigured && (
@@ -131,15 +136,15 @@ export default async function LoginPage(props: {
                     await signIn("apple", { redirectTo: callbackUrl });
                   }}
                 >
-                  <button type="submit" className="login-provider-btn login-provider-btn--apple">
+                  <SubmitButton className="login-provider-btn login-provider-btn--apple">
                     <span className="login-provider-mark">
                       <AppleIcon />
                     </span>
                     Sign in with Apple
-                  </button>
+                  </SubmitButton>
                 </form>
                 {!googleConfigured && !githubConfigured && !twitterConfigured && (
-                  <p className="text-xs text-amber-600 dark:text-amber-400">
+                  <p className="text-xs text-amber-800 dark:text-amber-400">
                     Apple is your only sign-in method.  Apple only sends your email on first
                     authorization — if your session expires, you will need to add Google,
                     GitHub, or X as a fallback to sign back in.

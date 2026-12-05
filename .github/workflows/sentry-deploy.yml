@@ -23,6 +23,10 @@ concurrency:
 
 jobs:
   test-reporter:
+    # CI and RTH runs whose head branch is not main are per-PR pushes; the reporter
+    # for those heads has nothing to verify (the record job below is already gated
+    # to main). Config-edit PRs (the paths filter above) keep their validation run.
+    if: github.event_name == 'pull_request' || github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -63,7 +67,10 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set +e
-          OUT="$(npx --yes tsx scripts/assert-rth-deploy-latch.ts 2>&1)"
+          # tsx is version-pinned (the lockfile's version, like
+          # scripts/alert-deploy-freshness.sh): an unpinned tsx fetch executes
+          # whatever is newest in the registry at run time.
+          OUT="$(npx --yes tsx@4.23.15 scripts/assert-rth-deploy-latch.ts 2>&1)"
           RC=$?
           set -e
           echo "$OUT"

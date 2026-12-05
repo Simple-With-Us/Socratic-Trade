@@ -3,7 +3,8 @@
 /** Console UI primitives. Own design system — no imports from app/ui/*. */
 
 import { useState, useEffect, useLayoutEffect, useCallback, useId, useRef, type CSSProperties, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
-import { cx, fmtExact, timeAgo, EM_DASH } from "../lib/format";
+import { cx, fmtExact, timeAgo, timeUntil, EM_DASH } from "../lib/format";
+import { useNow } from "../lib/use-now";
 import { isInteractiveTooltipTrigger } from "../lib/tooltip-trigger";
 import { createPortal } from "react-dom";
 import { tooltipPosition } from "../lib/tooltip-position";
@@ -127,7 +128,9 @@ export function IconButton({
       type={type}
       aria-label={label}
       className={cx(
-        "inline-flex h-8 w-8 items-center justify-center rounded-[var(--con-radius-sm)] border border-[color:var(--con-line-strong)] bg-[color:var(--con-surface)] text-[color:var(--con-muted)] transition-colors hover:text-[color:var(--con-fg)] hover:bg-[color:var(--con-surface-2)] disabled:opacity-45 disabled:cursor-not-allowed",
+        // The boxed floor class carries the coarse-pointer 44px minimum (ST-4725 WC-06);
+        // the borderless icon-button style would strip this button's box.
+        "con-icon-btn-boxed inline-flex h-8 w-8 items-center justify-center rounded-[var(--con-radius-sm)] border border-[color:var(--con-line-strong)] bg-[color:var(--con-surface)] text-[color:var(--con-muted)] transition-colors hover:text-[color:var(--con-fg)] hover:bg-[color:var(--con-surface-2)] disabled:opacity-45 disabled:cursor-not-allowed",
         className
       )}
       {...rest}
@@ -438,14 +441,32 @@ export function Dash() {
 }
 
 /** Humanized timestamp with the exact time on hover — the console's rule for
- *  every timestamp. */
+ *  every timestamp.  It reads the shared clock, so "4m ago" keeps counting while the dashboard
+ *  feed is down and the page around it stops rendering (ST-4725 WC-04). */
 export function Ago({ iso }: { iso: string | null | undefined }) {
+  const now = useNow();
   if (!iso) return <Dash />;
   const exact = fmtExact(iso);
   return (
     <Tooltip content={exact} focusable={false}>
       <time dateTime={iso} className="cursor-default whitespace-nowrap">
-        <span aria-hidden="true">{timeAgo(iso)}</span>
+        <span aria-hidden="true">{timeAgo(iso, now)}</span>
+        <span className="sr-only">{exact}</span>
+      </time>
+    </Tooltip>
+  );
+}
+
+/** How long until a time still ahead, as "in 3m": the counterpart of `Ago`, on the same
+ *  shared clock.  "In 3m" must not stay on screen after the three minutes have passed. */
+export function Until({ iso }: { iso: string | null | undefined }) {
+  const now = useNow();
+  if (!iso) return <Dash />;
+  const exact = fmtExact(iso);
+  return (
+    <Tooltip content={exact} focusable={false}>
+      <time dateTime={iso} className="cursor-default whitespace-nowrap">
+        <span aria-hidden="true">{timeUntil(iso, now)}</span>
         <span className="sr-only">{exact}</span>
       </time>
     </Tooltip>

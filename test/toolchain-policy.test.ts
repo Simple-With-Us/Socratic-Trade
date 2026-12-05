@@ -22,12 +22,15 @@ type PackageLock = {
 
 type RenovatePackageRule = {
   description?: string;
+  matchManagers?: string[];
   matchPackageNames?: string[];
   matchUpdateTypes?: string[];
   enabled?: boolean;
+  automerge?: boolean;
 };
 
 type RenovateConfig = {
+  extends?: string[];
   packageRules?: RenovatePackageRule[];
 };
 
@@ -208,5 +211,25 @@ describe("supported TypeScript toolchain policy", () => {
     expect(nodeTypeRules).toHaveLength(1);
     expect(nodeTypeRules[0]?.matchUpdateTypes).toEqual(["major"]);
     expect(nodeTypeRules[0]?.enabled).toBe(false);
+  });
+
+  it("keeps GitHub action digest pinning automated through Renovate", () => {
+    // IC-11 companion (2026-12-04 audit): config:recommended does NOT pin digests, so
+    // helpers:pinGitHubActionDigests is what makes Renovate open pin/digest PRs for the
+    // SHA-pinned actions (they automerge through the non-major rule), while the
+    // same-repo merge-shepherd self-reference stays excluded so it keeps following main.
+    const renovate = JSON.parse(readFileSync("renovate.json", "utf8")) as RenovateConfig;
+    expect(renovate.extends).toContain("helpers:pinGitHubActionDigests");
+
+    const automergeRule = (renovate.packageRules ?? []).find((rule) =>
+      rule.matchUpdateTypes?.includes("digest"),
+    );
+    expect(automergeRule?.automerge).toBe(true);
+    expect(automergeRule?.matchUpdateTypes).toContain("pin");
+
+    const shepherdRule = (renovate.packageRules ?? []).find((rule) =>
+      rule.matchPackageNames?.includes("Simple-With-Us/Socratic-Trade"),
+    );
+    expect(shepherdRule?.enabled).toBe(false);
   });
 });

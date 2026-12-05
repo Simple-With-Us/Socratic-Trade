@@ -31,6 +31,8 @@ import "../console/console.css";
 import { useConsoleTheme, type ConsoleTheme } from "../console/lib/useConsoleTheme";
 import { useConsoleFont } from "../console/lib/useConsoleFont";
 import { useConsoleTextBoxFont } from "../console/lib/useConsoleTextBoxFont";
+import { ADMIN_PATHS } from "./nav-paths";
+import { useFocusTrap } from "../console/ui/focus-trap";
 import { HeaderLogo } from "../console/ui/header-logo";
 import { SymbolDrawerProvider } from "../console/ui/symbol-drawer";
 
@@ -44,82 +46,82 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   {
-    href: "/admin",
+    href: ADMIN_PATHS.overview,
     label: "Overview",
     desc: "Server-wide status: connections, spend, corpus, host, and transcripts at a glance.",
     icon: LayoutDashboard,
     exact: true
   },
   {
-    href: "/admin/connections",
+    href: ADMIN_PATHS.connections,
     label: "API Connections",
     desc: "Per-provider call health: last success/failure, call volume, and error patterns.",
     icon: Activity
   },
   {
-    href: "/admin/llm-usage",
+    href: ADMIN_PATHS.llmUsage,
     label: "LLM Usage & Cost",
     desc: "Per-key, per-model, per-context LLM spend across all accounts.",
     icon: Brain
   },
   {
-    href: "/admin/llm-stats",
+    href: ADMIN_PATHS.llmStats,
     label: "LLM Stats",
     desc: "Alias-aggregated LLM call stats: all-time and last-90d windows side by side.",
     icon: Gauge
   },
   {
-    href: "/admin/rag-coverage",
+    href: ADMIN_PATHS.ragCoverage,
     label: "RAG Coverage",
     desc: "Vector index contents per ticker: chunk counts, freshness, and coverage gaps.",
     icon: Database
   },
   {
-    href: "/admin/retrieval-telemetry",
+    href: ADMIN_PATHS.retrievalTelemetry,
     label: "Retrieval Stages",
     desc: "Which recall stage dropped the candidates, and how long each stage took.",
     icon: Activity
   },
   {
-    href: "/admin/enrichment-coverage",
+    href: ADMIN_PATHS.enrichmentCoverage,
     label: "Enrichment Coverage",
     desc: "Last market-data cascade: field fill rates, winning sources, and missing data points.",
     icon: Layers
   },
   {
-    href: "/admin/data-catalog",
-    label: "Data catalog",
+    href: ADMIN_PATHS.dataCatalog,
+    label: "Data Catalog",
     desc: "All fields + possible sources, RAG/numeric completeness %, provenance policy.",
     icon: Database
   },
   {
-    href: "/admin/operations",
+    href: ADMIN_PATHS.operations,
     label: "Operations",
     desc: "Server-level pause and kill switches: workers, streams, budgets — flipped at runtime, no redeploy.",
     icon: SlidersHorizontal
   },
   {
-    href: "/admin/backtest-ic",
+    href: ADMIN_PATHS.backtestIc,
     label: "Factor Backtest",
     desc: "Read-only information-coefficient backtest of scan factor weights against forward returns.",
     icon: BarChart3
   },
   {
-    href: "/admin/server",
+    href: ADMIN_PATHS.server,
     label: "Server Stats",
     desc: "Host node metrics and Coolify application resource statuses.",
     icon: Server
   },
   {
-    href: "/admin/backups",
+    href: ADMIN_PATHS.backups,
     label: "Backup Status",
     desc: "Litestream SQLite replication per compaction tier: continuous sync, compaction, daily snapshot.",
     icon: DatabaseBackup
   },
   {
-    href: "/admin/transcript",
+    href: ADMIN_PATHS.transcript,
     label: "Chat Transcript",
-    desc: "Every chat turn, with the model that produced each assistant reply.",
+    desc: "The newest 200 turns (500 max), with the model that produced each assistant reply.",
     icon: FileText
   }
 ];
@@ -130,6 +132,9 @@ export function AdminShell({ children, adminEmail }: { children: React.ReactNode
   const { theme, dataTheme, set: setTheme } = useConsoleTheme();
   const { dataConsoleFont } = useConsoleFont();
   const { dataTextBoxFont } = useConsoleTextBoxFont();
+  const drawerRef = useRef<HTMLDivElement>(null);
+  // The phone drawer is a modal: focus moves in, Tab cycles, Escape closes, focus returns.
+  useFocusTrap(drawerRef, mobileMenuOpen, { onEscape: () => setMobileMenuOpen(false) });
 
   const isActive = (item: NavItem) => {
     if (item.exact) return pathname === item.href;
@@ -203,6 +208,10 @@ export function AdminShell({ children, adminEmail }: { children: React.ReactNode
           onClick={() => setMobileMenuOpen(false)}
         >
           <div
+            ref={drawerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Admin navigation"
             className="absolute inset-y-0 left-0 flex w-64 flex-col gap-1 border-r border-[color:var(--con-line)] bg-[color:var(--con-surface)] p-3"
             onClick={(e) => e.stopPropagation()}
           >

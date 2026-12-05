@@ -601,7 +601,9 @@ describe("middleware — fail-closed arming (Phase-11 M6)", () => {
     vi.stubEnv("CF_ACCESS_TRUST_EMAIL_HEADER", "1");
     vi.stubEnv("AUTH_SECRET", "test-secret-at-least-32-bytes-long!!");
     const middleware = await loadMiddleware();
-    const req = makeRequest("/design/socratic-trade", {
+    // ST-4724: the /design showcase was deleted, so the public-site case pins
+    // /welcome, the page this test is actually about.
+    const req = makeRequest("/welcome", {
       "x-authenticated-user-email": "attacker@evil.example",
       "x-user-id": "attacker-id"
     });
@@ -692,6 +694,45 @@ describe("middleware — fail-closed arming (Phase-11 M6)", () => {
     const serverRes = await middleware(serverReq);
     expect(serverRes.status).toBe(307);
     expect(serverRes.headers.get("location")).toBe("https://admin.socratictrade.com/admin/server");
+  });
+
+  it("gives every host-routing redirect the security headers and covers all admin pages (ST-4724)", async () => {
+    const middleware = await loadMiddleware();
+
+    // Each admin page serves its short path on the brand host, not only the
+    // five the old hard-coded list knew.
+    for (const shortPath of ["/llm-stats", "/retrieval-telemetry", "/enrichment-coverage", "/data-catalog", "/operations", "/backtest-ic", "/backups"]) {
+      const req = new NextRequest(`https://admin.socratictrade.com${shortPath}`, {
+        headers: { host: "admin.socratictrade.com" }
+      });
+      const res = await middleware(req);
+      expect(res.headers.get("location"), shortPath).toBe(`https://admin.socratictrade.com/admin${shortPath}`);
+    }
+
+    // A redirect is still a response a browser renders, so the G4 header
+    // contract covers the host-routing hops too.
+    const cases: Array<[string, string]> = [
+      ["https://admin.socratictrade.com/", "https://admin.socratictrade.com/admin"],
+      ["https://admin.socratictrade.com/server", "https://admin.socratictrade.com/admin/server"],
+      ["https://mobile.socratictrade.com/", "https://mobile.socratictrade.com/console"],
+      ["https://console.socratictrade.com/", "https://console.socratictrade.com/console"]
+    ];
+    for (const [url, location] of cases) {
+      const res = await middleware(new NextRequest(url, { headers: { host: new URL(url).host } }));
+      expect(res.status).toBe(307);
+      expect(res.headers.get("location")).toBe(location);
+      expect(res.headers.get("x-frame-options")).toBe("DENY");
+      expect(res.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    }
+
+    // A path that is not an admin page is left alone on the brand host.
+    const stray = await middleware(
+      new NextRequest("https://admin.socratictrade.com/console", {
+        headers: { host: "admin.socratictrade.com" }
+      })
+    );
+    expect(stray.headers.get("location")).toBeNull();
   });
 
   // ── Test 7: exact public allowlist for ops/webhooks/framework (ST-4656) ─────

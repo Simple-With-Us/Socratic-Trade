@@ -66,7 +66,11 @@ export function isDocsOnlyChange(paths: readonly string[]): boolean {
 
 /**
  * Paths that cannot change the Coolify runtime image.  `docs/benchmarks/**`
- * is image-relevant (Next imports those JSON files at build time).
+ * is image-relevant (Next imports those JSON files at build time).  The trees
+ * that .dockerignore keeps out of the build context (ST-4729: graphics,
+ * reference, server/code-cli-broker, marketing, ci-pending) cannot change it
+ * either - a commit that touches only them produces a byte-identical image,
+ * so the latch must not hold a deploy for it.
  */
 export function isImageNoopPath(path: string): boolean {
   const normalized = path.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -83,6 +87,9 @@ export function isImageNoopPath(path: string): boolean {
   if (normalized === "ci-pending" || normalized.startsWith("ci-pending/")) return true;
   if (normalized === "pdf_pages" || normalized.startsWith("pdf_pages/")) return true;
   if (normalized === "reference" || normalized.startsWith("reference/")) return true;
+  if (normalized === "graphics" || normalized.startsWith("graphics/")) return true;
+  if (normalized === "marketing" || normalized.startsWith("marketing/")) return true;
+  if (normalized === "server/code-cli-broker" || normalized.startsWith("server/code-cli-broker/")) return true;
   if (normalized.endsWith(".pdf") || normalized.endsWith(".PDF")) return true;
   return false;
 }

@@ -24,8 +24,9 @@ import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { formatScanCandidateBreakdown, scanCandidateBreakdown } from "../lib/scan";
 import { scanTabChoiceKey } from "../lib/session-choice";
 import { useSessionChoice } from "../lib/useSessionChoice";
+import { useNow } from "../lib/use-now";
 import { useConsoleSnapshot } from "../lib/useConsoleData";
-import { Ago, Btn, Card, Chip, Empty, type ChipTone } from "../ui/primitives";
+import { Ago, Btn, Card, Chip, Empty, Tooltip, type ChipTone } from "../ui/primitives";
 import { sonnerToast } from "../lib/sonner-toast";
 import { ScanTable } from "./scan-table";
 import { SmartMoneySection } from "./smart-money";
@@ -55,6 +56,9 @@ export default function ScanPage() {
   );
   const [tab, setTab] = useSessionChoice<Tab>(scanTabChoiceKey(snapshot ? activeConnectedAccount(snapshot) : undefined), SCAN_TABS, "scan");
   const tabRefs = useRef<Partial<Record<Tab, HTMLButtonElement | null>>>({});
+  // The clock the scan's age is read against.  It keeps counting while dashboard polls fail,
+  // so a scan ages out of "fresh" at fifteen minutes even when the feed is down (ST-4725 WC-04).
+  const now = useNow();
 
   // Validate the run-captured scan before trusting it — historical/compact
   // strategy_run audits can carry a partial shape the table can't render.
@@ -89,8 +93,7 @@ export default function ScanPage() {
     }
   };
 
-  // eslint-disable-next-line react-hooks/purity
-  const scanAgeMs = scan ? Date.now() - Date.parse(scan.generatedAt) : 0;
+  const scanAgeMs = scan ? now - Date.parse(scan.generatedAt) : 0;
   // A scan is considered fresh if it is less than 15 minutes old.
   const isFresh = scan !== null && scanAgeMs < 15 * 60 * 1000;
 
@@ -183,7 +186,8 @@ export default function ScanPage() {
             onClick={() => setTab(t.id)}
             title={t.title}
             className={cx(
-              "rounded-control px-3 py-1 text-[length:var(--con-fs-xs)] font-semibold transition-colors",
+              // 44px floor everywhere, like the Activity tabs (ST-4725 WC-06).
+              "min-h-11 rounded-control px-3 text-[length:var(--con-fs-xs)] font-semibold transition-colors",
               tab === t.id
                 ? "bg-[color:var(--con-accent-soft)] text-[color:var(--con-accent)]"
                 : "text-[color:var(--con-muted)] hover:text-[color:var(--con-fg)]"
@@ -272,8 +276,6 @@ function MarketScanTab({
     heldCandidateCount: scan.heldCandidateCount
   });
   const sources = formatSourceList(scan.source);
-  const warningText =
-    scan.warnings.length > 1 ? `${scan.warnings[0]} (+${scan.warnings.length - 1} more — hover for all)` : scan.warnings[0];
 
   // Effective gating state for the label/tooltip. The policy flag alone does NOT mean the
   // congress signal is being zeroed: only a FRESH FAIL_SIGNIFICANCE verdict actually zeroes
@@ -343,9 +345,11 @@ function MarketScanTab({
             {congressScoreVerdict.stats.marginalICMeanIC !== undefined ? ` · marginal IC: ${(congressScoreVerdict.stats.marginalICMeanIC * 100).toFixed(2)}%` : ""}
           </span>
           <div className="flex-1" />
-          <span className="text-[color:var(--con-faint)]" title={gatingLabel.title}>
-            Gating: <span className={gatingLabel.className}>{gatingLabel.text}</span>
-          </span>
+          <Tooltip content={gatingLabel.title}>
+            <span className="text-[color:var(--con-faint)]">
+              Gating: <span className={gatingLabel.className}>{gatingLabel.text}</span>
+            </span>
+          </Tooltip>
         </div>
       )}
       {/* A failed refresh never contradicts a populated table — muted notice only. */}
@@ -389,12 +393,30 @@ function MarketScanTab({
         </div>
       )}
       <WeeklyDigestCard />
-      {scan.warnings.length > 0 && (
-        <p
-          className="cursor-default rounded-control border border-[color:var(--con-warn-border)] bg-[color:var(--con-warn-soft)] px-3 py-1.5 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]"
+      {/* WC-07: a phone cannot hover, so every warning is readable text — one warning
+          prints outright, several open through a disclosure. The title stays for desktop. */}
+      {scan.warnings.length > 1 && (
+        <details
+          className="con-disclosure rounded-control border border-[color:var(--con-warn-border)] bg-[color:var(--con-warn-soft)] px-3 py-1.5 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]"
           title={scan.warnings.join("\n")}
         >
-          {warningText}
+          <summary className="font-semibold">
+            {scan.warnings.length} warnings
+            <span className="con-disclosure-label ml-2" aria-hidden="true" />
+          </summary>
+          <ul className="mt-1.5 list-disc space-y-1 pl-4">
+            {scan.warnings.map((warning) => (
+              <li key={warning}>{warning}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {scan.warnings.length === 1 && (
+        <p
+          className="rounded-control border border-[color:var(--con-warn-border)] bg-[color:var(--con-warn-soft)] px-3 py-1.5 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]"
+          title={scan.warnings[0]}
+        >
+          {scan.warnings[0]}
         </p>
       )}
 

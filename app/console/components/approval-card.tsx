@@ -36,7 +36,7 @@ import {
 } from "@/lib/proposal-price-review";
 import { resolveApprovalExecutionMode, toastForApproveResult, willPromptTypedApproval } from "../lib/approval-honesty";
 import { deriveReality, estimatedClosingPnl, isClosingOrder, positionMarkPrice, realityForMode } from "../lib/derive";
-import { cx, fmtMoney, fmtNum, fmtPct, fmtQty, fmtSignedMoney, timeUntil, EM_DASH, SENTENCE_GAP } from "../lib/format";
+import { cx, fmtMoney, fmtNum, fmtPct, fmtQty, fmtSignedMoney, EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { plainLabel, thesisTagLabel } from "../lib/labels";
 import { modelDisplayName } from "../lib/models";
 import {
@@ -58,7 +58,7 @@ import { MODEL_SET_TEAM_LABELS } from "@/lib/model-set-labels";
 import { proposalGreenRationale, proposalHumanReviewReasons } from "../lib/thesis";
 import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { sonnerToast } from "../lib/sonner-toast";
-import { Ago, Btn, Chip, LiveTag, SignedText, TextInput } from "../ui/primitives";
+import { Ago, Btn, Chip, LiveTag, SignedText, TextInput, Until } from "../ui/primitives";
 import { ModelBadge } from "../ui/provider-logo";
 import { Sheet } from "../ui/sheet";
 import { SymbolButton } from "../ui/symbol-drilldown";
@@ -1080,7 +1080,7 @@ export const ApprovalCard = memo(function ApprovalCard({
             <strong>If you do nothing:</strong>{" "}
             {expiresAt ? (
               <>
-                it expires {timeUntil(expiresAt)} and nothing is traded.
+                it expires <Until iso={expiresAt} /> and nothing is traded.
               </>
             ) : (
               "it stays pending until a run withdraws it or you decide."

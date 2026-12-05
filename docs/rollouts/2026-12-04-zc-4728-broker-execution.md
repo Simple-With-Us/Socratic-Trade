@@ -1,0 +1,66 @@
+# 2026-12-04 ST-4728 (zc/4728-broker-execution): broker execution correctness fixes from the app-wide audit
+
+Worker lane for seat ZC's audit wave (Linear ST-4723, issue ST-4728).
+Base commit: 7d23d30d6 (origin/main).  No push, no PR: the coordinator reviews, squashes and pushes.
+
+## 1.  Context & Objective
+
+The app-wide audit (reports/backend-money.md) found seven money-path defects that a wrong implementation would place wrong orders with, or misreport real money: a failed broker read persisted as a refusal (BM-01), a manual replace row the background pump completed without the live typed confirmation (BM-02), partial fills dropped by two cancel paths (BM-05), two unindexed hot-path fill lookups (BM-08), unindexed provenance lookups (BM-09), a convergence window that starves newer proposals behind permanently placed rows (BM-10), and an Alpaca cancel receipt that reported a filled order as cancel requested (BM-12).
+This lane implements exactly those seven, one commit each, with tests that fail on the unfixed source.
+
+## 2.  Changes Made
+
+One commit per finding, in report order: BM-01 16260737d, BM-02 070d05a62, BM-05 a0c435bae, BM-12 fdc58a07a, BM-08 9a11c5743, BM-09 71b0f1bd9, BM-10 f99e24314 (22 files, +1025/-28).
+
+- BM-01 (16260737d): `src/lib/alpaca.ts` (failed asset read leaves the symbol out of `getEquityTradability`), contract comments in `src/lib/robinhood.ts` and `src/lib/types.ts`, and all four consumers: `src/lib/strategy-execution.ts` (missing entry throws the retryable-marked error before any status write; the card stays proposed and the route edges answer 409 placement_not_confirmed), `src/lib/strategy.ts` (planning site: audit + sell-to-fund exclusion + row dropped from the run; placement site: audit + honest error entry in the run's chosen evidence, no blocked row or notification), `src/lib/synthetic-stops.ts` (missing entry held back through `auditSyntheticStopError`, so the owner is told).  Explicit `{ tradable: false }` blocks exactly as before at every site.
+- BM-02 (070d05a62): `src/lib/order-replacement.ts` wraps the initial order-listing read in `markReplacementError` then rethrow, so a failed listing fails the row instead of leaving a `cancel_requested` row the pump later completes without the live typed confirmation.
+- BM-05 (a0c435bae): `src/lib/broker-protective-stops.ts` books a partial fill (`hadExecutedFill` + `deleteAndBookBrokerStopFill`) on the pending_cancel retry and cancel-on-close paths, like the sibling cancel paths; the retry also defers the symbol's same-call re-placement the way its catch branch already does.
+- BM-12 (fdc58a07a): `src/lib/alpaca.ts` `reconcileCanceledOrder` returns the broker's just-read terminal state lower-cased (Tradier style) and `cancelEquityOrder` passes the reconciled result through its normalizer untouched (the re-can would have made the fix a no-op).  REST and MCP-success branches keep the honest cancel_requested acknowledgement.  Nothing under src/, app/ or ios/ branches on the literal value from this function: the order_replacements `cancel_requested` strings are the replacement state machine's own row statuses and `cancel_result` is stored opaque, existence-checked only.
+- BM-08 (9a11c5743): migrations 114 and 115 in `src/lib/db.ts` add `idx_fill_events_account_broker_order` and `idx_fill_events_user_proposal` (each its own named step, IF NOT EXISTS).
+- BM-09 (71b0f1bd9): migration 116 adds `idx_trade_proposals_user_account_ref`; the `loadOrderRoleContexts` narrowing to an IN list is deliberately deferred (task scope: index only).
+- BM-10 (f99e24314): `src/lib/fill-reconciliation.ts` `convergePlacedProposals` orders the window newest-first (`COALESCE(placed_at, created_at) DESC, created_at DESC`); NULL placed_at (legacy rows) falls back to created_at and stays examinable.
+- Tests: `test/alpaca-gateway-broker-verdicts.test.ts` (new), `test/trade-proposals-ref-index.test.ts` (new), `test/proposal-convergence-window.test.ts` (new), plus extensions to `test/placement-reconcile.test.ts`, `test/synthetic-stops.test.ts`, `test/order-position-invariant-lanes.test.ts`, `test/account-questionnaire-run-loop.test.ts`, `test/robinhood-orders-error-throws.test.ts`, `test/order-replacement.test.ts`, `test/broker-protective-stops.test.ts`, `test/fill-events-dedupe-index.test.ts`, `test/alpaca-mcp.test.ts` (one pinned literal updated to the fixed behavior).
+
+## 3.  Decisions & Trade-offs
+
+- BM-01, placement site: a lookup-failed symbol gets an honest `status: "error"` entry in the run's `proposals` (precedent: the decision-receipt-persistence failure at strategy.ts:5061) instead of vanishing, so the run's chosen evidence does not count the symbol as a passed name.  One line reverses it if the coordinator prefers a silent skip.
+- BM-01, planning site: a lookup-failed opening also raises no sell-to-fund funding sell (its tradability is unknown), and the row is dropped from the run's pipeline entirely rather than blocked at placement, per the report's Fix.
+- BM-01: the thrown approval-lane error carries the `safe to retry` marker the route-edge classifier (`classifyPlacementOutcomeKind`) already recognises, matching the sibling pre-claim read failures; the sibling API-routes PR's 409 placement_not_confirmed catch classifies it retryable (verified against reports/backend-api.md BA-01).
+- BM-12: the report's literal Fix (reconcileCanceledOrder only) would have been a no-op, because cancelEquityOrder's trailing normalizer re-canned every object result; the minimal companion passes the reconciled result through untouched while REST and MCP-success stay canned.
+- BM-08/BM-09 EXPLAIN tests run ANALYZE first: production keeps sqlite_stat1 fresh through the scheduled maintenance pass, and only with stats does the planner weigh selectivity over sort-avoidance; without stats SQLite prefers the sort-avoiding prefix index.  Versions 114/115/116 are the next free numbers in this lane's history (105 stays unused per the v107 comment); the coordinator should renumber at squash if a sibling lane lands migrations first.
+- BM-10 uses COALESCE rather than the report's bare `placed_at DESC` so legacy NULL rows remain examinable, per task guidance.
+- Held for the owner, untouched: BM-03 (Robinhood cost-basis marker; report-only answer below), BM-04 (health auto-halt count), BM-06 (ambiguous cancel retry), BM-07 (Tradier stale placing across sessions), BM-11 (plain buy that closes a short), plus everything under the report's Controversial and Deliberately-not-reported sections.
+
+## 4.  Verification State
+
+Per WORKER-RULES: never the full npm test, no build, no production calls; Node v22 locally (the known cpuprofile-summary Node-22 failure does not apply to any file run here).
+
+- Baseline at 7d23d30d6: `npx vitest run` over the 15 tradability-related files: 15 files, 180 tests passed.
+- BM-01: new/extended cases run green; mutation proof (source edits stashed to base) failed for the Alpaca adapter case and all four consumer cases, passed for the explicit-false controls.  Touched-module verification: 27 files, 397 tests passed (every test file referencing getEquityTradability, listed in the commit).
+- BM-02: `npx vitest run test/order-replacement.test.ts` (31 tests) green; the new case fails on unfixed source (pump would send the cancel).
+- BM-05: `npx vitest run test/broker-protective-stops.test.ts` (76 tests) green; both new cases fail on unfixed source (missing fill event; on the retry path the unfixed code also immediately re-places off the stale position snapshot).
+- BM-12: `npx vitest run test/alpaca-gateway-broker-verdicts.test.ts test/alpaca-order-mapping.test.ts test/alpaca-paper-gateway-feed.test.ts test/mobile-order-cancel.test.ts test/alpaca-mcp.test.ts test/orders-cancel-dust-risk-route.test.ts` (45 tests) green; the two reconcile cases fail on unfixed source (state cancel_requested).  The existing alpaca-mcp anti-REST-cancel case pinned the old canned state and was updated to the fixed `canceled` with its no-REST-cancel intent intact.
+- BM-08: `npx vitest run test/fill-events-dedupe-index.test.ts test/fill-events-no-proposal-unique-index.test.ts test/db-migration-old-schema.test.ts` (16 tests) green; the EXPLAIN cases fail without the indexes.
+- BM-09: `npx vitest run test/trade-proposals-ref-index.test.ts test/order-role.test.ts test/order-provenance.test.ts test/order-provenance-guard.test.ts test/dashboard-order-role-api.test.ts test/db-migration-old-schema.test.ts` (63 tests) green; unfixed source shows SCAN trade_proposals.
+- BM-10: `npx vitest run test/proposal-convergence-window.test.ts test/pending-fill-reconcile-refire.test.ts test/fill-events-dedupe-index.test.ts` (16 tests) green; unfixed source starves the new row (no lookups).
+After every finding: `npx tsc --noEmit` clean; `npx eslint` on the changed files reported 0 errors (warnings are the repo's pinned no-explicit-any/unused-vars backlog; none on lines this lane added); `node scripts/copy-rules-lint.mjs` on the touched directories shows only the pre-existing backlog (base-commit files already flagged).
+
+## 5.  Next Steps & Blockers
+
+- Coordinator: review the seven commits, squash, and push; open the PR through the relay if the wave lands as one.  Nothing here merges itself and no CI was dispatched (worker lane never pushes).
+- Renumber migrations 114/115/116 at squash if a sibling audit lane adds versions first (the v107 comment's skip hazard).
+- Pairing: BM-01's thrown approval error is designed for the sibling approve-route PR's 409 placement_not_confirmed catch (backend-api.md BA-01, lane zc-4727); land them together or the approve route keeps answering 400 bad_request for these throws.
+- Deferred follow-ups recorded on the issue: the loadOrderRoleContexts IN-list narrowing (BM-09's second half), and the owner decisions the report holds (BM-03 marker, BM-04 count, BM-06 retry, BM-07 session state, BM-11 semantics).
+
+## 6.  Zero-Code Findings (BM-03, report-only)
+
+Question: does the Robinhood protective-exit path (synthetic stops and the stop monitor) size its exit orders in dollars or in shares, and what would happen to a protective exit if positions carried marketValueSource: "cost_basis" during a quote outage?
+
+Answer: the protective exits are sized in SHARES, and a cost_basis marker would change nothing about them on the code as it stands.  The stop monitor derives the exit quantity from the position's share count, never from money: `src/lib/synthetic-stops.ts:936` (`qty = Math.min(positionQty, Math.max(positionQty - effectiveCoveredQty, 0))`) feeds the exit proposal's `quantity` at `:945-948`, and `resolveProtectiveExitRouting` (`:944`) uses the quote only to anchor an extended-hours marketable-limit price, never to size.  The broker-held stop lane is share-based the same way (`src/lib/broker-protective-stops.ts` sizes placements and right-sizes against `desiredStopQuantity` from position quantity, e.g.  `:1093-1094`).
+`marketValueSource` is read in exactly one place in the codebase: `src/lib/order-position-invariant.ts:253`, which marks `marketValuePriced: false` and leads the DOLLAR-order guards (`:309-320` dollar buy against a short, `:398-404` dollar exit) to refuse as retryable position_unverified.  The protective-exit paths never read it, so adding the marker (BM-03's Fix) would not block, resize or delay a protective exit.  During a quote outage the monitor's exit does not fire for lack of a price, not for sizing: `priceFor` (`synthetic-stops.ts:745-749`) returns undefined without a positive price and the tick continues at `:761-762`; the outage fallback (`:735-743`) substitutes the stop row's own `lastPrice` DB cache so protection keeps evaluating off the last known price, with the marketable-limit anchor degrading to the composite price (`exitQuoteFor`, `:754-759`).
+The only place cost-basis valuations could touch a protective exit is indirect: the advisory risk gate `evaluateTradeProposal` (`synthetic-stops.ts:976-988`) receives the positions and computes `estimatedNotional: qty * price` (`:982`), so skewed position values feed exposure-cap arithmetic there.  That gate cannot resize the exit; it either passes or blocks with a synthetic_stop_blocked audit row while the stop stays armed for the next tick.  The dollar-sized hazards BM-03 describes live in the manual/strategy dollar-order paths, which is exactly where the invariant's marker would fire once Robinhood sets it.
+
+## 7. Follow-ups recorded after the Kody review round (2026-12-05)
+
+- Expression index for the convergence sweep ordering (`CREATE INDEX ... (user_id, account_number, status, COALESCE(placed_at, created_at) DESC)`, Kody thread 4809518896):  declined for this PR.  The sweep is bounded (100 newest + 100 oldest examined per pass) and runs every 10 minutes per account, so the unindexed sort over the account's `placed` rows is bounded work; an expression-index migration 117 late in review is churn the finding does not justify yet.  If a production account accumulates a very large stuck-`placed` set, add the expression index (or a keyset cursor) as its own finding.
+- `loadOrderRoleContexts` IN-list narrowing (BM-09's second half) stays deferred as recorded above.

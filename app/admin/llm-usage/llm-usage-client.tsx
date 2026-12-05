@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback } from "react";
 import { Btn, Card, Select, Segmented, Stat, Toggle } from "../../console/ui/primitives";
 import { llmUsageContextLabel } from "../../ui/llm-usage-labels";
 import { describeProbeNetworkError, describeProbeStatus, type ProbeErrorDescription } from "../lib/probe-error";
+import { SENTENCE_GAP } from "../../console/lib/format";
 import { aggregateUsageByModel, displayModelName, type ModelUsageAggregate } from "./model-merge";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -518,7 +519,7 @@ export function LlmUsageClient({
           {filteredEstimatedCalls > 0 && (
             <div className="con-tile text-[length:var(--con-fs-xs)] leading-relaxed text-[color:var(--con-muted)]">
               An asterisk marks a cost this app priced from its own model price table rather than a
-              charge the provider reported.  OpenRouter returns the amount it charged on every
+              charge the provider reported.{SENTENCE_GAP}OpenRouter returns the amount it charged on every
               response, so those lines are the real figure; direct-provider calls and calls recorded
               before cost reporting was stored are priced from the table and can drift from the
               provider&rsquo;s invoice.

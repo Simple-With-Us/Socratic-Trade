@@ -904,7 +904,13 @@ export function ServerMetricsClient() {
               {/* The chart component itself requires 2+ points. Guarding on `> 0` rendered an
                   unexplained empty frame for a single-sample series. */}
               {metrics && metrics.cpu.length >= 2 ? (
-                <SparklineChart points={metrics.cpu} yMax={100} stroke="var(--con-accent)" fill="var(--con-accent)" />
+                <SparklineChart
+                  points={metrics.cpu}
+                  yMax={100}
+                  stroke="var(--con-accent)"
+                  fill="var(--con-accent)"
+                  label="CPU usage over the last hour"
+                />
               ) : (
                 <div className="flex h-full items-center justify-center text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
                   {metrics && metrics.cpu.length === 1
@@ -932,6 +938,7 @@ export function ServerMetricsClient() {
                   seriesB={metrics.networkTx}
                   labelA="Rx (Inbound)"
                   labelB="Tx (Outbound)"
+                  label="Network bandwidth"
                   formatValue={formatBandwidth}
                 />
               ) : (
@@ -1016,7 +1023,20 @@ export function ServerMetricsClient() {
 }
 
 // ── SVG Sparkline Chart ───────────────────────────────────────────────────────
-function SparklineChart({ points, yMax, stroke, fill }: { points: MetricPoint[]; yMax?: number; stroke: string; fill: string }) {
+export function SparklineChart({
+  points,
+  yMax,
+  stroke,
+  fill,
+  label
+}: {
+  points: MetricPoint[];
+  yMax?: number;
+  stroke: string;
+  fill: string;
+  /** Spoken by assistive technology in place of the drawing. */
+  label: string;
+}) {
   const gradId = useId();
   if (points.length < 2) return null;
   const values = points.map(p => p.value);
@@ -1041,7 +1061,7 @@ function SparklineChart({ points, yMax, stroke, fill }: { points: MetricPoint[];
   const areaD = `${pathD} L ${padding + (pointsCount - 1) * xScale},${height - padding} L ${padding},${height - padding} Z`;
 
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-full overflow-visible">
+    <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-full overflow-visible" role="img" aria-label={label}>
       <defs>
         <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor={fill} stopOpacity="0.25" />
@@ -1063,17 +1083,20 @@ function SparklineChart({ points, yMax, stroke, fill }: { points: MetricPoint[];
 }
 
 // ── SVG Dual Line Chart ────────────────────────────────────────────────────────
-function DualLineChart({
+export function DualLineChart({
   seriesA,
   seriesB,
   labelA,
   labelB,
+  label,
   formatValue
 }: {
   seriesA: MetricPoint[];
   seriesB: MetricPoint[];
   labelA: string;
   labelB: string;
+  /** Name of the measured quantity; the two series names are appended to it. */
+  label: string;
   formatValue: (v: number) => string;
 }) {
   if (seriesA.length < 2 || seriesB.length < 2) return null;
@@ -1111,7 +1134,12 @@ function DualLineChart({
         </span>
       </div>
       <div className="flex-1 h-36 mt-2">
-        <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-full overflow-visible">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="w-full h-full overflow-visible"
+          role="img"
+          aria-label={`${label}: ${labelA} and ${labelB} over time`}
+        >
           {/* Grid lines */}
           <line x1={padding} y1={padding} x2={width - padding} y2={padding} stroke="var(--con-line)" strokeWidth={0.5} strokeDasharray="3" />
           <line x1={padding} y1={height / 2} x2={width - padding} y2={height / 2} stroke="var(--con-line)" strokeWidth={0.5} strokeDasharray="3" />

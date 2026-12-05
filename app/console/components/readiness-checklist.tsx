@@ -10,7 +10,7 @@ import Link from "next/link";
 import { ArrowRight, Check, Circle, ListChecks } from "lucide-react";
 import type { DashboardSnapshot } from "../../dashboard-types";
 import { deriveReadinessChecklist, type ReadinessStep } from "../lib/derive";
-import { Card } from "../ui/primitives";
+import { Btn, Card } from "../ui/primitives";
 
 function StepRow({ step, isNext }: { step: ReadinessStep; isNext: boolean }) {
   const body = (
@@ -90,13 +90,9 @@ export function ReadinessChecklistHero({
           </span>
         }
         action={
-          <button
-            type="button"
-            className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)] hover:text-[color:var(--con-muted)]"
-            onClick={() => setDismissedReady(true)}
-          >
+          <Btn size="sm" variant="ghost" onClick={() => setDismissedReady(true)}>
             Dismiss
-          </button>
+          </Btn>
         }
       >
         <p className="text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">

@@ -537,7 +537,6 @@ const ROIC_TRANSCRIPT_RETRY_WAIT_CAP_MS = 5_000;
 // A long transcript Retry-After must not sleep the walk and must not open the
 // shared quote lane. This map only skips later transcript calls for that key.
 declare global {
-  // eslint-disable-next-line no-var
   var __socraticRoicTranscriptHoldUntil: Map<string, number> | undefined;
 }
 const roicTranscriptHoldUntil: Map<string, number> =
