@@ -303,6 +303,7 @@ print("%s|%s|%s" % (pl.get("ref") or "", pl.get("after") or "", pl.get("before")
     fi
     if [ "$DELIVERY_RC" -ne 0 ]; then
       log "error: latch evaluator exited ${DELIVERY_RC} for delivery ${DELIVERY_ID}; not nudging Coolify"
+      log "$DELIVERY_OUT"
       exit 1
     fi
     SELECTED_DELIVERY="$DELIVERY_ID"

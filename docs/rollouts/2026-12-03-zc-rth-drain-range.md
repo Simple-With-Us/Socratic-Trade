@@ -119,6 +119,19 @@ npx tsc --noEmit                                                      # exit 0, 
 
 Where the proof window opens was checked by hand with a scripted clock (stubs for `date`, `sleep`, `npx`, `curl` and `gh`, no network): the latch stub advanced the clock by 200 s on each of its three calls, the health probe never moved, and the window was 1000 s.  The first-pass script gave up 400 s after its nudge while logging `after 1000s`; the second-pass script waited the full 1000 s and logged the same elapsed time.  As in the first pass, the full `npm test`, `npm run build` and the whole-repo `npm run lint` were not run, and nothing was exercised against the real GitHub API, Coolify or production.
 
+Fourth pass (2026-12-05 UTC, during review):  CI's `verify-ops-scripts` job failed the head with ShellCheck SC2034: the per-delivery latch evaluation captured its output into `DELIVERY_OUT` and never used it.  The variable is now logged on that evaluation's hard-error path, the same treatment the pending-range evaluation gives `NOOP_OUT`, so a latch that exits unexpectedly prints its own words before the job fails.  The inclusive-boundary question Sentry raised on this PR is answered in review rather than in code: deliveries are walked newest first, so the push that produced the serving revision is reached only when nothing newer in the list carries the runtime change (it sits more than 30 deliveries back, or it was itself a redelivery), replaying that delivery is accepted as the last-resort nudge, and if Coolify does not move, the proof loop fails the job after its window exactly as it would for any accepted redelivery.  Follow-up, recorded and left open: the delivery list reads the newest 30 entries without pagination, so on a day busy enough to hold 30 or more `main` pushes the runtime delivery could fall off the list; lever 1 cannot be exercised against the real endpoint without the owner credential (OPS-1150), so the pagination fix belongs with the first real run.
+
+Verification (fourth pass):
+
+```
+npx vitest run test/rth-deploy-drain.test.ts                          # 16 passed (16)
+bash -n scripts/rth-deploy-drain.sh                                   # ok
+grep -nP '[^\x00-\x7F]' scripts/rth-deploy-drain.sh                   # no output
+npx tsc --noEmit                                                      # exit 0, no errors
+```
+
+ShellCheck is not installed on this host, so the CI job stays authoritative for the shell lint.  As in every earlier pass, the full `npm test`, `npm run build` and the whole-repo `npm run lint` were not run, and nothing was exercised against the real GitHub API, Coolify or production.
+
 ### Next Steps & Blockers
 
 - The drain still has no working deployment credential, and that is credential administration, the owner's task on OPS-1150.  The Dec 3 findings, none of them addressed here: lever 1 needs `GH_PAT` with `admin:repo_hook`, `COOLIFY_DEPLOY_WEBHOOK_URL` is unset, and lever 3's `COOLIFY_DEPLOY` answers 401.  Until one lever works, every scheduled run that has a runtime change to deliver ends in exit 1 without deploying: `could not nudge Coolify` when no lever accepts the nudge, or the proof loop's `the deploy did not land` when one accepts it and production never moves.  The proof loop has therefore never run against production, and its 1500 s window has never been measured against a real build.
