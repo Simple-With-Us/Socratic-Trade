@@ -54,7 +54,7 @@ jobs:
                 ;;
             esac
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Gitleaks must see full history: a secret added and removed in an
           # earlier PR commit must remain scannable, as must scheduled history.
@@ -99,8 +99,8 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           MERGE_GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
           MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          PUSH_BEFORE: ${{ github.before }}
-          PUSH_AFTER: ${{ github.after }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
         run: |
           set -euo pipefail
           gitleaks version
@@ -121,7 +121,15 @@ jobs:
               [ -n "${base_sha}" ] && [ -n "${MERGE_GROUP_HEAD:-}" ] || range=""
               ;;
             push)
-              if [ -z "${PUSH_BEFORE:-}" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              # Both ends have to be real commits in this checkout.  A branch
+              # deletion sends an all-zero "after", and a force-push can send a
+              # "before" that no ref reaches any more, so git log would exit 128
+              # and the job would scan nothing.  Either case scans full history.
+              zero="0000000000000000000000000000000000000000"
+              if [ -z "${PUSH_BEFORE:-}" ] || [ -z "${PUSH_AFTER:-}" ] \
+                || [ "$PUSH_BEFORE" = "$zero" ] || [ "$PUSH_AFTER" = "$zero" ] \
+                || ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null \
+                || ! git cat-file -e "${PUSH_AFTER}^{commit}" 2>/dev/null; then
                 range=""
               else
                 range="${PUSH_BEFORE}..${PUSH_AFTER}"
@@ -141,6 +149,10 @@ jobs:
           # line / commit / fingerprint) and then delete the report, so
           # no secret value can reach a job log or an artifact even if
           # redaction ever regressed.
+          if [ "$EVENT" = "push" ] && [ -z "$range" ]; then
+            echo "::warning::gitleaks is scanning FULL HISTORY on a push instead of the changed commit range. The before/after SHAs were empty, all-zero or unreachable (a branch deletion or a force-push) - check that PUSH_BEFORE/PUSH_AFTER use github.event.before / github.event.after, not github.before / github.after (those are not github-context properties, so they expand to empty and silently blind the scanner to new leaks)."
+          fi
+
           report="${RUNNER_TEMP:-/tmp}/gitleaks-report.json"
           rm -f "$report"
 

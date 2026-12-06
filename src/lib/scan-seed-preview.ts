@@ -88,7 +88,6 @@ type RecoveryEntry = {
 };
 
 declare global {
-  // eslint-disable-next-line no-var
   var __socraticScanSeedPreviewRecoveries: Map<string, RecoveryEntry> | undefined;
 }
 

@@ -17,11 +17,13 @@ import { cx, fmtExact, fmtMoney, fmtPct, fmtQty, fmtSignedMoney, paperDelayNote,
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { Ago, Btn, Card, Chip, Dash, Empty, SignedText, type ChipTone } from "../ui/primitives";
+import { OrderRowActions } from "./order-row-actions";
 import { SymbolButton } from "../ui/symbol-drilldown";
 import { CancelOrderSheet } from "./cancel-sheet";
 import { ReplaceMarketSheet } from "./replace-market-sheet";
 import { DEEP_LINK_FOCUS_CLASS, readSymbolQuery, scrollDeepLinkTarget, symbolElementId } from "../lib/deep-link-focus";
 import { useIsDesktopConsole } from "../lib/use-media-query";
+import { useNow } from "../lib/use-now";
 import {
   closingOrderPnl,
   deriveOpenOrders,
@@ -162,43 +164,6 @@ function OrderPriceInfo({ view }: { view: ReturnType<typeof deriveOrderRowView> 
 /** Replace/Cancel buttons, shared by the table row and the mobile card. The
  *  max-lg bump gives the ~26px desktop buttons a ~40px tap target below the
  *  lg breakpoint — the width the mobile card list takes over at. */
-function OrderRowActions({
-  view,
-  onReplace,
-  onCancel
-}: {
-  view: ReturnType<typeof deriveOrderRowView>;
-  onReplace: () => void;
-  onCancel: () => void;
-}) {
-  return (
-    <div className="flex justify-end gap-1.5 whitespace-nowrap">
-      {view.showReplace && (
-        <Btn
-          size="sm"
-          variant="outline"
-          disabled={!view.replaceEnabled}
-          onClick={onReplace}
-          title={view.replaceTitle}
-          className="max-lg:min-h-10"
-          align="right"
-        >
-          Replace at market
-        </Btn>
-      )}
-      <Btn
-        size="sm"
-        variant="dangerOutline"
-        onClick={onCancel}
-        title="Ask the broker to cancel this order.  Risk-reducing — allowed even while the system is stopped; fills that already happened stand."
-        className="max-lg:min-h-10"
-        align="right"
-      >
-        Cancel
-      </Btn>
-    </div>
-  );
-}
 
 const STATE_TONE: Record<string, ChipTone> = {
   filled: "pos",
@@ -306,12 +271,9 @@ function OrdersPageInner() {
   const [replaceRow, setReplaceRow] = useState<OpenOrderRow | null>(null);
   const [cancelRow, setCancelRow] = useState<OpenOrderRow | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  // Ages advance between the 15s snapshot polls.
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const interval = setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => clearInterval(interval);
-  }, []);
+  // Ages advance between the 15s snapshot polls, and keep advancing while the polls fail
+  // (ST-4725 WC-04).
+  const nowMs = useNow(30_000);
 
   const rows = useMemo(
     () => (snapshot ? deriveOpenOrders(snapshot.orders ?? [], snapshot.policy, new Date(nowMs)) : []),

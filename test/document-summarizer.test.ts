@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, it, expect, beforeEach } from "vitest";
 import {
   insertDocumentAbstract,
   getDocumentAbstractsForTicker,
@@ -12,7 +15,26 @@ import {
   tradeHighlightChunksFromText
 } from "../src/lib/rag/document-summarizer";
 import { hashContent } from "../src/lib/rag/chunk";
-import { getDb } from "../src/lib/db";
+import { getDb, resetDbForTesting } from "../src/lib/db";
+
+// This file owns its database: a fresh temp SQLite file per run, the way the rest of the suite does it.  Without it the file opened the checkout's real data/app.db, deleted every document_abstracts row in it and wrote test rows there, and its outcome depended on whatever DATABASE_URL a previous file in the single worker had left behind (ST-4729).  Captured before this file changes anything, restored after it finishes.
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+afterAll(() => {
+  // Drop the connection to this file's temp database before the worker moves
+  // on, so nothing after us opens a file that is about to be irrelevant.
+  resetDbForTesting();
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
+
+beforeAll(() => {
+  process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-document-summarizer-${randomUUID()}.db`)}`;
+  // getDb memoizes its connection, so a connection opened before this file set
+  // DATABASE_URL would keep pointing at the old path.  Drop it so the next
+  // getDb() opens the temp file (test/enrichment-coverage-persistence.test.ts
+  // is the pattern).
+  resetDbForTesting();
+});
 
 describe("Document Abstracts & Summarizer", () => {
   beforeEach(() => {

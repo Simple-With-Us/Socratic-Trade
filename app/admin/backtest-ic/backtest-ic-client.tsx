@@ -146,10 +146,10 @@ function BacktestResult({ result }: { result: BacktestIcResponse }) {
           <table className="w-full text-left text-[length:var(--con-fs-xs)]">
             <thead className="text-[color:var(--con-faint)]">
               <tr>
-                <th className="py-1 font-medium">Factor</th>
-                <th className="py-1 font-medium">Current</th>
-                <th className="py-1 font-medium">Suggested</th>
-                <th className="py-1 font-medium">Gated</th>
+                <th scope="col" className="py-1 font-medium">Factor</th>
+                <th scope="col" className="py-1 font-medium">Current</th>
+                <th scope="col" className="py-1 font-medium">Suggested</th>
+                <th scope="col" className="py-1 font-medium">Gated</th>
               </tr>
             </thead>
             <tbody>
@@ -219,9 +219,9 @@ function IcTable({ rows }: { rows: FactorIcRow[] }) {
       <table className="w-full text-left text-[length:var(--con-fs-xs)]">
         <thead className="text-[color:var(--con-faint)]">
           <tr>
-            <th className="py-1 font-medium">Factor</th>
-            <th className="py-1 font-medium">IC</th>
-            <th className="py-1 font-medium">n</th>
+            <th scope="col" className="py-1 font-medium">Factor</th>
+            <th scope="col" className="py-1 font-medium">IC</th>
+            <th scope="col" className="py-1 font-medium">n</th>
           </tr>
         </thead>
         <tbody>

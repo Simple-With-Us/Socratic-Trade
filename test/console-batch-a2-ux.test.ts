@@ -54,18 +54,39 @@ describe("Icon-only watchlist actions have accessible names (ST-4650 A2.5)", () 
   });
 });
 describe("Root error screens (ST-4650 A2.6)", () => {
-  it("app/error uses fixed copy, keeps the digest, and links back to the console", () => {
+  it("app/error uses fixed copy, keeps the digest, announces itself, and picks the recovery link by path (ST-4724)", () => {
     expect(APP_ERROR).not.toContain("error.message");
     expect(APP_ERROR).toContain("error.digest");
-    expect(APP_ERROR).toContain("Back to console");
-    expect(APP_ERROR).toContain('href="/console"');
-    expect(APP_ERROR).toContain("Try again");
+    expect(APP_ERROR).toContain("Something Went Wrong");
+    expect(APP_ERROR).toContain("tabIndex={-1}");
+    expect(APP_ERROR).toContain("headingRef.current?.focus()");
+    expect(APP_ERROR).toContain("usePathname");
+    expect(APP_ERROR).toContain("Try Again");
+    // The console stays the default exit, and an admin path keeps the operator in the admin tree.
+    expect(APP_ERROR).toContain("Back to Console");
+    expect(APP_ERROR).toContain('startsWith("/admin") ? "/admin" : "/console"');
+    expect(APP_ERROR).toContain("Back to Admin");
   });
   it("app/global-error uses fixed copy, keeps the digest, and links back to the console", () => {
     expect(GLOBAL_ERROR).not.toContain("error.message");
     expect(GLOBAL_ERROR).toContain("error.digest");
+    expect(GLOBAL_ERROR).toContain("Something Went Wrong");
     expect(GLOBAL_ERROR).toContain("Back to console");
     expect(GLOBAL_ERROR).toContain('href="/console"');
     expect(GLOBAL_ERROR).toContain("Try again");
+  });
+});
+describe("Admin error boundary (ST-4724)", () => {
+  const ADMIN_ERROR = read("app/admin/error.tsx");
+  it("keeps the fixed copy and the digest, announces itself, and stays inside the admin tree", () => {
+    expect(ADMIN_ERROR).not.toContain("error.message");
+    expect(ADMIN_ERROR).toContain("error.digest");
+    expect(ADMIN_ERROR).toContain("Something Went Wrong");
+    expect(ADMIN_ERROR).toContain("tabIndex={-1}");
+    expect(ADMIN_ERROR).toContain("headingRef.current?.focus()");
+    expect(ADMIN_ERROR).toContain("Sentry.captureException(error)");
+    expect(ADMIN_ERROR).toContain("Try Again");
+    expect(ADMIN_ERROR).toContain('href="/admin"');
+    expect(ADMIN_ERROR).not.toContain('href="/console"');
   });
 });

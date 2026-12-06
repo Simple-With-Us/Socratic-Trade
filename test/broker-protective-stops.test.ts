@@ -288,6 +288,71 @@ describe("reconcileBrokerProtectiveStops", () => {
     expect(gw.placed).toHaveLength(1); // still no second (orphaning) placement
   });
 
+  // ST-4728 BM-05: a successful cancel doesn't mean nothing filled first — a stop can partially
+  // execute before the cancel reaches the broker and the broker still accepts the cancel for the
+  // remainder. Both the pending_cancel retry and cancel-on-close must book that executed quantity
+  // (the sibling teardown paths already do), or the fill never reaches fill_events/P&L.
+  const partialFillOrder = (): EquityOrder[] => [
+    {
+      id: "ord-1",
+      symbol: "AAPL",
+      side: "sell",
+      type: "stop_market",
+      state: "partially_filled",
+      quantity: 10,
+      filledQuantity: 4,
+      averagePrice: 91,
+      createdAt: new Date().toISOString()
+    }
+  ];
+
+  it("the pending_cancel retry books a partial fill instead of dropping it when its cancel succeeds (ST-4728 BM-05)", async () => {
+    await reconcileBrokerProtectiveStops({ userId: "local", policy: rhPolicy("PS-BM05-RETRY"), accountNumber: "PS-BM05-RETRY", gateway: gw, positions: [longPos("AAPL", 10, 100)], executionMode: "broker/live", running: true });
+    expect(gw.placed).toHaveLength(1);
+    // The position grew to 12 (mismatch → cancel-then-replace) but the cancel FAILS → the row is
+    // stuck as pending_cancel with the feature still ENABLED (so the disabled-teardown section,
+    // which already books fills, stays out of the way and section 1 owns the retry).
+    gw.failCancel = true;
+    await reconcileBrokerProtectiveStops({ userId: "local", policy: rhPolicy("PS-BM05-RETRY"), accountNumber: "PS-BM05-RETRY", gateway: gw, positions: [longPos("AAPL", 12, 100)], executionMode: "broker/live", running: true });
+    expect(listBrokerProtectiveStops("PS-BM05-RETRY", "local")).toMatchObject([{ status: "pending_cancel" }]);
+    // The retry's cancel SUCCEEDS, and the caller's order-list snapshot shows the stop partially
+    // filled: the stop sold 4 shares before the cancel landed, and the broker accepted the cancel
+    // for the remainder.
+    gw.failCancel = false;
+    const retried = await reconcileBrokerProtectiveStops({
+      userId: "local", policy: rhPolicy("PS-BM05-RETRY"), accountNumber: "PS-BM05-RETRY",
+      gateway: gw, positions: [longPos("AAPL", 12, 100)], executionMode: "broker/live", running: true,
+      orders: partialFillOrder()
+    });
+    expect(gw.cancelled).toEqual(["ord-1"]);
+    // The row is gone AND the 4 executed shares are booked, not dropped.
+    expect(listBrokerProtectiveStops("PS-BM05-RETRY", "local")).toHaveLength(0);
+    const fills = listFillEvents("PS-BM05-RETRY", undefined, 50, "local").filter((fill) => fill.brokerOrderId === "ord-1");
+    expect(fills).toHaveLength(1);
+    expect(fills[0]).toMatchObject({ symbol: "AAPL", side: "sell", quantity: 4, price: 91, status: "filled", raw: { brokerHeldProtectiveStop: true } });
+    // The fill moved the position after `positions` was fetched, so the same-call replacement is
+    // deferred (same recovery semantics as a filled-order pending_cancel recovery).
+    expect(retried.placed).toBe(0);
+    expect(retried.filledRecoverySymbols).toEqual(["AAPL"]);
+  });
+
+  it("cancel-on-close books a partial fill instead of dropping it when its cancel succeeds (ST-4728 BM-05)", async () => {
+    await reconcileBrokerProtectiveStops({ userId: "local", policy: rhPolicy("PS-BM05-CLOSE"), accountNumber: "PS-BM05-CLOSE", gateway: gw, positions: [longPos("AAPL", 10, 100)], executionMode: "broker/live", running: true });
+    expect(gw.placed).toHaveLength(1);
+    // The position closed while the stop had partially executed; the caller's snapshot shows it.
+    const r = await reconcileBrokerProtectiveStops({
+      userId: "local", policy: rhPolicy("PS-BM05-CLOSE"), accountNumber: "PS-BM05-CLOSE",
+      gateway: gw, positions: [], executionMode: "broker/live", running: true,
+      orders: partialFillOrder()
+    });
+    expect(r.cancelled).toBe(1);
+    expect(listBrokerProtectiveStops("PS-BM05-CLOSE", "local")).toHaveLength(0);
+    const fills = listFillEvents("PS-BM05-CLOSE", undefined, 50, "local").filter((fill) => fill.brokerOrderId === "ord-1");
+    expect(fills).toHaveLength(1);
+    expect(fills[0]).toMatchObject({ symbol: "AAPL", side: "sell", quantity: 4, price: 91, status: "filled" });
+    expect(r.filledRecoverySymbols).toEqual(["AAPL"]);
+  });
+
   it("ignores a synchronously REJECTED placement — no row, no placed count, symbol not advertised", async () => {
     // placeEquityOrder can resolve (not throw) with a terminal state AND an order id. Recording that
     // as a 'resting' row would (1) advertise the symbol via placedStopSymbols and suppress this

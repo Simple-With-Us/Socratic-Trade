@@ -1,5 +1,17 @@
 name: Cleanup Actions Caches
 
+# Daily prune plus the per-PR closed-event delete (IC-16 as corrected in review, then
+# 4809774080): setup-node's `cache: npm` (ci.yml verify-hosted, rth-deploy-latch.yml) saves
+# an entry keyed by the lockfile hash, and on a run whose exact key misses (a lockfile bump
+# before main re-saves) a pull_request run lands it on refs/pull/<n>/merge and a
+# merge-queue attempt lands it on a one-shot gh-readonly-queue/pr-<n>-<sha> ref that is
+# deleted after the attempt, so its entry can never be read again. The delete job
+# reclaims both classes when the PR closes -- option (a) of the two fixes offered:
+# PR merge-ref entries are reused by later runs of the same PR, so they are worth
+# keeping until close, and gating ci.yml's npm cache key (option (b)) would throw that
+# reuse away too while leaving nothing to reclaim the already-written queue entries.
+# scripts/prune-stale-actions-caches.py keeps the newest entry per (key prefix, ref),
+# so a closed PR's ref-scoped entries would never be reclaimed otherwise.
 on:
   pull_request:
     types: [closed]
@@ -17,48 +29,58 @@ concurrency:
 
 jobs:
   delete-pr-caches:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
     runs-on: ubuntu-latest
     steps:
-      - name: Ensure GitHub CLI is on PATH
-        shell: bash
-        run: |
-          set -euo pipefail
-          if command -v gh >/dev/null 2>&1; then
-            gh --version
-            exit 0
-          fi
-          # Pin gh CLI by version + sha256. Do not curl /releases/latest (mutable).
-          ver="2.76.2"
-          arch="$(uname -m)"
-          case "$arch" in
-            x86_64|amd64) arch=amd64; want=62544b0f3759bbf1155c0ac3d75838b5fe23d66dfb75cf8368f84fff8f82b93e ;;
-            aarch64|arm64) arch=arm64; want=a77f6d709c5100cda8e9bbb8d8b7143120121233d9102ba2f2bc254134db18dc ;;
-            *) echo "::error::unsupported arch $arch"; exit 1 ;;
-          esac
-          mkdir -p "$HOME/.local/bin" /tmp/gh-cli-pin
-          curl -fsSL "https://github.com/cli/cli/releases/download/v${ver}/gh_${ver}_linux_${arch}.tar.gz" \
-            -o "/tmp/gh-cli-pin/gh_${ver}_linux_${arch}.tar.gz"
-          echo "${want}  /tmp/gh-cli-pin/gh_${ver}_linux_${arch}.tar.gz" | sha256sum -c -
-          tar -xz -C /tmp/gh-cli-pin -f "/tmp/gh-cli-pin/gh_${ver}_linux_${arch}.tar.gz"
-          install -m 0755 "/tmp/gh-cli-pin/gh_${ver}_linux_${arch}/bin/gh" "$HOME/.local/bin/gh"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/gh" --version
-      - name: Delete every cache scoped to this PR's ref
+      - name: Delete this PR's merge-ref and merge-queue cache entries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
+          QUEUE_PREFIX: gh-readonly-queue/pr-${{ github.event.pull_request.number }}-
         run: |
           set -euo pipefail
-          echo "Deleting caches for ref ${PR_REF}..."
-          gh cache delete --all --ref "$PR_REF" --succeed-on-no-caches --repo "$REPO"
+          echo "Deleting cache entries on $PR_REF (if any):"
+          ids="$(gh cache list --repo "$REPO" --ref "$PR_REF" --limit 100 \
+            --json id --jq '.[].id' || true)"
+          while read -r id; do
+            [ -z "$id" ] && continue
+            echo "Deleting cache id $id"
+            gh cache delete "$id" --repo "$REPO" || echo "::warning::failed to delete cache $id (already gone?)"
+          done <<EOF
+          $ids
+          EOF
+          # The merge-queue class: gh-readonly-queue/pr-<n>-<sha> refs are one-shot (the ref is
+          # gone after the queue attempt, so its cache entry can never be read again), and the
+          # caches API filters by exact ref only, so the entries are found by listing and
+          # matching the ref prefix. Ids are parsed with python: rounded ids above 2^53 404 on
+          # delete.
+          echo "Deleting merge-queue cache entries under ${QUEUE_PREFIX}*:"
+          queue_ids="$(gh cache list --repo "$REPO" --limit 100 --json id,ref \
+            | QUEUE_PREFIX="$QUEUE_PREFIX" python3 -c '
+          import json, os, sys
+          try:
+              items = json.load(sys.stdin)
+          except Exception:
+              sys.exit(0)
+          prefix = os.environ["QUEUE_PREFIX"]
+          for item in items:
+              if isinstance(item, dict) and str(item.get("ref") or "").startswith(prefix):
+                  print(item.get("id") or "")')" || true
+          while read -r id; do
+            [ -z "$id" ] && continue
+            echo "Deleting cache id $id"
+            gh cache delete "$id" --repo "$REPO" || echo "::warning::failed to delete cache $id (already gone?)"
+          done <<EOF
+          $queue_ids
+          EOF
 
   prune-stale-caches:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Ensure GitHub CLI is on PATH
         shell: bash
         run: |

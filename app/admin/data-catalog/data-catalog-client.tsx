@@ -8,6 +8,7 @@ import {
   describeProbeStatus,
   type ProbeErrorDescription
 } from "../lib/probe-error";
+import { SENTENCE_GAP } from "../../console/lib/format";
 
 type CategoryId = string;
 
@@ -161,7 +162,7 @@ export function DataCatalogClient() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold">Data catalog & completeness</h1>
+          <h1 className="text-xl font-semibold">Data Catalog & Completeness</h1>
           <p className="mt-1 max-w-3xl text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">
             Every field the app uses, which sources can supply it (including retired/theoretical),
             live fill % for numbers and RAG/non-numeric corpus, and how the LLM actually sees the
@@ -219,9 +220,9 @@ export function DataCatalogClient() {
 
       {completeness && (
         <div className="rounded-control border border-[color:var(--con-line)] p-3">
-          <h2 className="text-sm font-semibold">RAG doc-type coverage (partial-safe)</h2>
+          <h2 className="text-sm font-semibold">RAG Doc-Type Coverage (Partial-Safe)</h2>
           <p className="mt-1 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
-            Score = share of universe tickers with ≥1 document of that type. Extra 10-Ks on one name
+            Score = share of universe tickers with ≥1 document of that type.{SENTENCE_GAP}Extra 10-Ks on one name
             do not push the score above 100%. {completeness.rag.llmNote}
           </p>
           <div className="mt-2 flex flex-wrap gap-2">
@@ -256,6 +257,7 @@ export function DataCatalogClient() {
       <div className="flex flex-wrap items-center gap-3">
         <input
           type="search"
+          aria-label="Filter fields"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           placeholder="Filter fields…"
@@ -348,9 +350,9 @@ export function DataCatalogClient() {
                           <table className="w-full min-w-[32rem] text-left text-[length:var(--con-fs-xs)]">
                             <thead>
                               <tr className="border-b border-[color:var(--con-line)] text-[color:var(--con-faint)]">
-                                <th className="py-1 pr-3 font-semibold">Source</th>
-                                <th className="py-1 pr-3 font-semibold">Status</th>
-                                <th className="py-1 font-semibold">Notes</th>
+                                <th scope="col" className="py-1 pr-3 font-semibold">Source</th>
+                                <th scope="col" className="py-1 pr-3 font-semibold">Status</th>
+                                <th scope="col" className="py-1 font-semibold">Notes</th>
                               </tr>
                             </thead>
                             <tbody>
@@ -392,7 +394,7 @@ export function DataCatalogClient() {
       })}
 
       <section className="rounded-control border border-[color:var(--con-line)] p-3">
-        <h2 className="text-sm font-semibold">All source registry</h2>
+        <h2 className="text-sm font-semibold">All Source Registry</h2>
         <p className="mt-1 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
           Active, scarce, opt-in, keyless, peer, computed, and retired — so agents do not re-enable
           FMP/Quiver by accident.

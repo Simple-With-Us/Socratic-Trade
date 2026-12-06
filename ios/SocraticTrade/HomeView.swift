@@ -789,12 +789,12 @@ private struct PerformanceOverviewCard: View {
                     )
                     MetricTile(
                         title: "Win Rate",
-                        value: AppFormat.percent(usesLiveMetrics ? performance.liveWinRate : performance.paperWinRate)
+                        value: AppFormat.percent(AccountMetrics.homeWinRate(performance, live: usesLiveMetrics))
                     )
                     MetricTile(
                         title: "Avg. Return",
                         value: AppFormat.percent(
-                            usesLiveMetrics ? performance.liveAverageReturnPct : performance.paperAverageReturnPct,
+                            AccountMetrics.homeAverageReturn(performance, live: usesLiveMetrics),
                             signed: true
                         )
                     )

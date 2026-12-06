@@ -126,6 +126,24 @@ exec "${REAL_GIT}" "\$@"
 SH
 chmod +x "${WORK}/shim/git"
 
+# A git shim that fails only for `git log`.  The gate's narrowing step runs
+# `git log` inside verify-deploy-sha.sh, which the watchdog calls; the shim
+# turns that into the gate's dedicated exit 6 and proves the watchdog fails a
+# run whose toolchain is broken instead of reading it as site-down.
+REAL_GIT="$(command -v git)"
+mkdir -p "${WORK}/shim-gatelog"
+cat > "${WORK}/shim-gatelog/git" <<SH
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = "log" ]; then
+    echo "fatal: simulated git log failure" >&2
+    exit 128
+  fi
+done
+exec "${REAL_GIT}" "\$@"
+SH
+chmod +x "${WORK}/shim-gatelog/git"
+
 # A second git shim that writes a WARNING to stderr and still exits 0, the
 # way git does when $HOME is unreadable.  The watchdog captures stdout only,
 # so a warning line can never become the first "commit" of the list and send
@@ -389,6 +407,17 @@ run_case "a git warning on stderr does not break the verdict" 3 "$C4" 200 "$(pay
   "PATH=${WORK}/shim-warn:${PATH}" \
   "SHIM_WARN_PROBE=${SHIM_WARN_PROBE}"
 EXPECT_SHIM_WARNING=""
+
+# The gate's narrowing git failure arrives as exit 6 and must stay a failure:
+# run_case always exports TREAT_UNREACHABLE_OK=1, so a watchdog that mapped 6
+# onto the unreachable branch would answer 0 here.  The shim fails only `git
+# log`, which only the gate's narrowing calls in this run; the watchdog's own
+# git calls (rev-parse, fetch) pass through unharmed.
+EXPECT_OUTPUT="git failure while narrowing the watched commit"
+run_case "the gate's narrowing git failure is a failure, not unreachable-OK" 1 "$C4" 200 "$(payload "\"${C3}\"" 9000)" \
+  DEPLOY_FRESHNESS_STALE_SECONDS=60 \
+  "PATH=${WORK}/shim-gatelog:${PATH}"
+EXPECT_OUTPUT=""
 
 # ST-2793: weekday RTH latch is in-flight, not the silent-freeze class.
 EXPECT_OUTPUT="staleness decision: in-flight"

@@ -1,11 +1,11 @@
 name: Playwright Smoke
 
 # Playwright Smoke — NOT a required merge check (ruleset: verify only).
-# PR trigger was removed 2026-07-21 to unclog the self-hosted runner queue, then
-# restored 2026-09-27 as a NARROW path-filtered trigger: only PRs that touch
-# Playwright-owned files run it (test/e2e/**, playwright.config.ts, lockfiles,
-# this workflow). UI PRs that don't touch those paths still skip it, preserving
-# the 2026-07-21 queue-protection rationale. Still runs on main / nightly / manual.
+# Runs on main push, the nightly schedule, and workflow_dispatch only. The PR
+# trigger was removed 2026-07-21 to unclog the self-hosted runner queue and has
+# never come back: there is no pull_request or merge_group trigger below, and
+# test/ci-workflow-queue-safety.test.ts pins that absence, so UI PRs never pay
+# for smoke and the 2026-07-21 queue-protection rationale still holds.
 
 on:
   # smoke is NOT a required status check (ruleset requires only `verify`). Running it on
@@ -41,7 +41,7 @@ jobs:
     outputs:
       docs-only: ${{ steps.check.outputs.docs_only }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request'
         with:
           # Classify only needs the two endpoint trees. Full-history fetches can
@@ -106,16 +106,15 @@ jobs:
     # classify fails — a skipped required check can fail open. The first step then
     # fails smoke closed explicitly.
     if: ${{ !cancelled() }}
-    # 2026-07-18: GitHub-hosted `ubuntu-latest` is not assigning runners for this repo
-    # (runner_id=0/no step logs), so required smoke runs on the online Coolify Hetzner CI runner.
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: read
     env:
-      # Leave headroom below the Coolify runner's 3 GiB hard cap for Chromium,
-      # Next build workers, and the webServer process; 2560 MiB allowed the
-      # webServer to be OOM-killed with exit 137 on the admin PR.
+      # Heap cap for the webServer's production build, Next build workers, and
+      # Chromium running together. 2560 MiB was OOM-killed with exit 137 on the
+      # admin PR; 2048 MiB is the working value since (originally sized for the
+      # retired 3 GiB Coolify runner).
       NODE_OPTIONS: --max-old-space-size=2048
     steps:
       - name: Fail closed if classify did not succeed
@@ -146,28 +145,21 @@ jobs:
       - name: Docs-only short-circuit
         if: needs.classify.outputs.docs-only == 'true'
         run: echo "docs-only diff — smoke skipped by path filter"
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: needs.classify.outputs.docs-only != 'true'
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.classify.outputs.docs-only != 'true'
         with:
           node-version: 26
-      # Long-lived socratic-ci workspaces have lost the tree between checkout and
-      # npm install when a concurrent job's clean step overlapped (ENOENT package.json
-      # on the 2026-07-26 scheduled smoke). Same re-checkout boundary as ci.yml
-      # verify-hosted: scrub, re-checkout, then install.
-      - name: Disable lingering sparse-checkout
-        if: needs.classify.outputs.docs-only != 'true'
-        run: rm -rf ./* ./.git || true
-      - name: Refresh checkout before package operations
-        if: needs.classify.outputs.docs-only != 'true'
-        uses: actions/checkout@v7
+          # Hosted runners cache the npm download fine (the post-action wedge was on the
+          # retired self-hosted Mac runner); the lockfile hash is the cache key.
+          cache: npm
       - name: Assert package.json present
         if: needs.classify.outputs.docs-only != 'true'
         run: |
           set -euo pipefail
           if [ ! -f package.json ]; then
-            echo "::error::package.json missing after refresh checkout — refusing to run npm ci on an empty workspace."
+            echo "::error::package.json missing after checkout — refusing to run npm ci on an empty workspace."
             ls -la
             exit 1
           fi
@@ -195,7 +187,7 @@ jobs:
       # re-applies system deps.
       - name: Cache Playwright browsers
         if: needs.classify.outputs.docs-only != 'true'
-        uses: actions/cache@v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.image }}-playwright-${{ hashFiles('package.json') }}
@@ -211,7 +203,7 @@ jobs:
       # `npm run build` reuses prior compilation output instead of a cold build.
       - name: Restore Next.js build cache
         if: needs.classify.outputs.docs-only != 'true'
-        uses: actions/cache@v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .next/cache
           key: ${{ runner.os }}-nextjs-${{ hashFiles('package.json') }}-${{ hashFiles('src/**', 'app/**') }}
@@ -235,7 +227,7 @@ jobs:
         run: npx playwright test test/e2e/visual.spec.ts --update-snapshots
       - name: Upload regenerated visual baselines
         if: needs.classify.outputs.docs-only != 'true' && inputs.update-visual-baselines == true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: visual-baselines-${{ github.run_attempt }}
           path: test/e2e/visual.spec.ts-snapshots/
@@ -244,7 +236,7 @@ jobs:
       # the only way to see what changed. Upload on failure for PR review.
       - name: Upload Playwright results on failure
         if: failure() && needs.classify.outputs.docs-only != 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-results-${{ github.run_attempt }}
           path: |

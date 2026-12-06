@@ -45,17 +45,41 @@ export default [
     // Baseline triage: these rules have a pre-existing backlog of violations
     // (mostly `any` in tests and an opinionated effect rule). They are pinned to
     // "warn" so the required `verify` CI gate is green today while still
-    // surfacing the debt. Everything else from the Next/TS presets stays at its
-    // default severity (most are "error"), so the gate blocks NEW regressions of
-    // rules that currently pass (e.g. rules-of-hooks, critical @next/next rules,
-    // import errors, syntax errors). Promote these back to "error" and burn down
-    // the warnings over time.
+    // surfacing the debt. Most other preset rules stay at their default severity
+    // ("error"), so the gate blocks NEW regressions of rules that currently pass
+    // (e.g. rules-of-hooks, critical @next/next rules, import errors, syntax
+    // errors). Two exceptions the presets themselves pin to "warn", which an
+    // earlier version of this comment missed: eslint-config-next/typescript sets
+    // @typescript-eslint/no-unused-vars and @typescript-eslint/no-unused-expressions
+    // to "warn", so new unused variables never block anything; the no-unused-vars
+    // override below at least keeps the backlog to real oversights instead of the
+    // `_unused` convention. Promote the pinned rules back to "error" as their
+    // warnings burn down.
     rules: {
       "@typescript-eslint/no-explicit-any": "warn",
       "react-hooks/set-state-in-effect": "warn",
       "react/no-unescaped-entities": "warn",
-      "react/display-name": "warn",
-      "@next/next/no-html-link-for-pages": "warn",
+      // Zero violations on the tree today (ST-4729), so "error" blocks new ones
+      // and changes nothing existing.
+      "react/display-name": "error",
+      "@next/next/no-html-link-for-pages": "error",
+      // The TS preset already sets this rule to "warn"; these options narrow the
+      // backlog to names that are genuinely forgotten rather than the deliberate
+      // `_unused` convention (~160 of the 382 baseline warnings).
+      "@typescript-eslint/no-unused-vars": [
+        "warn",
+        { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
+      ],
+    },
+  },
+  {
+    // The product UI has zero react-hooks/exhaustive-deps findings now that the
+    // brand splash lists its deps (ST-4729), so in app/ a missing dependency is
+    // an error rather than a warning.  src/, test/ and scripts/ keep the preset's
+    // "warn". 
+    files: ["app/**/*{.js,jsx,mjs,ts,tsx}"],
+    rules: {
+      "react-hooks/exhaustive-deps": "error",
     },
   },
   {

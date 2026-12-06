@@ -495,7 +495,7 @@ export function AssistantChat() {
               onClick={() => void clearConversation()}
               disabled={sending || clearing}
               className={cx(
-                "flex h-7 items-center gap-1 rounded-control border px-2 text-[length:var(--con-fs-xs)] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                "flex h-11 items-center gap-1 rounded-control border px-3 text-[length:var(--con-fs-xs)] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
                 clearArmed
                   ? "border-[color:var(--con-neg-border)] bg-[color:var(--con-neg-soft)] text-[color:var(--con-neg)]"
                   : "border-[color:var(--con-line-strong)] text-[color:var(--con-muted)] hover:bg-[color:var(--con-surface-2)] hover:text-[color:var(--con-fg)]"

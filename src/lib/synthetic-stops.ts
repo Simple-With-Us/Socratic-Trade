@@ -960,10 +960,24 @@ export async function runSyntheticStopMonitor(
       audit("synthetic_stop_blocked", { symbol: stop.symbol, reason: "tradability_check_failed", error: err instanceof Error ? err.message : String(err) }, userId, policy.connectedAccountId);
       return undefined;
     });
-    if (!tradability?.[exitProposal.symbol]?.tradable) {
+    if (!tradability) continue;
+    const exitTradability = tradability[exitProposal.symbol];
+    if (!exitTradability) {
+      // No entry means the lookup failed, not that the broker refused the symbol: the stop stays armed
+      // and the next tick retries, and the owner is told the protective exit is being held back.
+      auditSyntheticStopError(
+        stop.id,
+        stop.symbol,
+        "Symbol tradability could not be read from the broker (lookup failed); the protective exit is held back until the read succeeds.",
+        userId,
+        policy
+      );
+      continue;
+    }
+    if (!exitTradability.tradable) {
       audit("synthetic_stop_blocked", {
         symbol: stop.symbol,
-        reason: tradability?.[exitProposal.symbol]?.reason ?? "Symbol is not tradable for the protective exit."
+        reason: exitTradability.reason ?? "Symbol is not tradable for the protective exit."
       }, userId, policy.connectedAccountId);
       continue;
     }

@@ -436,6 +436,7 @@ struct FullPolicy: Decodable {
     let llmModel: String?
     let redTeamLlmModel: String?
     let llmFallbackModels: [String]?
+    let redTeamFallbackModels: [String]?
     let sellToFundBuy: String?
     let socraticOverrideMode: String?
     let stopLossPct: Double?
@@ -462,6 +463,7 @@ struct FullPolicy: Decodable {
         llmModel = try values.decodeIfPresent(String.self, forKey: .llmModel)
         redTeamLlmModel = try values.decodeIfPresent(String.self, forKey: .redTeamLlmModel)
         llmFallbackModels = try values.decodeIfPresent([String].self, forKey: .llmFallbackModels)
+        redTeamFallbackModels = (try? values.decodeIfPresent([String].self, forKey: .redTeamFallbackModels)) ?? nil
         sellToFundBuy = try values.decodeIfPresent(String.self, forKey: .sellToFundBuy)
         socraticOverrideMode = try values.decodeIfPresent(String.self, forKey: .socraticOverrideMode)
         let riskRules = try? values.nestedContainer(keyedBy: RiskRulesCodingKeys.self, forKey: .riskRules)
@@ -480,7 +482,8 @@ struct FullPolicy: Decodable {
         case runDuringExtendedHours, maxOrderNotional, maxOrderPctOfNav
         case maxDailyNotional, maxDailyPctOfNav, maxDailyOrders
         case requireTypedConfirmation, includedIndices, additionalSymbols, blocklist
-        case llmModel, redTeamLlmModel, llmFallbackModels, sellToFundBuy, socraticOverrideMode
+        case llmModel, redTeamLlmModel, llmFallbackModels, redTeamFallbackModels
+        case sellToFundBuy, socraticOverrideMode
         case riskRules
         case taxSettings
     }
@@ -758,17 +761,58 @@ enum DeskCopy {
     }
 
     /// Never show the `__rotate__` seat sentinel.  Owner: lowercase "rotate models".
-    static func modelSeatValue(_ raw: String?, fallbacks _: [String] = []) -> String {
+    /// The fallbacks follow in the order a run tries them; none are shown when the list
+    /// is empty or holds only entries that never run (a stored rotation sentinel, or a
+    /// bare custom: marker), a hand-typed entry is named without its custom: marker as the
+    /// console shows it, and a team with no model chosen shows the placeholder alone — its
+    /// named list never runs (a fallback id is otherwise displayed exactly as stored, and
+    /// the placeholder never grows a chain).
+    static func modelSeatValue(_ raw: String?, fallbacks: [String] = []) -> String {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let seat: String
         if isRotationSentinel(trimmed) {
-            return "rotate models"
+            seat = "rotate models"
+        } else if trimmed.isEmpty {
+            seat = "—"
+        } else {
+            seat = trimmed.lowercased()
         }
-        if trimmed.isEmpty { return "—" }
-        return trimmed.lowercased()
+        let named = fallbacks
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !isRotationSentinel($0) }
+            .map { entry -> String in
+                var text = entry
+                while text.hasPrefix("custom:") {
+                    text = String(text.dropFirst("custom:".count)).trimmingCharacters(in: .whitespaces)
+                }
+                return text
+            }
+            .filter { !$0.isEmpty }
+        if named.isEmpty || seat == "—" {
+            return seat
+        }
+        return "\(seat), then \(named.joined(separator: ", "))"
     }
 
     static func isRotationSentinel(_ raw: String?) -> Bool {
         raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "__rotate__"
+    }
+
+    /// The Fill Receipts heading's subtitle: "none recorded", "newest N recorded" when the
+    /// server cut the list to a window, else "N recorded".
+    static func fillReceiptsSubtitle(fillCount: Int, truncated: Bool) -> String {
+        guard fillCount > 0 else { return "none recorded" }
+        return truncated ? "newest \(fillCount) recorded" : "\(fillCount) recorded"
+    }
+
+    /// The Tax-Relevant Receipts card's opening sentence — the window wording ("the newest
+    /// tax-relevant receipts") is only honest when rows are on screen, so an empty window
+    /// reads the plain ledger line.
+    static func taxReceiptsOpening(fillCount: Int, truncated: Bool) -> String {
+        if truncated, fillCount > 0 {
+            return "Closed fills below are the newest tax-relevant receipts the desk already recorded."
+        }
+        return "Closed fills below are the tax-relevant ledger the desk already recorded."
     }
 
     /// Same-account IRA wash sales are N/A.  Cross-account: ignored / auto / blocked.

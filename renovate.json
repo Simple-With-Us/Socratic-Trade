@@ -1,9 +1,19 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", "local>Simple-With-Us/AI-Fleet-Coordinator//renovate-presets/fleet"],
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "local>Simple-With-Us/AI-Fleet-Coordinator//renovate-presets/fleet"
+  ],
   "dependencyDashboard": true,
   "minimumReleaseAge": "5 days",
   "packageRules": [
+    {
+      "description": "merge-shepherd.yml intentionally runs this repo's own _merge-shepherd-impl.yml at main (same-repo reusable). Digest-pinning it would freeze the shepherd at one SHA, so Renovate must leave the self-reference alone (IC-11, 2026-12-04).",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["Simple-With-Us/Socratic-Trade"],
+      "enabled": false
+    },
     {
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
       "groupName": "non-major dependencies",

@@ -2105,7 +2105,6 @@ async function alertRagConnectionFailure(
  *  share one map (Kody rule: shared in-process buffers live on globalThis). */
 const RAG_SENTRY_COOLDOWN_MS = 15 * 60_000;
 declare global {
-  // eslint-disable-next-line no-var
   var __socraticRagSentryLastSentAt: Map<string, number> | undefined;
 }
 const ragSentryLastSentAt: Map<string, number> =

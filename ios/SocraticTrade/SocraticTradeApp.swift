@@ -305,6 +305,7 @@ private struct LaunchStateView: View {
 
 struct LegalConsentSheet: View {
     @Environment(MobileStore.self) private var store
+    @State private var acceptError: String?
 
     var body: some View {
         NavigationStack {
@@ -333,8 +334,22 @@ struct LegalConsentSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
+                if let acceptError {
+                    Text(acceptError)
+                        .font(.appSubheadline)
+                        .foregroundStyle(AppPalette.negative)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Button {
-                    Task { await store.acceptAppConsent() }
+                    acceptError = nil
+                    Task {
+                        await store.acceptAppConsent()
+                        // The consent outlet is cleared at the attempt's start and set on
+                        // every failed attempt, so a repeated identical failure still lands
+                        // here — and unrelated errors (a failed post-consent reload, a
+                        // stale leftover) never surface on the cover.
+                        acceptError = store.consentError
+                    }
                 } label: {
                     Text(store.isAcceptingConsent ? "Saving…" : "Accept & Continue")
                         .frame(maxWidth: .infinity)

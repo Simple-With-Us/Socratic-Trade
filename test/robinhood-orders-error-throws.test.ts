@@ -93,3 +93,33 @@ describe("Robinhood getEquityOrders error-vs-empty discrimination", () => {
     expect(orders[0].clientOrderId).toBe("my-client-key");
   });
 });
+
+// ST-4728 BM-01: a tradability lookup that fails leaves the symbol out of the result (no verdict),
+// while `{ tradable: false }` is reserved for a symbol the broker actually refused.
+describe("Robinhood getEquityTradability: a failed lookup is not a refusal (ST-4728 BM-01)", () => {
+  it("answers no entry at all when the tradability tool call fails", async () => {
+    vi.stubGlobal("fetch", async () =>
+      mcpResult({ content: [{ type: "text", text: "Rate limited — try again later." }], isError: true })
+    );
+    const gateway = await makeRobinhoodGateway(`rh-tradability-failed-${randomUUID()}`);
+    await expect(gateway.getEquityTradability("RH-ACCOUNT", ["AAPL", "MSFT"])).resolves.toEqual({});
+  });
+
+  it("returns an explicit tradable: false entry only for a symbol the broker refused", async () => {
+    vi.stubGlobal("fetch", async () =>
+      mcpResult({
+        structuredContent: {
+          results: [
+            { symbol: "AAPL", tradeable: true, fractional: true },
+            { symbol: "MSFT", tradeable: false, reason: "MSFT is not tradable on this exchange." }
+          ]
+        }
+      })
+    );
+    const gateway = await makeRobinhoodGateway(`rh-tradability-refused-${randomUUID()}`);
+    await expect(gateway.getEquityTradability("RH-ACCOUNT", ["AAPL", "MSFT"])).resolves.toEqual({
+      AAPL: { tradable: true, fractional: true, reason: undefined },
+      MSFT: { tradable: false, fractional: false, reason: "MSFT is not tradable on this exchange." }
+    });
+  });
+});

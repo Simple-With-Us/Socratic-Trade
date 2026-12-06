@@ -225,7 +225,7 @@ function SettingsToc() {
                 type="button"
                 onClick={() => jump(item.id)}
                 aria-current={isActive ? "true" : undefined}
-                className={`shrink-0 rounded-full border px-2.5 py-1 text-[length:var(--con-fs-xs)] font-semibold transition-colors ${
+                className={`inline-flex min-h-11 shrink-0 items-center rounded-full border px-3 text-[length:var(--con-fs-xs)] font-semibold transition-colors ${
                   isActive
                     ? "border-[color:var(--con-accent)] bg-[color:var(--con-accent-soft)] text-[color:var(--con-accent)]"
                     : "border-[color:var(--con-line-strong)] bg-[color:var(--con-surface-2)] text-[color:var(--con-muted)] hover:border-[color:var(--con-accent-border)] hover:text-[color:var(--con-fg)]"
@@ -609,7 +609,7 @@ function EventNotificationsCard() {
             <label
               key={type}
               title={`${type} — when on, you get a notification whenever ${hint}. (${type} is the event's id in webhook payloads and the audit log.)`}
-              className="flex cursor-pointer items-center gap-2 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)] transition-colors hover:bg-[color:var(--con-surface-2)] focus-within:bg-[color:var(--con-surface-2)]"
+              className="flex flex-wrap cursor-pointer items-center gap-2 rounded-control px-2 py-1.5 text-[length:var(--con-fs-sm)] transition-colors hover:bg-[color:var(--con-surface-2)] focus-within:bg-[color:var(--con-surface-2)]"
             >
               {/* Native checkbox inside its <label>: the visible text IS the accessible
                   name — no aria-label needed (unlike the Toggle primitive elsewhere). */}
@@ -621,7 +621,9 @@ function EventNotificationsCard() {
                 onChange={() => toggleEvent(type, on)}
               />
               <span className="min-w-0 flex-1 truncate font-semibold">{NOTIFICATION_EVENT_TYPE_LABELS[type]}</span>
-              <span className="max-w-[45%] shrink truncate text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+              {/* WC-07: the hint must be readable on a phone, where the row's title is
+                  unreachable — so below sm it wraps onto its own line instead of truncating. */}
+              <span className="min-w-0 flex-1 basis-full text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)] sm:max-w-[45%] sm:flex-auto sm:basis-auto sm:shrink sm:truncate">
                 {hint}
               </span>
             </label>
@@ -928,9 +930,10 @@ function DataSourcesCard() {
       {loadError && (
         <p className="mb-3 rounded-control border border-[color:var(--con-warn-border)] bg-[color:var(--con-warn-soft)] p-2.5 text-[length:var(--con-fs-xs)]">
           {loadError}{" "}
-          <button type="button" className="font-semibold underline" onClick={() => void load()}>
+          {/* A ghost button, not underlined text: 44px on a phone (ST-4725 WC-06). */}
+          <Btn size="sm" variant="ghost" onClick={() => void load()}>
             Retry
-          </button>
+          </Btn>
         </p>
       )}
 
@@ -1012,15 +1015,15 @@ function DataSourcesCard() {
                         />
                       ) : null}
                       {row.source === "user" && (
-                        <button
-                          type="button"
-                          className="text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-faint)] underline-offset-2 hover:underline"
+                        <Btn
+                          size="sm"
+                          variant="ghost"
                           disabled={busy !== null}
                           onClick={() => void saveOne(row.id, null)}
                           title="Clear your override; fall back to env/default"
                         >
                           reset
-                        </button>
+                        </Btn>
                       )}
                     </div>
                   </div>

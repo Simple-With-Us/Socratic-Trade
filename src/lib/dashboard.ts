@@ -112,7 +112,6 @@ export {
 const BROKER_EQUITY_HISTORY_TTL_MS = 15 * 60_000;
 type BrokerEquityHistoryEntry = { at: number; points: NonNullable<Awaited<ReturnType<typeof fetchAlpacaDailyEquityHistory>>> };
 declare global {
-  // eslint-disable-next-line no-var
   var __socraticBrokerEquityHistoryCache: Map<string, BrokerEquityHistoryEntry> | undefined;
 }
 const brokerEquityHistoryCache: Map<string, BrokerEquityHistoryEntry> =

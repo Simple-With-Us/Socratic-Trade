@@ -752,6 +752,10 @@ final class MobileStore {
     private(set) var deletionRequest: AccountDeletionRequest?
     private(set) var isDeletingAccount = false
     private(set) var isAcceptingConsent = false
+    /// The consent save's own failure wording — cleared at the start of every attempt and
+    /// set only on a consent failure, so the cover never surfaces a failed post-consent
+    /// reload or a stale unrelated error from store.error.
+    private(set) var consentError: String?
     private(set) var isSigningIn = false
     private(set) var snapshotLoadFailed = false
     /// 2026-09-23 MM (held-batch): flips to true when the most recent snapshot decoded with
@@ -1735,12 +1739,23 @@ final class MobileStore {
         guard !isAcceptingConsent else { return }
         isAcceptingConsent = true
         defer { isAcceptingConsent = false }
+        consentError = nil
         do {
             try await client.acceptAppConsent()
             error = nil
             await load()
         } catch {
             applyAuthAwareError(error)
+            // The cover reads this outlet, never store.error — a failed post-consent
+            // reload must not read as a consent failure, and a cancelled attempt leaves
+            // the outlet empty instead of a stale leftover error.
+            if !MobileAPIError.isUserCancellation(error) {
+                if let apiError = error as? MobileAPIError {
+                    consentError = apiError.errorDescription
+                } else {
+                    consentError = MobileAPIError.userFacingNetworkMessage(for: error) ?? error.localizedDescription
+                }
+            }
         }
     }
 

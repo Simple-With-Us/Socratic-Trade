@@ -841,7 +841,6 @@ export function stackHeadOf(error: unknown, frames = 3): string | undefined {
  *  (./strategy) and Red's chain record through this function for the same run, and a map per copy
  *  would write the same row twice. */
 declare global {
-  // eslint-disable-next-line no-var
   var __st4692FallbackSkipsRecorded: Map<string, Set<string>> | undefined;
 }
 const fallbackSkipsRecorded: Map<string, Set<string>> = (globalThis.__st4692FallbackSkipsRecorded ??= new Map());

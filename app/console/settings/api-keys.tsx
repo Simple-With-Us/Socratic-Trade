@@ -160,9 +160,10 @@ export function ApiKeysCard() {
       {loadError && (
         <p className="mb-3 rounded-control border border-[color:var(--con-warn-border)] bg-[color:var(--con-warn-soft)] p-2.5 text-[length:var(--con-fs-xs)]">
           {loadError} — showing nothing rather than something stale.{" "}
-          <button type="button" className="font-semibold underline" onClick={() => void load()} title="Try loading the key list again.">
+          {/* A ghost button, not underlined text: 44px on a phone (ST-4725 WC-06). */}
+          <Btn size="sm" variant="ghost" onClick={() => void load()} title="Try loading the key list again.">
             Retry
-          </button>
+          </Btn>
         </p>
       )}
 
@@ -268,7 +269,7 @@ export function ApiKeysCard() {
                             href={entry.docsUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-accent)] hover:underline"
+                            className="inline-flex min-h-11 items-center text-[length:var(--con-fs-xs)] font-semibold text-[color:var(--con-accent)] hover:underline"
                             title={`Opens ${entry.label}'s own site, where keys are created. (new tab)`}
                           >
                             get a key ↗
