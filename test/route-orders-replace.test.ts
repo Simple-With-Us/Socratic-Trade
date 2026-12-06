@@ -68,6 +68,36 @@ describe("POST /api/orders/replace-market", () => {
     expect(data.replacementOrderId).toBe("new-order-id");
   });
 
+  it("answers a post-submit replacement failure with 409 placement_not_confirmed (ST-4727 BA-01)", async () => {
+    const { ReplacementPlaceFailedError, replaceStaleLimitOrderWithMarket } = await import("../src/lib/order-replacement");
+    // A failed replacement row cannot prove the broker never accepted the replacement, so
+    // both failure sentences answer outcome "uncertain", never retryable or rejected.
+    vi.mocked(replaceStaleLimitOrderWithMarket).mockRejectedValueOnce(
+      new ReplacementPlaceFailedError("Broker rejected the replacement order (state: rejected)")
+    );
+    const declined = await POST(new Request("http://localhost/api/orders/replace-market", {
+      method: "POST",
+      body: JSON.stringify({ orderId: "old-123" })
+    }));
+    expect(declined.status).toBe(409);
+    const declinedBody = (await declined.json()) as { error?: string; message?: string; outcome?: string };
+    expect(declinedBody.error).toBe("placement_not_confirmed");
+    expect(declinedBody.message).toContain("Broker rejected the replacement order");
+    expect(declinedBody.outcome).toBe("uncertain");
+
+    vi.mocked(replaceStaleLimitOrderWithMarket).mockRejectedValueOnce(
+      new ReplacementPlaceFailedError("Replacement order submission timed out or failed to reach the broker.")
+    );
+    const uncertain = await POST(new Request("http://localhost/api/orders/replace-market", {
+      method: "POST",
+      body: JSON.stringify({ orderId: "old-123" })
+    }));
+    expect(uncertain.status).toBe(409);
+    const uncertainBody = (await uncertain.json()) as { error?: string; outcome?: string };
+    expect(uncertainBody.error).toBe("placement_not_confirmed");
+    expect(uncertainBody.outcome).toBe("uncertain");
+  });
+
   it("should block if system is stopped", async () => {
     setPolicy({ ...DEFAULT_POLICY, accountNumber: "TEST_ACCOUNT", systemState: "halted" }, "local");
 

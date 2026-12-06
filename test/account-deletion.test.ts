@@ -703,4 +703,61 @@ describe("account deletion", () => {
     expect(deletion.getAccountDeletionBlockers(userId).activeProviderDispatches).toBe(0);
     expect((await deletion.confirmAndDeleteAccount({ userId, email, body: confirmation(email) })).ok).toBe(true);
   });
+
+  it("rebuilds a fence trigger whose allowlist entry changed and leaves a consistent database untouched", async () => {
+    const db = await import("../src/lib/db");
+    const deletion = await import("../src/lib/account-deletion");
+    const database = db.getDb();
+    const schemaVersion = () => database.pragma("schema_version", { simple: true }) as number;
+    const fenceTriggers = () =>
+      database
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'account_write_fence_*' ORDER BY name")
+        .all() as Array<{ name: string; sql: string }>;
+    const insertStatusSql = () =>
+      fenceTriggers().find((trigger) => trigger.name === "account_write_fence_chat_turns_insert")?.sql ?? "";
+
+    // The database already carries the current triggers, so installing again changes no schema.
+    const consistentVersion = schemaVersion();
+    const consistentTriggers = fenceTriggers();
+    db.installAccountWriteFenceTriggers(database);
+    expect(schemaVersion()).toBe(consistentVersion);
+    expect(fenceTriggers()).toEqual(consistentTriggers);
+
+    const email = "fence-refresh@example.com";
+    const userId = userIdForEmail(email);
+    const insertTurn = () =>
+      database
+        .prepare("INSERT INTO chat_turns (id, user_id, role, text, citations, created_at) VALUES (?, ?, 'user', 'late', '[]', ?)")
+        .run(randomUUID(), userId, new Date().toISOString());
+    const updateTurn = () => database.prepare("UPDATE chat_turns SET text = 'later' WHERE user_id = ?").run(userId);
+    deletion.prepareAccountDeletion({ userId, email });
+    expect(() => insertTurn()).toThrow("account-write-fenced");
+
+    // The allowlist learns a new entry: chat_turns now accepts inserts while deletion is prepared.
+    const changed = {
+      ...db.ACCOUNT_WRITE_FENCE_ALLOWLIST,
+      preparedInsertAllowed: new Set([...db.ACCOUNT_WRITE_FENCE_ALLOWLIST.preparedInsertAllowed, "chat_turns"])
+    };
+    try {
+      const beforeRebuild = schemaVersion();
+      db.installAccountWriteFenceTriggers(database, changed);
+      // One drop and one create: only the trigger whose text differed was rebuilt.
+      expect(schemaVersion()).toBe(beforeRebuild + 2);
+      expect(insertStatusSql()).toContain("f.status IN ('completed')");
+      expect(() => insertTurn()).not.toThrow();
+      // The update trigger was not part of the change and still fences.
+      expect(() => updateTurn()).toThrow("account-write-fenced");
+
+      // The rebuilt trigger now matches, so a second pass with the same allowlist changes nothing.
+      const rebuiltVersion = schemaVersion();
+      db.installAccountWriteFenceTriggers(database, changed);
+      expect(schemaVersion()).toBe(rebuiltVersion);
+    } finally {
+      db.installAccountWriteFenceTriggers(database);
+      database.prepare("DELETE FROM chat_turns WHERE user_id = ?").run(userId);
+    }
+
+    expect(fenceTriggers()).toEqual(consistentTriggers);
+    expect(() => insertTurn()).toThrow("account-write-fenced");
+  });
 });

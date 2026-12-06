@@ -163,6 +163,19 @@ describe("placement outcome resolver", () => {
     expect(mobileCommandStatusForPlacement("rejected")).toBe("failed");
   });
 
+  it("classifies an uncertain post-submit result apart from retryable and rejected", () => {
+    expect(classifyPlacementOutcomeKind("uncertain")).toBe("uncertain");
+    const resolved = resolvePlacementOutcome({ status: "uncertain", orderId: "ord-9", reasons: ["its local fill receipt could not be committed"] });
+    expect(resolved.outcome).toBe("uncertain");
+    expect(httpStatusForPlacement("uncertain")).toBe(409);
+    expect(mobileCommandStatusForPlacement("uncertain")).toBe("failed");
+    expect(placementCommandErrorMessage(resolved)).toBe("its local fill receipt could not be committed");
+    // The fallback sentence exists for an uncertain outcome without reasons.
+    expect(placementCommandErrorMessage(resolvePlacementOutcome({ status: "uncertain" }))).toBe(
+      "Order result could not be confirmed — verify with the broker before retrying."
+    );
+  });
+
   it("builds command error text from reasons when placement did not succeed", () => {
     const blocked = resolvePlacementOutcome({ status: "blocked", reasons: ["Symbol is not tradable."] });
     expect(placementCommandErrorMessage(blocked)).toBe("Symbol is not tradable.");

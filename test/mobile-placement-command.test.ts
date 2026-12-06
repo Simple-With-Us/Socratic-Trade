@@ -73,5 +73,25 @@ describe("mobile proposal.approve placement command status", () => {
     expect(retryDone?.status).toBe("failed");
     expect(retryDone?.result).toMatchObject({ status: "not_placed", outcome: "retryable" });
     expect(retryDone?.error).toMatch(/safe to retry/i);
+
+    // ST-4727 BA-01: a post-submit uncertain result carries its truthful outcome to the
+    // command payload instead of reading as an ordinary refusal.
+    executeProposalMock.mockResolvedValueOnce({
+      status: "uncertain",
+      orderId: "order-9",
+      brokerState: "filled",
+      fillStatus: "filled",
+      reasons: ["Broker confirmed order order-9, but its local fill receipt could not be committed: boom"]
+    });
+    queueMobileCommand({
+      userId,
+      commandType: "proposal.approve",
+      payload: { proposalId: "proposal-uncertain" }
+    });
+    await processPendingMobileCommands({ limit: 1 });
+    const uncertainDone = listMobileCommands({ userId }).find((c) => c.payload.proposalId === "proposal-uncertain");
+    expect(uncertainDone?.status).toBe("failed");
+    expect(uncertainDone?.result).toMatchObject({ status: "uncertain", outcome: "uncertain", orderId: "order-9" });
+    expect(uncertainDone?.error).toMatch(/could not be committed/i);
   });
 });
