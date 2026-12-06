@@ -121,7 +121,15 @@ jobs:
               [ -n "${base_sha}" ] && [ -n "${MERGE_GROUP_HEAD:-}" ] || range=""
               ;;
             push)
-              if [ -z "${PUSH_BEFORE:-}" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              # Both ends have to be real commits in this checkout.  A branch
+              # deletion sends an all-zero "after", and a force-push can send a
+              # "before" that no ref reaches any more, so git log would exit 128
+              # and the job would scan nothing.  Either case scans full history.
+              zero="0000000000000000000000000000000000000000"
+              if [ -z "${PUSH_BEFORE:-}" ] || [ -z "${PUSH_AFTER:-}" ] \
+                || [ "$PUSH_BEFORE" = "$zero" ] || [ "$PUSH_AFTER" = "$zero" ] \
+                || ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null \
+                || ! git cat-file -e "${PUSH_AFTER}^{commit}" 2>/dev/null; then
                 range=""
               else
                 range="${PUSH_BEFORE}..${PUSH_AFTER}"
