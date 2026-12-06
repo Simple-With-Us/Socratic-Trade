@@ -50,7 +50,7 @@ export function Markdown({ children, className }: { children: string; className?
               <table className="w-full border-collapse text-[length:var(--con-fs-xs)]" {...props} />
             </div>
           ),
-          th: (props) => <th className="border border-[color:var(--con-line)] px-2 py-1 text-left font-semibold" {...props} />,
+          th: (props) => <th scope="col" className="border border-[color:var(--con-line)] px-2 py-1 text-left font-semibold" {...props} />,
           td: (props) => <td className="border border-[color:var(--con-line)] px-2 py-1" {...props} />
         }}
       >

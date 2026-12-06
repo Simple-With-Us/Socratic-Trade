@@ -433,12 +433,81 @@ final class DeskModelsTests: XCTestCase {
         XCTAssertEqual(DeskCopy.modelSeatValue(" __ROTATE__ "), "rotate models")
         XCTAssertEqual(
             DeskCopy.modelSeatValue("__rotate__", fallbacks: ["google/gemini-3.7-flash"]),
-            "rotate models"
+            "rotate models, then google/gemini-3.7-flash"
         )
         XCTAssertEqual(DeskCopy.modelSeatValue("claude-sonnet-5"), "claude-sonnet-5")
         XCTAssertEqual(DeskCopy.modelSeatValue(nil), "—")
         XCTAssertFalse(DeskCopy.modelSeatValue("__rotate__").contains("_"))
         XCTAssertFalse(DeskCopy.modelSeatValue("__rotate__").contains("rotate__"))
+    }
+
+    /// ST-4730 (IOS-07): the seat value leads and the fallback chain follows in run order.
+    func testModelSeatValueJoinsTheFallbackChainInTheOrderARunTriesIt() {
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("gpt-x", fallbacks: ["gpt-y", "gpt-z"]),
+            "gpt-x, then gpt-y, gpt-z"
+        )
+        XCTAssertEqual(DeskCopy.modelSeatValue("__rotate__", fallbacks: ["a"]), "rotate models, then a")
+        XCTAssertEqual(DeskCopy.modelSeatValue("m"), "m")
+        XCTAssertEqual(DeskCopy.modelSeatValue("m", fallbacks: [" ", ""]), "m")
+    }
+
+    /// ST-4730 review: a stored rotation sentinel never renders raw in the chain and a
+    /// hand-typed entry is named without its custom: marker (console parity); everything
+    /// else shows exactly as stored.
+    func testModelSeatValueFiltersSentinelsAndCustomMarkersFromTheFallbackChain() {
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("m", fallbacks: ["__rotate__", "gpt-y"]),
+            "m, then gpt-y"
+        )
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("m", fallbacks: ["custom: My Pick", "gpt-y"]),
+            "m, then My Pick, gpt-y"
+        )
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("m", fallbacks: [" __ROTATE__ ", "custom:"]),
+            "m"
+        )
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("__rotate__", fallbacks: ["__rotate__"]),
+            "rotate models"
+        )
+        XCTAssertEqual(
+            DeskCopy.modelSeatValue("gpt-x", fallbacks: ["GPT-Y"]),
+            "gpt-x, then GPT-Y"
+        )
+    }
+
+    /// ST-4730 review: the fills window wording only speaks when rows are on screen — an
+    /// empty newest-50 window reads the plain lines, never "The newest 0 fills".
+    func testFillReceiptsCopyGatesTheWindowWordingOnFillsBeingShown() {
+        XCTAssertEqual(DeskCopy.fillReceiptsSubtitle(fillCount: 0, truncated: true), "none recorded")
+        XCTAssertEqual(DeskCopy.fillReceiptsSubtitle(fillCount: 50, truncated: true), "newest 50 recorded")
+        XCTAssertEqual(DeskCopy.fillReceiptsSubtitle(fillCount: 10, truncated: false), "10 recorded")
+        XCTAssertEqual(
+            DeskCopy.taxReceiptsOpening(fillCount: 0, truncated: true),
+            "Closed fills below are the tax-relevant ledger the desk already recorded."
+        )
+        XCTAssertEqual(
+            DeskCopy.taxReceiptsOpening(fillCount: 50, truncated: true),
+            "Closed fills below are the newest tax-relevant receipts the desk already recorded."
+        )
+        XCTAssertEqual(
+            DeskCopy.taxReceiptsOpening(fillCount: 12, truncated: false),
+            "Closed fills below are the tax-relevant ledger the desk already recorded."
+        )
+    }
+
+    /// ST-4730 (IOS-07): GET /api/policy carries each team's own fallback list.
+    func testPolicyDecodesEachTeamFallbackListApart() throws {
+        let json = Data(#"""
+        {"llmFallbackModels":["gpt-y"],"redTeamFallbackModels":["gpt-z"]}
+        """#.utf8)
+        let policy = try JSONDecoder().decode(FullPolicy.self, from: json)
+        XCTAssertEqual(policy.llmFallbackModels, ["gpt-y"])
+        XCTAssertEqual(policy.redTeamFallbackModels, ["gpt-z"])
+        let absent = try JSONDecoder().decode(FullPolicy.self, from: Data("{}".utf8))
+        XCTAssertNil(absent.redTeamFallbackModels)
     }
 
     func testJoinedListAndYesNoAreSentenceCaseValues() {

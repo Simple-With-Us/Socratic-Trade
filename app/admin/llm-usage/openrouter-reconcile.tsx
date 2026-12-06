@@ -344,12 +344,12 @@ export function ReconcileTable({ reconciliation }: { reconciliation: OpenRouterR
       <table className="con-table">
         <thead>
           <tr>
-            <th>Class</th>
-            <th className="num">OpenRouter Requests</th>
-            <th className="num">Recorded Calls</th>
-            <th className="num">OpenRouter USD</th>
-            <th className="num">Recorded USD</th>
-            <th className="num">Gap</th>
+            <th scope="col">Class</th>
+            <th scope="col" className="num">OpenRouter Requests</th>
+            <th scope="col" className="num">Recorded Calls</th>
+            <th scope="col" className="num">OpenRouter USD</th>
+            <th scope="col" className="num">Recorded USD</th>
+            <th scope="col" className="num">Gap</th>
           </tr>
         </thead>
         <tbody>

@@ -63,4 +63,45 @@ final class AccountMetricsTests: XCTestCase {
         XCTAssertEqual(AccountMetrics.displayedRateMetric(ledger: 0, closedLotCount: 1), 0)
         XCTAssertEqual(AccountMetrics.displayedRateMetric(ledger: 62.5, closedLotCount: 3), 62.5)
     }
+
+    /// ST-4730 (IOS-10): Home's Win Rate and Avg. Return tiles pass the same closed-lot gate
+    /// Results uses, so a new account shows "—" and not a measured-looking 0%.
+    func testHomeRateTilesAreNilUntilALotHasClosed() throws {
+        let noClosedLots = try JSONDecoder().decode(
+            PerformanceSummary.self,
+            from: Data(#"{"liveWinRate":0,"liveAverageReturnPct":0,"liveClosedLotCount":0}"#.utf8)
+        )
+        XCTAssertNil(AccountMetrics.homeWinRate(noClosedLots, live: true))
+        XCTAssertNil(AccountMetrics.homeAverageReturn(noClosedLots, live: true))
+        XCTAssertEqual(AppFormat.percent(AccountMetrics.homeWinRate(noClosedLots, live: true)), "—")
+
+        // The server sends 0 (not nil) for an account with no closed lots, so a missing count
+        // must not be read as a measured rate either.
+        let unknownCount = try JSONDecoder().decode(
+            PerformanceSummary.self,
+            from: Data(#"{"liveWinRate":0,"liveAverageReturnPct":0}"#.utf8)
+        )
+        XCTAssertNil(AccountMetrics.homeWinRate(unknownCount, live: true))
+        XCTAssertNil(AccountMetrics.homeAverageReturn(unknownCount, live: true))
+
+        // One break-even closed lot is a real 0%.
+        let breakEven = try JSONDecoder().decode(
+            PerformanceSummary.self,
+            from: Data(#"{"liveWinRate":0,"liveAverageReturnPct":0,"liveClosedLotCount":1}"#.utf8)
+        )
+        XCTAssertEqual(AccountMetrics.homeWinRate(breakEven, live: true), 0)
+        XCTAssertEqual(AccountMetrics.homeAverageReturn(breakEven, live: true), 0)
+
+        // Each environment reads its own ledger and its own count.
+        let paperOnly = try JSONDecoder().decode(
+            PerformanceSummary.self,
+            from: Data(
+                #"{"liveWinRate":80,"liveClosedLotCount":5,"paperWinRate":0,"paperAverageReturnPct":0,"paperClosedLotCount":0}"#.utf8
+            )
+        )
+        XCTAssertEqual(AccountMetrics.homeWinRate(paperOnly, live: true), 80)
+        XCTAssertNil(AccountMetrics.homeAverageReturn(paperOnly, live: true))
+        XCTAssertNil(AccountMetrics.homeWinRate(paperOnly, live: false))
+        XCTAssertNil(AccountMetrics.homeAverageReturn(paperOnly, live: false))
+    }
 }

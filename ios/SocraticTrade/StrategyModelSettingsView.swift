@@ -7,11 +7,99 @@ struct StrategyModelOption: Decodable, Identifiable {
     let available: Bool
 }
 
+/// One model entry a save left out (server `DroppedModelEntry`, mobile-strategy-model-contract).
+struct StrategyModelDroppedEntry: Decodable {
+    let field: String
+    let entry: String
+    /// Any code the server sent — an unknown one gets the generic sentence.
+    let reason: String
+}
+
 struct StrategyModelReceipt: Decodable {
     let accountId: String
     let revision: String
     let settings: StrategyModelValues
     let catalog: [StrategyModelOption]?
+    /// Entries this save left out (owner rule, Dec 2: never drop anything silently).
+    let droppedEntries: [StrategyModelDroppedEntry]
+    /// Set only when more entries were left out than were listed.
+    let droppedEntriesTotal: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case accountId, revision, settings, catalog, droppedEntries, droppedEntriesTotal
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        accountId = try values.decode(String.self, forKey: .accountId)
+        revision = try values.decode(String.self, forKey: .revision)
+        settings = try values.decode(StrategyModelValues.self, forKey: .settings)
+        catalog = try values.decodeIfPresent([StrategyModelOption].self, forKey: .catalog)
+        // The notice fields sit beside the saved settings — they never fail a save that stored.
+        // Each dropped entry decodes independently, FailableDecodable style (as the proposal
+        // seat receipt does): one malformed entry drops itself from the notice instead of
+        // discarding every entry the save did report.  Absent, null, or a list that cannot
+        // be read at all leaves the notice empty.
+        if values.contains(.droppedEntries), (try? values.decodeNil(forKey: .droppedEntries)) != true,
+           let rawEntries = try? values.decode([FailableDecodable<StrategyModelDroppedEntry>].self, forKey: .droppedEntries) {
+            droppedEntries = rawEntries.compactMap(\.value)
+        } else {
+            droppedEntries = []
+        }
+        droppedEntriesTotal = try? values.decodeIfPresent(Int.self, forKey: .droppedEntriesTotal)
+    }
+}
+
+/// The console's words for entries a save left out (src/lib/model-set-labels.ts), so the
+/// website and the phone say the same thing about the same save.
+enum StrategyModelSaveNotice {
+    private static let fieldLabels = [
+        "llmRotationModels": "Green Model(s)",
+        "redTeamRotationModels": "Red Model(s)",
+        "llmFallbackModels": "Green Team Fallback Models",
+        "redTeamFallbackModels": "Red Team Fallback Models"
+    ]
+
+    /// Whether a message line is the drop notice, keyed on the heading the builder writes —
+    /// the tint reads the CURRENT message, so a failed save's error can never inherit the
+    /// previous save's warning tint from the stored receipt.
+    static func isDropNotice(_ message: String?) -> Bool {
+        message?.hasPrefix("Left Out When Saving") == true
+    }
+
+    /// A hand-typed entry is named without its `custom:` marker — the old draw marker is never shown.
+    static func entryName(_ entry: String) -> String {
+        var text = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text == StrategyModelValues.rotationID { return "an old setting (not a model)" }
+        while text.hasPrefix("custom:") {
+            text = String(text.dropFirst("custom:".count)).trimmingCharacters(in: .whitespaces)
+        }
+        return text.isEmpty ? entry : text
+    }
+
+    /// One sentence per left-out entry, then the count sentence when the server listed only
+    /// some.  Every save recomputes it, so a later clean save clears an earlier notice.
+    static func message(for saved: StrategyModelReceipt) -> String {
+        var lines: [String] = []
+        for item in saved.droppedEntries {
+            let label = fieldLabels[item.field] ?? item.field
+            let name = entryName(item.entry)
+            switch item.reason {
+            case "duplicate":
+                lines.append("\(label): \(name) is the same model as another entry, so the save kept only the other one.")
+            case "legacy_entry":
+                lines.append("\(label): \(name) was removed because it is no longer allowed in a model list.")
+            default:
+                lines.append("\(label): \(name) was left out.")
+            }
+        }
+        if let total = saved.droppedEntriesTotal, total > saved.droppedEntries.count {
+            let more = total - saved.droppedEntries.count
+            lines.append("\(more) more \(more == 1 ? "entry was" : "entries were") also left out.")
+        }
+        guard !lines.isEmpty else { return "Model settings saved." }
+        return (["Left Out When Saving"] + lines).joined(separator: "\n")
+    }
 }
 
 struct StrategyModelValues: Codable, Equatable {
@@ -96,7 +184,10 @@ struct StrategyModelSettingsView: View {
                     .disabled(!accountStillSelected)
             }
             if let message {
-                Section { Text(message).foregroundStyle(.secondary) }
+                Section {
+                    Text(message)
+                        .foregroundStyle(StrategyModelSaveNotice.isDropNotice(message) ? AppPalette.warning : Color.secondary)
+                }
             }
         }
         .navigationTitle("Strategy Models")
@@ -150,7 +241,7 @@ struct StrategyModelSettingsView: View {
             }
             self.receipt = saved
             values = saved.settings
-            message = "Model settings saved."
+            message = StrategyModelSaveNotice.message(for: saved)
         } catch {
             if !MobileAPIError.isUserCancellation(error) {
                 message = error.localizedDescription

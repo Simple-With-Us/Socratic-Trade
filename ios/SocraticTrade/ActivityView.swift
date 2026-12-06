@@ -386,7 +386,18 @@ private struct NotificationHistoryRow: View {
         }
         .opacity(item.read ? 0.72 : 1)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.title), \(item.readLabel), \(AppFormat.dateTime(item.createdAt))")
+        .accessibilityLabel(accessibilityRowLabel)
+    }
+
+    /// The row's spoken name — title, read state, body, channel, time and account — so the
+    /// Mark as Read button's wording, which the combined children carry, never leads it.
+    private var accessibilityRowLabel: String {
+        var parts = [item.title, item.readLabel]
+        if !item.body.isEmpty { parts.append(item.body) }
+        if let channel = item.channel, !channel.isEmpty { parts.append(channel) }
+        parts.append(AppFormat.dateTime(item.createdAt))
+        if let account = item.accountLabel, !account.isEmpty { parts.append(account) }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -494,7 +505,6 @@ private struct StrategyRunRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Strategy Run, \(statusLabel)")
     }
 
     private var metaLine: String {
@@ -581,7 +591,7 @@ private struct FillActivityRow: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("\(fill.symbol) \(fill.side) fill")
+        .accessibilityLabel("\(fill.symbol) \(fill.side) fill, \(AppFormat.number(fill.quantity)) at \(AppFormat.money(fill.price))")
         .accessibilityHint("Opens fill and company details")
     }
 
@@ -669,6 +679,5 @@ private struct AuditLogRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(item.title)
     }
 }

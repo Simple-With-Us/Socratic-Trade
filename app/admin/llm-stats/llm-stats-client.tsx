@@ -237,15 +237,15 @@ function StatsTable({ rows }: { rows: LlmClassStatRow[] }) {
       <table className="w-full text-[length:var(--con-fs-sm)]">
         <thead>
           <tr className="border-b border-[color:var(--con-line)] bg-[color:var(--con-surface-2)] text-left text-[length:var(--con-fs-xs)] uppercase tracking-wide text-[color:var(--con-faint)]">
-            <th className="px-3 py-2">Class</th>
-            <th className="px-3 py-2 text-right">Calls</th>
-            <th className="px-3 py-2 text-right">Billed</th>
-            <th className="px-3 py-2 text-right">Estimated</th>
-            <th className="px-3 py-2 text-right">Tokens</th>
-            <th className="px-3 py-2 text-right">Response Time (Ours) p50</th>
-            <th className="px-3 py-2 text-right">p95</th>
-            <th className="px-3 py-2 text-right">p99</th>
-            <th className="px-3 py-2 text-right">Errors</th>
+            <th scope="col" className="px-3 py-2">Class</th>
+            <th scope="col" className="px-3 py-2 text-right">Calls</th>
+            <th scope="col" className="px-3 py-2 text-right">Billed</th>
+            <th scope="col" className="px-3 py-2 text-right">Estimated</th>
+            <th scope="col" className="px-3 py-2 text-right">Tokens</th>
+            <th scope="col" className="px-3 py-2 text-right">Response Time (Ours) p50</th>
+            <th scope="col" className="px-3 py-2 text-right">p95</th>
+            <th scope="col" className="px-3 py-2 text-right">p99</th>
+            <th scope="col" className="px-3 py-2 text-right">Errors</th>
           </tr>
         </thead>
         <tbody>
