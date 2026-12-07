@@ -297,6 +297,18 @@ private struct ReadyHomeHero: View {
                 }
 
                 primaryCTA
+
+                if let accountID = snapshot.policy.connectedAccountId {
+                    NavigationLink {
+                        StrategyModelSettingsView(accountID: accountID)
+                    } label: {
+                        Label("Strategy Models", systemImage: "cpu")
+                            .font(.appSubheadline.weight(.semibold))
+                            .frame(minHeight: 44)
+                    }
+                    .disabled(store.pendingAccountId != nil)
+                    .accessibilityHint("Opens the saved Green and Red Team model settings for this account")
+                }
             }
         }
     }
