@@ -254,11 +254,11 @@ describe("weightedRotationPick (proportional sampling)", () => {
 });
 
 describe("MODEL_ROTATION_POOL (curated catalog minus exclusions)", () => {
-  it("excludes only the expensive models from automatic rotation, keeping them in the curated picker", async () => {
+  it("excludes opt-in models from automatic rotation, keeping them in the curated picker", async () => {
     const { MODEL_ROTATION_POOL } = await import("../src/lib/model-rotation");
     const { CURATED_LLM_MODEL_IDS } = await import("../app/ui/llm-model-catalog");
     // Cost exclusions plus the Code CLI-only rows: all rotate only when explicitly ticked.
-    const excluded = ["claude-opus-latest", "claude-fable-latest", "muse-wonder-1.0-contributor", "muse-wonder-full-1.0-contributor"];
+    const excluded = ["claude-opus-latest", "claude-fable-latest", "minimax-m4", "muse-wonder-1.0-contributor", "muse-wonder-full-1.0-contributor"];
     for (const model of excluded) {
       expect(MODEL_ROTATION_POOL).not.toContain(model);
       expect(CURATED_LLM_MODEL_IDS).toContain(model);
