@@ -2,7 +2,7 @@
 // Covers 2025, 2026, and 2027. Holidays are full-day closures; early-close
 // days are 13:00 ET close (09:30–13:00 regular session).
 
-import { getMarketHolidays } from "./market-hours";
+import { currentMarketSession, getMarketHolidays } from "./market-hours";
 
 /** YYYY-MM-DD set of early-close (13:00 ET) market days. */
 export function getEarlyCloseDays(year: number): Set<string> {
@@ -167,7 +167,21 @@ export function addTradingDays(dateStr: string, horizonDays: number): string {
   return nycDateString(cursor);
 }
 
-/** True when the US equity market is open for regular trading right now. */
+/**
+ * True when any session of the 23/5 exchange schedule is live (overnight, pre, regular, or
+ * post) — the market-status counterpart to `isMarketOpen`, which stays regular-hours-only.
+ * The 20:00–21:00 ET pause and closed stretches return false.  Session classification is
+ * delegated to market-hours.ts so the 23/5 boundaries live in exactly one place.
+ */
+export function isExchangeSessionLive(date: Date = new Date()): boolean {
+  const session = currentMarketSession(date);
+  return session !== "closed" && session !== "pause";
+}
+
+/** True when the US equity market is open for regular trading right now.  NOTE: this is
+ *  deliberately the CORE session only (09:30–16:00 ET) even after the 23/5 change — its
+ *  callers (RTH deploy latch, run-staleness, delayed-tape reading) are regular-hours
+ *  semantics by design.  Use `isExchangeSessionLive` for any-session status. */
 export function isMarketOpen(date: Date = new Date()): boolean {
   // Weekends
   const fmt = new Intl.DateTimeFormat("en-US", {

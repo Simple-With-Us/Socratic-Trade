@@ -540,6 +540,11 @@ func deriveRunStateWord(
             return .running
         case "pre", "post":
             return extendedHours ? .running : .pausedMarketClosed
+        case "overnight", "pause":
+            // 23/5: the overnight session is live for market status/data, but automated
+            // strategy runs do not expand into it (server isRunAllowedNow agrees), and the
+            // 20:00–21:00 ET pause has no trading at all.
+            return .pausedMarketClosed
         case "closed":
             return .pausedMarketClosed
         default:

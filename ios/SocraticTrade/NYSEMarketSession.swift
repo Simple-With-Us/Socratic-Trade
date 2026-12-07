@@ -7,13 +7,31 @@ enum NYSEMarketSession {
 
     static func sessionKey(now: Date = Date()) -> SessionKey? {
         let parts = etParts(now)
+        let totalMinutes = parts.hour * 60 + parts.minute
+
+        // 23/5 schedule (live since Sunday, December 6, 2026; mirrors the server classifier):
+        // overnight 21:00–04:00 ET keyed to the TRADE DATE — the next calendar day for the
+        // evening leg, today for the after-midnight leg — and the 20:00–21:00 ET daily pause
+        // on Monday–Thursday evenings.
+        if totalMinutes >= 21 * 60 {
+            return isTradingDay(parts: nextDayParts(parts)) ? "overnight" : "closed"
+        }
+        if totalMinutes < 4 * 60 {
+            return isTradingDay(parts: parts) ? "overnight" : "closed"
+        }
+        if totalMinutes >= 20 * 60 {
+            switch parts.weekday {
+            case .monday, .tuesday, .wednesday, .thursday: return "pause"
+            default: return "closed"
+            }
+        }
+
         if parts.weekday == .saturday || parts.weekday == .sunday { return "closed" }
 
         let dateKey = etDateKey(parts)
         let holidays = marketHolidays(year: parts.year)
         if holidays.contains(dateKey) { return "closed" }
 
-        let totalMinutes = parts.hour * 60 + parts.minute
         let preOpen = 4 * 60
         let open = 9 * 60 + 30
         let close = marketCloseMinutes(parts, holidays: holidays)
@@ -23,6 +41,29 @@ enum NYSEMarketSession {
         if totalMinutes >= preOpen && totalMinutes < open { return "pre" }
         if totalMinutes >= close && totalMinutes < postClose { return "post" }
         return "closed"
+    }
+
+    /// True when the ET calendar date in `parts` is a trading day (weekday, not a holiday).
+    private static func isTradingDay(parts: EtParts) -> Bool {
+        // Weekday of a bare Y/M/D: compute via the UTC gregorian calendar, matching the
+        // holiday helpers below.
+        guard let date = utcGregorianCalendar.date(from: DateComponents(year: parts.year, month: parts.month, day: parts.day)) else { return false }
+        let dow = utcGregorianCalendar.component(.weekday, from: date)
+        if dow == 1 || dow == 7 { return false }
+        return !marketHolidays(year: parts.year).contains(etDateKey(parts))
+    }
+
+    private static func nextDayParts(_ parts: EtParts) -> EtParts {
+        guard let date = utcGregorianCalendar.date(from: DateComponents(year: parts.year, month: parts.month, day: parts.day)),
+              let next = utcGregorianCalendar.date(byAdding: .day, value: 1, to: date) else { return parts }
+        return EtParts(
+            year: utcGregorianCalendar.component(.year, from: next),
+            month: utcGregorianCalendar.component(.month, from: next),
+            day: utcGregorianCalendar.component(.day, from: next),
+            hour: parts.hour,
+            minute: parts.minute,
+            weekday: parts.weekday
+        )
     }
 
     // MARK: - ET wall clock

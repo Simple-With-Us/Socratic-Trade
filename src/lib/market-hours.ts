@@ -1,9 +1,19 @@
 // US market session detector using America/New_York wall-clock time.
-// Regular session: Mon–Fri 09:30–16:00 ET.
-// Extended: pre-market 04:00–09:30 ET, post-market 16:00–20:00 ET.
-// Market holidays ARE modeled via getMarketHolidays() (see lines below).
+// 23/5 schedule (live since Sunday, December 6, 2026 — Nasdaq, NYSE Arca, Cboe EDGX, MEMX, 24X):
+// the trading week runs Sunday 21:00 ET through Friday 20:00 ET, near-continuous.
+//   Overnight: 21:00–04:00 ET (Sunday–Thursday evenings; the trade date is the NEXT trading
+//     day for the 21:00–24:00 leg and the same calendar day for the 00:00–04:00 leg — the SIP
+//     session rolls over at 21:00 ET).
+//   Day: pre-market 04:00–09:30 ET, regular 09:30–16:00 ET, post-market 16:00–20:00 ET.
+//   Pause: 20:00–21:00 ET Monday–Thursday (clearing/maintenance; no exchange trading).
+// Regular (core) hours are unchanged: Mon–Fri 09:30–16:00 ET, official auctions unchanged.
+// NYSE itself did not extend; NYSE-listed names trade overnight on NYSE Arca and peers.
+// Market holidays ARE modeled via getMarketHolidays() (see lines below).  An overnight session
+// exists only when its TRADE DATE is a trading day: the session preceding a full-close holiday
+// does not run, and the session starting on the holiday evening itself (trade date = the next
+// trading day) does.
 
-export type MarketSession = "closed" | "regular" | "pre" | "post";
+export type MarketSession = "closed" | "regular" | "pre" | "post" | "overnight" | "pause";
 
 export function currentMarketSession(now = new Date()): MarketSession {
   const fmt = new Intl.DateTimeFormat("en-US", {
@@ -19,24 +29,52 @@ export function currentMarketSession(now = new Date()): MarketSession {
 
   const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
   const weekday = parts.weekday; // "Mon", "Tue", ..., "Sat", "Sun"
-  if (weekday === "Sat" || weekday === "Sun") return "closed";
-
-  const dateStr = `${parts.year}-${parts.month}-${parts.day}`;
-  const holidays = getMarketHolidays(parseInt(parts.year, 10));
-  if (holidays.has(dateStr)) return "closed";
 
   // hour12: false gives "00"–"23"; pad handles "24" edge case Intl sometimes emits for midnight
   const hour = parseInt(parts.hour === "24" ? "0" : parts.hour, 10);
   const minute = parseInt(parts.minute, 10);
   const totalMinutes = hour * 60 + minute;
 
-  const PRE_OPEN = 4 * 60;       // 04:00
-  const OPEN = 9 * 60 + 30;      // 09:30
-  const closeEt = getMarketCloseEt({
+  const todayParts = {
     year: parseInt(parts.year, 10),
     month: parseInt(parts.month, 10),
     day: parseInt(parts.day, 10)
-  });
+  };
+
+  const OVERNIGHT_START = 21 * 60; // 21:00
+  const OVERNIGHT_END = 4 * 60;    // 04:00
+  const PAUSE_START = 20 * 60;     // 20:00
+
+  // Overnight session, evening leg (21:00–24:00): belongs to the NEXT calendar day's trade
+  // date.  Sunday 21:00 opens the week when Monday is a trading day; Friday 21:00 has no
+  // session (next day is Saturday); the evening before a full-close holiday has no session
+  // (its trade date is the holiday).
+  if (totalMinutes >= OVERNIGHT_START) {
+    return isEtCalendarTradingDay(addEtCalendarDays(todayParts, 1)) ? "overnight" : "closed";
+  }
+  // Overnight session, after-midnight leg (00:00–04:00): trade date is TODAY.  Thursday's
+  // session runs into Friday 04:00; Friday's evening session would land on Saturday, so
+  // Saturday 00:00–04:00 is closed.
+  if (totalMinutes < OVERNIGHT_END) {
+    return isEtCalendarTradingDay(todayParts) ? "overnight" : "closed";
+  }
+  // Daily pause (20:00–21:00 ET) on weekday evenings that lead into an overnight session or
+  // follow a trading day.  Friday 20:00 is the end of the trading week (closed, not a pause),
+  // and the weekend stays closed.
+  if (totalMinutes >= PAUSE_START) {
+    if (weekday === "Mon" || weekday === "Tue" || weekday === "Wed" || weekday === "Thu") return "pause";
+    return "closed";
+  }
+
+  if (weekday === "Sat" || weekday === "Sun") return "closed";
+
+  const dateStr = `${parts.year}-${parts.month}-${parts.day}`;
+  const holidays = getMarketHolidays(parseInt(parts.year, 10));
+  if (holidays.has(dateStr)) return "closed";
+
+  const PRE_OPEN = 4 * 60;       // 04:00
+  const OPEN = 9 * 60 + 30;      // 09:30
+  const closeEt = getMarketCloseEt(todayParts);
   const CLOSE = closeEt.hour * 60 + closeEt.minute;
   const POST_CLOSE = 20 * 60;    // 20:00
 
@@ -46,7 +84,40 @@ export function currentMarketSession(now = new Date()): MarketSession {
   return "closed";
 }
 
+/**
+ * The trade date (ET calendar date, YYYY-MM-DD) a session belongs to under the 23/5 rollover:
+ * from the 21:00 ET SIP rollover until midnight the trade date is the NEXT calendar day;
+ * from midnight through 20:00 ET it is the same calendar day.  The 20:00–21:00 pause sits
+ * between the two trade dates and resolves to the day that just ended.
+ */
+export function currentTradeDateEt(now = new Date()): string {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hour12: false,
+    hour: "2-digit",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
+  const hour = parseInt(parts.hour === "24" ? "0" : parts.hour, 10);
+  let dateParts = {
+    year: parseInt(parts.year, 10),
+    month: parseInt(parts.month, 10),
+    day: parseInt(parts.day, 10)
+  };
+  if (hour >= 21) dateParts = addEtCalendarDays(dateParts, 1);
+  return etDateKey(dateParts);
+}
+
 // Returns true if a strategy run is allowed right now given the policy preference.
+// DELIBERATE 23/5 DECISION (2026-12-07): the overnight session is recognised for session,
+// status, and data awareness, but automated strategy runs do NOT expand into it — the
+// overnight session is thin, limit-only at the venues that support it, and not every broker
+// in this app routes there.  "overnight" and "pause" therefore stay run-closed even when
+// runDuringExtendedHours is on; the extended-hours policy keeps its prior meaning
+// (pre-market + post-market only).  Widening this is an owner decision, not a side effect
+// of the hours change.
 export function isRunAllowedNow(runDuringExtendedHours: boolean, now = new Date()): boolean {
   const session = currentMarketSession(now);
   if (session === "regular") return true;
@@ -132,7 +203,22 @@ export function nextTradingDayStart(now: Date = new Date()): Date {
  *  acceptable for a tooltip hint, not a scheduling primitive. */
 export function nextMarketOpenHint(now: Date = new Date(), allowExtendedHours: boolean): string {
   const openClock = allowExtendedHours ? "4:00 AM ET (extended hours)" : "9:30 AM ET";
-  if (currentMarketSession(now) === "pre") return `today, ${openClock}`;
+  const session = currentMarketSession(now);
+  if (session === "pre") return `today, ${openClock}`;
+  if (session === "overnight") {
+    // After-midnight leg: today's day session is still ahead.  Evening leg: the trade date
+    // is tomorrow, which the next-trading-day walk below already names correctly.
+    const etHour = parseInt(
+      new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour12: false, hour: "2-digit" }).format(now),
+      10
+    );
+    if (etHour < 4) return `today, ${openClock}`;
+  }
+  if (session === "pause") {
+    const next = nextTradingDayStart(now);
+    const label = next.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+    return `${label}, ${openClock}`;
+  }
   const next = nextTradingDayStart(now);
   const label = next.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
   return `${label}, ${openClock}`;
@@ -438,6 +524,10 @@ export interface BrokerMarketHoursInfo {
   preMarket: string | null;
   regularHours: string;
   afterHours: string | null;
+  /** Overnight session (23/5 era), or null when the broker offers none.  Broker overnight
+   *  windows are broker/ATS constructs and do NOT all match the exchange 21:00–04:00 ET
+   *  session — each value below is that broker's own published window. */
+  overnight: string | null;
   scanHoursHint: string;
   orderHoursHint: string;
   syntheticStopHoursHint: string;
@@ -453,8 +543,9 @@ export function getBrokerMarketHours(broker?: string): BrokerMarketHoursInfo {
         preMarket: "7:00 AM – 9:30 AM ET",
         regularHours: "9:30 AM – 4:00 PM ET",
         afterHours: "4:00 PM – 8:00 PM ET",
+        overnight: "8:00 PM – 4:00 AM ET (24 Hour Market: select stocks/ETFs only, whole-share limit orders only, ATS execution)",
         scanHoursHint: "pre-market 4:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET",
-        orderHoursHint: "Robinhood pre-market 7:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET (overnight 8:00 PM – 4:00 AM ET for supported symbols)",
+        orderHoursHint: "Robinhood pre-market 7:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET (24 Hour Market overnight 8:00 PM – 4:00 AM ET for supported symbols, whole-share limit orders only)",
         syntheticStopHoursHint: "pre-market 7:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET"
       };
     case "tradier":
@@ -462,8 +553,9 @@ export function getBrokerMarketHours(broker?: string): BrokerMarketHoursInfo {
         preMarket: "7:00 AM – 9:30 AM ET",
         regularHours: "9:30 AM – 4:00 PM ET",
         afterHours: "4:00 PM – 8:00 PM ET",
+        overnight: null,
         scanHoursHint: "pre-market 4:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET",
-        orderHoursHint: "Tradier pre-market 7:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET",
+        orderHoursHint: "Tradier pre-market 7:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET (no overnight session — Tradier does not route to the 23/5 overnight session)",
         syntheticStopHoursHint: "pre-market 7:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET"
       };
     case "public":
@@ -471,6 +563,7 @@ export function getBrokerMarketHours(broker?: string): BrokerMarketHoursInfo {
         preMarket: "8:00 AM – 9:30 AM ET",
         regularHours: "9:30 AM – 4:00 PM ET",
         afterHours: "4:00 PM – 8:00 PM ET",
+        overnight: null,
         scanHoursHint: "pre-market 4:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET",
         orderHoursHint: "Public pre-market 8:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET",
         syntheticStopHoursHint: "pre-market 8:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET"
@@ -480,12 +573,22 @@ export function getBrokerMarketHours(broker?: string): BrokerMarketHoursInfo {
         preMarket: null,
         regularHours: "9:30 AM – 4:00 PM ET",
         afterHours: null,
+        overnight: null,
         scanHoursHint: "pre-market 4:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET",
         orderHoursHint: "Regular market hours only (9:30 AM – 4:00 PM ET; eToro does not support extended-hours trading)",
         syntheticStopHoursHint: "regular market hours only (9:30 AM – 4:00 PM ET)"
       };
     case "alpaca":
     case "alpaca-mcp":
+      return {
+        preMarket: "4:00 AM – 9:30 AM ET",
+        regularHours: "9:30 AM – 4:00 PM ET",
+        afterHours: "4:00 PM – 8:00 PM ET",
+        overnight: "8:00 PM – 4:00 AM ET (Alpaca 24/5 overnight via ATS + the 9:00 PM – 4:00 AM ET exchange session; limit orders only, day/gtc, overnight-tradable NMS symbols; account must be enabled for overnight trading)",
+        scanHoursHint: "pre-market 4:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET",
+        orderHoursHint: "pre-market 4:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET, overnight 8:00 PM – 4:00 AM ET for overnight-enabled accounts (limit orders only)",
+        syntheticStopHoursHint: "pre-market 4:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET"
+      };
     case "webull":
     case "test":
     default:
@@ -493,6 +596,7 @@ export function getBrokerMarketHours(broker?: string): BrokerMarketHoursInfo {
         preMarket: "4:00 AM – 9:30 AM ET",
         regularHours: "9:30 AM – 4:00 PM ET",
         afterHours: "4:00 PM – 8:00 PM ET",
+        overnight: null,
         scanHoursHint: "pre-market 4:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET",
         orderHoursHint: "pre-market 4:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET",
         syntheticStopHoursHint: "pre-market 4:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET"

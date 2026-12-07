@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   currentMarketSession,
+  currentTradeDateEt,
   expiresAtRespectingMarketClose,
+  getBrokerMarketHours,
   isRunAllowedNow,
   isTradingDay,
   nextMarketOpenHint,
@@ -9,6 +11,7 @@ import {
   nextTradingDayStart,
   previousTradingDayStart
 } from "../src/lib/market-hours";
+import { isExchangeSessionLive, isMarketOpen } from "../src/lib/market-calendar";
 
 // Helper: build a UTC Date that lands at a specific ET wall-clock time.
 // EDT (summer, UTC-4): utcHour = etHour + 4
@@ -50,14 +53,14 @@ describe("currentMarketSession", () => {
     expect(currentMarketSession(d)).toBe("post");
   });
 
-  it("Wednesday 20:00 ET (post-market close) → closed", () => {
+  it("Wednesday 20:00 ET (post-market close) → pause (23/5 daily pause 20:00–21:00)", () => {
     const d = etDate("2026-06-10", 20, 0);
-    expect(currentMarketSession(d)).toBe("closed");
+    expect(currentMarketSession(d)).toBe("pause");
   });
 
-  it("Wednesday 03:00 ET (before pre-market) → closed", () => {
+  it("Wednesday 03:00 ET (before pre-market) → overnight (23/5 overnight session)", () => {
     const d = etDate("2026-06-10", 3, 0);
-    expect(currentMarketSession(d)).toBe("closed");
+    expect(currentMarketSession(d)).toBe("overnight");
   });
 
   it("Saturday → closed", () => {
@@ -252,6 +255,113 @@ describe("expiresAtRespectingMarketClose", () => {
     // Naive expiry (Mon 5pm ET) is already past Monday's 9:30 AM open — a session has
     // intervened, so no extension is needed.
     expect(expiry).toBe(now.getTime() + seventyTwoHoursMs);
+  });
+});
+
+// 23/5 schedule (live Sunday, December 6, 2026).  December is EST (UTC-5), so the cases
+// below use explicit UTC instants: ET wall clock = UTC − 5.
+describe("currentMarketSession — 23/5 boundaries", () => {
+  it("Sunday 21:00 ET opens the trading week → overnight", () => {
+    expect(currentMarketSession(new Date("2026-12-07T02:00:00Z"))).toBe("overnight"); // Sun Dec 6, 21:00 ET
+  });
+
+  it("Sunday 20:30 ET is still the weekend → closed (the pause is Mon–Thu only)", () => {
+    expect(currentMarketSession(new Date("2026-12-07T01:30:00Z"))).toBe("closed"); // Sun Dec 6, 20:30 ET
+  });
+
+  it("Monday 20:30 ET → pause", () => {
+    expect(currentMarketSession(new Date("2026-12-08T01:30:00Z"))).toBe("pause"); // Mon Dec 7, 20:30 ET
+  });
+
+  it("Monday 21:00 ET → overnight (evening leg, trade date Tuesday)", () => {
+    expect(currentMarketSession(new Date("2026-12-08T02:00:00Z"))).toBe("overnight"); // Mon Dec 7, 21:00 ET
+  });
+
+  it("Tuesday 02:00 ET → overnight (after-midnight leg, trade date Tuesday)", () => {
+    expect(currentMarketSession(new Date("2026-12-08T07:00:00Z"))).toBe("overnight");
+  });
+
+  it("Tuesday 04:00 ET → pre (overnight hands off to the day session)", () => {
+    expect(currentMarketSession(new Date("2026-12-08T09:00:00Z"))).toBe("pre");
+  });
+
+  it("Friday 20:00 ET ends the trading week → closed, not pause", () => {
+    expect(currentMarketSession(new Date("2026-12-12T01:00:00Z"))).toBe("closed"); // Fri Dec 11, 20:00 ET
+  });
+
+  it("Friday 21:30 ET → closed (no session into Saturday)", () => {
+    expect(currentMarketSession(new Date("2026-12-12T02:30:00Z"))).toBe("closed");
+  });
+
+  it("Saturday 02:00 ET → closed (Friday evening has no overnight session)", () => {
+    expect(currentMarketSession(new Date("2026-12-12T07:00:00Z"))).toBe("closed");
+  });
+
+  it("the evening BEFORE a full-close holiday has no overnight session (trade date is the holiday)", () => {
+    expect(currentMarketSession(new Date("2026-11-26T02:00:00Z"))).toBe("closed"); // Wed Nov 25, 21:00 ET → Thanksgiving
+    expect(currentMarketSession(new Date("2026-12-25T03:00:00Z"))).toBe("closed"); // Thu Dec 24, 22:00 ET → Christmas
+  });
+
+  it("the overnight session DOES start on a Mon–Thu holiday evening (trade date is the next trading day)", () => {
+    expect(currentMarketSession(new Date("2026-11-27T02:00:00Z"))).toBe("overnight"); // Thu Nov 26 (Thanksgiving), 21:00 ET → Fri Nov 27
+  });
+
+  it("core hours are unchanged: Tuesday 10:00 ET → regular, and isMarketOpen stays RTH-only overnight", () => {
+    expect(currentMarketSession(new Date("2026-12-08T15:00:00Z"))).toBe("regular");
+    expect(isMarketOpen(new Date("2026-12-08T07:00:00Z"))).toBe(false); // Tue 02:00 ET
+    expect(isMarketOpen(new Date("2026-12-08T15:00:00Z"))).toBe(true);
+  });
+
+  it("isExchangeSessionLive tracks any 23/5 session, not the pause", () => {
+    expect(isExchangeSessionLive(new Date("2026-12-08T07:00:00Z"))).toBe(true); // overnight
+    expect(isExchangeSessionLive(new Date("2026-12-08T01:30:00Z"))).toBe(false); // pause
+    expect(isExchangeSessionLive(new Date("2026-12-12T07:00:00Z"))).toBe(false); // Saturday
+  });
+});
+
+describe("currentTradeDateEt — 21:00 ET SIP rollover", () => {
+  it("21:30 ET belongs to the next calendar day's trade date", () => {
+    expect(currentTradeDateEt(new Date("2026-12-08T02:30:00Z"))).toBe("2026-12-08"); // Mon Dec 7, 21:30 ET
+  });
+
+  it("02:00 ET and midday belong to the same calendar day", () => {
+    expect(currentTradeDateEt(new Date("2026-12-08T07:00:00Z"))).toBe("2026-12-08"); // Tue 02:00 ET
+    expect(currentTradeDateEt(new Date("2026-12-08T17:00:00Z"))).toBe("2026-12-08"); // Tue 12:00 ET
+  });
+
+  it("the 20:00–21:00 pause still belongs to the day that just ended", () => {
+    expect(currentTradeDateEt(new Date("2026-12-08T01:30:00Z"))).toBe("2026-12-07"); // Mon 20:30 ET
+  });
+});
+
+describe("isRunAllowedNow — automated runs do NOT expand into the overnight session", () => {
+  it("overnight → false even with extended hours on", () => {
+    const d = new Date("2026-12-08T04:00:00Z"); // Mon Dec 7, 23:00 ET
+    expect(isRunAllowedNow(true, d)).toBe(false);
+    expect(isRunAllowedNow(false, d)).toBe(false);
+  });
+
+  it("pause → false regardless of extended-hours", () => {
+    const d = new Date("2026-12-08T01:30:00Z"); // Mon 20:30 ET
+    expect(isRunAllowedNow(true, d)).toBe(false);
+  });
+});
+
+describe("getBrokerMarketHours — overnight support by broker", () => {
+  it("Alpaca offers an overnight session (limit-only, enablement required)", () => {
+    const info = getBrokerMarketHours("alpaca");
+    expect(info.overnight).toContain("8:00 PM – 4:00 AM ET");
+    expect(info.overnight).toContain("limit orders only");
+  });
+
+  it("Robinhood offers the 24 Hour Market for supported symbols only", () => {
+    expect(getBrokerMarketHours("robinhood").overnight).toContain("24 Hour Market");
+  });
+
+  it("Tradier has no overnight session", () => {
+    const info = getBrokerMarketHours("tradier");
+    expect(info.overnight).toBeNull();
+    expect(info.orderHoursHint).toContain("no overnight session");
   });
 });
 

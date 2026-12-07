@@ -179,6 +179,8 @@ enum AppFormat {
         case "regular", "open": return "Market Open"
         case "pre": return "Pre-Market"
         case "post": return "After Hours"
+        case "overnight": return "Overnight Session"
+        case "pause": return "Daily Pause"
         case "closed": return "Market Closed"
         case "unknown": return "Market status unknown"
         case "": return "Market Session"
