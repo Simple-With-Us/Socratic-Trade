@@ -237,6 +237,7 @@ const MODEL_PRICE_PER_M: Record<string, [number, number]> = {
   "deepseek-pro-latest": [0.57816, 1.73448], // was [0.57948, 1.73844] — kept in sync with deepseek-v4-pro-0813 above
   "minimax-m3": [0.3, 1.2],
   "minimax-m3.1-flash": [0.15, 0.6],
+  "minimax-m4": [0.8, 3.1], // MiniMax-M4 list price, 2026-12-07 ($0.80 in / $3.10 out per 1M)
   "muse-wonder-1.0": [4, 20], // meta/muse-wonder, 2026-11-04
   "muse-wonder": [4, 20],
   // muse-wonder-1.0-contributor / muse-wonder-full-1.0-contributor: deliberately UNPRICED.  They run
@@ -322,6 +323,9 @@ const CACHE_WRITE_INPUT_MULTIPLIER = 1.25;
  * cache read $0.20 per million / base input $4 per million = 0.05. */
 function cacheReadInputMultiplier(model: string | undefined): number {
   const id = model?.trim().toLowerCase().replace(/^openrouter\//, "").replace(/^~/, "").replace(/^anthropic\//, "").replace(/^~/, "");
+  // MiniMax-M4 (2026-12-07): cache read $0.05 per million / base input $0.80 per million = 0.0625.
+  const bareId = (id ?? "").split("/").pop() ?? "";
+  if (bareId === "minimax-m4") return 0.0625;
   // The catalog's unversioned claude-opus alias targets the current 5.5 row.
   // Explicit 5.5 dated snapshots keep the same model rate. Do not use a broad
   // canonical family or numeric price equality: older Opus and Muse Wonder
