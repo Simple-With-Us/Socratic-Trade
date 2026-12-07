@@ -99,6 +99,8 @@ const PRODUCTION_SLUGS: Array<[string, string]> = [
   ["MiniMax-M3.1-Flash", "minimax-flash"],
   ["minimax-m3", "minimax"],
   ["MiniMax-M3", "minimax"],
+  ["minimax-m4", "minimax"],
+  ["MiniMax-M4", "minimax"],
   ["minimax/minimax-m3", "minimax"],
   ["minimax-m2.7", "minimax"],
   // Meta: four Muse classes and the retired Llama class.
@@ -278,10 +280,12 @@ describe("model class registry (ST-4692)", () => {
     ]);
     expect(modelClassInfo("xai-grok").members).toEqual(["grok-latest", "grok-build-0.1"]);
     expect(modelClassInfo("deepseek-pro").members).toEqual(["deepseek-pro-latest", "deepseek-r1"]);
-    // Retired classes: history only, nothing offered.
+    // MiniMax M-Series: history plus the offered MiniMax M4 row (2026-12-07), so the class
+    // is no longer retired and M4 leads its members.
     const minimax = modelClassInfo("minimax");
-    expect(minimax).toMatchObject({ label: "MiniMax M-Series", current: [], retiredClass: true, provider: "minimax" });
-    expect(minimax.members).toEqual(["minimax-m3", "minimax-m2.7"]);
+    expect(minimax).toMatchObject({ label: "MiniMax M-Series", current: ["minimax-m4"], retiredClass: false, provider: "minimax" });
+    expect(minimax.members).toEqual(["minimax-m4", "minimax-m3", "minimax-m2.7"]);
+    // Retired classes: history only, nothing offered.
     const llama = modelClassInfo("meta-llama");
     expect(llama).toMatchObject({ label: "Llama", current: [], retiredClass: true, provider: "meta", providerLabel: "Meta" });
     expect(llama.members).toEqual(["llama-3.3-70b-instruct", "llama-4-maverick", "llama-4-scout"]);
