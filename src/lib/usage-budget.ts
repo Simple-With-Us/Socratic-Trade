@@ -413,6 +413,7 @@ export const CHEAPER_MODEL: Record<string, string> = {
   // budget means skip, as for Grok.  test/usage-budget.test.ts enforces the rule over the map.
   // MiniMax
   "minimax-m3": "minimax-m3.1-flash",
+  "minimax-m4": "minimax-m3.1-flash", // M4 ($0.80/$3.10) steps down to M3.1 Flash ($0.15/$0.60), 2026-12-07
   // Gemini (class remap 2026-11-21: Neon -> Hydrogen -> Flash Lite; Argon -> Hydrogen, since
   // Argon's $2/$10 introductory list prices it below Neon until 2026-12-01). The retired
   // flash/pro slugs keep entries so a stored selection still downgrades onto the successor row.
