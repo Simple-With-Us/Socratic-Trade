@@ -16,7 +16,7 @@ describe("Rotation Models checklist Select All", () => {
     for (const model of optIn) expect(all).not.toContain(model);
     // Owner 2026-11-05: the Spark contributor is the only Muse row Select All ticks.
     expect(all.filter((id) => id.startsWith("muse-"))).toEqual(["muse-spark-1.3-contributor"]);
-    expect(all.filter((id) => id.startsWith("minimax-"))).toEqual(["minimax-m3.1-flash"]);
+    expect(all.filter((id) => id.startsWith("minimax-"))).toEqual(["minimax-m3.1-flash", "minimax-m4"]);
   });
 
   it("keeps an already-ticked opt-in model and stored custom ids", () => {

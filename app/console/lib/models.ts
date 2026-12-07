@@ -159,6 +159,8 @@ const MODEL_DISPLAY_NAME: Record<string, string> = {
   "MiniMax-M3": "MiniMax M3",
   "minimax-m3.1-flash": "MiniMax M3.1 Flash",
   "MiniMax-M3.1-Flash": "MiniMax M3.1 Flash",
+  "minimax-m4": "MiniMax M4",
+  "MiniMax-M4": "MiniMax M4",
   // Meta
   "muse-wonder-1.0": "Muse Wonder 1.0",
   "muse-spark-1.3": "Muse Spark 1.3",

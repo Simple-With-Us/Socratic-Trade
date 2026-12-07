@@ -404,9 +404,11 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     lineage: "deepseek-pro",
     predecessors: ["deepseek-v4-pro-0813", "deepseek-r1"]
   },
-  // MiniMax: M3.1 Flash is the only offered row (owner 2026-11-05); minimax-m3 is retired below.
+  // MiniMax: M3.1 Flash was the only offered row (owner 2026-11-05); minimax-m3 is retired below.
   // Owner 2026-11-21 (M3.1 only): saved minimax-m3 selections migrate to this row — see the
   // retired row's migrateSelectionsTo and the sweep in db-profiles.ts.
+  // Owner 2026-12-07: MiniMax-M4 is added below as an extra selectable option wherever
+  // M3.1 Flash is shown.  No default changes and no saved-selection migration to M4.
   {
     displaySlug: "minimax-m3.1-flash",
     openRouterSlug: "minimax/minimax-m3.1-flash",
@@ -416,6 +418,17 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     tier: "$",
     aliases: ["minimax/minimax-m3.1-flash"],
     lineage: "minimax-flash",
+    predecessors: []
+  },
+  {
+    displaySlug: "minimax-m4",
+    openRouterSlug: "minimax/minimax-m4",
+    nativeSlug: "MiniMax-M4",
+    provider: "minimax",
+    label: "minimax-m4 — MiniMax M4",
+    tier: "$$",
+    aliases: ["minimax/minimax-m4"],
+    lineage: "minimax",
     predecessors: []
   },
   // Meta Muse: exactly the three contributor models are offered (owner 2026-11-05).  Spark 1.3,

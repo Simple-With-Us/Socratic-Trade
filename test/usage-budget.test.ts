@@ -85,6 +85,7 @@ describe("usage-budget: cheaperModel", () => {
     expect(budget.cheaperModel("meta/muse-spark-1.3")).toBeUndefined();
     expect(budget.cheaperModel("muse-glimmer-30b")).toBeUndefined();
     expect(budget.cheaperModel("minimax-m3")).toBe("minimax-m3.1-flash");
+    expect(budget.cheaperModel("minimax-m4")).toBe("minimax-m3.1-flash");
     expect(budget.cheaperModel("minimax-m3.1-flash")).toBeUndefined(); // no cheaper MiniMax row
     // ST-4589 (2026-11-04): four OpenAI classes, astra -> sol -> terra -> luna.
     expect(budget.cheaperModel("gpt-6-astra")).toBe("gpt-6.1-sol");

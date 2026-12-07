@@ -6,6 +6,7 @@ import json,os,selectors,signal,subprocess,threading,time
 from broker import Denied,LIMIT
 
 MINIMAX_MODEL='MiniMax-M3.1-Flash'
+MINIMAX_MODELS=frozenset({MINIMAX_MODEL,'MiniMax-M4'})
 MUSE_MODEL='muse-spark-1.3-contributor'
 MUSE_MODELS=frozenset({MUSE_MODEL,'muse-wonder-1.0-contributor','muse-wonder-full-1.0-contributor'})
 
@@ -24,7 +25,7 @@ def cli_arguments(adapter,model,reasoning_effort=None):
         if model.endswith('-contributor') and reasoning_effort=='max':
             raise Denied('contributor max reasoning effort denied')
         effort=['--effort' if adapter=='minimax' else '--reasoning-effort',reasoning_effort]
-    if adapter=='minimax' and model==MINIMAX_MODEL:
+    if adapter=='minimax' and model in MINIMAX_MODELS:
         return ['exec','--cwd','/work','--config','/work/runtime.yaml','--model','minimax/'+model,
             '--permission','smart','--timeout','55s','--max-steps','1','--input','-',
             '--output-format','stream-json']+effort

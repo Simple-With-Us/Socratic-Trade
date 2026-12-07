@@ -36,6 +36,9 @@ describe("pure reasoning capability selection", () => {
     ["minimax-m3.1-flash", "minimax", ["low", "medium", "high", "xhigh", "max"]],
     ["minimax/minimax-m3.1-flash", "minimax", ["low", "medium", "high", "xhigh", "max"]],
     ["MiniMax-M3.1-Flash", "minimax", ["low", "medium", "high", "xhigh", "max"]],
+    ["minimax-m4", "minimax", ["low", "medium", "high", "xhigh", "max"]],
+    ["minimax/minimax-m4", "minimax", ["low", "medium", "high", "xhigh", "max"]],
+    ["MiniMax-M4", "minimax", ["low", "medium", "high", "xhigh", "max"]],
     ["muse-spark-1.3", "meta", ["minimal", "low", "medium", "high", "xhigh", "max"]],
     ["meta/muse-wonder", "meta", ["minimal", "low", "medium", "high", "xhigh", "max"]],
     ["muse-wonder-1.0", "meta", ["minimal", "low", "medium", "high", "xhigh", "max"]],
@@ -76,7 +79,7 @@ describe("effort clamping without silent expensive opt-in", () => {
     expect(normalizeReasoningEffortForModel("deepseek-v4-pro", effort)).toBe(effort === "high" ? "high" : "max");
   });
   it("MiniMax and Muse default to medium, never send none, and contributor models never max (ST-4589)", () => {
-    for (const model of ["minimax-m3.1-flash", "muse-spark-1.3", "muse-wonder-1.0", "muse-spark-1.3-contributor", "muse-wonder-1.0-contributor", "muse-glimmer-30b"]) {
+    for (const model of ["minimax-m3.1-flash", "minimax-m4", "muse-spark-1.3", "muse-wonder-1.0", "muse-spark-1.3-contributor", "muse-wonder-1.0-contributor", "muse-glimmer-30b"]) {
       expect(normalizeReasoningEffortForModel(model, undefined), model).toBe("medium");
       expect(normalizeReasoningEffortForModel(model, "none"), model).not.toBe("none");
     }

@@ -12,7 +12,9 @@ afterAll(() => {
 
 process.env.DATABASE_URL = `file:${path.join(os.tmpdir(), `llm-catalog-test-${Date.now()}.db`)}`;
 
-// 23 offered rows as of 2026-11-29 (ST-4692: Gemini 4 Carbon added as a second Pro-class model
+// 24 offered rows as of 2026-12-07 (MiniMax M4 added as an extra selectable option next to
+// MiniMax M3.1 Flash; no default changes and no saved-selection migration to M4).
+// Was 23 offered rows as of 2026-11-29 (ST-4692: Gemini 4 Carbon added as a second Pro-class model
 // beside Neon; class ids became stable family ids: google-flash, google-pro).
 // Was 22 on 2026-11-24 (Gemini elemental sweep: Argon retired, saved selections
 // migrate to Neon; was 23 on 2026-11-21 — Gemini class remap: Flash -> Hydrogen, Pro -> Neon,
@@ -26,6 +28,7 @@ const OWNER_ROWS: Array<[string, string, string]> = [
   ["gpt-6.1-terra", "openai/gpt-6.1-terra", "gpt-6.1-terra"],
   ["gpt-6-luna", "openai/gpt-6-luna", "gpt-6-luna"],
   ["minimax-m3.1-flash", "minimax/minimax-m3.1-flash", "MiniMax-M3.1-Flash"],
+  ["minimax-m4", "minimax/minimax-m4", "MiniMax-M4"],
   ["muse-spark-1.3-contributor", "meta/muse-spark-1.3-contributor", "muse-spark-1.3-contributor"],
   ["claude-sonnet-latest", "~anthropic/claude-sonnet-latest", "claude-sonnet-5"],
   ["claude-haiku-latest", "~anthropic/claude-haiku-latest", "claude-haiku-5-5"],
@@ -161,7 +164,7 @@ describe("three-column LLM catalog", () => {
       ((CURATED_LLM_MODEL_GROUPS as ReadonlyArray<{ provider?: string; options: ReadonlyArray<{ value?: string }> }>)
         .find((g) => g.provider === provider)?.options ?? []).map((o) => o.value);
     expect(groupValues("meta")).toEqual(["muse-spark-1.3-contributor", "muse-wonder-1.0-contributor", "muse-wonder-full-1.0-contributor"]);
-    expect(groupValues("minimax")).toEqual(["minimax-m3.1-flash"]);
+    expect(groupValues("minimax")).toEqual(["minimax-m3.1-flash", "minimax-m4"]);
     // Stored retired Muse/MiniMax ids keep their request shape (effort capability, headroom).
     const { reasoningCapabilityForModel } = await import("../src/lib/llm-reasoning");
     expect(reasoningCapabilityForModel("meta/muse-spark-1.3")?.options.map((o) => o.value)).toContain("max");
@@ -190,6 +193,7 @@ describe("three-column LLM catalog", () => {
     expect(perM("openai/gpt-6.1-terra")).toEqual([1, 5]);
     expect(perM("gpt-6-luna")).toEqual([0.1, 0.5]);
     expect(perM("minimax/minimax-m3.1-flash")).toEqual([0.15, 0.6]);
+    expect(perM("minimax/minimax-m4")).toEqual([0.8, 3.1]);
     expect(perM("meta/muse-wonder")).toEqual([4, 20]);
     expect(perM("muse-wonder-1.0")).toEqual([4, 20]);
     expect(perM("mistralai/mistral-large-4-0")).toEqual([0.7, 2.1]);
@@ -321,6 +325,7 @@ describe("three-column LLM catalog", () => {
     expect(modelClassFor("muse-wonder-1.0-contributor")).toBe("meta-wonder");
     expect(modelClassFor("muse-wonder-full-1.0-contributor")).toBe("meta-wonder-full");
     expect(modelClassFor("minimax-m3.1-flash")).toBe("minimax-flash");
+    expect(modelClassFor("minimax-m4")).toBe("minimax");
     expect(catalogEntryFor("gpt-6.1-sol")?.predecessors?.[0]).toBe("gpt-5.6-sol");
     expect(catalogEntryFor("gpt-6-luna")?.predecessors?.[0]).toBe("gpt-5.6-luna");
     expect(catalogEntryFor("gpt-6.1-terra")?.predecessors).toEqual(["gpt-5.6-terra"]);

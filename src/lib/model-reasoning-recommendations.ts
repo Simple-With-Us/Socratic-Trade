@@ -55,6 +55,10 @@ const MINIMAX_FLASH_ADVICE =
   "MiniMax M3.1 Flash always thinks and runs at Max when no effort is sent, so the app always " +
   "sends one.\u00A0 Medium (recommended) keeps latency and cost down; Max is the slowest.";
 
+const MINIMAX_M4_ADVICE =
+  "MiniMax M4 always thinks and runs at Max when no effort is sent, so the app always " +
+  "sends one.\u00A0 Medium (recommended) keeps latency and cost down; Max is the slowest.";
+
 const MUSE_CONTRIBUTOR_ADVICE =
   "Muse contributor models always reason and do not accept Max; a stored Max runs as XHigh.\u00A0 " +
   "Meta trains on contributor prompts and completions.";
@@ -115,9 +119,10 @@ export const MODEL_REASONING_RECOMMENDATIONS: Record<string, ModelReasoningRecom
   "mistral-medium-latest": { effort: "none", advice: MISTRAL_MEDIUM_ADVICE },
   // Large 4 reasons by default; High is the only effort both OpenRouter and Mistral document.
   "mistral-large-latest": { effort: "high" },
-  // MiniMax (M3 has no documented effort; the entry only matters for M3.1 Flash)
+  // MiniMax (M3 has no documented effort; the entries only matter for M3.1 Flash and M4)
   "minimax-m3": { effort: "medium" },
   "minimax-m3.1-flash": { effort: "medium", roleEfforts: { chat: "low" }, advice: MINIMAX_FLASH_ADVICE },
+  "minimax-m4": { effort: "medium", roleEfforts: { chat: "low" }, advice: MINIMAX_M4_ADVICE },
   // Meta Muse: never "none" (a provider 400); contributor models never "max".
   "muse-wonder-1.0": { effort: "medium" },
   "muse-spark-1.3": { effort: "medium" },
