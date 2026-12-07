@@ -1891,7 +1891,7 @@ struct AppChromeModifier: ViewModifier {
     /// owner should not have to navigate to a particular screen to halt autonomy.
     /// Hidden once the agent is already stopped (nothing to do), never gated on readiness:
     /// stopping is always allowed.
-    private var showsStopPill: Bool {
+    private var showsStopButton: Bool {
         guard let runState else { return false }
         return runState != .stopped
     }
@@ -1916,13 +1916,13 @@ struct AppChromeModifier: ViewModifier {
                     )
                     .accessibilityHint("Opens the Alerts Center in Activity")
                 }
-                if showsStopPill {
+                if showsStopButton {
                     // iOS 26 groups adjacent toolbar items unless a spacer separates them.
                     if #available(iOS 26.0, macOS 26.0, *) {
                         ToolbarSpacer(.fixed, placement: .topBarLeading)
                     }
                     ToolbarItem(placement: .topBarLeading) {
-                        stopPill
+                        stopToolbarButton
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1955,30 +1955,25 @@ struct AppChromeModifier: ViewModifier {
             }
     }
 
-    /// Compact, separately grouped toolbar action; it retains the existing confirmation.
-    private var stopPill: some View {
+    /// Use the system toolbar circle alone, with no nested capsule or label
+    /// competing for space on a compact navigation bar.
+    private var stopToolbarButton: some View {
         Button {
             AppHaptics.warning()
             confirmingStop = true
         } label: {
-            HStack(spacing: 4) {
+            Group {
                 if stopBusy {
                     ProgressView()
-                        .controlSize(.mini)
+                        .controlSize(.small)
                 } else {
                     Image(systemName: "stop.fill")
-                        .font(.appCaption2.weight(.bold))
+                        .font(.system(size: 16, weight: .semibold))
                 }
-                Text("Stop")
-                    .font(.appCaption.weight(.semibold))
             }
+            .frame(width: 24, height: 24, alignment: .center)
             .foregroundStyle(AppPalette.negative)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(AppPalette.negative.opacity(0.12), in: Capsule())
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
         .disabled(stopBusy)
         .accessibilityLabel("Stop Agent")
         .accessibilityHint(runState.map { "Agent is \($0.rawValue).  Confirms before stopping." } ?? "Stops scheduled autonomy")
