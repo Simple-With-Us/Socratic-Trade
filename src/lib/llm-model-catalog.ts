@@ -423,7 +423,7 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     openRouterSlug: "minimax/minimax-m4",
     nativeSlug: "MiniMax-M4",
     provider: "minimax",
-    label: "MiniMax M4 — flagship reasoning",
+    label: "minimax-m4 — flagship MiniMax reasoning",
     tier: "$$",
     aliases: ["minimax/minimax-m4", "minimax-m4-20261203", "minimax/minimax-m4-20261203"],
     lineage: "minimax",
