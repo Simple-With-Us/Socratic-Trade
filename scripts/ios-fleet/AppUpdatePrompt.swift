@@ -15,8 +15,8 @@
 //    3. If the installed version is older, asks whether to update.
 //    4. Update opens TestFlight (itms-beta) or the App Store (itms-apps).
 //
-//  DEBUG / Xcode / screenshot launches stay silent.  "Not Now" skips that
-//  version until a newer one appears.  Failures are silent (no network
+//  DEBUG / Xcode / screenshot launches stay silent.  "Not Now" skips the offered TestFlight
+//  build or App Store version.  Failures are silent (no network
 //  error alerts).  No secrets are fetched or stored.
 //
 
@@ -30,6 +30,8 @@ enum AppUpdatePrompt {
     )!
 
     private static let skippedVersionKeyPrefix = "appUpdatePrompt.skippedVersion."
+
+    private static let skippedBetaBuildKeyPrefix = "appUpdatePrompt.skippedBetaBuild."
 
     struct Config: Equatable {
         var bundleId: String
@@ -92,6 +94,7 @@ enum AppUpdatePrompt {
 
     struct Offer: Equatable {
         var latestVersion: String
+        var latestBuild: String?
         var currentVersion: String
         var channel: Channel
         var storeURL: URL
@@ -165,6 +168,36 @@ enum AppUpdatePrompt {
         defaults.set(version, forKey: skippedVersionKeyPrefix + bundleId)
     }
 
+    static func rememberSkip(offer: Offer, bundleId: String, defaults: UserDefaults = .standard) {
+        if offer.channel == .appStore {
+            rememberSkip(version: offer.latestVersion, bundleId: bundleId, defaults: defaults)
+        } else {
+            defaults.set(
+                [offer.latestVersion, offer.latestBuild ?? ""],
+                forKey: skippedBetaBuildKeyPrefix + bundleId
+            )
+        }
+    }
+
+    private static func hasSkipped(
+        marketing: String,
+        build: String?,
+        channel: Channel,
+        bundleId: String,
+        defaults: UserDefaults
+    ) -> Bool {
+        if channel == .appStore {
+            guard let skipped = skippedVersion(for: bundleId, defaults: defaults) else { return false }
+            return Version(skipped) >= Version(marketing)
+        }
+
+        // The old version-only key could represent a beta or an App Store offer.
+        // Preserve it for the App Store, but never let it hide a newer beta.
+        guard let skipped = defaults.stringArray(forKey: skippedBetaBuildKeyPrefix + bundleId),
+              skipped.count == 2 else { return false }
+        return Version(skipped[0]) == Version(marketing) && skipped[1] == (build ?? "")
+    }
+
     static func storeURLs(channel: Channel, appleId: Int, testFlightURL: String?, appStoreURL: String?) -> (primary: URL, fallback: URL)? {
         switch channel {
         case .testFlight, .unknown:
@@ -186,7 +219,8 @@ enum AppUpdatePrompt {
         config: Config,
         channel: Channel,
         manifest: ManifestFile?,
-        lookup: LookupFile?
+        lookup: LookupFile?,
+        defaults: UserDefaults = .standard
     ) -> Offer? {
         guard channel != .xcode else { return nil }
 
@@ -204,17 +238,21 @@ enum AppUpdatePrompt {
         }
 
         guard let latestMarketing, !latestMarketing.isEmpty else { return nil }
-        let latestBuild = entry?.build
+        let latestBuild = channel == .appStore ? nil : entry?.build
         guard isNewer(
             latestMarketing: latestMarketing,
-            latestBuild: channel == .appStore ? nil : latestBuild,
+            latestBuild: latestBuild,
             currentMarketing: config.currentMarketingVersion,
             currentBuild: config.currentBuild
         ) else { return nil }
 
-        if let skipped = skippedVersion(for: config.bundleId), Version(skipped) >= Version(latestMarketing) {
-            return nil
-        }
+        guard !hasSkipped(
+            marketing: latestMarketing,
+            build: latestBuild,
+            channel: channel,
+            bundleId: config.bundleId,
+            defaults: defaults
+        ) else { return nil }
 
         let appleId = entry?.appleId ?? lookupResult?.trackId ?? config.appleId
         guard let appleId else { return nil }
@@ -227,6 +265,7 @@ enum AppUpdatePrompt {
 
         return Offer(
             latestVersion: latestMarketing,
+            latestBuild: latestBuild,
             currentVersion: config.currentMarketingVersion,
             channel: channel,
             storeURL: urls.primary,
@@ -339,7 +378,7 @@ private struct AppUpdatePromptModifier: ViewModifier {
 
     private func skipCurrent() {
         if let offer {
-            AppUpdatePrompt.rememberSkip(version: offer.latestVersion, bundleId: config.bundleId)
+            AppUpdatePrompt.rememberSkip(offer: offer, bundleId: config.bundleId)
         }
         offer = nil
     }
