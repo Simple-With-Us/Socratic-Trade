@@ -53,6 +53,10 @@ describe("owner-only Code CLI route and scheduler identity", () => {
     const ep=resolveLlmEndpoint({llmModel:"minimax-m3.1-flash"},"local");
     expect(ep.url).toBe("code-cli://minimax/local"); expect(ep.keyRef).toBe("code-cli");
     expect(modelCredentialService("minimax-m3.1-flash","local")).toBe("minimax");
+    expect(resolveLlmEndpoint({ llmModel: "MiniMax-M3.1-Flash" }, "local").model).toBe("MiniMax-M3.1-Flash");
+    for (const model of ["minimax/minimax-m4-20261203", "minimax-m3", "minimax-new"]) {
+      expect(() => resolveLlmEndpoint({ llmModel: model }, "local")).toThrow("not supported by the configured Code CLI route");
+    }
     setUserSetting("tenant","llm_route_minimax","code-cli");
     expect(resolveLlmCredential("minimax","tenant").key).toBeUndefined();
     expect(()=>resolveLlmEndpoint({llmModel:"minimax-m3.1-flash"},"tenant")).toThrow();
@@ -108,6 +112,7 @@ describe("owner-only Code CLI route and scheduler identity", () => {
     vi.stubEnv("CODE_CLI_ENABLED", "false");
     let notReady: unknown;
     try { provider.resolveLlmEndpoint({ llmModel: "muse-wonder-1.0-contributor" }, "local"); } catch (error) { notReady = error; }
+    expect((notReady as Error).message).toBe(provider.CODE_CLI_NOT_CONFIGURED_MESSAGE);
     expect(provider.isUnavailableModelResolutionError(notReady)).toBe(true);
     expect(provider.codeCliOnlyModelServable("muse-wonder-1.0-contributor", "local")).toBe(false);
     expect(provider.isUnavailableModelResolutionError(new Error("database is locked"))).toBe(false);

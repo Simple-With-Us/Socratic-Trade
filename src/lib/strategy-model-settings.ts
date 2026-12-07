@@ -1,6 +1,6 @@
 import "server-only";
 import { audit, resolveLlmCredential } from "./db";
-import { codeCliOnlyModelServable, modelCredentialService, modelServableOnUserRoute } from "./llm-provider";
+import { codeCliOnlyModelServable, minimaxCodeCliBlocksModel, modelCredentialService } from "./llm-provider";
 import { ALL_LLM_REASONING_EFFORTS, isDisallowedInteractiveStrategyReasoningConfig, isModelRotationSentinel, resolveReviewerReasoningEffort } from "./llm-request";
 import {
   boundDroppedModelEntries,
@@ -162,7 +162,7 @@ export function validateStrategyModelSettings(policy: TradingPolicy, userId: str
       return `${policy.llmModel.trim()} runs only through the Code CLI route; choose Code CLI for Meta in Settings before selecting it as your strategist (green team) model.`;
     }
     // Match the user's actual OpenRouter-first/native-fallback execution path.
-    if (!modelServableOnUserRoute(policy.llmModel, userId)) {
+    if (minimaxCodeCliBlocksModel(policy.llmModel, userId)) {
       return `${policy.llmModel.trim()} is not supported by the configured Code CLI route. Choose a supported model or change the provider route in Settings.`;
     }
     const provider = modelCredentialService(policy.llmModel, userId);
@@ -176,7 +176,7 @@ export function validateStrategyModelSettings(policy: TradingPolicy, userId: str
     if (!codeCliOnlyModelServable(policy.redTeamLlmModel, userId)) {
       return `${policy.redTeamLlmModel.trim()} runs only through the Code CLI route; choose Code CLI for Meta in Settings before selecting it as your reviewer (red team) model.`;
     }
-    if (!modelServableOnUserRoute(policy.redTeamLlmModel, userId)) {
+    if (minimaxCodeCliBlocksModel(policy.redTeamLlmModel, userId)) {
       return `${policy.redTeamLlmModel.trim()} is not supported by the configured Code CLI route. Choose a supported model or change the provider route in Settings.`;
     }
     const provider = modelCredentialService(policy.redTeamLlmModel, userId);

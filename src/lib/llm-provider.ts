@@ -100,6 +100,12 @@ export function codeCliOnlyModelServable(model: string | undefined, userId: stri
   return llmRouteFor("meta", userId) === "code-cli" && codeCliReady(userId);
 }
 
+/** The current MiniMax Code CLI adapter accepts only the catalogued Flash model. */
+export function minimaxCodeCliBlocksModel(model: string | undefined, userId: string = "local"): boolean {
+  return llmModelFamily(model) === "minimax" && llmRouteFor("minimax", userId) === "code-cli" &&
+    catalogEntryFor(model)?.displaySlug !== "minimax-m3.1-flash";
+}
+
 /**
  * False when this user's chosen route cannot serve the model at all: a Code CLI-only model off a
  * ready Code CLI route, or a Meta model the Code CLI broker has no adapter for (Glimmer) while the
@@ -112,10 +118,7 @@ export function modelServableOnUserRoute(model: string | undefined, userId: stri
   if (!codeCliOnlyModelServable(model, userId)) return false;
   const family = llmModelFamily(model);
   if (family === "meta" && llmRouteFor("meta", userId) === "code-cli") return Boolean(metaCodeCliModelSlug(model));
-  if (family === "minimax" && llmRouteFor("minimax", userId) === "code-cli") {
-    return catalogEntryFor(model)?.displaySlug !== "minimax-m4";
-  }
-  return true;
+  return !minimaxCodeCliBlocksModel(model, userId);
 }
 
 /**
@@ -250,7 +253,7 @@ export function resolveLlmEndpoint(
   if (/llama/i.test(rawModel)) throw new LlmModelUnavailableError(LLAMA_REMOVED_MESSAGE);
   const family = llmModelFamily(rawModel);
   if ((family === "meta" || family === "minimax") && llmRouteFor(family, userId) === "code-cli") {
-    if (!modelServableOnUserRoute(rawModel, userId)) {
+    if (minimaxCodeCliBlocksModel(rawModel, userId)) {
       throw new LlmModelUnavailableError(`${rawModel} is not supported by the configured Code CLI route`);
     }
     const cliModel = family === "meta" ? metaCodeCliModelSlug(rawModel) : nativeSlugFor(rawModel);
