@@ -4,7 +4,7 @@ import { getConnectedAccount, getDb, resolveLlmCredential } from "@/lib/db";
 import { peekPolicy, writeAccountModelSettings } from "@/lib/db-profiles";
 import { DEFAULT_POLICY } from "@/lib/defaults";
 import { LLM_MODEL_CATALOG } from "@/lib/llm-model-catalog";
-import { codeCliOnlyModelServable, modelCredentialService } from "@/lib/llm-provider";
+import { modelServableOnUserRoute, modelCredentialService } from "@/lib/llm-provider";
 import { MobileStrategyModelUpdate, mobileStrategyModelReceipt, mobileStrategyModelSettings } from "@/lib/mobile-strategy-model-contract";
 import { stripNullsDeep } from "@/lib/policy-null-stripping";
 import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
@@ -28,7 +28,7 @@ export function GET(request: Request) {
   const receipt = mobileStrategyModelSettings(accountId, peekPolicy(userId, accountId));
   const catalog = LLM_MODEL_CATALOG.map((model) => ({
     id: model.displaySlug, label: model.label, provider: model.provider,
-    available: codeCliOnlyModelServable(model.displaySlug, userId) &&
+    available: modelServableOnUserRoute(model.displaySlug, userId) &&
       Boolean(resolveLlmCredential(modelCredentialService(model.displaySlug, userId), userId).key)
   }));
   return NextResponse.json({ ...receipt, catalog }, { headers: { "Cache-Control": "private, no-store" } });

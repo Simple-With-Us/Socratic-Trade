@@ -103,7 +103,8 @@ export function codeCliOnlyModelServable(model: string | undefined, userId: stri
 /**
  * False when this user's chosen route cannot serve the model at all: a Code CLI-only model off a
  * ready Code CLI route, or a Meta model the Code CLI broker has no adapter for (Glimmer) while the
- * user's Meta route IS Code CLI.  Rotation uses it so a pick or implicit failover never lands on a
+ * user's Meta route IS Code CLI. The MiniMax broker currently supports Flash, not M4.
+ * Rotation uses it so a pick or implicit failover never lands on a
  * model resolveLlmEndpoint would refuse.  (Code CLI selected but not ready is already caught by the
  * credential check: resolveLlmCredential returns no key.)
  */
@@ -111,6 +112,9 @@ export function modelServableOnUserRoute(model: string | undefined, userId: stri
   if (!codeCliOnlyModelServable(model, userId)) return false;
   const family = llmModelFamily(model);
   if (family === "meta" && llmRouteFor("meta", userId) === "code-cli") return Boolean(metaCodeCliModelSlug(model));
+  if (family === "minimax" && llmRouteFor("minimax", userId) === "code-cli") {
+    return catalogEntryFor(model)?.displaySlug !== "minimax-m4";
+  }
   return true;
 }
 
@@ -246,6 +250,9 @@ export function resolveLlmEndpoint(
   if (/llama/i.test(rawModel)) throw new LlmModelUnavailableError(LLAMA_REMOVED_MESSAGE);
   const family = llmModelFamily(rawModel);
   if ((family === "meta" || family === "minimax") && llmRouteFor(family, userId) === "code-cli") {
+    if (!modelServableOnUserRoute(rawModel, userId)) {
+      throw new LlmModelUnavailableError(`${rawModel} is not supported by the configured Code CLI route`);
+    }
     const cliModel = family === "meta" ? metaCodeCliModelSlug(rawModel) : nativeSlugFor(rawModel);
     // e.g. muse-glimmer-30b while Meta is on Code CLI: unavailable for this user, so failover skips it.
     if (!cliModel) throw new LlmModelUnavailableError(`${rawModel} is not supported by the Code CLI route`);

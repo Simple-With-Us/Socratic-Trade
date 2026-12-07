@@ -42,6 +42,37 @@ async function setup() {
 }
 
 describe("mobile model settings round trip", () => {
+  it("offers M4 without changing either account or running a model", async () => {
+    const { db, userId, route, a, b, email } = await setup();
+    db.upsertUserApiKey(userId, "openrouter", "sk-or-test-fixture-not-a-real-key");
+    const start = await route.GET(request(email, a)).json();
+    expect(start.catalog).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "minimax-m4", provider: "minimax", available: true }),
+      expect.objectContaining({ id: "minimax-m3.1-flash", provider: "minimax" })
+    ]));
+    expect(start.settings.llmModel).toBe("__rotate__");
+    const reply = await route.PUT(request(email, undefined, {
+      accountId: a, expectedRevision: start.revision, patch: { llmModel: "minimax-m4" }
+    }));
+    expect(reply.status).toBe(200);
+    expect((await reply.json()).settings.llmModel).toBe("minimax-m4");
+    expect(db.getPolicy(userId, b).llmModel).toBe("__rotate__");
+  });
+
+  it("does not offer M4 as runnable through the Flash-only MiniMax CLI broker", async () => {
+    const { db, userId, route, a, email } = await setup();
+    db.upsertUserApiKey(userId, "openrouter", "sk-or-test-fixture-not-a-real-key");
+    const { setUserSetting } = await import("../src/lib/db-settings");
+    setUserSetting(userId, "llm_route_minimax", "code-cli");
+    const start = await route.GET(request(email, a)).json();
+    expect(start.catalog.find((row: { id: string }) => row.id === "minimax-m4")?.available).toBe(false);
+    const reply = await route.PUT(request(email, undefined, {
+      accountId: a, expectedRevision: start.revision, patch: { llmModel: "minimax-m4" }
+    }));
+    expect(reply.status).toBe(400);
+    expect(db.getPolicy(userId, a).llmModel).toBe("__rotate__");
+  });
+
   it("saves to the opening account only and returns committed team settings", async () => {
     const { db, userId, route, a, b, email } = await setup();
     const read = route.GET(request(email, a));

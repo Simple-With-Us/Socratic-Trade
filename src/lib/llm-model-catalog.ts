@@ -404,7 +404,7 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     lineage: "deepseek-pro",
     predecessors: ["deepseek-v4-pro-0813", "deepseek-r1"]
   },
-  // MiniMax: M3.1 Flash is the only offered row (owner 2026-11-05); minimax-m3 is retired below.
+  // MiniMax: keep Flash and offer M4 explicitly; the older M3 remains retired.
   // Owner 2026-11-21 (M3.1 only): saved minimax-m3 selections migrate to this row — see the
   // retired row's migrateSelectionsTo and the sweep in db-profiles.ts.
   {
@@ -416,6 +416,17 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
     tier: "$",
     aliases: ["minimax/minimax-m3.1-flash"],
     lineage: "minimax-flash",
+    predecessors: []
+  },
+  {
+    displaySlug: "minimax-m4",
+    openRouterSlug: "minimax/minimax-m4",
+    nativeSlug: "MiniMax-M4",
+    provider: "minimax",
+    label: "MiniMax M4 — flagship reasoning",
+    tier: "$$",
+    aliases: ["minimax/minimax-m4", "minimax-m4-20261203", "minimax/minimax-m4-20261203"],
+    lineage: "minimax",
     predecessors: []
   },
   // Meta Muse: exactly the three contributor models are offered (owner 2026-11-05).  Spark 1.3,
@@ -684,7 +695,8 @@ export function nativeSlugFor(model: string | null | undefined): string {
 // (gpt-6-astra-pro and muse-wonder-1.0 are retired rows now, so neither needs listing here.)
 export const ROTATION_EXCLUDED_DISPLAY_SLUGS: readonly string[] = [
   "claude-opus-latest",
-  "claude-fable-latest"
+  "claude-fable-latest",
+  "minimax-m4"
 ];
 
 /**

@@ -33,6 +33,8 @@ describe("pure reasoning capability selection", () => {
     ["~deepseek/deepseek-flash-latest", "deepseek", ["none", "high", "max"]],
     ["deepseek-flash", "deepseek", ["none", "high", "max"]],
     ["deepseek/deepseek-v4.1-flash-1017", "deepseek", ["none", "high", "max"]],
+    ["MiniMax-M4", "minimax", ["low", "medium", "high", "xhigh", "max"]],
+    ["minimax/minimax-m4", "minimax", ["low", "medium", "high", "xhigh", "max"]],
     ["minimax-m3.1-flash", "minimax", ["low", "medium", "high", "xhigh", "max"]],
     ["minimax/minimax-m3.1-flash", "minimax", ["low", "medium", "high", "xhigh", "max"]],
     ["MiniMax-M3.1-Flash", "minimax", ["low", "medium", "high", "xhigh", "max"]],

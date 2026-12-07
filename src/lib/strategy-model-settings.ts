@@ -1,6 +1,6 @@
 import "server-only";
 import { audit, resolveLlmCredential } from "./db";
-import { codeCliOnlyModelServable, modelCredentialService } from "./llm-provider";
+import { codeCliOnlyModelServable, modelCredentialService, modelServableOnUserRoute } from "./llm-provider";
 import { ALL_LLM_REASONING_EFFORTS, isDisallowedInteractiveStrategyReasoningConfig, isModelRotationSentinel, resolveReviewerReasoningEffort } from "./llm-request";
 import {
   boundDroppedModelEntries,
@@ -162,6 +162,9 @@ export function validateStrategyModelSettings(policy: TradingPolicy, userId: str
       return `${policy.llmModel.trim()} runs only through the Code CLI route; choose Code CLI for Meta in Settings before selecting it as your strategist (green team) model.`;
     }
     // Match the user's actual OpenRouter-first/native-fallback execution path.
+    if (!modelServableOnUserRoute(policy.llmModel, userId)) {
+      return `${policy.llmModel.trim()} is not supported by the configured Code CLI route. Choose a supported model or change the provider route in Settings.`;
+    }
     const provider = modelCredentialService(policy.llmModel, userId);
     if (!resolveLlmCredential(provider, userId).key) {
       return provider === "openrouter"
@@ -172,6 +175,9 @@ export function validateStrategyModelSettings(policy: TradingPolicy, userId: str
   if ((options.enforceKeyedRedModelRule ?? true) && typeof policy.redTeamLlmModel === "string" && policy.redTeamLlmModel.trim() && !isModelRotationSentinel(policy.redTeamLlmModel)) {
     if (!codeCliOnlyModelServable(policy.redTeamLlmModel, userId)) {
       return `${policy.redTeamLlmModel.trim()} runs only through the Code CLI route; choose Code CLI for Meta in Settings before selecting it as your reviewer (red team) model.`;
+    }
+    if (!modelServableOnUserRoute(policy.redTeamLlmModel, userId)) {
+      return `${policy.redTeamLlmModel.trim()} is not supported by the configured Code CLI route. Choose a supported model or change the provider route in Settings.`;
     }
     const provider = modelCredentialService(policy.redTeamLlmModel, userId);
     if (!resolveLlmCredential(provider, userId).key) {

@@ -26,6 +26,7 @@ const OWNER_ROWS: Array<[string, string, string]> = [
   ["gpt-6.1-terra", "openai/gpt-6.1-terra", "gpt-6.1-terra"],
   ["gpt-6-luna", "openai/gpt-6-luna", "gpt-6-luna"],
   ["minimax-m3.1-flash", "minimax/minimax-m3.1-flash", "MiniMax-M3.1-Flash"],
+  ["minimax-m4", "minimax/minimax-m4", "MiniMax-M4"],
   ["muse-spark-1.3-contributor", "meta/muse-spark-1.3-contributor", "muse-spark-1.3-contributor"],
   ["claude-sonnet-latest", "~anthropic/claude-sonnet-latest", "claude-sonnet-5"],
   ["claude-haiku-latest", "~anthropic/claude-haiku-latest", "claude-haiku-5-5"],
@@ -156,12 +157,14 @@ describe("three-column LLM catalog", () => {
         expect(group.options.map((o) => o.value), display).not.toContain(display);
       }
     }
-    // Owner 2026-11-05: Meta is exactly the three contributor models; MiniMax is only M3.1 Flash.
+    // Keep the three Muse contributor rows and do not resurrect MiniMax M3.
     const groupValues = (provider: string) =>
       ((CURATED_LLM_MODEL_GROUPS as ReadonlyArray<{ provider?: string; options: ReadonlyArray<{ value?: string }> }>)
         .find((g) => g.provider === provider)?.options ?? []).map((o) => o.value);
     expect(groupValues("meta")).toEqual(["muse-spark-1.3-contributor", "muse-wonder-1.0-contributor", "muse-wonder-full-1.0-contributor"]);
-    expect(groupValues("minimax")).toEqual(["minimax-m3.1-flash"]);
+    expect(groupValues("minimax")).toEqual(["minimax-m3.1-flash", "minimax-m4"]);
+    expect(catalog.CATALOG_ROTATION_POOL).not.toContain("minimax-m4");
+    expect(catalog.displaySlugFor("minimax/minimax-m4-20261203")).toBe("minimax-m4");
     // Stored retired Muse/MiniMax ids keep their request shape (effort capability, headroom).
     const { reasoningCapabilityForModel } = await import("../src/lib/llm-reasoning");
     expect(reasoningCapabilityForModel("meta/muse-spark-1.3")?.options.map((o) => o.value)).toContain("max");
@@ -190,6 +193,8 @@ describe("three-column LLM catalog", () => {
     expect(perM("openai/gpt-6.1-terra")).toEqual([1, 5]);
     expect(perM("gpt-6-luna")).toEqual([0.1, 0.5]);
     expect(perM("minimax/minimax-m3.1-flash")).toEqual([0.15, 0.6]);
+    expect(perM("minimax/minimax-m4-20261203")).toEqual([0.8, 3.1]);
+    expect(estimateLlmCostUsd("MiniMax-M4", 1_000_000, 0, 1_000_000)).toBeCloseTo(0.05);
     expect(perM("meta/muse-wonder")).toEqual([4, 20]);
     expect(perM("muse-wonder-1.0")).toEqual([4, 20]);
     expect(perM("mistralai/mistral-large-4-0")).toEqual([0.7, 2.1]);

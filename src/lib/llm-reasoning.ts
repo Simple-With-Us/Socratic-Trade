@@ -192,12 +192,12 @@ function isGpt61SolModel(model: string | undefined): boolean {
   return /^gpt-6\.1-sol(?:$|[-.:_])/i.test(lowerModel(model));
 }
 
-/** MiniMax-M3.1-Flash: effort low..max, thinking cannot be disabled, and the provider DEFAULT is
+/** MiniMax-M4 and MiniMax-M3.1-Flash: effort low..max, thinking cannot be disabled, and the provider DEFAULT is
  *  max (platform.minimax.io text-generation guide), so the app always sends an explicit effort.
  *  MiniMax-M3 is deliberately NOT matched: neither MiniMax's guide nor OpenRouter's model list
  *  documents an effort parameter for it. */
 function isMinimaxEffortModel(model: string | undefined): boolean {
-  return /^minimax-m3\.1-flash(?:$|[-.:_])/.test(lowerModel(model));
+  return /^minimax-(?:m4|m3\.1-flash)(?:$|[-.:_])/.test(lowerModel(model));
 }
 
 /** Muse Spark / Wonder (dev.meta.ai/docs/reasoning): minimal..max, "none" is a 400. */
@@ -316,7 +316,7 @@ export function reasoningCapabilityForModel(model: string | undefined): LlmReaso
       provider: "minimax",
       label: "MiniMax Thinking",
       settingLabel: "Thinking Effort",
-      description: "MiniMax M3.1 Flash always thinks (it cannot be turned off) and defaults to max when no effort is sent, so the app always sends one.",
+      description: "MiniMax M4 and M3.1 Flash always think and default to max when no effort is sent, so the app always sends one.",
       options: options(["low", "medium", "high", "xhigh", "max"])
     };
   }
