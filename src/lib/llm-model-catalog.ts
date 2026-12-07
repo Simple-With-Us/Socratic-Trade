@@ -697,7 +697,8 @@ export function nativeSlugFor(model: string | null | undefined): string {
 // (gpt-6-astra-pro and muse-wonder-1.0 are retired rows now, so neither needs listing here.)
 export const ROTATION_EXCLUDED_DISPLAY_SLUGS: readonly string[] = [
   "claude-opus-latest",
-  "claude-fable-latest"
+  "claude-fable-latest",
+  "minimax-m4"
 ];
 
 /**
