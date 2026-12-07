@@ -20,7 +20,9 @@ const SESSION_LABEL: Record<MarketSession, string> = {
   closed: "closed",
   pre: "premarket",
   regular: "the regular session",
-  post: "after-hours"
+  post: "after-hours",
+  overnight: "the overnight session",
+  pause: "the daily pause"
 };
 
 /**
@@ -37,7 +39,9 @@ export function sessionPhrasingReceipt(
   if (!rationale || session == null) return null;
   const text = rationale.toLowerCase();
 
-  if (session === "closed" || session === "pre") {
+  // Overnight and pause count as cannot-fill-right-now for this app's automated flow:
+  // strategy runs stay closed overnight by policy, and the pause has no trading at all.
+  if (session === "closed" || session === "pre" || session === "overnight" || session === "pause") {
     const hit = IMMEDIATE_ACTION_PHRASES.find((phrase) => text.includes(phrase));
     if (hit) {
       return `session_phrase_mismatch: The rationale uses immediate-action phrasing ("${hit}") while the market session is ${SESSION_LABEL[session]}.  Execution follows the order's actual session eligibility, not the phrasing.`;
