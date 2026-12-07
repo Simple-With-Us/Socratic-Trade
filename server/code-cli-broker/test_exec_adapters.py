@@ -23,6 +23,9 @@ class Tests(unittest.TestCase):
    for arg in ['--api-key-stdin','--base-url','--yolo','--disable-sandbox','--continue','--session']:self.assertNotIn(arg,args)
  def test_bad_model(self):
   with self.assertRaises(Denied):cli_arguments('minimax','MiniMax-M3')
+ def test_m4_model(self):
+  args=cli_arguments('minimax','MiniMax-M4')
+  self.assertIn('minimax/MiniMax-M4',args)
  def test_tool(self):
   for a in ['minimax','muse']:
    fs=frames(a)

@@ -1,3 +1,7 @@
+## 2026-12-07 MiniMax M4
+
+**MiniMax M4** (`minimax-m4`, OpenRouter `minimax/minimax-m4`, native `MiniMax-M4`, $0.80 / $3.10 per 1M, cache-read $0.05 per 1M, 1M context) is an extra selectable option wherever **MiniMax M3.1 Flash** is shown as a selectable option.  MiniMax M3.1 Flash stays in place, and no default or saved selection changes.
+
 ## 2026-11-29 Model Classes, Model Sets And Class Statistics (ST-4692)
 
 **Classes.**  `src/lib/model-classes.ts` is the one class registry for the picker, the stats drawer, the admin stats page and the decision ledger.  A class id names the family and does not change with a codename: `google-flash` (every Flash version and Hydrogen), `google-pro` (2.5 Pro, 3.1 Pro, Argon, Carbon, Neon), `openai-sol`, `openai-terra`, `openai-luna`, `openai-astra`, and so on, 25 in all.  Classes never mix.  Ids with real history and no catalog row are placed by `HISTORICAL_CLASS_MEMBERS` (for example `gpt-4o` in GPT Terra and the mini and nano ids in GPT Luna, as the closest matched prior class); an id nothing places gets its own `unclassified:<id>` class.  **Gemini 4 Carbon** (`gemini-4-carbon`, OpenRouter `google/gemini-4-carbon`, $2 / $10 per 1M) is the one new offered row, next to Neon in the Pro class; Argon stays a retired row in the same class.  Only the latest models of each class are offered; a custom model id can still be typed.
