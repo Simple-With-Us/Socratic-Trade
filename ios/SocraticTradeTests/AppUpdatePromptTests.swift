@@ -101,6 +101,59 @@ final class AppUpdatePromptTests: XCTestCase {
         XCTAssertNil(offer)
     }
 
+    func testTestFlightDismissalSkipsOnlyTheOfferedBuild() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let bundleId = "com.socratictrade.ios"
+        let config = AppUpdatePrompt.Config(
+            bundleId: bundleId, appleId: 6_815_511_597, manifestURL: AppUpdatePrompt.defaultManifestURL,
+            currentMarketingVersion: "0.1.0", currentBuild: "202612051629"
+        )
+        func evaluate(_ build: String) -> AppUpdatePrompt.Offer? {
+            let entry = AppUpdatePrompt.ManifestApp(
+                marketingVersion: "0.1.0", build: build, appleId: nil, testFlightURL: nil, appStoreURL: nil
+            )
+            return AppUpdatePrompt.evaluate(
+                config: config, channel: .testFlight, manifest: .init(apps: [bundleId: entry]),
+                lookup: nil, defaults: defaults
+            )
+        }
+
+        AppUpdatePrompt.rememberSkip(version: "0.1.0", bundleId: bundleId, defaults: defaults)
+        let offer = try XCTUnwrap(evaluate("202612071016"))
+        XCTAssertEqual(offer.latestBuild, "202612071016")
+        AppUpdatePrompt.rememberSkip(offer: offer, bundleId: bundleId, defaults: defaults)
+        XCTAssertNil(evaluate("202612071016"))
+        XCTAssertEqual(evaluate("202612071745")?.latestBuild, "202612071745")
+    }
+
+    func testAppStoreDismissalStillSkipsTheMarketingVersion() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let bundleId = "com.socratictrade.ios"
+        let config = AppUpdatePrompt.Config(
+            bundleId: bundleId, appleId: 6_815_511_597, manifestURL: AppUpdatePrompt.defaultManifestURL,
+            currentMarketingVersion: "0.1.0", currentBuild: "202612051629"
+        )
+        func evaluate(_ version: String, _ build: String) -> AppUpdatePrompt.Offer? {
+            let entry = AppUpdatePrompt.ManifestApp(
+                marketingVersion: version, build: build, appleId: nil, testFlightURL: nil, appStoreURL: nil
+            )
+            return AppUpdatePrompt.evaluate(
+                config: config, channel: .appStore, manifest: .init(apps: [bundleId: entry]),
+                lookup: nil, defaults: defaults
+            )
+        }
+
+        let offer = try XCTUnwrap(evaluate("0.1.1", "202612071016"))
+        XCTAssertNil(offer.latestBuild)
+        AppUpdatePrompt.rememberSkip(offer: offer, bundleId: bundleId, defaults: defaults)
+        XCTAssertNil(evaluate("0.1.1", "202612071745"))
+        XCTAssertNotNil(evaluate("0.1.2", "202612071745"))
+    }
+
     func testVersionEqualityIgnoresTrailingZeroSegments() {
         XCTAssertEqual(AppUpdatePrompt.Version("1.0"), AppUpdatePrompt.Version("1.0.0"))
         XCTAssertTrue(AppUpdatePrompt.Version("1.0.2") > AppUpdatePrompt.Version("1.0.1"))
