@@ -536,7 +536,7 @@ upload_sentry_artifacts() {
   fi
   if ! command -v sentry-cli >/dev/null 2>&1; then
     log "sentry: sentry-cli not on PATH; trying official installer"
-    if ! curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="" bash >/dev/null 2>&1; then
+    if ! curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="3.4.0" bash >/dev/null 2>&1; then
       log "warning: sentry-cli install failed; TestFlight ship continues"
       return 0
     fi
@@ -544,6 +544,16 @@ upload_sentry_artifacts() {
   fi
   if ! command -v sentry-cli >/dev/null 2>&1; then
     log "warning: sentry-cli still missing; skipping artifact upload"
+    return 0
+  fi
+  # Sentry CLI v4 renamed the command to `sentry` and changed commands and
+  # flags, so a v4 binary invoked as sentry-cli exits rc=1 at startup, before
+  # either upload runs.  The installer above pins 3.4.0 for that reason;
+  # assert the resolved binary really is v3 before uploading.
+  local sentry_cli_version
+  sentry_cli_version="$(sentry-cli --version 2>/dev/null | awk '{print $NF}')"
+  if [[ "$sentry_cli_version" != 3.* ]]; then
+    log "warning: sentry-cli 3.x required (pinned 3.4.0) but found '${sentry_cli_version:-unusable}'; skipping artifact upload"
     return 0
   fi
   log "sentry: uploading debug files for project=${project} (token length ${#SENTRY_AUTH_TOKEN})"
