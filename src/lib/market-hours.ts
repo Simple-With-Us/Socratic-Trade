@@ -455,6 +455,18 @@ function getMarketCloseEt(parts: EtDateParts): EarlyCloseTime {
   return early ?? { hour: MARKET_CLOSE_HOUR_ET, minute: MARKET_CLOSE_MINUTE_ET };
 }
 
+/**
+ * When the post leg ends.  NYSE Arca ends the Dec 24 late session at 17:00 ET
+ * (22:00 UTC), not the usual 20:00: the early-close table moves only the 13:00
+ * regular close, so the post leg needs its own end on Christmas Eve.
+ */
+function getPostCloseEt(parts: EtDateParts): EarlyCloseTime {
+  if (parts.month === 12 && parts.day === 24 && getEarlyCloses(parts.year).has(etDateKey(parts))) {
+    return { hour: 17, minute: 0 };
+  }
+  return { hour: 20, minute: 0 };
+}
+
 function marketCloseUtcMs(parts: EtDateParts): number {
   const close = getMarketCloseEt(parts);
   return etWallClockToUtcMs(parts, close.hour, close.minute);
