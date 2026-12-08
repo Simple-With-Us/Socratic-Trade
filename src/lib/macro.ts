@@ -236,8 +236,23 @@ const FRED_SUITE_FIELDS = [
 
 // Concurrent cache misses share one refresh per cache scope (BD-04): the scheduler runs several
 // account runs at once, and each miss used to fan out the same ~20 FRED requests.
-const inFlightMacroFetches = new Map<string, Promise<MacroData>>();
-let inFlightLiveVix: Promise<{ vix: number | null; asOf: string | null }> | null = null;
+declare global {
+  // eslint-disable-next-line no-var
+  var __macroInFlight:
+    | {
+        fetches: Map<string, Promise<MacroData>>;
+        liveVix: { promise: Promise<{ vix: number | null; asOf: string | null }> | null };
+      }
+    | undefined;
+}
+
+// Single-flight state is pinned on globalThis so duplicate Next.js bundle copies of this module
+// share one in-flight refresh instead of each fanning out its own FRED/VIX cascade (Kody review
+// of PR #5556).
+const macroInFlight =
+  globalThis.__macroInFlight ??
+  (globalThis.__macroInFlight = { fetches: new Map(), liveVix: { promise: null } });
+const inFlightMacroFetches = macroInFlight.fetches;
 
 export async function fetchMacroData(userId?: string): Promise<MacroData> {
   const now = Date.now();
@@ -247,7 +262,10 @@ export async function fetchMacroData(userId?: string): Promise<MacroData> {
   const cached = readMacroCache(scope, userId, now);
   if (cached) return cached;
 
-  const flightKey = `${scope}:${userId ?? ""}`;
+  // Shared-scope callers resolve to the same cache entry, so they also share one flight keyed by
+  // scope alone; keying by userId would give every account run its own ~20-request FRED fan-out
+  // (Kody review of PR #5556).  Private-scope flights stay per-user.
+  const flightKey = scope === "shared" ? "shared" : `${scope}:${userId ?? ""}`;
   const pending = inFlightMacroFetches.get(flightKey);
   if (pending) return pending;
 
@@ -265,7 +283,7 @@ async function refreshMacroData(scope: MacroCacheScope, userId: string | undefin
   const apiKey = resolveApiKeyWithSource("fred", userId).key;
   if (!apiKey) {
     // No FRED key for the full FRED suite — take the key-free fallback path.
-    return fetchVixOnlyFallback(scope, userId, now);
+    return fetchVixOnlyFallback(scope, userId, now, false);
   }
 
   try {
@@ -309,7 +327,7 @@ async function refreshMacroData(scope: MacroCacheScope, userId: string | undefin
     ].some((value) => Boolean(value));
     if (!anyFredValue) {
       console.error("[macro] FRED key configured but every series fetch failed — treating as unsourced");
-      return fetchVixOnlyFallback(scope, userId, now);
+      return fetchVixOnlyFallback(scope, userId, now, true);
     }
 
     // PARTIAL FRED fetch: some series returned, some failed. Each field that has no real value is
@@ -409,7 +427,12 @@ async function refreshMacroData(scope: MacroCacheScope, userId: string | undefin
  * up to 24h before ever attempting its own valid FRED fetch. The no-key path (source "none") and the
  * env-key path resolve to "shared" via macroCacheScopeForKeySource, so their behavior is unchanged.
  */
-async function fetchVixOnlyFallback(scope: MacroCacheScope, userId: string | undefined, now: number): Promise<MacroData> {
+async function fetchVixOnlyFallback(
+  scope: MacroCacheScope,
+  userId: string | undefined,
+  now: number,
+  fredKeyConfigured: boolean
+): Promise<MacroData> {
   const [liveVix, treasury, bls] = await Promise.all([
     fetchKeylessVix(),
     fetchTreasuryYieldCurve(now).catch(() => null),
@@ -468,7 +491,15 @@ async function fetchVixOnlyFallback(scope: MacroCacheScope, userId: string | und
     }
     lightMacro.blsSourced = true;
   }
-  writeMacroCache(scope, userId, lightMacro, expiresAtRespectingMarketClose(new Date(now), CACHE_TTL_MS));
+  // A light snapshot produced by a FAILED FRED suite gets the short TTL, so the blank suite
+  // fields recover within minutes once the key does; only a deployment with no FRED key keeps
+  // the 24h pin, where the light snapshot is the complete answer (Kody review of PR #5556).
+  writeMacroCache(
+    scope,
+    userId,
+    lightMacro,
+    expiresAtRespectingMarketClose(new Date(now), fredKeyConfigured ? FAILED_MACRO_TTL_MS : CACHE_TTL_MS)
+  );
   return lightMacro;
 }
 
@@ -478,7 +509,7 @@ export function clearMacroCacheForTests(): void {
   privateMacroCache.clear();
   liveVixCache.entry = null;
   inFlightMacroFetches.clear();
-  inFlightLiveVix = null;
+  macroInFlight.liveVix.promise = null;
 }
 
 // ── Keyless ^VIX cascade ──────────────────────────────────────────────────────
@@ -729,15 +760,15 @@ export async function fetchLiveVix(now: number = Date.now()): Promise<{ vix: num
   if (cached && cached.expiresAt > now) return { vix: cached.vix, asOf: cached.vix !== null ? cached.asOf : null };
 
   // Concurrent callers share one cascade instead of each running the four-lane ladder (BD-04).
-  if (!inFlightLiveVix) {
+  if (!macroInFlight.liveVix.promise) {
     const pending = refreshLiveVix(now);
-    inFlightLiveVix = pending;
+    macroInFlight.liveVix.promise = pending;
     const clearFlight = () => {
-      if (inFlightLiveVix === pending) inFlightLiveVix = null;
+      if (macroInFlight.liveVix.promise === pending) macroInFlight.liveVix.promise = null;
     };
     void pending.then(clearFlight, clearFlight);
   }
-  return inFlightLiveVix;
+  return macroInFlight.liveVix.promise;
 }
 
 async function refreshLiveVix(now: number): Promise<{ vix: number | null; asOf: string | null }> {
