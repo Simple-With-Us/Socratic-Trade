@@ -3679,17 +3679,18 @@ export async function rerankMatches(
               throw err;
             }
             const parsedBody: unknown = await response.json();
-            // The provider body is third-party input: validate its shape before the fusion
-            // logic reads it as typed results, and fail through the provider error path when
-            // it is malformed (Kody review of PR #5556).
-            if (!isRerankResponseBody(parsedBody)) {
+            // The provider body is third-party input: parse it with the rerank envelope
+            // schema before the fusion logic reads it as typed results, and fail through
+            // the provider error path when it is malformed (Kody review of PR #5556).
+            const parsed = RerankResponseBodySchema.safeParse(parsedBody);
+            if (!parsed.success) {
               throw new HttpProviderError(
                 `Rerank API returned a malformed response (isOpenRouter=${isOpenRouter})`,
                 response.status,
                 response.headers
               );
             }
-            return parsedBody;
+            return parsed.data;
           } catch (error) {
             // The caller moved on: surface its own reason (the strategy deadline), not the abort it caused.
             if (signal?.aborted) {
