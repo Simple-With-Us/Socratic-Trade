@@ -159,7 +159,8 @@ describe("fetchLiveVix", () => {
       expect(rows[0]!.error_text).toBe(
         "request failed for https://api.stlouisfed.org/fred/series/observations?series_id=VIXCLS&limit=1&sort_order=desc&api_key=***&file_type=json"
       );
-      expect(rows[0]!.error_text).not.toContain("fred-secret-test-k    } finally {
+      expect(rows[0]!.error_text).not.toContain("fred-secret-test-key");
+    } finally {
       if (originalFredApiKey === undefined) delete process.env.FRED_API_KEY;
       else process.env.FRED_API_KEY = originalFredApiKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
     }
