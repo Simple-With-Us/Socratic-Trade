@@ -3632,7 +3632,14 @@ export async function rerankMatches(
               if (attempt < maxAttempts - 1 && (isRateLimitError(err) || response.status >= 500)) {
                 const delay = isRateLimitError(err) ? retryAfterMs(err, attempt) : Math.min(1000 * Math.pow(2, attempt), 5000);
                 console.warn(
-                  `[vector-db] Rerank ${isRateLimitError(err) ? "rate limited" : `HTTP ${response.status}`};             const parsedBody: unknown = await response.json();
+                  `[vector-db] Rerank ${isRateLimitError(err) ? "rate limited" : `HTTP ${response.status}`}; retrying in ${Math.round(delay / 1000)}s.`
+                );
+                await sleep(delay, signal);
+                continue;
+              }
+              throw err;
+            }
+            const parsedBody: unknown = await response.json();
             // The provider body is third-party input: validate its shape before the fusion
             // logic reads it as typed results, and fail through the provider error path when
             // it is malformed (Kody review of PR #5556).
