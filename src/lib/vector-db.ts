@@ -2363,10 +2363,12 @@ async function withRagApiHealth<T>(
     return result;
   } catch (error) {
     // Lease cancellation is a concurrency boundary, not provider degradation. The caller converts
-    // it to VectorStoreLeaseLostError and must not emit health failures/alerts for the successor's
-    // operation.
-    assertVectorStoreLease(leaseGuard);
-    // Bounded and scrubbed once here: every store, alert and push below uses this text.
+    // it to VectorStoreLeaseLostEr    // Bounded and scrubbed once here: every store, alert and push below uses this text.  The
+    // failure classifiers below read the FULL scrubbed text instead: a marker past the 500-char
+    // cut (a provider-timeout phrase, a 429/quota marker) must still classify correctly, and
+    // only the stored/pushed text is bounded (Kody review of PR #5556).
+    const fullMessage = scrubProviderErrorText(ragErrorMessage(error));
+    const rawMessage = ragErrorTextForHealth(ragErrorMessage(error));re: every store, alert and push below uses this text.
     const rawMessage = ragErrorTextForHealth(ragErrorMessage(error));
     const message = `${operation}: ${rawMessage}`;
     // A LOCAL SQLite failure ("database is locked", "no such table") is not provider evidence.
