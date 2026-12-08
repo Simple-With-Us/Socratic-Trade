@@ -17,23 +17,31 @@ US exchanges (Nasdaq, NYSE Arca, Cboe EDGX, MEMX, 24X) went live with 23/5 tradi
 - `src/lib/market-calendar.ts` — new `isExchangeSessionLive` (any 23/5 session).  `isMarketOpen` is unchanged and stays core-session-only; its callers (RTH deploy latch, run staleness, delayed-tape reading) are regular-hours semantics by design.
 - `src/lib/mobile-api.ts` — mobile brief session words gain Overnight and Daily Pause.
 - `ios/SocraticTrade/NYSEMarketSession.swift` — the device-side classifier mirrors the server, including both overnight legs, the pause, and the holiday trade-date rule.
-- `ios/SocraticTrade/MobileModels.swift` — the run-state word treats overnight and pause as paused for automated runs (matching the server decision below).
+- `ios/SocraticTrade/MobileModels.swift` — the run-state word treats every live session (overnight included) as running for automated runs, and the pause as paused (matching the server decision below).
 - `ios/SocraticTrade/AppComponents.swift` — the session banner gains Overnight Session and Daily Pause labels.
 - Tests: `test/market-hours.test.ts` and `ios/SocraticTradeTests/NYSEMarketSessionTests.swift` cover the Sunday open, the 8–9 PM pause, the 9 PM rollover and trade date, the after-midnight leg, the Friday close, and the holiday-evening rules.
 
-## Decision: automated execution does NOT expand overnight
+## Decision: automated execution DOES run overnight (owner ruling, 2026-12-07)
 
-Session, status, and data awareness move to the full 23/5 schedule.  Automated strategy runs do not: `isRunAllowedNow` keeps overnight and pause run-closed even when an account's extended-hours policy is on, because the overnight session is thin, is limit-only at the venues that support it, and is not offered by every broker this app routes to.  Protective-exit routing is likewise unchanged — synthetic stops keep their pre/post marketable-limit routing and otherwise queue to the next open rather than routing into the overnight session.  Widening automated execution into the overnight session is an owner decision for a later change, not a side effect of this one.
+The first pass of this change kept automated runs closed overnight on a guard the owner had not asked for.  The owner corrected it the same evening: the whole point of changing the app's hours is that automated execution orders work overnight, and under 23/5 the overnight session is a full national-exchange session (consolidated tape, standard clearing, exchange price bands), not the old off-exchange extended-hours arrangement.  There is no separate lesser "extended hours" market anymore: Nasdaq runs a Night session (9:00 PM – 4:00 AM ET) and a Day session (4:00 AM – 8:00 PM ET, with pre/core/late as subparts); NYSE Arca keeps its Overnight/Early/Core/Late labels.
 
-## Broker overnight support (checked 2026-12-07)
+What that means in code:
 
-- Alpaca: yes.  24/5 overnight (8:00 PM – 4:00 AM ET via ATS venues plus the 9:00 PM – 4:00 AM ET exchange session), limit orders only, day/gtc, overnight-tradable NMS symbols, and the account must be enabled for overnight trading.  This app does not enable overnight order routing in this change; the hours metadata records the capability only.
-- Robinhood: yes, for a subset.  The 24 Hour Market runs Sunday 8:00 PM – Friday 8:00 PM ET for select stocks and ETFs, whole-share limit orders only, ATS execution.  This app's Robinhood order path is not changed to route overnight in this change.
-- Tradier: no.  Tradier offers pre-market and after-hours only; it does not route to the overnight session.  Overnight order routing is NOT enabled for Tradier.
+- `isRunAllowedNow` (`src/lib/market-hours.ts`) no longer gates on the legacy `runDuringExtendedHours` account flag at all.  Runs are allowed in every live session (overnight, pre, regular, post) and closed only when no session exists: the 8:00–9:00 PM ET pause, weekends, and full-close holidays.  Every consumer (scheduler, triggers, strategy-run retry, scheduler presentation, console run-state derivation) inherits this from the one gate.  New `nextRunAllowedMs` gives the next live-session start after a closure (the 9:00 PM ET overnight open), and the scheduler presentation uses it instead of the next day-session open.
+- The iOS run-state word mirrors this: overnight, pre, and post read as running; pause and closed read as paused.
+- `permitExtendedHours` still gates the OLD `extended_hours` order tag at policy review — that flag is a broker-side order permission, not a session gate.  The `all_day_hours` (23/5 overnight) tag is exempt from it in `src/lib/policy.ts`: a full-session tag is not an old extended-hours order.  Fractional/dollar orders remain regular-hours-only (overnight venues are whole-share).
+- Protective exits: the marketable-limit routing that already existed for pre/post now also applies in the overnight session (`extendedHoursExitBufferBps` in `src/lib/protective-exit-routing.ts`), still behind the "App stops in extended hours" toggle and the limit-permission cage, with the same queue-to-open fallbacks.
+- Exchange overnight order rules still apply and are enforced per broker at placement, below: limit orders only (no market/pegged orders on the night session), roughly 20% price bands off reference prices, and unfilled night orders expire at session end.
+
+## Broker overnight support and routing (checked 2026-12-07)
+
+- Alpaca: yes.  24/5 overnight (8:00 PM – 4:00 AM ET via ATS venues plus the 9:00 PM – 4:00 AM ET exchange session), limit orders only, day/gtc, overnight-tradable NMS symbols, and the account must be enabled for overnight trading.  In code: the adapter maps the `all_day_hours` tag to Alpaca's `extended_hours=true` flag (REST, MCP, and time-in-force resolution in `src/lib/alpaca.ts`) — that flag is Alpaca's overnight-eligibility mechanism.  The constraint table blocks non-limit overnight entries (`alpaca-overnight-limit-only`) and re-queues non-limit overnight exits to regular hours (`alpaca-overnight-exit-requeue`), mirroring the existing extended-hours rows.
+- Robinhood: yes, for a subset.  The 24 Hour Market runs Sunday 8:00 PM – Friday 8:00 PM ET for select stocks and ETFs, whole-share limit orders only, ATS execution.  In code: the constraint table blocks any overnight-tagged order that is not a whole-share limit (`robinhood-overnight-whole-share-limit-only`); symbol eligibility stays broker-side, as the table has no market data.
+- Tradier: no.  Tradier offers pre-market and after-hours only; it does not route to the overnight session.  In code: the constraint table re-queues every `all_day_hours` order to `regular_hours` with an audited reshape receipt (`tradier-no-overnight-requeue`) — the order rests and becomes eligible at the next session Tradier serves instead of being sent overnight or failed — and the adapter's `durationFor` documents the same fall-back for extended-hours limits placed overnight.
 - Public / eToro / Webull defaults: no overnight session is recorded for them in this app.
 
 ## What did not change
 
-- Regular-hours order flow, time-in-force handling, and the `extended_hours` broker flag (which still means the 4:00 AM – 8:00 PM ET extended day, not the overnight session).
-- Scheduler cadences and background jobs: they key off the session classifier and the run gate above, so no job starts running overnight as a side effect.
-- Quote staleness that is regular-hours by design (`isMarketOpen` callers) keeps its prior meaning.
+- Core regular hours, the official open/close auctions, and quote staleness that is regular-hours by design (`isMarketOpen` callers) keep their prior meaning.
+- `nextSessionOpenMs` keeps its 9:30 AM / 4:00 AM session-open semantics — that is a cache-TTL contract (`expiresAtRespectingMarketClose`), not the run gate; the run gate's resume math is `nextRunAllowedMs`.
+- Scheduler cadences themselves are unchanged; what changed is which sessions the run gate lets them fire in.

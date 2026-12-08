@@ -101,6 +101,28 @@ final class NYSEMarketSessionTests: XCTestCase {
         XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 11, 26, 21)), "overnight")
     }
 
+    /// 23/5 run-state word (owner ruling, 2026-12-07): automated runs run in every live
+    /// session — overnight included, whatever the legacy extended-hours flag says — and
+    /// pause only when no session exists.
+    func testRunStateWordRunsOvernight() {
+        XCTAssertEqual(
+            deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "overnight"),
+            .running
+        )
+        XCTAssertEqual(
+            deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "pre"),
+            .running
+        )
+        XCTAssertEqual(
+            deriveRunStateWord(systemState: "active", runDuringExtendedHours: true, marketSession: "pause"),
+            .pausedMarketClosed
+        )
+        XCTAssertEqual(
+            deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "closed"),
+            .pausedMarketClosed
+        )
+    }
+
     /// February 2026 has only four Mondays, so a 5th-Monday lookup must return nil
     /// instead of trapping (the former fatalError path).
     func testFifthWeekdayInShortMonthReturnsNil() {
