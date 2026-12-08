@@ -3669,7 +3669,7 @@ export async function rerankMatches(
               signal: attemptAbort.signal
             });
             if (!response.ok) {
-              const body = await response.text();
+              const body = await readProviderErrorBody(response);
               const err = new HttpProviderError(
                 `Rerank API failed (isOpenRouter=${isOpenRouter}): ${summarizeProviderBody(response.status, body, apiKey)}`,
                 response.status,
