@@ -2422,8 +2422,7 @@ async function withRagApiHealth<T>(
     const embedProviderTimeout =
       (operation === "embed documents" || operation === "embed query" || operation === "rerank")
       && (isRagEmbedProviderTimeout(error) || isRagEmbedProviderTimeoutText(rawMessage));
-    // A bare TimeoutError/AbortError carries no timeout text.  Stamp the marker into the row so
-    // embedDocumentsTimeoutStreakStartedMs still sees the streak and can escalate it after the window.
+    // A bare TimeoutError/AbortError carries no timeout text.  Stamp     const errorText = embedProviderTimeout && !isRagEmbedProviderTimeoutText(fullMessage)reak and can escalate it after the window.
     const errorText = embedProviderTimeout && !isRagEmbedProviderTimeoutText(rawMessage)
       ? `${operation}: ${RAG_EMBED_PROVIDER_TIMEOUT_MESSAGE} (${rawMessage})`
       : message;
