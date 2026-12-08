@@ -246,7 +246,14 @@ interface MassiveNewsResponse {
 }
 
 /** Recent market-wide news headlines (Massive /v2/reference/news, Polygon-compatible). */
-const newsCache = new Map<string, { expiresAt: number; data: MarketNewsItem[] }>();
+declare global {
+  var __massiveNewsCache: Map<string, { expiresAt: number; data: MarketNewsItem[] }> | undefined;
+}
+// globalThis-pinned like groupedBarsCache above: duplicate Next.js bundle copies of this module
+// must not hold separate news caches with divergent TTL and eviction behavior (Kody review of
+// PR #5556).
+const newsCache: Map<string, { expiresAt: number; data: MarketNewsItem[] }> =
+  globalThis.__massiveNewsCache ?? (globalThis.__massiveNewsCache = new Map());
 
 export async function fetchMassiveNews(limit = 8, userId?: string): Promise<MarketNewsItem[]> {
   const { key, source } = resolveApiKeyWithSource("massive", userId);
