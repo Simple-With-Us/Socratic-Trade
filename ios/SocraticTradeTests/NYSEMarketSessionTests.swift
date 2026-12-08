@@ -98,6 +98,10 @@ final class NYSEMarketSessionTests: XCTestCase {
         // The evening before Christmas (a full-close holiday) has no session; the session
         // starting on the Thanksgiving holiday evening does (trade date is the Friday).
         XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 12, 24, 22)), "closed")
+        // Dec 24's post leg ends at the NYSE Arca early close, 17:00 ET (22:00 UTC):
+        // 16:59 ET is still post, 17:00 ET is closed (Jet's 21:59/22:00 UTC pair).
+        XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 12, 24, 16, 59)), "post")
+        XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 12, 24, 17)), "closed")
         XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 11, 26, 21)), "overnight")
     }
 
