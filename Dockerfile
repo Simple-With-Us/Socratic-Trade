@@ -29,12 +29,13 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-# Latch BEFORE npm ci.  #2811 (docs-only) still ran a full ~30 min image build
+# Build guard BEFORE npm ci.  #2811 (docs-only) still ran a full ~30 min image build
 # after Coolify stopped the named container, so origin 503'd.  A refused
 # build here is seconds, not the Horizon budget.  Do not move this into
 # scripts/coolify-prod-start.sh and do not enable Coolify rolling (two
-# Litestream writers).  SOURCE_COMMIT lets the latch read the commit files
-# plus HOTFIX=1 from the public GitHub API.
+# Litestream writers).  SOURCE_COMMIT lets the guard read the commit files
+# plus HOTFIX=1 from the public GitHub API.  The guard refuses image-noop
+# builds only; the weekday RTH time gate was removed on 2026-12-07.
 RUN npm install -g tsx@4.23.1
 COPY src/lib/market-hours.ts src/lib/market-hours.ts
 COPY src/lib/market-calendar.ts src/lib/market-calendar.ts

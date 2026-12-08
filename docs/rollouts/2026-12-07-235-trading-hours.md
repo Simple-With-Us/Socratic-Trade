@@ -45,3 +45,17 @@ What that means in code:
 - Core regular hours, the official open/close auctions, and quote staleness that is regular-hours by design (`isMarketOpen` callers) keep their prior meaning.
 - `nextSessionOpenMs` keeps its 9:30 AM / 4:00 AM session-open semantics — that is a cache-TTL contract (`expiresAtRespectingMarketClose`), not the run gate; the run gate's resume math is `nextRunAllowedMs`.
 - Scheduler cadences themselves are unchanged; what changed is which sessions the run gate lets them fire in.
+
+## Deploy time gate removed (owner ruling, December 7, 2026)
+
+Merges and deploys for Socratic Trade are no longer gated for time at all.  With the market running 23/5 there is no closed-market window to wait for, so the RTH deploy latch and every clock-based hold around it were removed in this same PR:
+
+- `src/lib/rth-deploy-latch.ts` — `evaluateRthDeployLatch` no longer blocks during regular hours; a weekday RTH build is allowed with the new `rth-allowed` reason.  The build guard that remains refuses only image-noop (docs-only / dockerignored) builds, at any hour, so a no-op cannot swap the named container (#2811).  `HOTFIX=1` and `RTH_DEPLOY_OVERRIDE=1` are still accepted and no longer gate anything time-shaped.
+- `.github/workflows/rth-deploy-latch.yml` — deleted.  It carried the push annotation for refused builds and the scheduled 21:20 UTC weekday drain job.
+- `scripts/rth-deploy-drain.sh` and `test/rth-deploy-drain.test.ts` — deleted.  The after-close re-trigger job existed only to ship merges the latch had refused.
+- `.github/workflows/sentry-deploy.yml` — the Sentry Deploy reporter no longer defers during weekday RTH and no longer re-runs on the deleted latch workflow; it follows CI completions only, and its build-guard step maps only the image-noop skip.
+- `src/lib/deploy-freshness-staleness.ts` — the freshness watchdog ages every undeployed commit from its commit time; the latch-lift / drain anchor and the drain cron constants are gone.
+- `docs/deployment.md` and the repo `AGENTS.md` — the latch and drain protocol text is replaced with this ruling.
+- Tests updated to the new behavior: `test/rth-deploy-latch.test.ts`, `test/deploy-freshness-staleness.test.ts`, `test/ci-workflow-queue-safety.test.ts`, and `scripts/sentry-report-deploy.node-test.mjs`.
+
+Verification that no time block remains: the latch decision for a weekday RTH instant returns allowed (`rth-allowed`) in the updated unit tests, the drain workflow and script no longer exist in the tree, and this PR's own deploy after merge is the live proof — it proceeds from the merge push at whatever hour it lands.

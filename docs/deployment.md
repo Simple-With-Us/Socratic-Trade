@@ -25,15 +25,23 @@ bounce.  Do **not** re-apply from a PR.  Watched: `Dockerfile`,
 `PLAN.md`, `docs/rollouts`, `ios/`, `test/`.  Auto-deploy stays on.
 Stop-old-first stays.  `health_check_start_period` stays 60.
 
-**Weekday RTH latch:** Coolify still receives the webhook.  The Dockerfile
-refuses the **image build before `npm ci`** during regular US equity hours
-(Mon–Fri 09:30–16:00 ET, 09:30–13:00 ET on NYSE early-close days) unless
-`HOTFIX=1` or `RTH_DEPLOY_OVERRIDE=1`.  `watch_paths` does not know about
-market hours.  A refused build must not swap the named container.
+**No time gate (removed 2026-12-07):** ST merges and deploys are not
+time-gated at any hour.  The weekday RTH latch that used to refuse the
+**image build before `npm ci`** during regular US equity hours was removed
+by owner ruling once the market moved to 23/5 — there is no closed-market
+window to wait for.  The Dockerfile build guard now refuses only
+image-noop (docs-only / dockerignored) builds, at any hour, so a no-op
+cannot swap the named container.  `HOTFIX=1` and `RTH_DEPLOY_OVERRIDE=1`
+remain accepted but no longer gate anything time-shaped.
 
-**After-close drain (weekdays at 21:20 UTC):** `.github/workflows/rth-deploy-latch.yml` runs `scripts/rth-deploy-drain.sh origin/main` so that a merge which landed during regular hours ships the same evening.  The drain decides on the PENDING RANGE, the commits between the revision production is serving (read once from `GET /api/health`) and `origin/main`: it exits 0 without nudging when production already serves the expected commit, or when the range is empty, docs-only, or still inside regular hours.  When the range carries a runtime change it nudges Coolify with the first lever that answers: the GitHub push delivery that carries the pending runtime change, then `COOLIFY_DEPLOY_WEBHOOK_URL`, then the Coolify deploy API with `COOLIFY_DEPLOY`.  The delivery is chosen, not guessed: the newest push is often a docs-only push, which `watch_paths` ignore and the image latch refuses to build, so the drain lists the Coolify hook's recent push deliveries, keeps the ones on `main` whose commit sits inside the pending range, runs the latch on each delivery's own `before..after` range, and replays the first one that changes the runtime image, through the documented endpoint (`POST repos/<owner>/<repo>/hooks/<hook_id>/deliveries/<delivery_id>/attempts`).  A kept delivery whose own range cannot be computed (a `before` or `after` revision the checkout does not have, or a failed `git diff`) is never read as docs-only: when no delivery carries the runtime change and one could not be classified, the drain exits 1 with `cannot compute the pending range for delivery <id>` and nudges nothing.  Each lever the drain does not use logs its reason (`hook redelivery unavailable: ...`, `coolify webhook url is not configured`, `coolify deploy token is not configured`).
-
-A nudge is a request, not a deployment: GitHub answers 202 and the deploy API answers 200 or 201, and neither says that an image was built.  So after a nudge the drain polls `GET /api/health` every `DRAIN_VERIFY_INTERVAL_SECONDS` (20) until production serves a commit that CONTAINS the expected one, for up to `DRAIN_VERIFY_TIMEOUT_SECONDS` (1500) counted from the moment a lever accepted the nudge.  Only then does it log that the deploy landed and exit 0; a nudge that never lands exits 1 with `the deploy did not land`, so the job is red instead of a green drain that deployed nothing.  The drain has no working deployment credential as of 2026-12-04 (credential administration is the owner's task on OPS-1150), so a scheduled run that has a runtime change to deliver still ends in exit 1 without deploying: `could not nudge Coolify`, or `the deploy did not land` once a lever accepts the nudge.  Regression cases: `test/rth-deploy-drain.test.ts`; detail: `docs/rollouts/2026-12-03-zc-rth-drain-range.md`.
+**After-close drain: REMOVED 2026-12-07.**  The 21:20 UTC weekday drain
+(`.github/workflows/rth-deploy-latch.yml` running `scripts/rth-deploy-drain.sh`)
+existed only to re-trigger merges the RTH latch had refused during regular
+hours.  With the time gate gone, a merge deploys from its own push webhook at
+any hour and no after-close re-trigger job remains.  The drain's one standing
+lesson survives: a nudge is a request, not a deployment — verify a deploy
+landed by the live revision (`GET /api/health`), never by a webhook or API
+acceptance response.  The drain has no working deployment credential as of 2026-12-04 (credential administration is the owner's task on OPS-1150), so a scheduled run that has a runtime change to deliver still ends in exit 1 without deploying: `could not nudge Coolify`, or `the deploy did not land` once a lever accepts the nudge.  Regression cases: `test/rth-deploy-drain.test.ts`; detail: `docs/rollouts/2026-12-03-zc-rth-drain-range.md`.
 
 Keep consistent container names and **stop-old-first**; do **not** enable
 rolling / zero-downtime (two Litestream writers).  Docker HEALTHCHECK is

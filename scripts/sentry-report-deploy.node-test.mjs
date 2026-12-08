@@ -132,18 +132,19 @@ test('release authentication errors are not retried',async()=>{
  await assert.rejects(report(fetchImpl,{sleep:async()=>pauses++}),/HTTP 401/);
  assert.equal(reads,1);assert.equal(pauses,0);assert.ok(s.calls.every(c=>c.method==='GET'));
 });
-test('RTH latch skip reason is an explicit env string', () => {
+test('build-guard skip reason is an explicit env string', () => {
   assert.equal(skipReason({}), '');
-  assert.equal(skipReason({ SENTRY_DEPLOY_SKIP_REASON: ' rth-blocked ' }), 'rth-blocked');
+  assert.equal(skipReason({ SENTRY_DEPLOY_SKIP_REASON: ' image-noop ' }), 'image-noop');
 });
 
-test('Sentry Deploy defers during weekday RTH and re-runs after the evening drain', async () => {
+test('Sentry Deploy is not time-gated: it follows CI only, with no RTH deferral', async () => {
   const { readFileSync } = await import('node:fs');
   const workflow = readFileSync(new URL('../.github/workflows/sentry-deploy.yml', import.meta.url), 'utf8');
-  assert.match(workflow, /workflows: \[CI, RTH Deploy Latch\]/);
+  assert.match(workflow, /workflows: \[CI\]/);
+  assert.doesNotMatch(workflow, /RTH Deploy Latch/);
+  assert.doesNotMatch(workflow, /rth-blocked/);
   assert.match(workflow, /SENTRY_DEPLOY_SKIP_REASON/);
   assert.match(workflow, /assert-rth-deploy-latch\.ts/);
-  assert.match(workflow, /github.event.workflow_run.name == 'RTH Deploy Latch'/);
 });
 
 test('production observation window matches slow Coolify deploy cadence', async () => {

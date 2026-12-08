@@ -1,10 +1,9 @@
-// Deploy-freshness watchdog: age undeployed main commits with the same weekday
-// RTH latch calendar as scripts/assert-rth-deploy-latch.ts (via evaluateRthDeployLatch).
+// Deploy-freshness watchdog: age undeployed main commits from commit time.
+// ST deploys are not time-gated (owner ruling, December 7, 2026), so no
+// latch window defers the deploy-due anchor anymore; the latch evaluation
+// is kept only to report its reason on the decision.
 
-import { regularSessionCloseUtcMs } from "./market-calendar";
 import {
-  commitMessageRequestsHotfix,
-  envFlagEnabled,
   evaluateRthDeployLatch,
   type RthDeployLatchReason
 } from "./rth-deploy-latch";
@@ -25,7 +24,7 @@ export type DeployFreshnessStalenessInput = {
 
 export type DeployFreshnessStalenessDecision = {
   verdict: DeployFreshnessStalenessVerdict;
-  /** Seconds since the effective deploy-due anchor (latch lift or commit). */
+  /** Seconds since the effective deploy-due anchor (the commit time). */
   effectiveAgeSeconds: number;
   /** Seconds since the commit timestamp (ignoring the latch). */
   rawCommitAgeSeconds: number;
@@ -47,21 +46,6 @@ function latchNowFromEnv(env: Record<string, string | undefined>): Date {
   return parsed;
 }
 
-/** Hour and minute (UTC) of the scheduled RTH deploy drain cron. */
-export const RTH_DRAIN_UTC_HOUR = 21;
-export const RTH_DRAIN_UTC_MINUTE = 20;
-
-/** The scheduled drain on the commit's UTC day (epoch ms). */
-export function rthDrainUtcMs(at: Date): number {
-  return Date.UTC(
-    at.getUTCFullYear(),
-    at.getUTCMonth(),
-    at.getUTCDate(),
-    RTH_DRAIN_UTC_HOUR,
-    RTH_DRAIN_UTC_MINUTE
-  );
-}
-
 export function decideDeployFreshnessStaleness(
   input: DeployFreshnessStalenessInput
 ): DeployFreshnessStalenessDecision {
@@ -78,45 +62,15 @@ export function decideDeployFreshnessStaleness(
     commitMessage: input.oldestCommitMessage
   });
 
-  const hotfix =
-    envFlagEnabled(input.hotfixEnv) ||
-    commitMessageRequestsHotfix(input.oldestCommitMessage) ||
-    commitMessageRequestsHotfix(input.tipCommitMessage) ||
-    envFlagEnabled(input.overrideEnv);
-
-  let deployDueAnchorMs = commitMs;
+  const deployDueAnchorMs = commitMs;
   const latchReason: RthDeployLatchReason | "none" = latchAtCommit.reason;
 
-  let insideLatchWindow = false;
-  if (latchAtCommit.reason === "rth-blocked" && !hotfix) {
-    const closeMs = regularSessionCloseUtcMs(commitAt);
-    if (closeMs != null) {
-      // The latch lifts at close, but the after-close drain
-      // (.github/workflows/rth-deploy-latch.yml, 21:20 UTC weekdays) is what
-      // ships the gap.  Start the grace at whichever comes later so an EDT or
-      // early-close day does not page before the drain has run.
-      deployDueAnchorMs = Math.max(closeMs, rthDrainUtcMs(commitAt));
-      insideLatchWindow = nowMs < closeMs;
-    }
-  }
-
-  const effectiveAgeSeconds = insideLatchWindow
-    ? 0
-    : Math.max(0, Math.floor((nowMs - deployDueAnchorMs) / 1000));
-  const stale = !insideLatchWindow && effectiveAgeSeconds >= input.staleSeconds;
+  const effectiveAgeSeconds = Math.max(0, Math.floor((nowMs - deployDueAnchorMs) / 1000));
+  const stale = effectiveAgeSeconds >= input.staleSeconds;
   const verdict: DeployFreshnessStalenessVerdict = stale ? "stale" : "in-flight";
 
   let detail: string;
-  if (latchAtCommit.reason === "rth-blocked" && !hotfix) {
-    if (insideLatchWindow) {
-      detail =
-        "Undeployed commit landed during weekday RTH; Coolify build latch still active until session close.";
-    } else if (verdict === "in-flight") {
-      detail = `RTH latch lifted; within ${input.staleSeconds}s deploy grace after the after-close drain.`;
-    } else {
-      detail = `RTH latch lifted; undeployed longer than ${input.staleSeconds}s after the after-close drain.`;
-    }
-  } else if (verdict === "in-flight") {
+  if (verdict === "in-flight") {
     detail = `Within ${input.staleSeconds}s since commit (no RTH latch on this gap).`;
   } else {
     detail = `Undeployed longer than ${input.staleSeconds}s since commit (no RTH latch on this gap).`;
