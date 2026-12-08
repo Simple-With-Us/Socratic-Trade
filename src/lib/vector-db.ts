@@ -3643,14 +3643,7 @@ export async function rerankMatches(
                 response.headers
               );
             }
-            return parsedBody;`
-                );
-                await sleep(delay, signal);
-                continue;
-              }
-              throw err;
-            }
-            return await response.json();
+            return parsedBody;
           } catch (error) {
             // The caller moved on: surface its own reason (the strategy deadline), not the abort it caused.
             if (signal?.aborted) {
