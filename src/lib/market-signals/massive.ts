@@ -48,7 +48,14 @@ const DEFAULT_REST_MAX_CALLS_PER_MINUTE = 100;
 const DEFAULT_NEWS_TTL_MS = 30 * 60_000;
 const GROUPED_BARS_TTL_MS = 30 * 60_000;
 const restCallTimestamps: number[] = [];
-const groupedBarsCache = new Map<string, { expiresAt: number; data: GroupedDailyBar[] }>();
+declare global {
+  var __massiveGroupedBarsCache: Map<string, { expiresAt: number; data: GroupedDailyBar[] }> | undefined;
+}
+// globalThis-pinned like the repo's other shared caches (the news store, the RAG sentry
+// cooldown): duplicate Next.js bundle copies of this module must not hold separate stale
+// entries (Kody review of PR #5556).
+const groupedBarsCache: Map<string, { expiresAt: number; data: GroupedDailyBar[] }> =
+  globalThis.__massiveGroupedBarsCache ?? (globalThis.__massiveGroupedBarsCache = new Map());
 
 function numericEnv(name: string, fallback: number, min = 0): number {
   const parsed = Number(process.env[name] ?? fallback);
@@ -105,6 +112,11 @@ export function clearMassiveRestBudgetForTests(): void {
   breadthCache.expiresAt = 0;
   breadthCache.data = undefined;
   newsCache.clear();
+}
+
+/** Test seam: live entry counts of the two TTL caches (BD-07 eviction). */
+export function massiveCacheSizeForTests(): { groupedBars: number; news: number } {
+  return { groupedBars: groupedBarsCache.size, news: newsCache.size };
 }
 
 export interface GroupedDailyBar { ticker: string; open?: number; high?: number; low?: number; close: number; volume?: number; vwap?: number }
@@ -164,7 +176,11 @@ export async function fetchGroupedBarsRest(date: string, userId?: string): Promi
   const cached = groupedBarsCache.get(cacheKey);
   const now = Date.now();
   if (cached && cached.expiresAt > now) return cached.data;
+  // Budget check BEFORE eviction: a refused refresh keeps the expired entry (a later caller
+  // within the window still needs it); the stale data is dropped only once a refresh can
+  // actually proceed (BD-07, reordered on Kody review of PR #5556).
   if (!reserveMassiveRestCall()) return null;
+  if (cached) groupedBarsCache.delete(cacheKey);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20000);
   try {
@@ -230,7 +246,14 @@ interface MassiveNewsResponse {
 }
 
 /** Recent market-wide news headlines (Massive /v2/reference/news, Polygon-compatible). */
-const newsCache = new Map<string, { expiresAt: number; data: MarketNewsItem[] }>();
+declare global {
+  var __massiveNewsCache: Map<string, { expiresAt: number; data: MarketNewsItem[] }> | undefined;
+}
+// globalThis-pinned like groupedBarsCache above: duplicate Next.js bundle copies of this module
+// must not hold separate news caches with divergent TTL and eviction behavior (Kody review of
+// PR #5556).
+const newsCache: Map<string, { expiresAt: number; data: MarketNewsItem[] }> =
+  globalThis.__massiveNewsCache ?? (globalThis.__massiveNewsCache = new Map());
 
 export async function fetchMassiveNews(limit = 8, userId?: string): Promise<MarketNewsItem[]> {
   const { key, source } = resolveApiKeyWithSource("massive", userId);
@@ -239,7 +262,12 @@ export async function fetchMassiveNews(limit = 8, userId?: string): Promise<Mark
   const cacheKey = `${userId ?? "local"}:${limit}`;
   const cached = newsCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.data;
+  // Budget check BEFORE eviction: an exhausted budget must keep serving the stale headlines —
+  // deleting first made the budget-exhausted fallback lose the data permanently and return [].
+  // The stale entry is dropped once a refresh can actually proceed (BD-07, reordered on Kody
+  // review of PR #5556).
   if (!reserveMassiveRestCall(now)) return cached?.data ?? [];
+  if (cached) newsCache.delete(cacheKey);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {

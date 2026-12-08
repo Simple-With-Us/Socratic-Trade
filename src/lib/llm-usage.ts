@@ -8,7 +8,7 @@ import type { RunModelUsageReceipt } from "./strategy-run-model-receipts";
 // best-effort from the provider response (null when the response omits usage).
 
 import crypto from "crypto";
-import { audit, getDb } from "./db";
+import { getDb } from "./db";
 import { apiKeyEnvVarForService, DELETED_KEY_TOMBSTONE, getUserApiKey, keyFingerprint, LOCAL_USER, maskApiKeyPreview, type LlmKeySource } from "./db-api-keys";
 import { recordOrEmpty } from "./is-record";
 import { isCodeCliOnlyModel } from "./llm-model-catalog";
@@ -499,25 +499,9 @@ export function recordLlmUsage(entry: LlmUsageEntry): void {
     // Provenance travels with the row so the Usage page can label an estimate as an estimate
     // instead of mixing it into a "billed" total.  Null only when there is no cost at all.
     const costSource: LlmCostSource | null = billedCostUsd !== undefined ? "billed" : estimatedCostUsd !== undefined ? "estimated" : null;
-    // Prompt-cache visibility (no schema change): when the provider served part of the prompt from
-    // cache, write an audit row so cache hit rates + savings are observable per provider/model/context.
-    if ((entry.cachedPromptTokens ?? 0) > 0 || (entry.cacheCreationTokens ?? 0) > 0) {
-      audit(
-        "llm_cache_usage",
-        {
-          provider,
-          model,
-          context: entry.context,
-          promptTokens: entry.promptTokens,
-          cachedPromptTokens: entry.cachedPromptTokens,
-          cacheCreationTokens: entry.cacheCreationTokens,
-          costUsd: cost,
-          costSource
-        },
-        entry.userId,
-        entry.connectedAccountId
-      );
-    }
+    // Prompt-cache visibility: cachedPromptTokens/cacheCreationTokens persist in llm_usage itself
+    // (migration 99 columns, inserted below), so no second lifetime audit row is written per
+    // cache-active call — the llm_cache_usage audit row was the pre-migration workaround.
     // Sanitize latency: drop negative or non-finite values so a buggy timer can't poison the
     // stats percentiles.  When omitted entirely the column stays NULL, which the stats
     // aggregator skips (it does NOT count NULL latency toward the latency distribution).

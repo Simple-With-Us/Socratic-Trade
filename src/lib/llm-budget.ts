@@ -196,10 +196,12 @@ export function resolveLlmLimits(userId: string, connectedAccountId?: string): L
 
 /** Today's committed LLM+RAG ledger usage for `userId` (the same sum checkLlmDailyBudget uses). */
 function sumLedgerUsage(userId: string, sinceIso: string): { tokens: number; costUsd: number } {
-  const llmRows = getLlmUsageSummary({ sinceIso }).filter((r) => r.userId === userId);
+  // The user filter belongs in SQL, where each ledger's (user_id, created_at) index answers it, rather
+  // than in JavaScript over every user's day.
+  const llmRows = getLlmUsageSummary({ sinceIso, userId });
   let tokens = llmRows.reduce((sum, r) => sum + (r.totalTokens ?? 0), 0);
   let costUsd = llmRows.reduce((sum, r) => sum + (r.costUsd ?? 0), 0);
-  const ragRows = getRagUsageSummary({ sinceIso }).filter((r) => r.userId === userId);
+  const ragRows = getRagUsageSummary({ sinceIso, userId });
   tokens += ragRows.reduce((sum, r) => sum + (r.tokensIn ?? 0) + (r.tokensOut ?? 0), 0);
   costUsd += ragRows.reduce((sum, r) => sum + (r.costEstUsd ?? 0), 0);
   return { tokens, costUsd };

@@ -73,6 +73,16 @@ describe("rag-metering", () => {
     expect(alice.reduce((s, r) => s + r.batchCount, 0)).toBeGreaterThan(0);
   });
 
+  it("getRagUsageSummary narrows to one user when asked, instead of leaving every user's rows to a JS filter", () => {
+    meterEmbed(["alice only"], undefined, "alice-only");
+    meterEmbed(["bob only"], undefined, "bob-only");
+
+    const alice = getRagUsageSummary({ userId: "alice-only" });
+    expect(alice.length).toBeGreaterThan(0);
+    expect(alice.every((r) => r.userId === "alice-only")).toBe(true);
+    expect(getRagUsageSummary({ userId: "nobody-here" })).toEqual([]);
+  });
+
   // Provider-aware metering (bge-m3-metering-gate, 2026-07-18): meterEmbed/meterRerank used to
   // hardcode provider: "voyage" on every row regardless of which provider actually served the
   // call, so an OpenRouter/SiliconFlow bge-m3 call was silently priced and labeled as Voyage. These

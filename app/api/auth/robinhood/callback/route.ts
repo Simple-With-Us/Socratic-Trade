@@ -1,7 +1,8 @@
+import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { completeMcpOAuthCallback, resolvePublicAppOrigin } from "@/lib/mcp-oauth";
 import { resolveRequestUserFromEmail } from "@/lib/request-user";
-import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
+import { enforceRateLimit, RATE_LIMITS, trustedCloudflareClientIp } from "@/lib/rate-limit";
 import { getSessionEmail } from "@/lib/auth/session-edge";
 
 export const dynamic = "force-dynamic";
@@ -12,9 +13,10 @@ export async function GET(request: NextRequest) {
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
   // Production is Cloudflare-fronted, so only its overwritten connecting-IP header is a trusted
-  // client address here. A direct caller can forge X-Forwarded-For; requests without the CF header
-  // deliberately share one conservative fallback bucket instead of minting attacker-chosen keys.
-  const clientIp = request.headers.get("cf-connecting-ip")?.trim() || "unknown-ip";
+  // client address here. A direct caller can forge X-Forwarded-For; requests without a usable CF
+  // address deliberately share one conservative fallback bucket instead of minting attacker-chosen
+  // keys. A usable address parses as one IP and, under the origin lock, is vouched for by the proxy.
+  const clientIp = trustedCloudflareClientIp(request) ?? "unknown-ip";
   // This route is public because the OAuth provider calls it without an app session. Rate-limit on
   // the proxy-provided client IP BEFORE state lookup: `state` is attacker-controlled at this point,
   // so including it in the key lets a caller mint a fresh bucket on every request and defeats both
@@ -48,7 +50,8 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const clientIp = request.headers.get("cf-connecting-ip")?.trim() || "unknown-ip";
+  // Same subject rule as GET: a usable CF address, else the one fallback bucket.
+  const clientIp = trustedCloudflareClientIp(request) ?? "unknown-ip";
   const limited = enforceRateLimit(clientIp, "auth/robinhood/callback", RATE_LIMITS.oauth);
   if (limited) return limited;
 

@@ -83,3 +83,31 @@ describe("per-account/broker LLM usage attribution", () => {
     expect(rows.every((r) => r.broker === "robinhood" && r.connectedAccountId === "acct-rh")).toBe(true);
   });
 });
+
+describe("cache-active calls persist cache tokens without a lifetime audit row (BD-05)", () => {
+  it("writes cachedPromptTokens/cacheCreationTokens into llm_usage and no llm_cache_usage audit row", () => {
+    recordLlmUsage({
+      userId: "local",
+      provider: "anthropic",
+      model: "claude-haiku-4-5",
+      context: "bd05-cache-row",
+      keySource: "user",
+      promptTokens: 6000,
+      completionTokens: 400,
+      cachedPromptTokens: 4000,
+      cacheCreationTokens: 1200
+    });
+
+    const db = getDb();
+    const usage = db.prepare(
+      "SELECT cached_prompt_tokens, cache_creation_tokens FROM llm_usage WHERE context = 'bd05-cache-row'"
+    ).get() as { cached_prompt_tokens: number | null; cache_creation_tokens: number | null };
+    // The columns added by migration 99 hold the same values the old audit row carried.
+    expect(usage.cached_prompt_tokens).toBe(4000);
+    expect(usage.cache_creation_tokens).toBe(1200);
+
+    expect(
+      db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE kind = 'llm_cache_usage'").get() as { n: number }
+    ).toEqual({ n: 0 });
+  });
+});

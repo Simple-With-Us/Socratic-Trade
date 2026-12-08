@@ -23,7 +23,12 @@ export async function GET(request: Request) {
     rawStatus === "queued" || rawStatus === "running" || rawStatus === "succeeded" || rawStatus === "failed" || rawStatus === "cancelled"
       ? rawStatus
       : undefined;
-  const limit = Number(url.searchParams.get("limit") ?? 50);
+  // Only a positive integer is a page size.
+  // Anything else (absent, empty, text, a fraction, zero) is the default page, so a hand-edited
+  // URL can never reach `LIMIT ?` as NaN.
+  const rawLimit = url.searchParams.get("limit");
+  const parsedLimit = rawLimit ? Number(rawLimit) : 50;
+  const limit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? parsedLimit : 50;
   return NextResponse.json({ commands: listMobileCommands({ userId, status, limit }) });
 }
 

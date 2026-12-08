@@ -181,6 +181,44 @@ describe("mobile command gateway", () => {
     expect(getMobileCommand(queued.command.id, other)).toBeUndefined();
     expect(listMobileCommands({ userId: other })).toHaveLength(0);
   });
+
+  it("returns the default page when the command list limit is not a usable number", async () => {
+    const { queueMobileCommand, listMobileCommands } = await import("../src/lib/mobile-api");
+    const { GET } = await import("../app/api/mobile/commands/route");
+    const { DEFAULT_REQUEST_USER_ID } = await import("../src/lib/request-user");
+    const userId = `mobile-limit-${randomUUID()}`;
+
+    const seed = (owner: string, symbols: string[]): string[] =>
+      symbols.map((symbol) => {
+        const queued = queueMobileCommand({
+          userId: owner,
+          commandType: "watchlist.add",
+          payload: { symbol },
+          idempotencyKey: `limit-${owner}-${symbol}`
+        });
+        return queued.command.id;
+      });
+
+    seed(userId, ["AAPL", "MSFT", "NVDA"]);
+    // A non-finite limit never reaches `LIMIT ?`: the caller gets the default page, not an empty history.
+    expect(listMobileCommands({ userId, limit: NaN })).toHaveLength(3);
+    expect(listMobileCommands({ userId, limit: Number.NaN })).toHaveLength(3);
+    expect(listMobileCommands({ userId, limit: Infinity })).toHaveLength(3);
+    expect(listMobileCommands({ userId, limit: -Infinity })).toHaveLength(3);
+    expect(listMobileCommands({ userId, limit: 2 })).toHaveLength(2);
+
+    const ids = new Set(seed(DEFAULT_REQUEST_USER_ID, ["TSLA", "AMZN", "META"]));
+    const listed = async (query: string): Promise<string[]> => {
+      const res = await GET(new Request(`http://localhost/api/mobile/commands${query}`));
+      const body = (await res.json()) as { commands: Array<{ id: string }> };
+      return body.commands.map((command) => command.id).filter((id) => ids.has(id));
+    };
+    for (const query of ["?limit=abc", "?limit=", "?limit=0", "?limit=1.5", "?limit=NaN"]) {
+      expect(await listed(query), query).toHaveLength(3);
+    }
+    // A valid limit still applies.
+    expect(await listed("?limit=1")).toHaveLength(1);
+  });
 });
 
 describe("mobile account deletion", () => {

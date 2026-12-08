@@ -11,7 +11,7 @@ import {
 import { getServiceHealthSummaries } from "../src/lib/db-health";
 import { coerceCongressTrade, CONGRESS_CURSOR_SETTING_KEY, CONGRESS_RETRACT_CURSOR_SETTING_KEY, fetchAppACongressTrades, getCongressSignals, refreshCongress, upsertCongressTrades } from "../src/lib/web-sources/congress";
 import { applySseMessage } from "../src/lib/congress-stream";
-import { deleteInternalSetting, getInternalSetting, setInternalSetting } from "../src/lib/db";
+import { deleteInternalSetting, getDb, getInternalSetting, setInternalSetting } from "../src/lib/db";
 import { getCongressDataset, getInsiderSignals, getSymbolWebSignals } from "../src/lib/web-sources";
 import { POST as postCongressWebhook } from "../app/api/webhooks/congress/route";
 import { RATE_LIMITS, resetRateLimiter } from "../src/lib/rate-limit";
@@ -998,5 +998,61 @@ describe("webhook endpoint (POST) — trade.retract", () => {
     const good = await send({ type: "trade.retract", id: `evt-${randomUUID()}`, txId: "rt-route" });
     expect(good.status).toBe(200);
     expect(getCongressDataset()?.trades.some((t) => t.id === "rt-route")).toBe(false);
+  });
+});
+
+// ST-4727 BA-04: the unauth rejection audit budget is aggregate, so a caller rotating
+// claimed IPs cannot grow the audit ledger without bound. Every rejected caller still
+// gets its 401; only the audit row is skipped once the budget is spent.
+describe("webhook endpoint (POST) — unauth audit budget", () => {
+  it("bounds rotating-IP rejection floods in aggregate while audit rows stay capped", async () => {
+    useCongressWebhookSecret();
+    try {
+      await runBudgetTest();
+    } finally {
+      // The secret override must not outlive this test.
+      delete process.env.CONGRESS_WEBHOOK_SECRET;
+    }
+
+    async function runBudgetTest(): Promise<void> {
+      // The aggregate bucket is process-wide and sliding: reset it here so this test measures
+      // its own flood from an empty bucket, not whatever earlier tests left inside the window
+      // (the file-level beforeEach also resets, but the invariant belongs to this test).
+      resetRateLimiter();
+      const rejectedRows = () =>
+        (getDb().prepare("SELECT COUNT(*) AS count FROM audit_events WHERE kind = 'congress_webhook_rejected'").get() as { count: number }).count;
+      const before = rejectedRows();
+
+    const budget = RATE_LIMITS.congressWebhookUnauthAggregate.limit;
+    for (let i = 0; i < budget; i++) {
+      const res = await postCongressWebhook(new Request("https://b.example/api/webhooks/congress", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer wrong-token",
+          "content-type": "application/json",
+          // Every request claims a fresh source IP, so the per-IP cap never trips.
+          "cf-connecting-ip": `198.51.${Math.floor(i / 250) + 1}.${i % 250}`
+        },
+        body: "{}"
+      }));
+      expect(res.status, `request ${i}`).toBe(401);
+    }
+    expect(rejectedRows() - before).toBe(budget);
+
+      // Past the budget, fresh claimed IPs keep their proper 401s with no new audit rows.
+      for (let i = 0; i < 5; i++) {
+        const res = await postCongressWebhook(new Request("https://b.example/api/webhooks/congress", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer wrong-token",
+            "content-type": "application/json",
+            "cf-connecting-ip": `203.0.113.${200 + i}`
+          },
+          body: "{}"
+        }));
+        expect(res.status).toBe(401);
+      }
+      expect(rejectedRows() - before).toBe(budget);
+    }
   });
 });

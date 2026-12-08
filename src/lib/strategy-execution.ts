@@ -96,6 +96,18 @@ export class LiveApprovalConfirmationError extends Error {
     this.expectedText = expectedText;
   }
 }
+/**
+ * An intentional, pre-submit refusal on the approval path (state mismatch, policy gate,
+ * protective hold, terminal broker decline, ...). Callers answer it as a client-facing
+ * 400/409 with the message; anything NOT of this class escaping executeProposal is a
+ * server fault and must surface as a 500. (ST-4727 BA-01)
+ */
+export class ProposalApprovalRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProposalApprovalRefusedError";
+  }
+}
 export type PlacementReconcileOutcome =
   | { kind: "placed"; orderId: string; state: string; fillStatus: ReconciledFillStatus; fill?: FillEvent; alreadyBooked: boolean }
   | { kind: "declined"; orderId: string; state: string }
@@ -272,26 +284,26 @@ export async function executeProposal(
   const policy = getPolicy(userId);
   const activeAccount = getActiveConnectedAccount(userId);
   const executionState = deriveExecutionState(policy, activeAccount);
-  if (!policy.accountNumber) throw new Error("No account selected.");
+  if (!policy.accountNumber) throw new ProposalApprovalRefusedError("No account selected.");
   // Captured once, narrowed: a property access (`policy.accountNumber`) loses its non-null
   // narrowing across a closure boundary (the mutation-lease callback below), but a local const
   // of a primitive keeps it.
   const accountNumber = policy.accountNumber;
   // An account is an account: with none connected there is no broker to trade through, and there is
   // no local-simulation fallback. Refuse to run rather than synthesize a fake fill.
-  if (!executionState.mode) throw new Error("No connected account. Connect a broker account before approving trades.");
+  if (!executionState.mode) throw new ProposalApprovalRefusedError("No connected account. Connect a broker account before approving trades.");
   const executionMode: ExecutionMode = executionState.mode;
   const executionSource = fillSourceForExecutionMode(executionMode);
-  if (policy.systemState === "halted") throw new Error("System is halted.");
+  if (policy.systemState === "halted") throw new ProposalApprovalRefusedError("System is halted.");
 
   const row = getProposal(proposalId, userId);
-  if (!row) throw new Error("Proposal not found.");
-  if (row.status !== "proposed") throw new Error(`Proposal is already ${row.status}.`);
+  if (!row) throw new ProposalApprovalRefusedError("Proposal not found.");
+  if (row.status !== "proposed") throw new ProposalApprovalRefusedError(`Proposal is already ${row.status}.`);
   if (row.accountNumber !== policy.accountNumber) {
-    throw new Error("Proposal account no longer matches the selected account. Re-run the strategy before approving.");
+    throw new ProposalApprovalRefusedError("Proposal account no longer matches the selected account. Re-run the strategy before approving.");
   }
   if (row.executionMode && row.executionMode !== executionMode) {
-    throw new Error("Proposal execution mode no longer matches the selected mode. Re-run the strategy before approving.");
+    throw new ProposalApprovalRefusedError("Proposal execution mode no longer matches the selected mode. Re-run the strategy before approving.");
   }
 
   // `let`: an approval-held protective exit is repriced against the fresh approval-time quote below.
@@ -366,7 +378,7 @@ export async function executeProposal(
         proposal = sideNormalized;
         if (!updatePendingProposalReprice(proposalId, { proposal }, userId)) {
           const current = getProposal(proposalId, userId)?.status ?? "removed";
-          throw new Error([`Proposal was ${current} before it could be executed.`].join(" "));
+          throw new ProposalApprovalRefusedError([`Proposal was ${current} before it could be executed.`].join(" "));
         }
       }
     }
@@ -413,7 +425,7 @@ export async function executeProposal(
         audit("protective_exit_reprice_reapproval", { ...repriceChange, reason, persisted }, userId, policy.connectedAccountId);
         if (!persisted) {
           const current = getProposal(proposalId, userId)?.status ?? "removed";
-          throw new Error([`Proposal was ${current} before it could be executed.`].join(" "));
+          throw new ProposalApprovalRefusedError([`Proposal was ${current} before it could be executed.`].join(" "));
         }
         await sendNotification(
           {
@@ -423,7 +435,7 @@ export async function executeProposal(
           },
           { policy, userId }
         );
-        throw new Error([reason].join(" "));
+        throw new ProposalApprovalRefusedError([reason].join(" "));
       }
       // Persist the repriced order BEFORE claiming/placing so trade_proposals.proposal (Recent,
       // Activity, getProposal) shows the order the broker actually received, never the stale
@@ -431,7 +443,7 @@ export async function executeProposal(
       // this approval was in flight, stop here like the other pending guards.
       if (!updatePendingProposalReprice(proposalId, { proposal, estimatedNotional: repricedNotional }, userId)) {
         const current = getProposal(proposalId, userId)?.status ?? "removed";
-        throw new Error([`Proposal was ${current} before it could be executed.`].join(" "));
+        throw new ProposalApprovalRefusedError([`Proposal was ${current} before it could be executed.`].join(" "));
       }
       audit("protective_exit_repriced", repriceChange, userId, policy.connectedAccountId);
     }
@@ -505,7 +517,7 @@ export async function executeProposal(
           audit("approval_limit_reprice_reapproval", { ...repriceChange, reason, persisted }, userId, policy.connectedAccountId);
           if (!persisted) {
             const current = getProposal(proposalId, userId)?.status ?? "removed";
-            throw new Error([`Proposal was ${current} before it could be executed.`].join(" "));
+            throw new ProposalApprovalRefusedError([`Proposal was ${current} before it could be executed.`].join(" "));
           }
           await sendNotification(
             {
@@ -515,13 +527,13 @@ export async function executeProposal(
             },
             { policy, userId }
           );
-          throw new Error([reason].join(" "));
+          throw new ProposalApprovalRefusedError([reason].join(" "));
         }
         // Persist the repriced order BEFORE claiming/placing (same CAS-on-'proposed' rationale as
         // the protective reprice): the row must show the order the broker actually received.
         if (!updatePendingProposalReprice(proposalId, { proposal, estimatedNotional: repricedNotional }, userId)) {
           const current = getProposal(proposalId, userId)?.status ?? "removed";
-          throw new Error([`Proposal was ${current} before it could be executed.`].join(" "));
+          throw new ProposalApprovalRefusedError([`Proposal was ${current} before it could be executed.`].join(" "));
         }
         audit("approval_limit_repriced", repriceChange, userId, policy.connectedAccountId);
       }
@@ -552,7 +564,7 @@ export async function executeProposal(
         },
         { policy, userId }
       );
-      throw new Error([reason].join(" "));
+      throw new ProposalApprovalRefusedError([reason].join(" "));
     }
 
     let review = await gateway.reviewEquityOrder({ accountNumber: policy.accountNumber, ...proposal });
@@ -778,7 +790,7 @@ export async function executeProposal(
               );
               if (!persisted) {
                 const current = getProposal(proposalId, userId)?.status ?? "removed";
-                throw new Error([`Proposal was ${current} before the final-size review could be saved.`].join(" "));
+                throw new ProposalApprovalRefusedError([`Proposal was ${current} before the final-size review could be saved.`].join(" "));
               }
               await sendNotification(
                 {
@@ -788,7 +800,7 @@ export async function executeProposal(
                 },
                 { policy, userId }
               );
-              throw new Error([ownerApprovalReason].join(" "));
+              throw new ProposalApprovalRefusedError([ownerApprovalReason].join(" "));
             }
           }
 
@@ -796,7 +808,7 @@ export async function executeProposal(
           // checks blocks, the ledger/case still describes the exact order it evaluated.
           if (!updatePendingProposalReprice(proposalId, { proposal, review, estimatedNotional: review.estimatedNotional }, userId)) {
             const current = getProposal(proposalId, userId)?.status ?? "removed";
-            throw new Error([`Proposal was ${current} before the broker-adjusted size could be saved.`].join(" "));
+            throw new ProposalApprovalRefusedError([`Proposal was ${current} before the broker-adjusted size could be saved.`].join(" "));
           }
         } else {
           Object.assign(proposal, originalSizing);
@@ -825,7 +837,7 @@ export async function executeProposal(
           { policy, userId }
         );
       }
-      throw new Error([brokerMinimumBlockReason].join(" "));
+      throw new ProposalApprovalRefusedError([brokerMinimumBlockReason].join(" "));
     }
 
     if (ownerApprovedStoredFinalSize) {
@@ -878,7 +890,7 @@ export async function executeProposal(
         );
         if (!persisted) {
           const current = getProposal(proposalId, userId)?.status ?? "removed";
-          throw new Error([`Proposal was ${current} before the updated owner consent could be saved.`].join(" "));
+          throw new ProposalApprovalRefusedError([`Proposal was ${current} before the updated owner consent could be saved.`].join(" "));
         }
         await sendNotification(
           {
@@ -888,7 +900,7 @@ export async function executeProposal(
           },
           { policy, userId }
         );
-        throw new Error([driftReason].join(" "));
+        throw new ProposalApprovalRefusedError([driftReason].join(" "));
       }
 
       const approvedAt = new Date().toISOString();
@@ -904,7 +916,7 @@ export async function executeProposal(
       }
       if (!updatePendingProposalReprice(proposalId, { proposal, review, estimatedNotional: review.estimatedNotional }, userId)) {
         const current = getProposal(proposalId, userId)?.status ?? "removed";
-        throw new Error([`Proposal was ${current} before owner approval could be recorded.`].join(" "));
+        throw new ProposalApprovalRefusedError([`Proposal was ${current} before owner approval could be recorded.`].join(" "));
       }
       audit(
         "final_size_red_review_owner_override",
@@ -1082,7 +1094,7 @@ export async function executeProposal(
           },
           { policy, userId }
         );
-        throw new Error(decision.reasons.join(" "));
+        throw new ProposalApprovalRefusedError(decision.reasons.join(" "));
       }
 
       // Same in-flight window as the re-escalation above: retire the card as blocked only if it
@@ -1146,7 +1158,7 @@ export async function executeProposal(
     const stillPending = getProposal(proposalId, userId);
     if (!stillPending || stillPending.status !== "proposed") {
       const current = stillPending?.status ?? "removed";
-      throw new Error([`Proposal was ${current} before it could be executed.`].join(" "));
+      throw new ProposalApprovalRefusedError([`Proposal was ${current} before it could be executed.`].join(" "));
     }
 
     // Held exit: blocked unless the ONLY holder is the app's own resting protective stop and the
@@ -1181,7 +1193,7 @@ export async function executeProposal(
         },
         { policy, userId }
       );
-      throw new Error(heldDecision.reasons.join(" "));
+      throw new ProposalApprovalRefusedError(heldDecision.reasons.join(" "));
     }
 
     // Pre-flight live-order guard on the human-approval path too (parity with the autonomous run
@@ -1204,7 +1216,7 @@ export async function executeProposal(
         { type: "block", title: `${proposal.symbol} live order blocked (pre-flight)`, payload: { proposalId, proposal, review, reason: message, decision: blockedDecision } },
         { policy, userId }
       );
-      throw new Error([message].join(" "));
+      throw new ProposalApprovalRefusedError([message].join(" "));
     }
 
     // Re-prove ownership at the final safe boundary. A lost/failed lease leaves the proposal
@@ -1273,11 +1285,11 @@ export async function executeProposal(
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           audit("proposal_claim_receipt_failed", { proposalId, symbol: proposal.symbol, side: proposal.side, error: message }, userId, policy.connectedAccountId);
-          throw new Error([`Decision receipt could not be persisted; no order was submitted: ${message}`].join(" "));
+          throw new ProposalApprovalRefusedError([`Decision receipt could not be persisted; no order was submitted: ${message}`].join(" "));
         }
         if (!claimed) {
           const current = getProposal(proposalId, userId)?.status ?? "removed";
-          throw new Error([`Proposal was ${current} before it could be executed.`].join(" "));
+          throw new ProposalApprovalRefusedError([`Proposal was ${current} before it could be executed.`].join(" "));
         }
 
         // Stop/close-only/liquidating is authoritative even for an approval that was already in
@@ -1320,7 +1332,7 @@ export async function executeProposal(
             },
             { policy, userId }
           );
-          throw new Error([protectiveStateBlock].join(" "));
+          throw new ProposalApprovalRefusedError([protectiveStateBlock].join(" "));
         }
 
         let execution: Awaited<ReturnType<typeof gateway.placeEquityOrder>>;
@@ -1394,7 +1406,7 @@ export async function executeProposal(
                 { policy, userId }
               );
             }
-            throw new Error([accountQuestionnaireReason].join(" "));
+            throw new ProposalApprovalRefusedError([accountQuestionnaireReason].join(" "));
           }
           // Placement-time backstop for the broker's minimum order size (broker-minimum-guard.ts): the
           // refusal names the minimum, so it is deterministic.  Book it like the pre-flight skip
@@ -1419,7 +1431,7 @@ export async function executeProposal(
                 { policy, userId }
               );
             }
-            throw new Error([belowMinimumReason].join(" "));
+            throw new ProposalApprovalRefusedError([belowMinimumReason].join(" "));
           }
           if (isOrderPlacementInfrastructureFailure(message) && policy.connectedAccountId) {
             audit(
@@ -1463,7 +1475,7 @@ export async function executeProposal(
               },
               { policy, userId }
             );
-            throw new Error([message].join(" "));
+            throw new ProposalApprovalRefusedError([message].join(" "));
           }
           // Same for the exit-stop release (#4005 review round): a post-cancel position read that
           // failed, or a stop cancel that never settled, sent nothing and rolled the stop back.
@@ -1484,7 +1496,7 @@ export async function executeProposal(
               },
               { policy, userId }
             );
-            throw new Error([message].join(" "));
+            throw new ProposalApprovalRefusedError([message].join(" "));
           }
           if (placeError instanceof OrderValidationError) {
             const blockedDecision: PolicyDecision = {
@@ -1507,7 +1519,7 @@ export async function executeProposal(
               },
               { policy, userId }
             );
-            throw new Error([message].join(" "));
+            throw new ProposalApprovalRefusedError([message].join(" "));
           }
           const placeClass = classifyPlaceOrderError(message);
           // 408, other timeouts, HTTP 5xx, and Tradier's transient sentence stay
@@ -1529,7 +1541,7 @@ export async function executeProposal(
               },
               { policy, userId }
             );
-            throw new Error([note].join(" "));
+            throw new ProposalApprovalRefusedError([note].join(" "));
           }
           if (placeClass === "rejected_terminal") {
             updateProposalStatus(proposalId, "rejected_by_broker", undefined, review, review.estimatedNotional, userId, undefined, message);
@@ -1547,7 +1559,7 @@ export async function executeProposal(
               },
               { policy, userId }
             );
-            throw new Error([message].join(" "));
+            throw new ProposalApprovalRefusedError([message].join(" "));
           }
           // A lost mutation lease (mutationCtx.assertOwned() above) is ALSO a deterministic
           // pre-submission refusal — the order provably never reached the broker — so it gets the
@@ -1566,7 +1578,7 @@ export async function executeProposal(
               { type: "run_failed", title: `${sym} order not placed — mutation lease lost (safe to retry)`, payload: { proposalId, refId, error: message } },
               { policy, userId }
             );
-            throw new Error([note].join(" "));
+            throw new ProposalApprovalRefusedError([note].join(" "));
           }
           // Ask the broker what actually happened (via the refId idempotency key) rather than firing a
           // perpetual "verify with broker" alert. Mirrors the autonomous run-loop catch above.
@@ -1612,7 +1624,7 @@ export async function executeProposal(
               { type: "run_failed", title: `${sym} order declined by broker (${outcome.state})`, payload: { proposalId, refId, orderId: outcome.orderId, state: outcome.state, reconcile: "declined" } },
               { policy, userId }
             );
-            throw new Error([declinedMsg].join(" "));
+            throw new ProposalApprovalRefusedError([declinedMsg].join(" "));
           }
           if (outcome.kind === "not_placed") {
             const note = "Broker reachable; no order carries our idempotency key — the order never reached the broker. Safe to retry.";
@@ -1622,16 +1634,18 @@ export async function executeProposal(
               { type: "run_failed", title: `${sym} order was NOT placed — safe to retry`, payload: { proposalId, refId, error: message, reconcile: "not_placed" } },
               { policy, userId }
             );
-            throw new Error([`Order not placed (safe to retry): ${message}`].join(" "));
+            throw new ProposalApprovalRefusedError([`Order not placed (safe to retry): ${message}`].join(" "));
           }
           // uncertain: broker unreachable — KEEP status 'placing' so flagStalePlacingIntents retries.
+          // Post-submit, so the caller gets the uncertain result (409 placement_not_confirmed),
+          // not a refusal. (ST-4727 BA-01, review)
           updateProposalStatus(proposalId, "placing", undefined, review, review.estimatedNotional, userId, undefined, outcome.error);
           audit("order_placement_uncertain", { proposalId, refId, symbol: sym, side: proposal.side, estimatedNotional: review.estimatedNotional, error: outcome.error, brokerUnreachable: true }, userId, policy.connectedAccountId);
           await sendNotification(
             { type: "run_failed", title: `${sym} order placement uncertain — verify with broker`, payload: { proposalId, refId, error: outcome.error, reconcile: "uncertain" } },
             { policy, userId }
           );
-          throw new Error([`Order placement failed/uncertain: ${outcome.error}`].join(" "));
+          return { status: "uncertain", reasons: [`Order placement failed/uncertain: ${outcome.error}`] };
         }
 
         // See the matching comment in the autonomous run-loop placement path above: a non-throwing
@@ -1645,7 +1659,7 @@ export async function executeProposal(
             { type: "run_failed", title: `${proposal.symbol} order declined by broker (${execution.state})`, payload: { proposalId, refId, orderId: execution.orderId, state: execution.state } },
             { policy, userId }
           );
-          throw new Error([message].join(" "));
+          throw new ProposalApprovalRefusedError([message].join(" "));
         }
 
         const fillStatus = reconciledFillStatus(execution);
@@ -1658,7 +1672,9 @@ export async function executeProposal(
             { type: "run_failed", title: `${proposal.symbol} order accepted without broker id — recovery pending`, payload: { proposalId, refId, state: execution.state, reconcile: "uncertain" } },
             { policy, userId }
           );
-          throw new Error([message].join(" "));
+          // Post-submit without an order id: the broker's answer is unknown, so the caller gets an
+          // uncertain result instead of a throw that reads as an ordinary refusal. (ST-4727 BA-01)
+          return { status: "uncertain", reasons: [message], brokerState: execution.state, fillStatus };
         }
         const executedNotional = brokerExecutedNotional(execution);
         const preFillPosition = positions.find((p) => normalizeSymbol(p.symbol) === normalizeSymbol(proposal.symbol));
@@ -1701,7 +1717,9 @@ export async function executeProposal(
             { type: "run_failed", title: `${proposal.symbol} broker order confirmed — local receipt recovery pending`, payload: { proposalId, refId, orderId: execution.orderId, state: execution.state, error: detail, reconcile: "uncertain" } },
             { policy, userId }
           );
-          throw new Error([message].join(" "));
+          // Post-submit receipt failure: the broker order exists, so the caller gets an uncertain
+          // result carrying the order id instead of a throw that reads as a refusal. (ST-4727 BA-01)
+          return { status: "uncertain", orderId: execution.orderId, brokerState: execution.state, reasons: [message], fillStatus };
         }
         // An OPENING order just cleared the broker on the human-approval path: the only reliable
         // in-app signal that an earlier account-questionnaire hold was resolved on Robinhood's side.

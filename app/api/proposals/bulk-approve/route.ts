@@ -57,14 +57,16 @@ function perProposalLiveConfirmation(row: ProposalRow): LiveApprovalConfirmation
 }
 
 export async function POST(request: Request) {
+  // Identity resolves outside any try: a fault here is a server fault answered as a 500,
+  // not a bad request carrying internal text. (ST-4727 BA-02)
+  const userId = resolveRequestUserIdOrResponse(request);
+  if (userId instanceof Response) return userId;
   try {
     const body = (await request.json().catch(() => ({}))) as {
       proposalIds?: unknown;
       liveConfirmation?: { typedText?: unknown };
       userId?: unknown;
     };
-    const userId = resolveRequestUserIdOrResponse(request);
-    if (userId instanceof Response) return userId;
     const proposalIds = Array.isArray(body.proposalIds)
       ? Array.from(new Set(body.proposalIds.filter((id): id is string => typeof id === "string" && id.length > 0)))
       : [];
@@ -160,7 +162,7 @@ export async function POST(request: Request) {
         { status: 409 }
       );
     }
-    const message = error instanceof Error ? error.message : "Failed to approve proposals.";
-    return new NextResponse(message, { status: 400 });
+    // Any other error is a server fault: it surfaces as a 500 without echoing internal text.
+    throw error;
   }
 }

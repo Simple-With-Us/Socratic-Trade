@@ -22,7 +22,7 @@
 #   keep python3/make/g++ for that step, and fail the image build if the
 #   .node binary is missing or unloadable.
 
-FROM node:26.13.1-bookworm-slim AS build
+FROM node:26.14.0-bookworm-slim AS build
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends bash ca-certificates curl python3 make g++ \
@@ -91,7 +91,7 @@ RUN npx tsc --noEmit \
   && rm -rf .next/cache \
   && rm -rf node_modules/.cache
 
-FROM node:26.13.1-bookworm-slim AS runtime
+FROM node:26.14.0-bookworm-slim AS runtime
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends bash ca-certificates curl tar gzip tini \

@@ -595,3 +595,106 @@ describe("macro-history.ts cache-provenance", () => {
     expect(callsAfterB).toBe(callsAfterA);
   });
 });
+
+// ─── macro snapshot single-flight and short failure TTLs (BD-04) ─────────────
+
+describe("macro snapshot single-flight and short failure TTLs (BD-04)", () => {
+  // Midweek morning (Tuesday, 10:00 CT): no market closure is ahead, so expiresAtRespectingMarketClose
+  // leaves the short TTLs below to lapse exactly as written. Only Date is faked, so real timers and
+  // microtasks keep running.
+  const T0 = new Date("2026-12-08T16:00:00Z").getTime();
+
+  beforeEach(async () => {
+    delete process.env.FRED_API_KEY;
+    const { clearMacroCacheForTests } = await import("../src/lib/macro");
+    clearMacroCacheForTests();
+    const { resetApiCircuitBreaker } = await import("../src/lib/api-circuit-breaker");
+    resetApiCircuitBreaker();
+    const { getDb } = await import("../src/lib/db");
+    getDb()
+      .prepare("DELETE FROM api_health_log WHERE service LIKE 'vix-%'")
+      .run();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    delete process.env.FRED_API_KEY;
+  });
+
+  function stlouisfedCalls(): number {
+    return (fetch as ReturnType<typeof vi.fn>)
+      .mock.calls.filter(([url]) => String(url).includes("api.stlouisfed.org")).length;
+  }
+
+  function failEverything(): void {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: false, status: 500, json: async () => ({}), text: async () => "" }))
+    );
+  }
+
+  function succeedEverywhere(value = "4.50"): void {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, json: async () => ({ observations: [{ value }] }), text: async () => "" }))
+    );
+  }
+
+  it("ten concurrent misses share one refresh instead of fanning out ten sets of FRED requests", async () => {
+    process.env.FRED_API_KEY = "env-key-bd04-flight";
+    failEverything();
+    const { fetchMacroData } = await import("../src/lib/macro");
+
+    await fetchMacroData("flight-user");
+    const oneRefresh = stlouisfedCalls();
+    expect(oneRefresh).toBeGreaterThan(0);
+
+    // Past the short failure TTL, ten callers race the same expired entry: one refresh answers all of
+    // them, so the FRED request count doubles — not elevenfold.
+    vi.setSystemTime(T0 + 6 * 60_000);
+    const results = await Promise.all(Array.from({ length: 10 }, () => fetchMacroData("flight-user")));
+    expect(new Set(results).size).toBe(1);
+    expect(stlouisfedCalls()).toBe(oneRefresh * 2);
+  });
+
+  it("an all-failed snapshot expires within minutes and the next call recovers real data", async () => {
+    process.env.FRED_API_KEY = "env-key-bd04-recover";
+    failEverything();
+    const { fetchMacroData } = await import("../src/lib/macro");
+    expect((await fetchMacroData("recover-user")).asOf).toBe("unavailable");
+
+    succeedEverywhere();
+    vi.setSystemTime(T0 + 6 * 60_000);
+    const recovered = await fetchMacroData("recover-user");
+    expect(recovered.asOf).not.toBe("unavailable");
+    expect(recovered.fredSourced).toBe(true);
+  });
+
+  it("a partial FRED snapshot is re-fetched after the short TTL, not pinned for 24h", async () => {
+    process.env.FRED_API_KEY = "env-key-bd04-partial";
+    // Only FEDFUNDS answers; every other series fails and stays blank.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).includes("series_id=FEDFUNDS")) {
+          return { ok: true, json: async () => ({ observations: [{ value: "4.50" }] }) };
+        }
+        return { ok: false, status: 500, json: async () => ({}), text: async () => "" };
+      })
+    );
+    const { fetchMacroData } = await import("../src/lib/macro");
+    const partial = await fetchMacroData("partial-user");
+    expect(partial.fedFundsRate).toBe("4.50%");
+    expect(partial.cpiInflation).toBe("");
+
+    // Sixteen minutes later the short TTL has lapsed and a full fetch succeeds; the old 24h pin
+    // would still be serving the partial with a blank CPI tile.
+    succeedEverywhere("3.10");
+    vi.setSystemTime(T0 + 16 * 60_000);
+    const recovered = await fetchMacroData("partial-user");
+    expect(recovered.cpiInflation).toBe("3.10%");
+  });
+});
