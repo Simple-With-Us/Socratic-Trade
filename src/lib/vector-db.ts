@@ -2413,9 +2413,10 @@ async function withRagApiHealth<T>(
     }
     // Monthly Pinecone write-unit exhaustion is an EXPECTED limit (soft health row, so the lane
     // never paints hard red STOPPED) and trips the WU breaker instead of the generic hourly
-    // "Pinecone connection failed" alert — one stora    const wuExhausted = service === "pinecone" && isPineconeWuExhaustedError(fullMessage);
-    const limitStatus = ragLimitStatus(fullMessage);wuExhausted = service === "pinecone" && isPineconeWuExhaustedError(rawMessage);
-    const limitStatus = ragLimitStatus(rawMessage);
+    // "Pinecone connection failed" alert — one storage_warning notification per episode, and the
+    // early write-gate in storeContexts/storeDocument stops the paid re-embed churn.
+    const wuExhausted = service === "pinecone" && isPineconeWuExhaustedError(fullMessage);
+    const limitStatus = ragLimitStatus(fullMessage);
     const isTransient = limitStatus === "transient";
     const retrievalTimeout = isStrategyRagRetrievalTimeout(error);
     // Same predicate as alertRagConnectionFailure (ST-4673): query and document embed timeouts are
