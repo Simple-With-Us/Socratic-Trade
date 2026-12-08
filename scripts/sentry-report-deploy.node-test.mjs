@@ -144,6 +144,8 @@ test('Sentry Deploy is not time-gated: it follows CI only, with no RTH deferral'
   assert.doesNotMatch(workflow, /RTH Deploy Latch/);
   assert.doesNotMatch(workflow, /rth-blocked/);
   assert.match(workflow, /SENTRY_DEPLOY_SKIP_REASON/);
+  const reporter = readFileSync(new URL('./sentry-report-deploy.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(reporter, /RTH latch|evening drain/);
   assert.match(workflow, /assert-rth-deploy-latch\.ts/);
 });
 
