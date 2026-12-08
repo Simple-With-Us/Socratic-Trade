@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // BD-07 (ST-4726): groupedBarsCache and newsCache were only ever cleared by the test helper, so each
 // expired entry — a full-market bar array for grouped bars — stayed in memory forever.   A stale
-// hit now deletes the entry and the next call refetchlet originalDatabaseUrl: string | undefined;
+// hit now deletes the entry and the next call refetches.
+
+let originalDatabaseUrl: string | undefined;
 let originalMassiveApiKey: string | undefined;
 let originalMassiveRestMax: string | undefined;
 
