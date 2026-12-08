@@ -58,6 +58,8 @@ const RUN3 = randomUUID();
 const RUN4 = randomUUID();
 const RUN5 = randomUUID();
 const RUN6 = randomUUID();
+const RUN7 = randomUUID();
+const RUN8 = randomUUID();
 
 function auditAt(at: string, kind: string, payload: Record<string, unknown>, userId = USER_A, accountId: string | undefined = ACCOUNT_A): void {
   vi.setSystemTime(new Date(at));
@@ -109,6 +111,8 @@ async function get(query: string, token: string | null = TOKEN): Promise<{ statu
 const P1 = randomUUID();
 const P2 = randomUUID();
 const P3 = randomUUID();
+const P7 = randomUUID();
+const P8 = randomUUID();
 
 beforeAll(async () => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-ops-runs-${randomUUID()}.db`)}`;
@@ -274,6 +278,32 @@ beforeAll(async () => {
       insertRejection.run(randomUUID(), USER_A, ACCOUNT_A, at, JSON.stringify({ runId: RUN6, symbol: `S${i}`, side: "buy", reason: "no edge", model: "google/gemini-pro" }));
     }
   })();
+
+  // ── run7: one Red rejection stored as a row AND audited (strategy.ts writes both), one audit-only ──
+  insertRun({ id: RUN7, userId: USER_A, accountId: ACCOUNT_A, startedAt: "2026-11-26T14:00:00.000Z", finishedAt: "2026-11-26T14:05:00.000Z", status: "completed", summary: "stored and audited rejection" });
+  auditAt("2026-11-26T14:01:00.000Z", "proposal_rejected_by_red_team", { runId: RUN7, symbol: "ABBV", side: "buy", thesisTag: "momentum", reason: "stale quote", model: "openai/gpt-6.1-sol" });
+  insertProposal({
+    id: P7,
+    runId: RUN7,
+    userId: USER_A,
+    createdAt: "2026-11-26T14:01:00.100Z",
+    status: "rejected_by_red_team",
+    proposal: { symbol: "ABBV", side: "buy", tradeThesisTag: "momentum", redTeamVerdict: { verdict: "reject", reason: "stale quote", model: "openai/gpt-6.1-sol" } }
+  });
+  auditAt("2026-11-26T14:02:00.000Z", "proposal_rejected_by_red_team", { runId: RUN7, symbol: "MSFT", side: "buy", thesisTag: "momentum", reason: "no edge", model: "openai/gpt-6.1-sol" });
+
+  // ── run8: a stored rejection whose JSON is longer than the detail read's 400,000-character cut, so
+  // the detail path cannot parse it; it must still pair with its audit (review finding, ST-4733) ──
+  insertRun({ id: RUN8, userId: USER_A, accountId: ACCOUNT_A, startedAt: "2026-11-26T16:00:00.000Z", finishedAt: "2026-11-26T16:05:00.000Z", status: "completed", summary: "long stored rejection" });
+  auditAt("2026-11-26T16:01:00.000Z", "proposal_rejected_by_red_team", { runId: RUN8, symbol: "NVDA", side: "sell", thesisTag: "momentum", reason: "no edge", model: "openai/gpt-6.1-sol" });
+  insertProposal({
+    id: P8,
+    runId: RUN8,
+    userId: USER_A,
+    createdAt: "2026-11-26T16:01:00.100Z",
+    status: "rejected_by_red_team",
+    proposal: { symbol: "NVDA", side: "sell", tradeThesisTag: "momentum", rationale: "x".repeat(400_100) }
+  });
 
   vi.setSystemTime(new Date(NOW));
   process.env.OPS_DIAGNOSTIC_TOKEN = TOKEN;
@@ -541,6 +571,25 @@ describe("GET /api/ops/runs: detail", () => {
     expect(body.proposals[199].symbol).toBe("S199");
     expect(body.truncated.proposals).toBe(true);
     expect(body.run.proposals).toMatchObject({ total: 205, rejectedByRed: 205 });
+  });
+
+  it("lists and counts a Red rejection once when it is both stored and audited", async () => {
+    const { body } = await get(`?runId=${RUN7}`);
+    const listed = (body.proposals as Array<{ symbol: string; source: string; id: string | null }>).map((p) => `${p.symbol}:${p.source}`);
+    // ABBV comes from its stored row only; MSFT's row was never written, so its audit lists it.
+    expect(listed).toEqual(["ABBV:trade_proposals", "MSFT:audit"]);
+    expect(body.run.proposals).toMatchObject({ total: 2, rejectedByRed: 2, other: 0, byStatus: { rejected_by_red_team: 1 } });
+    expect(body.run.llm.red).toMatchObject({ reviews: 2, verdicts: { approve: 0, approveAtHalf: 0, reject: 2, unavailable: 0 } });
+  });
+
+  it("pairs a stored rejection with its audit even when the stored JSON is too long to parse in detail", async () => {
+    const { body } = await get(`?runId=${RUN8}`);
+    const proposals = body.proposals as Array<{ id: string | null; source: string; status: string }>;
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]).toMatchObject({ id: P8, source: "trade_proposals", status: "rejected_by_red_team" });
+    expect(body.run.proposals).toMatchObject({ total: 1, rejectedByRed: 1, other: 0 });
+    // Its verdict object could not be read, so the reject comes from the stored status.
+    expect(body.run.llm.red).toMatchObject({ reviews: 1, verdicts: { reject: 1 } });
   });
 
   it("answers an unknown run with 404", async () => {

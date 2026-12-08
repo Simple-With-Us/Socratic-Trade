@@ -811,6 +811,10 @@ export interface ProposalRedFacts {
    *  Optional so older callers and fixtures keep working; absent reads as null. */
   greenServedFrom?: "chosen" | "named-fallback" | null;
   redServedFrom?: "chosen" | "named-fallback" | null;
+  /** The proposal's symbol and side, which pair a stored Red rejection with its
+   *  `proposal_rejected_by_red_team` audit (`auditOnlyRedRejections`).  Optional like the above. */
+  symbol?: string | null;
+  side?: string | null;
 }
 
 export interface OpsRunProposalCounts {
@@ -902,8 +906,56 @@ export function redVerdictWord(verdict: unknown): string {
   return "approve";
 }
 
-/** Proposal counts by final status for one run.  PURE. */
-export function countRunProposals(facts: readonly ProposalRedFacts[], redRejectedAudits: number): OpsRunProposalCounts {
+/** A symbol or side read only to pair records, never returned: the raw text, trimmed, so a long value
+ *  is not cut (as display text is) before it is compared with the audit's own raw value. */
+function pairingText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** Pairs a Red rejection audit with its stored proposal row: upper-case symbol and lower-case side. */
+function redRejectionKey(symbol: unknown, side: unknown): string | null {
+  const cleanSymbol = typeof symbol === "string" ? symbol.trim().toUpperCase() : "";
+  const cleanSide = typeof side === "string" ? side.trim().toLowerCase() : "";
+  return cleanSymbol ? `${cleanSymbol}|${cleanSide}` : null;
+}
+
+/**
+ * The run's `proposal_rejected_by_red_team` audits that no stored proposal row already shows.  PURE.
+ *
+ * A Red veto is written twice: as a `trade_proposals` row with status `rejected_by_red_team`
+ * (./strategy, since the single-adversary consolidation of July 2026) and as this audit.  The row
+ * insert is best-effort, so an audit whose row was never written is the only rejection the stored
+ * rows miss.  Audits pair one-to-one with stored rejections by symbol and side, in order; an audit
+ * with no symbol cannot pair and is kept.
+ */
+export function auditOnlyRedRejections<T extends Pick<RunAuditRow, "kind" | "payload">>(
+  audits: readonly T[],
+  stored: readonly Pick<ProposalRedFacts, "status" | "symbol" | "side">[]
+): T[] {
+  const unpaired = new Map<string, number>();
+  for (const fact of stored) {
+    if (fact.status !== "rejected_by_red_team") continue;
+    const key = redRejectionKey(fact.symbol, fact.side);
+    if (key) unpaired.set(key, (unpaired.get(key) ?? 0) + 1);
+  }
+  const auditOnly: T[] = [];
+  for (const row of audits) {
+    if (row.kind !== "proposal_rejected_by_red_team" || !row.payload) continue;
+    const key = redRejectionKey(row.payload.symbol, row.payload.side);
+    const left = key ? unpaired.get(key) ?? 0 : 0;
+    if (key && left > 0) {
+      unpaired.set(key, left - 1);
+      continue;
+    }
+    auditOnly.push(row);
+  }
+  return auditOnly;
+}
+
+/** Proposal counts by final status for one run.  PURE.  `auditOnlyRejections` is the number of Red
+ *  rejections known only from audits (`auditOnlyRedRejections`); a stored `rejected_by_red_team`
+ *  row counts as a Red rejection itself. */
+export function countRunProposals(facts: readonly ProposalRedFacts[], auditOnlyRejections: number): OpsRunProposalCounts {
   const counts: OpsRunProposalCounts = {
     total: 0,
     proposed: 0,
@@ -911,7 +963,7 @@ export function countRunProposals(facts: readonly ProposalRedFacts[], redRejecte
     placed: 0,
     filled: 0,
     blocked: 0,
-    rejectedByRed: redRejectedAudits,
+    rejectedByRed: auditOnlyRejections,
     rejectedByBroker: 0,
     expired: 0,
     other: 0,
@@ -926,13 +978,14 @@ export function countRunProposals(facts: readonly ProposalRedFacts[], redRejecte
     } else if (fact.status === "placed") counts.placed += 1;
     else if (fact.status === "filled") counts.filled += 1;
     else if (fact.status === "blocked") counts.blocked += 1;
+    else if (fact.status === "rejected_by_red_team") counts.rejectedByRed += 1;
     else if (fact.status === "rejected_by_broker") counts.rejectedByBroker += 1;
     else if (fact.status === "expired") counts.expired += 1;
     else counts.other += 1;
   }
-  // Red rejections are not stored as proposals (the strategy loop skips them), so they come from
-  // the run's proposal_rejected_by_red_team audits and are counted on top of the stored rows.
-  counts.total += redRejectedAudits;
+  // A Red rejection whose stored row was never written is known only from its audit, so those are
+  // counted on top of the stored rows.  Paired audits are already counted through their rows.
+  counts.total += auditOnlyRejections;
   return counts;
 }
 
@@ -989,17 +1042,21 @@ export function summarizeRunLlm(
 
   let approve = 0;
   let approveAtHalf = 0;
-  let reject = ofKind("proposal_rejected_by_red_team").length;
+  // Stored rejections count through their facts below; add only the audit-only ones.
+  let reject = auditOnlyRedRejections(audits, proposals).length;
   let unavailable = 0;
   const redModels: string[] = [];
   // Owner ruling 7: which kind of model served each team (chosen model or named fallback).
   const redServedFrom = { chosen: 0, namedFallback: 0 };
   let proposalGreenServedFrom: "chosen" | "named-fallback" | null = null;
   for (const fact of proposals) {
-    if (fact.redVerdict === "approve") approve += 1;
-    else if (fact.redVerdict === "approve-at-half") approveAtHalf += 1;
-    else if (fact.redVerdict === "reject") reject += 1;
-    else if (fact.redVerdict === "unavailable") unavailable += 1;
+    // A stored rejected_by_red_team row is a Red rejection whatever its verdict object says: an
+    // older row may carry none (read as "not-reviewed"), and its audit has been paired away above.
+    const verdict = fact.status === "rejected_by_red_team" ? "reject" : fact.redVerdict;
+    if (verdict === "approve") approve += 1;
+    else if (verdict === "approve-at-half") approveAtHalf += 1;
+    else if (verdict === "reject") reject += 1;
+    else if (verdict === "unavailable") unavailable += 1;
     if (fact.reviewedByModel && !redModels.includes(fact.reviewedByModel)) redModels.push(fact.reviewedByModel);
     if (fact.redServedFrom === "chosen") redServedFrom.chosen += 1;
     else if (fact.redServedFrom === "named-fallback") redServedFrom.namedFallback += 1;
@@ -1301,9 +1358,15 @@ export const OPS_SQL = {
        json_extract(proposal, '$.redTeamVerdict') AS red_verdict,
        json_extract(proposal, '$.reviewedByModel') AS reviewed_by,
        json_extract(proposal, '$.modelSelection.green.servedFrom') AS green_served_from,
-       json_extract(proposal, '$.modelSelection.red.servedFrom') AS red_served_from
+       json_extract(proposal, '$.modelSelection.red.servedFrom') AS red_served_from,
+       COALESCE(symbol, json_extract(proposal, '$.symbol')) AS symbol,
+       json_extract(proposal, '$.side') AS side
      FROM trade_proposals WHERE run_id IN (${placeholders(n)}) LIMIT ?`,
-  proposalsOfRun: `SELECT id, created_at, status, trade_thesis_tag, error_message, substr(proposal, 1, 400000) AS proposal
+  /** `pair_symbol` and `pair_side` come from the whole row, not the capped `proposal` text, so a
+   *  stored Red rejection still pairs with its audit when its JSON is too long to parse here. */
+  proposalsOfRun: `SELECT id, created_at, status, trade_thesis_tag, error_message, substr(proposal, 1, 400000) AS proposal,
+       COALESCE(symbol, CASE WHEN json_valid(proposal) THEN json_extract(proposal, '$.symbol') END) AS pair_symbol,
+       CASE WHEN json_valid(proposal) THEN json_extract(proposal, '$.side') END AS pair_side
      FROM trade_proposals WHERE run_id = ? ORDER BY created_at ASC, id ASC LIMIT ?`,
   ledgerByIds: (n: number) =>
     `SELECT id, red_verdict, executed, outcome_basis, outcome_status, return_pct, alpha_pct, pnl_usd, ret_15m, ret_1h, ret_1d, ret_1w,
@@ -1558,6 +1621,8 @@ function readProposalFacts(runIds: readonly string[], rowCap: number): { byRun: 
       reviewed_by: unknown;
       green_served_from?: unknown;
       red_served_from?: unknown;
+      symbol?: unknown;
+      side?: unknown;
     }>;
   const truncated = rows.length > rowCap;
   for (const row of rows.slice(0, rowCap)) {
@@ -1568,7 +1633,9 @@ function readProposalFacts(runIds: readonly string[], rowCap: number): { byRun: 
       redVerdict: redVerdictWord(parsePayload(row.red_verdict)),
       reviewedByModel: typeof row.reviewed_by === "string" && row.reviewed_by.trim() ? cleanOpsText(row.reviewed_by, 160) : null,
       greenServedFrom: servedFromWord(row.green_served_from),
-      redServedFrom: servedFromWord(row.red_served_from)
+      redServedFrom: servedFromWord(row.red_served_from),
+      symbol: pairingText(row.symbol),
+      side: pairingText(row.side)
     });
   }
   return { byRun, truncated };
@@ -1604,7 +1671,7 @@ function summarizeRunRow(
     durationMs: Number.isFinite(startMs) && Number.isFinite(finishMs) ? Math.max(0, finishMs - startMs) : null,
     status: run.status,
     summary: cleanOpsText(run.summary ?? "", OPS_TEXT_SUMMARY_MAX),
-    proposals: countRunProposals(proposals, audits.filter((row) => row.kind === "proposal_rejected_by_red_team").length),
+    proposals: countRunProposals(proposals, auditOnlyRedRejections(audits, proposals).length),
     llm: summarizeRunLlm(audits, proposals, usage, run.finished_at),
     firstError: first ? { at: first.at, source: first.source, kind: first.kind, model: first.model, httpStatus: first.httpStatus, message: first.message } : null
   };
@@ -1949,7 +2016,7 @@ export async function buildOpsRunDetail(runId: string, now: Date = new Date()): 
     warnings.push(`llm_usage read failed: ${cleanOpsText(error instanceof Error ? error.message : String(error), 200)}`);
   }
 
-  let proposalRows: Array<{ id: string; created_at: string; status: string; trade_thesis_tag: string | null; error_message: string | null; proposal: string | null }> = [];
+  let proposalRows: Array<{ id: string; created_at: string; status: string; trade_thesis_tag: string | null; error_message: string | null; proposal: string | null; pair_symbol?: unknown; pair_side?: unknown }> = [];
   let proposalsTruncated = false;
   try {
     proposalRows = getDb().prepare(OPS_SQL.proposalsOfRun).all(run.id, OPS_RUN_PROPOSALS_CAP + 1) as typeof proposalRows;
@@ -1967,10 +2034,28 @@ export async function buildOpsRunDetail(runId: string, now: Date = new Date()): 
   } catch (error) {
     warnings.push(`decision ledger read failed: ${cleanOpsText(error instanceof Error ? error.message : String(error), 200)}`);
   }
-  // Red rejections never become trade_proposals rows; list them from their audits.  The combined
-  // list keeps the 200 cap: stored proposals first, then audit-only rejections while room is left.
-  for (const row of audits) {
-    if (row.kind !== "proposal_rejected_by_red_team" || !row.payload) continue;
+  const proposalFacts: ProposalRedFacts[] = proposalRows.map((row) => {
+    const parsed = parsePayload(row.proposal) ?? {};
+    const held = Boolean(str(parsed.holdReason)) || (Array.isArray(parsed.humanReviewReasons) && parsed.humanReviewReasons.length > 0);
+    const selection = isPlainObject(parsed.modelSelection) ? parsed.modelSelection : {};
+    return {
+      runId: run.id,
+      status: row.status,
+      held,
+      redVerdict: redVerdictWord(parsed.redTeamVerdict),
+      reviewedByModel: cleanOrNull(parsed.reviewedByModel, 160),
+      greenServedFrom: isPlainObject(selection.green) ? servedFromWord(selection.green.servedFrom) : null,
+      redServedFrom: isPlainObject(selection.red) ? servedFromWord(selection.red.servedFrom) : null,
+      symbol: pairingText(row.pair_symbol),
+      side: pairingText(row.pair_side)
+    };
+  });
+
+  // A Red rejection is stored as a rejected_by_red_team row and also audited; list from its audit
+  // only a rejection whose row was never written.  The combined list keeps the 200 cap: stored
+  // proposals first, then audit-only rejections while room is left.
+  for (const row of auditOnlyRedRejections(audits, proposalFacts)) {
+    if (!row.payload) continue;
     if (proposals.length >= OPS_RUN_PROPOSALS_CAP) {
       proposalsTruncated = true;
       break;
@@ -1995,21 +2080,6 @@ export async function buildOpsRunDetail(runId: string, now: Date = new Date()): 
       ledger: null
     });
   }
-
-  const proposalFacts: ProposalRedFacts[] = proposalRows.map((row) => {
-    const parsed = parsePayload(row.proposal) ?? {};
-    const held = Boolean(str(parsed.holdReason)) || (Array.isArray(parsed.humanReviewReasons) && parsed.humanReviewReasons.length > 0);
-    const selection = isPlainObject(parsed.modelSelection) ? parsed.modelSelection : {};
-    return {
-      runId: run.id,
-      status: row.status,
-      held,
-      redVerdict: redVerdictWord(parsed.redTeamVerdict),
-      reviewedByModel: cleanOrNull(parsed.reviewedByModel, 160),
-      greenServedFrom: isPlainObject(selection.green) ? servedFromWord(selection.green.servedFrom) : null,
-      redServedFrom: isPlainObject(selection.red) ? servedFromWord(selection.red.servedFrom) : null
-    };
-  });
 
   const timelineRows = audits.slice(0, OPS_RUN_TIMELINE_CAP);
   const timeline: OpsRunTimelineEvent[] = timelineRows.map((row) => {
