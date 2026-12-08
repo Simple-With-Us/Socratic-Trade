@@ -295,6 +295,11 @@ describe("currentMarketSession — 23/5 boundaries", () => {
     expect(currentMarketSession(new Date("2026-12-25T03:00:00Z"))).toBe("closed"); // Thu Dec 24, 22:00 ET → Christmas
   });
 
+  it("Dec 24 post leg ends at the NYSE Arca early close, 17:00 ET (Jet's 21:59/22:00 UTC pair)", () => {
+    expect(currentMarketSession(new Date("2026-12-24T21:59:00Z"))).toBe("post"); // Thu Dec 24, 16:59 ET
+    expect(currentMarketSession(new Date("2026-12-24T22:00:00Z"))).toBe("closed"); // Thu Dec 24, 17:00 ET
+  });
+
   it("the overnight session DOES start on a Mon–Thu holiday evening (trade date is the next trading day)", () => {
     expect(currentMarketSession(new Date("2026-11-27T02:00:00Z"))).toBe("overnight"); // Thu Nov 26 (Thanksgiving), 21:00 ET → Fri Nov 27
   });
