@@ -458,11 +458,12 @@ describe("provider error bodies are bounded and scrubbed (BD-03)", () => {
       upsertUserApiKey("local", "openrouter", "sk-or-test-not-mock", "test fixture");
       upsertUserApiKey("local", "pinecone", "pinecone-test", "test fixture");
       const notifications = await import("../src/lib/notifications");
-      vi.spyOn(notifications, "sendNotification").mockResolvedValue({} as never);
-      return await work();
+      vi.spyOn(notifications, "sendNotification").mockResolvedValue({} as never)      return await work();
     } finally {
+      if (previousSiliconFlowKey === undefined) delete process.env.SILICONFLOW_API_KEY;
+      else process.env.SILICONFLOW_API_KEY = previousSiliconFlowKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
       env.NODE_ENV = previousNodeEnv;
-    }
+    } }
   }
 
   async function failureRows(service: string): Promise<Array<{ error_text: string }>> {
