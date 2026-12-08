@@ -2160,8 +2160,10 @@ export async function runStrategyOnce(
               const recordDegradedRetrievalStatus = (retrieved: Awaited<ReturnType<typeof retrieveContextDetailed>>): void => {
                 if (!ragRetrievalStatusRows.some((row) => row.symbol === normalizeSymbol(sym))) {
                   ragRetrievalStatusRows.push({
-                    symbol: normalizeSymbol(sym),
-                    status: retrieved.length > 0 ? "degraded" : "lookup_failed",
+                    symbol: normalizeSymbol(s                // No status row here: this symbol never attempted retrieval, and a row would be
+                // counted into ragRetrievalFailureCount as a lookup failure (Kody review of
+                // PR #5556).  Only the per-call deadline below records, as it did before BD-11.
+              } else {failed",
                     reason: STRATEGY_RAG_RETRIEVAL_TIMEOUT_MESSAGE
                   });
                 }
