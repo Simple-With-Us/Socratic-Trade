@@ -3677,7 +3677,9 @@ export async function rerankMatches(
       Array.isArray(dataField) ? dataField : [];elName, userId, provider);
     recordRagOperation(Date.now(), userId);
     
-    const data = useMockClient ? (resp.data ?? []) : (isOpenRouter ? (resp.results ?? []) : (resp.data ?? []));
+    const dataField: unknown = useMockClient ? resp?.data : (isOpenRouter ? resp?.results : resp?.data);
+    const data: Array<{ index?: unknown; relevance_score?: unknown; relevanceScore?: unknown }> =
+      Array.isArray(dataField) ? dataField : [];
     if (data.length === 0) return rerankableMatches;
     const reordered: any[] = [];
     for (const item of data) {
