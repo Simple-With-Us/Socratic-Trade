@@ -465,7 +465,7 @@ describe("provider error bodies are bounded and scrubbed (BD-03)", () => {
       if (previousSiliconFlowKey === undefined) delete process.env.SILICONFLOW_API_KEY;
       else process.env.SILICONFLOW_API_KEY = previousSiliconFlowKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
       env.NODE_ENV = previousNodeEnv;
-    } }
+    }
   }
 
   async function failureRows(service: string): Promise<Array<{ error_text: string }>> {
