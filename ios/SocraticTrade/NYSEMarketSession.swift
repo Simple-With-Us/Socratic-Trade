@@ -35,7 +35,7 @@ enum NYSEMarketSession {
         let preOpen = 4 * 60
         let open = 9 * 60 + 30
         let close = marketCloseMinutes(parts, holidays: holidays)
-        let postClose = 20 * 60
+        let postClose = postCloseMinutes(parts, holidays: holidays)
 
         if totalMinutes >= open && totalMinutes < close { return "regular" }
         if totalMinutes >= preOpen && totalMinutes < open { return "pre" }
