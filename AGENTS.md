@@ -49,11 +49,11 @@ Before every commit/push to the GitHub repo, you MUST update the following:
    sub-agent they spawn all use Linear; nothing else is authoritative.  Every agent MUST create
    or move the Linear issue at start, handoff, commit, PR, merge, and deploy boundaries.
    "Completed" means merged to `main`. **As of 2026-07-10, merging to `main` AUTO-DEPLOYS to
-   production** (owner-directed), **with a weekday RTH latch as of 2026-08-18**: Coolify still
-   receives every `main` push, but weekday regular US equity hours refuse the image build
-   unless `HOTFIX=1` or `RTH_DEPLOY_OVERRIDE=1`.  Evenings/weekends still go live.  A refused
-   build keeps the last healthy container.  "Completed (merged)" and "Deployed to production"
-   still collapse after the close (or immediately on hotfix).  The old **ANNOUNCE-THEN-DEPLOY**
+   production** (owner-directed), and ST merges and deploys are **not time-gated at any hour**: the weekday
+   RTH latch added 2026-08-18 was **REMOVED 2026-12-07** (owner ruling — with the market
+   running 23/5 there is no closed-market window to wait for).  Coolify receives every
+   `main` push and the Dockerfile build guard refuses only image-noop builds, at any hour.
+   "Completed (merged)" and "Deployed to production" collapse on the merge push.  The old **ANNOUNCE-THEN-DEPLOY**
    protocol is **RETIRED**: do NOT post deploy claims or manually trigger Coolify deploys.
    Mechanism: `docs/rollouts/2026-07-10-auto-deploy-on.md` and
    `docs/rollouts/2026-08-18-rth-deploy-latch.md`; canonical protocol detail in
@@ -260,8 +260,7 @@ rollout note).
 dockerfile build pack, SSH deploy-key git source). The old uuid `m1os7ijf31bg3fanil152e4b` and the
 nixpacks note are STALE — the app was recreated during the Oracle migration; API calls against the
 old uuid return a bare `{"message":...}` that is easy to misread as a permissions problem.
-**AUTO-DEPLOY IS ON (owner-directed 2026-07-10), with Coolify `watch_paths` + a weekday
-RTH latch (2026-08-18):** every push to `main` still hits Coolify via the repo webhook to
+**AUTO-DEPLOY IS ON (owner-directed 2026-07-10), with Coolify `watch_paths`:** every push to `main` still hits Coolify via the repo webhook to
 Coolify's **manual webhook endpoint**
 (`https://host.jays.services/webhooks/source/github/events/manual`)
 — NOT the GitHub-App integration; the deploy-key source uses the manual endpoint, which
@@ -270,27 +269,26 @@ ASC already applied `watch_paths` on `socratic-app` (`d83b1aykr03uwr32yhgzaiay`)
 runtime trees only (`Dockerfile`, `src/**`, `app/**`, `scripts/**`, lockfiles, …);
 omitted `docs/**`, `STATUS.md`, `PLAN.md`, `ios/`, `test/`.  **Do not re-apply or
 PATCH that list.**  Auto-deploy stays on.  Stop-old-first stays.
-`health_check_start_period` stays 60.  The Dockerfile still refuses the **image
-build** (before `npm ci`) during regular US equity hours (Mon–Fri 09:30–16:00 ET,
-or until 13:00 ET on NYSE early-close days) unless `HOTFIX=1` or
-`RTH_DEPLOY_OVERRIDE=1` (`watch_paths` does not know about market hours).  Keep
+`health_check_start_period` stays 60.  The Dockerfile build guard refuses the **image
+build** (before `npm ci`) only for image-noop (docs-only / dockerignored) changes, at
+any hour; the weekday RTH time gate was removed 2026-12-07, so `HOTFIX=1` and
+`RTH_DEPLOY_OVERRIDE=1` no longer gate anything time-shaped.  Keep
 `is_consistent_container_name_enabled` — do **not** turn on Coolify rolling /
 zero-downtime (two Litestream writers wedge L2).  **Keep stop-old-first.**  Docker
 HEALTHCHECK (and any Coolify HTTP health path) must be `GET /api/live`, not
 `/api/health`: a finished deploy that marks `running:unhealthy` while the process
 is up leaves Traefik with no healthy backend (2026-08-17 7:22–7:43pm CT after
 docs-only #2810).  Do **not** put the RTH latch in `scripts/coolify-prod-start.sh`,
-do **not** `FORCE_RESTORE`, and do **not** bounce the live box from an agent.  Evenings, weekends, and full-close holidays still auto-deploy runtime
-changes.  A weekday 21:20 UTC GitHub Action drain retries `origin/main` after the cash
-close when the pending diff is not image-noop.  **Known failure mode (bit us
+do **not** `FORCE_RESTORE`, and do **not** bounce the live box from an agent.  Runtime
+changes auto-deploy at any hour — regular hours, evenings, weekends, and holidays alike;
+the after-close drain job was deleted with the latch.  **Known failure mode (bit us
 2026-08-01/02): if those secrets drift, every main push is answered `Invalid signature`, no
 deployment is ever created, and prod silently freezes while merges pile up** — GitHub's hook
 page still shows green 200s, so check the DELIVERY RESPONSE BODY
 (`gh api .../hooks/<id>/deliveries/<id>` → `.response.payload`), not the status code.  Repair
 recipe + receipts: `docs/rollouts/2026-08-02-deploy-webhook-secret-repair.md`.  Verify any
 deploy landed with `bash scripts/verify-deploy-sha.sh` (asserts the live sha CONTAINS your
-commit).  Merge == queued-for-live during weekday RTH, and live after the close (or immediately
-with `HOTFIX=1`); the **ANNOUNCE-THEN-DEPLOY protocol is RETIRED** — do NOT post deploy claims
+commit).  Merge == live on the merge push at any hour; the **ANNOUNCE-THEN-DEPLOY protocol is RETIRED** — do NOT post deploy claims
 or manually trigger deploys.  Rollback to manual: disable auto deploy on the app.
 **Silent-freeze class (2026-08-06, #2545):** Coolify SSH exec streams can die mid-build
 (exit 255) under shared-box load while GitHub webhooks stay 200 and `/api/health` stays
