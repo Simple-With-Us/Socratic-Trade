@@ -22,13 +22,18 @@ beforeEach(async () => {
   clearMassiveTierClampCacheForTests();
   const { resetApiCircuitBreaker } = await import("../src/lib/api-circuit-breaker");
   resetApiCircuitBreaker();
-});
-
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
-  delete process.env.MASSIVE_API_KEY;
-  delete process.env.MASSIVE_REST_MAX_CALLS_PER_MINUTE;
+  // Restore every variable this file overrides, so nothing leaks into later tests (Kody review
+  // of PR #5556).
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
+  if (originalMassiveApiKey === undefined) delete process.env.MASSIVE_API_KEY;
+  else process.env.MASSIVE_API_KEY = originalMassiveApiKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
+  if (originalMassiveRestMax === undefined) delete process.env.MASSIVE_REST_MAX_CALLS_PER_MINUTE;
+  else process.env.MASSIVE_REST_MAX_CALLS_PER_MINUTE = originalMassiveRestMax;
+});;
 });
 
 describe("massive cache eviction (BD-07)", () => {
