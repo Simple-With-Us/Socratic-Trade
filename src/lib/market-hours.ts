@@ -248,10 +248,25 @@ export function nextMarketOpenHint(now: Date = new Date(), allowExtendedHours: b
     const etHour = parseInt(rawHour === "24" ? "0" : rawHour, 10);
     if (etHour < 4) return `today, ${openClock}`;
   }
-  if (session === "pause") {
-    // 23/5: the pause ends at 21:00 ET the SAME evening, when the overnight session opens —
-    // runs resume then, not at the next trading day's day-session open.
-    return "today, 9:00 PM ET (overnight session)";
+  if (session === "pause" || session === "closed") {
+    // 23/5: after a pause or a closed stretch, runs resume at the next 21:00 ET
+    // overnight open — the same instant nextRunAllowedMs gives the scheduler.
+    // A pause usually ends the SAME evening, but the evening before a full-close
+    // holiday has no overnight session (its trade date is the holiday), so the
+    // hint must come from nextRunAllowedMs, never from a hardcoded same-evening
+    // promise or from the next day-session open.
+    const nextRunMs = nextRunAllowedMs(now.getTime());
+    const tonightOpenMs = etWallClockToUtcMs(etDateParts(now), 21, 0);
+    if (session === "pause" && nextRunMs === tonightOpenMs) {
+      return "today, 9:00 PM ET (overnight session)";
+    }
+    const label = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      weekday: "short",
+      month: "short",
+      day: "numeric"
+    }).format(new Date(nextRunMs));
+    return `${label}, 9:00 PM ET (overnight session)`;
   }
   const next = nextTradingDayStart(now);
   const label = next.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
@@ -457,13 +472,16 @@ function getMarketCloseEt(parts: EtDateParts): EarlyCloseTime {
 }
 
 /**
- * When the post leg ends.  NYSE Arca ends the Dec 24 late session at 17:00 ET
- * (22:00 UTC), not the usual 20:00: the early-close table moves only the 13:00
- * regular close, so the post leg needs its own end on Christmas Eve.
+ * When the post leg ends.  The post leg runs four hours past the regular close:
+ * 20:00 ET on a normal day (16:00 close), and 17:00 ET on every early-close day
+ * in getEarlyCloses (13:00 close — Dec 24, the day after Thanksgiving, July 3).
+ * The early-close table moves only the regular close, so the post leg derives
+ * its own end from that same table instead of hardcoding one date.
  */
 function getPostCloseEt(parts: EtDateParts): EarlyCloseTime {
-  if (parts.month === 12 && parts.day === 24 && getEarlyCloses(parts.year).has(etDateKey(parts))) {
-    return { hour: 17, minute: 0 };
+  const earlyClose = getEarlyCloses(parts.year).get(etDateKey(parts));
+  if (earlyClose) {
+    return { hour: earlyClose.hour + 4, minute: earlyClose.minute };
   }
   return { hour: 20, minute: 0 };
 }
