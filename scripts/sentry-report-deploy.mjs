@@ -1,8 +1,6 @@
 // Production evidence reporter.  No deployment triggers and no third-party dependencies.
 import { execFileSync, spawnSync } from 'node:child_process';
-impo      const summary = deferred === 'image-noop'
-        ? `Sentry deploy observation skipped (${deferred}).  This push changes nothing the Docker image consumes, so no image is built, no deploy is owed, and the live revision is unchanged.\n`
-        : `Sentry deploy observation skipped (${deferred}).\n`;rt { appendFileSync } from 'node:fs';
+import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
