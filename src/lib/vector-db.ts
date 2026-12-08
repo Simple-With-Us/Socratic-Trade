@@ -3309,7 +3309,7 @@ async function embedWithRetry(
               { operation: "embeddings", model: modelName, system: isOpenRouter ? "openrouter" : "siliconflow" }
             );
             if (!response.ok) {
-              const body = await response.text();
+              const body = await readProviderErrorBody(response);
               throw new HttpProviderError(
                 `Embedding API failed (isOpenRouter=${isOpenRouter}): ${summarizeProviderBody(response.status, body, apiKey)}`,
                 response.status,
