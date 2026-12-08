@@ -27,11 +27,12 @@ No application code changed.
 - The write exited 0, and the CLI output did not contain the value.
 - Read back in the same process: present, 64 characters, equal to the generated value.
 - `prod:/` now lists 293 secrets.  The production boot log at 9:22 PM on December 2 merged 292 app secrets.
-- Not yet verified: the app accepting the token.  That needs the next deploy, then one `GET /api/ops/runs` with the read token (200), and one control route with it (refused).
+- The production boot log at 3:24 AM on December 3 merged 293 app secrets, one more than before the write.  No token, and a wrong token, were refused on `GET /api/ops/runs` (401 each) the same day.  The probe that sends the real token waited for the owner's Infisical login on the server, which had expired.
+- Verified December 8, 2026 at 5:00 PM with `verify-ops-read-token.py` (Claude's scratch folder; every probe is a GET, and the token reaches curl on standard input): `GET /api/ops/runs?limit=1` with `OPS_READ_TOKEN` answered 200 (`ok: true`), `GET /api/ops/llm-stats` with it answered 200, and `GET /api/ops/account-activity` (a control-only route) refused it with 401.  No token and a wrong token were refused with 401 again.  The value was not echoed in any response, output or log.
 
 ## Next Steps & Blockers
 
-- After the next deploy: check that the boot log merges 293 app secrets, that a read route accepts `OPS_READ_TOKEN`, and that `POST /api/ops/account-control` refuses it.
+- Done: production accepts `OPS_READ_TOKEN` on the read routes and refuses it on the control-only routes (see Verification State).
 - Owner decision: how agents read the token.  Options include a scoped read-only service token for a dedicated folder (which needs the root to import that folder), a runtime secret on the agent platform, or the owner's login on the server.
 
 ## Zero-Code Findings

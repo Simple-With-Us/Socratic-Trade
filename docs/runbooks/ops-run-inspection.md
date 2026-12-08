@@ -9,7 +9,7 @@ Every time in these responses is ISO 8601 UTC.  Convert to America/Chicago, 12-
 ## Where The Token Comes From
 
 - The ops GET routes except account-activity and fill-reconcile accept `OPS_READ_TOKEN`.  Every ops route accepts `OPS_DIAGNOSTIC_TOKEN`.
-- `OPS_READ_TOKEN` is in Infisical: project `socratic-trade`, environment `prod`, path `/` (set December 2, 2026, ST-4712).  Production loads it when the container starts, so it is accepted from the first deploy after that.  No agent read route for it exists yet (only the app reads that project root); until the owner picks one, an agent that cannot read it uses `OPS_DIAGNOSTIC_TOKEN`.
+- `OPS_READ_TOKEN` is in Infisical: project `socratic-trade`, environment `prod`, path `/` (set December 2, 2026, ST-4712).  Production accepts it (checked December 8, 2026: the read routes answer 200 with it, and account-activity refuses it with 401).  No agent read route for it exists yet (only the app reads that project root); until the owner picks one, an agent that cannot read it uses `OPS_DIAGNOSTIC_TOKEN`.
 - `OPS_DIAGNOSTIC_TOKEN` also opens the control routes (account control, high-water-mark recompute, fill reconcile).  Use it only for reads here.
 - Get the value from your own secret store (Infisical, or Cursor Cloud Secrets as a Runtime Secret).  Never print it, paste it into chat, or put it on a command line.  Never mint a new token.
 - `ADMIN_REINDEX_TOKEN` is not a fallback.
