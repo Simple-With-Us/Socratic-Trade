@@ -86,6 +86,10 @@ const FIXTURES: Record<string, { violating: EquityOrderInput; passing: EquityOrd
     violating: order({ bracketTakeProfit: 30 }),
     passing: order()
   },
+  "robinhood:robinhood-overnight-exit-requeue": {
+    violating: order({ side: "sell", type: "market", limitPrice: undefined, marketHours: "all_day_hours" }),
+    passing: order({ side: "sell", type: "limit", marketHours: "all_day_hours" })
+  },
   "robinhood:robinhood-overnight-whole-share-limit-only": {
     violating: order({ side: "buy", type: "market", limitPrice: undefined, marketHours: "all_day_hours" }),
     passing: order({ side: "buy", type: "limit", marketHours: "all_day_hours" })
