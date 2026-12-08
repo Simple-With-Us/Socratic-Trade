@@ -2371,7 +2371,6 @@ async function withRagApiHealth<T>(
     // cut (a provider-timeout phrase, a 429/quota marker) must still classify correctly, and
     // only the stored/pushed text is bounded (Kody review of PR #5556).
     const fullMessage = scrubProviderErrorText(ragErrorMessage(error));
-
     const rawMessage = ragErrorTextForHealth(ragErrorMessage(error));
     const message = `${operation}: ${rawMessage}`;
     // A LOCAL SQLite failure ("database is locked", "no such table") is not provider evidence.
