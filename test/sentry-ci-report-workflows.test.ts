@@ -91,7 +91,6 @@ describe("Sentry CI workflow coverage", () => {
   it("widens GitHub schedule-delay monitors to 600 minutes", () => {
     expect(checkinMarginOverrides(reporterScript)).toEqual({
       "Deploy freshness": 600,
-      "RTH Deploy Latch": 600,
       "Cleanup Actions Caches": 600,
       "CI": 600,
       "iOS TestFlight ship": 600,
