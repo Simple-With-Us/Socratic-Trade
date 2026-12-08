@@ -133,9 +133,8 @@ describe("fetchLiveVix", () => {
     await fetchLiveVix(now);
     await fetchLiveVix(now + 11 * 60_000); // past the 10 min TTL
     expect(fetch).toHaveBeenCalledTimes(2); // 2 passes * 1 request (short-circuited on Yahoo hit)
-  });
-
-  it("logs a thrown vix-fred error with the key-shaped parameter redacted (BD-03)", async () => {
+   it("logs a thrown vix-fred error with the key-shaped parameter redacted (BD-03)", async () => {
+    const originalFredApiKey = process.env.FRED_API_KEY;) => {
     process.env.FRED_API_KEY = "fred-secret-test-key";
     // The keyless lanes answer with an error status, so the cascade reaches the FRED lane, whose
     // request throws an error that quotes its URL.
