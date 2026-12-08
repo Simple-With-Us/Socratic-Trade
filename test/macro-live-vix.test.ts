@@ -197,12 +197,17 @@ describe("fetchLiveVix", () => {
 });
 
 // BD-06 (ST-4726): the VIX lane and FRED series budgets used to be cancelled after the headers and
-// before the body read, so an upstream that answered and stalled held the read past any budget.
-describe("macro lane budgets cover the body read (BD-06)", () => {
+// before the body read, so an upstream that answered and stalled held the read past any budescribe("macro lane budgets cover the body read (BD-06)", () => {
+  let originalFredApiKey: string | undefined;
+  beforeEach(() => {
+    originalFredApiKey = process.env.FRED_API_KEY;
+  });
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
-    delete process.env.FRED_API_KEY;
+    if (originalFredApiKey === undefined) delete process.env.FRED_API_KEY;
+    else process.env.FRED_API_KEY = originalFredApiKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
+  });
   });
 
   /** A 200 whose body stream never emits and errors only when the caller's signal aborts. */
