@@ -454,7 +454,7 @@ describe("provider error bodies are bounded and scrubbed (BD-03)", () => {
     const previousNodeEnv = env.NODE_ENV;
     const previousSiliconFlowKey = process.env.SILICONFLOW_API_KEY;
     env.NODE_ENV = "development";
-    delete process.env.SILICONFLOW_API_KEY;Y;
+    delete process.env.SILICONFLOW_API_KEY;
     try {
       const { upsertUserApiKey } = await import("../src/lib/db");
       upsertUserApiKey("local", "openrouter", "sk-or-test-not-mock", "test fixture");
