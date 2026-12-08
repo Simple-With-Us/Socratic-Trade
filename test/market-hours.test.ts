@@ -300,6 +300,18 @@ describe("currentMarketSession — 23/5 boundaries", () => {
     expect(currentMarketSession(new Date("2026-12-24T22:00:00Z"))).toBe("closed"); // Thu Dec 24, 17:00 ET
   });
 
+  it("the day after Thanksgiving post leg also ends at 17:00 ET (every early close, not just Dec 24)", () => {
+    expect(currentMarketSession(new Date("2026-11-27T21:59:00Z"))).toBe("post"); // Fri Nov 27, 16:59 ET
+    expect(currentMarketSession(new Date("2026-11-27T22:00:00Z"))).toBe("closed"); // Fri Nov 27, 17:00 ET
+  });
+
+  it("the July 3 post leg also ends at 17:00 ET (every early close, not just Dec 24)", () => {
+    // July 3, 2028 is a Monday early close (July 4, 2028 is a Tuesday, so there is no
+    // observed-holiday shift onto July 3); July is EDT (UTC-4).
+    expect(currentMarketSession(new Date("2028-07-03T20:59:00Z"))).toBe("post"); // Mon Jul 3, 16:59 ET
+    expect(currentMarketSession(new Date("2028-07-03T21:00:00Z"))).toBe("closed"); // Mon Jul 3, 17:00 ET
+  });
+
   it("the overnight session DOES start on a Mon–Thu holiday evening (trade date is the next trading day)", () => {
     expect(currentMarketSession(new Date("2026-11-27T02:00:00Z"))).toBe("overnight"); // Thu Nov 26 (Thanksgiving), 21:00 ET → Fri Nov 27
   });
@@ -369,6 +381,19 @@ describe("nextRunAllowedMs — next live-session start after a closure", () => {
 
   it("the pause hint names the same-evening overnight open", () => {
     expect(nextMarketOpenHint(new Date("2026-12-08T01:30:00Z"), false)).toBe("today, 9:00 PM ET (overnight session)");
+  });
+
+  it("the pause hint does NOT promise a same-evening open on the evening before a full-close holiday", () => {
+    // Wed Nov 25, 2026, 20:30 ET is the daily pause, but no overnight session opens that
+    // evening (its trade date would be Thanksgiving); runs resume Thu 21:00 ET instead.
+    expect(nextMarketOpenHint(new Date("2026-11-26T01:30:00Z"), false)).toBe("Thu, Nov 26, 9:00 PM ET (overnight session)");
+  });
+
+  it("the closed hint names the overnight open nextRunAllowedMs returns, not the next day-session open", () => {
+    // Sat Dec 5, 2026, 12:00 ET: the week opens Sun 21:00 ET, not Mon 9:30 AM ET.
+    expect(nextMarketOpenHint(new Date("2026-12-05T17:00:00Z"), false)).toBe("Sun, Dec 6, 9:00 PM ET (overnight session)");
+    // Sun Dec 6, 2026, 20:30 ET: the week opens in 30 minutes, not on Monday.
+    expect(nextMarketOpenHint(new Date("2026-12-07T01:30:00Z"), false)).toBe("Sun, Dec 6, 9:00 PM ET (overnight session)");
   });
 });
 
