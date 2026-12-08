@@ -165,7 +165,7 @@ describe("fetchLiveVix", () => {
     }
   });
 
-  it("caches a failed reading for only a minute, not the full TTL (BD-04)", async () => {) => {
+  it("caches a failed reading for only a minute, not the full TTL (BD-04)", async () => {
     stubFetch({ yahooVix: null });
     const { fetchLiveVix } = await import("../src/lib/macro");
     const now = Date.now();
