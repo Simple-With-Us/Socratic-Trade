@@ -35,7 +35,7 @@ afterEach(() => {
   else process.env.MASSIVE_API_KEY = originalMassiveApiKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
   if (originalMassiveRestMax === undefined) delete process.env.MASSIVE_REST_MAX_CALLS_PER_MINUTE;
   else process.env.MASSIVE_REST_MAX_CALLS_PER_MINUTE = originalMassiveRestMax;
-});;
+
 });
 
 describe("massive cache eviction (BD-07)", () => {
