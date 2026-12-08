@@ -422,6 +422,7 @@ describe("rerank provider timeout (BD-01)", () => {
       expect(isSoftHealthFailure(row?.error_text)).toBe(true);
       expect(connectionHealthFailureClass(row?.error_text)).toBe("timeout");
     } finally {
+      send.mockRestore();
       env.NODE_ENV = previousNodeEnv;
     }
   });
