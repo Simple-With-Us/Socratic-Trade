@@ -2160,10 +2160,8 @@ export async function runStrategyOnce(
               const recordDegradedRetrievalStatus = (retrieved: Awaited<ReturnType<typeof retrieveContextDetailed>>): void => {
                 if (!ragRetrievalStatusRows.some((row) => row.symbol === normalizeSymbol(sym))) {
                   ragRetrievalStatusRows.push({
-                    symbol: normalizeSymbol(s                // No status row here: this symbol never attempted retrieval, and a row would be
-                // counted into ragRetrievalFailureCount as a lookup failure (Kody review of
-                // PR #5556).  Only the per-call deadline below records, as it did before BD-11.
-              } else {failed",
+                    symbol: normalizeSymbol(sym),
+                    status: retrieved.length > 0 ? "degraded" : "lookup_failed",
                     reason: STRATEGY_RAG_RETRIEVAL_TIMEOUT_MESSAGE
                   });
                 }
@@ -2171,7 +2169,9 @@ export async function runStrategyOnce(
               if (ragTimedOutThisRun) {
                 ragSkippedAfterTimeout += 1;
                 chunks = await degradedFallbackChunks();
-                recordDegradedRetrievalStatus(chunks);
+                // No status row here: this symbol never attempted retrieval, and a row would be
+                // counted into ragRetrievalFailureCount as a lookup failure (Kody review of
+                // PR #5556).  Only the per-call deadline below records, as it did before BD-11.
               } else {
                 let timedOutThisCall = false;
                 chunks = await withStrategyRagRetrievalDeadline(async (signal) => {
