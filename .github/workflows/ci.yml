@@ -345,6 +345,7 @@ jobs:
           bash -n scripts/ios-fleet/test-asc-credentials.sh
           bash -n scripts/ios-fleet/ship-testflight.sh
           bash -n scripts/ios-fleet/test-ship-seq.sh
+          bash -n scripts/ios-fleet/test-sentry-cli-version-guard.sh
           bash -n scripts/ios-asc-key-env.sh
           bash scripts/test-ios-scheduled-ship-gate.sh
           # The TestFlight ship checks this pin only after merge (ios-ship.yml), so a PR
@@ -358,6 +359,7 @@ jobs:
           # and the ship script's use of them is regression-tested offline with
           # a stubbed App Store Connect.
           bash scripts/ios-fleet/test-ship-seq.sh
+          bash scripts/ios-fleet/test-sentry-cli-version-guard.sh
           node --test scripts/ios-fleet/version-plan.test.mjs
           node --test scripts/ios-fleet/shared-build.test.mjs
           node --test scripts/ios-fleet/publish-ios-versions.test.mjs
