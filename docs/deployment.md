@@ -41,7 +41,7 @@ hours.  With the time gate gone, a merge deploys from its own push webhook at
 any hour and no after-close re-trigger job remains.  The drain's one standing
 lesson survives: a nudge is a request, not a deployment — verify a deploy
 landed by the live revision (`GET /api/health`), never by a webhook or API
-acceptance response.  The drain has no working deployment credential as of 2026-12-04 (credential administration is the owner's task on OPS-1150), so a scheduled run that has a runtime change to deliver still ends in exit 1 without deploying: `could not nudge Coolify`, or `the deploy did not land` once a lever accepts the nudge.  Regression cases: `test/rth-deploy-drain.test.ts`; detail: `docs/rollouts/2026-12-03-zc-rth-drain-range.md`.
+acceptance response.  Historical detail: `docs/rollouts/2026-12-03-zc-rth-drain-range.md`.
 
 Keep consistent container names and **stop-old-first**; do **not** enable
 rolling / zero-downtime (two Litestream writers).  Docker HEALTHCHECK is
