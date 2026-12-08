@@ -5,11 +5,17 @@ import { getObject } from "../src/lib/market-signals/massive-s3";
 // body read, so a stalled S3 body held the download past any budget.   The budget must cut off
 // the body too.   SigV4 credentials come from the env fallback so the fetch is actually reached.
 describe("massive-s3 getObject body-read budget (BD-06)", () => {
+  const originalMassiveAccessKeyId = process.env.MASSIVE_ACCESS_KEY_ID;
+  const originalMassiveSecretAccessKey = process.env.MASSIVE_SECRET_ACCESS_KEY;
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
-    delete process.env.MASSIVE_ACCESS_KEY_ID;
-    delete process.env.MASSIVE_SECRET_ACCESS_KEY;
+    // Restore the credentials the surrounding environment supplied, deleting only the ones
+    // that were unset before this file ran (Kody review of PR #5556).
+    if (originalMassiveAccessKeyId === undefined) delete process.env.MASSIVE_ACCESS_KEY_ID;
+    else process.env.MASSIVE_ACCESS_KEY_ID = originalMassiveAccessKeyId;
+    if (originalMassiveSecretAccessKey === undefined) delete process.env.MASSIVE_SECRET_ACCESS_KEY;
+    else process.env.MASSIVE_SECRET_ACCESS_KEY = originalMassiveSecretAccessKey;
   });
 
   it("gives up on a stalled flat-file body at its 30s budget and returns null", async () => {
