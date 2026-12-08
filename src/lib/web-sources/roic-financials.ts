@@ -5,12 +5,7 @@
 // and formats structured financial summaries for strategy reasoning and RAG vector store ingestion.
 
 import "server-only";
-import { CircuitOpenError, isPaidQuoteBreakerCooling } from "../api-circuit-breaker";
-import { apiKeyFingerprint, fetchWithRetry } from "../data-providers";
-import { resolveApiKeyWithSource } from "../db-api-keys";
 import { normalizeSymbol } from "../money";
-
-const ROIC_BASE = "https://api.roic.ai/v2";
 
 export interface AnnualFinancialRow {
   year: number;
