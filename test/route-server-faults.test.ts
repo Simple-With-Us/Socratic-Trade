@@ -254,6 +254,10 @@ describe("ST-4727 BA-02 server faults escape instead of answering 400", () => {
   });
 
   it("profiles/[id] copy answers a non-string account id and unknown body keys with 400 (review round 4)", async () => {
+    vi.doMock("@/lib/request-user", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../src/lib/request-user")>()),
+      resolveRequestUserIdOrResponse: () => "local"
+    }));
     const { POST } = await import("../app/api/profiles/[id]/copy/route");
     const numeric = await POST(
       post("http://localhost/api/profiles/row-1/copy", JSON.stringify({ connectedAccountId: 5 })),
@@ -269,6 +273,10 @@ describe("ST-4727 BA-02 server faults escape instead of answering 400", () => {
   });
 
   it("rejects an empty route id on profiles copy with 400 (review)", async () => {
+    vi.doMock("@/lib/request-user", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../src/lib/request-user")>()),
+      resolveRequestUserIdOrResponse: () => "local"
+    }));
     const { POST } = await import("../app/api/profiles/[id]/copy/route");
     const res = await POST(post("http://localhost/api/profiles//copy", JSON.stringify({ connectedAccountId: "acct" })), {
       params: Promise.resolve({ id: "" })
