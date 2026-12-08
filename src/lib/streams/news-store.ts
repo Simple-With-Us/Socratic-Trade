@@ -68,8 +68,9 @@ export function getStreamedHeadlines(symbol: string, maxAgeMs: number): string[]
   const entry = store.get(key);
   if (!entry) return undefined;
   if (Date.now() - entry.updatedAt > maxAgeMs) {
-    // A stale entry is dead weight on a long-lived shared process: drop it on read (BD-07).
-    store.delete(key);
+    // Stale for THIS caller's window only: the store is shared, so a short-window reader must not
+    // delete headlines (or the dedup set) that a longer-window reader still serves.  Eviction is
+    // store-owned — the entry cap on write (BD-07, narrowed on Kody review of PR #5556).
     return undefined;
   }
   return entry.headlines.length > 0 ? [...entry.headlines] : undefined;
