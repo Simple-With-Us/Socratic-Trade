@@ -47,17 +47,22 @@ describe("news-store staleness and dedup", () => {
 });
 
 // BD-07 (ST-4726): the stream subscribes to the whole market and records every tagged ticker, and
-// nothing ever removed an entry.   Stale entries are now dropped on read, and the map is capped.
+// nothing ever removed an entry.  The map is capped on write; a read that finds an entry stale
+// for its own window leaves the shared entry in place (Kody review of PR #5556).
 describe("news-store eviction (BD-07)", () => {
-  it("deletes a symbol's entry once a read finds it stale", () => {
+  it("keeps a symbol's entry when a read finds it stale for that caller's window", () => {
     const symbol = "ZZZEVICT";
     recordStreamedArticle([symbol], "Soon stale headline", "id-evict-1");
     const withEntry = newsStoreSize();
     expect(withEntry).toBeGreaterThan(0);
+    // A short-window reader sees nothing, but the shared entry survives: a longer-window
+    // reader still serves the headline, and the dedup set survives with it, so a re-delivered
+    // article is not re-added.
     expect(getStreamedHeadlines(symbol, -1)).toBeUndefined();
-    expect(newsStoreSize()).toBe(withEntry - 1);
-    // The stale entry is really gone: a fresh read (generous window) finds nothing.
-    expect(getStreamedHeadlines(symbol, 60_000)).toBeUndefined();
+    expect(newsStoreSize()).toBe(withEntry);
+    expect(getStreamedHeadlines(symbol, 60_000)).toEqual(["Soon stale headline"]);
+    recordStreamedArticle([symbol], "Soon stale headline", "id-evict-1");
+    expect(getStreamedHeadlines(symbol, 60_000)?.length).toBe(1);
   });
 
   it("caps the map at 500 entries by dropping the oldest-updated symbols", () => {
