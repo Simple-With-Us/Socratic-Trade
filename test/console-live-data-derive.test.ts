@@ -438,13 +438,15 @@ describe("deriveStateInfo — market-aware run-state display (item 29)", () => {
     }
   });
 
-  it("treats pre-market as closed when extended-hours runs are explicitly NOT permitted", () => {
-    const info = deriveStateInfo(
-      { systemState: "active", strategyAuthority: "propose", runDuringExtendedHours: false },
-      etDate("2026-06-10", 8, 0)
-    );
-    expect(info.marketOpen).toBe(false);
-    expect(info.label).toBe("Ask-first · market closed");
+  it("treats pre-market and overnight as open even when the legacy extended-hours flag is off (23/5: no session gate)", () => {
+    for (const at of [etDate("2026-06-10", 8, 0), etDate("2026-06-10", 22, 0)]) { // pre + overnight
+      const info = deriveStateInfo(
+        { systemState: "active", strategyAuthority: "propose", runDuringExtendedHours: false },
+        at
+      );
+      expect(info.marketOpen).toBe(true);
+      expect(info.label).toBe("Running");
+    }
   });
 
   it("undefined runDuringExtendedHours means 'can't know' — no paused/running split (undefined ≠ false)", () => {

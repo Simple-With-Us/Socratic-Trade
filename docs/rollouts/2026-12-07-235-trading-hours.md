@@ -59,3 +59,5 @@ Merges and deploys for Socratic Trade are no longer gated for time at all.  With
 - Tests updated to the new behavior: `test/rth-deploy-latch.test.ts`, `test/deploy-freshness-staleness.test.ts`, `test/ci-workflow-queue-safety.test.ts`, and `scripts/sentry-report-deploy.node-test.mjs`.
 
 Verification that no time block remains: the latch decision for a weekday RTH instant returns allowed (`rth-allowed`) in the updated unit tests, the drain workflow and script no longer exist in the tree, and this PR's own deploy after merge is the live proof — it proceeds from the merge push at whatever hour it lands.
+
+Stale run-state tests corrected in the same PR: `ios/SocraticTradeTests/RunStateDerivationTests.swift`, `test/console-live-data-derive.test.ts`, and `test/scheduler-presentation.test.ts` still encoded the retired extended-hours session gate (paused in pre/post when the legacy flag was off, next run deferred to the next 9:30 AM open); all three now assert the 23/5 behavior.

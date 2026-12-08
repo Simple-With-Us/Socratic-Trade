@@ -31,7 +31,7 @@ describe("presentAccountSchedule", () => {
     expect(presented.nextRunAt).toBeNull();
   });
 
-  it("fills next run for an Autopilot account after the cash close from last run + cadence", () => {
+  it("next run is now after the cash close when the post session is live and the cadence clock is due (23/5)", () => {
     const lastRun = etDate("2026-08-21", 15, 0).toISOString();
     const presented = presentAccountSchedule({
       lastStrategyRunStartedAt: lastRun,
@@ -41,7 +41,7 @@ describe("presentAccountSchedule", () => {
       now: etDate("2026-08-21", 18, 0)
     });
     expect(presented.lastRunAt).toBe(lastRun);
-    expect(presented.nextRunAt).toBe(etDate("2026-08-24", 9, 30).toISOString());
+    expect(presented.nextRunAt).toBe(etDate("2026-08-21", 18, 0).toISOString());
   });
 
   it("keeps a live in-memory next-run stamp when the tick already scheduled one", () => {
