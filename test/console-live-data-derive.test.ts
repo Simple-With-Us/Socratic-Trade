@@ -439,7 +439,8 @@ describe("deriveStateInfo — market-aware run-state display (item 29)", () => {
   });
 
   it("treats pre-market and overnight as open even when the legacy extended-hours flag is off (23/5: no session gate)", () => {
-    for (const at of [etDate("2026-06-10", 8, 0), etDate("2026-06-10", 22, 0)]) { // pre + overnight
+    // Overnight is 2026-06-11T02:00:00Z = Wed Jun 10 22:00 ET; etDate() cannot express ET hours >= 20.
+    for (const at of [etDate("2026-06-10", 8, 0), new Date("2026-06-11T02:00:00Z")]) { // pre + overnight
       const info = deriveStateInfo(
         { systemState: "active", strategyAuthority: "propose", runDuringExtendedHours: false },
         at
