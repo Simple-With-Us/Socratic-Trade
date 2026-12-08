@@ -141,13 +141,14 @@ enum NYSEMarketSession {
         return 16 * 60
     }
 
-    /// When the post leg ends.  NYSE Arca ends the Dec 24 late session at 17:00 ET
-    /// (22:00 UTC), not the usual 20:00: the early-close table moves only the 13:00
-    /// regular close, so the post leg needs its own end on Christmas Eve.
+    /// When the post leg ends.  The post leg runs four hours past the regular close:
+    /// 20:00 ET on a normal day (16:00 close), and 17:00 ET on every early-close day
+    /// in the early-close table (13:00 close — Dec 24, the day after Thanksgiving,
+    /// July 3).  The table moves only the regular close, so the post leg derives its
+    /// own end from that same table instead of hardcoding one date.
     private static func postCloseMinutes(_ parts: EtParts, holidays: Set<String>) -> Int {
-        if parts.month == 12 && parts.day == 24,
-           earlyCloses(year: parts.year, holidays: holidays)[etDateKey(parts)] != nil {
-            return 17 * 60
+        if let early = earlyCloses(year: parts.year, holidays: holidays)[etDateKey(parts)] {
+            return (early.hour + 4) * 60 + early.minute
         }
         return 20 * 60
     }
