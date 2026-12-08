@@ -937,7 +937,10 @@ export function listMobileCommands(input: {
   status?: MobileCommandStatus;
   limit?: number;
 }): PublicMobileCommand[] {
-  const limit = Math.min(Math.max(Math.floor(input.limit ?? 50), 1), 200);
+  // A limit that is not a finite number (NaN survives both clamps below) is bound as a double
+  // SQLite refuses with "datatype mismatch", so it falls back to the default page.
+  const requestedLimit = typeof input.limit === "number" && Number.isFinite(input.limit) ? input.limit : 50;
+  const limit = Math.min(Math.max(Math.floor(requestedLimit), 1), 200);
   const rows = input.status
     ? (getDb()
         .prepare("SELECT * FROM mobile_commands WHERE user_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?")
