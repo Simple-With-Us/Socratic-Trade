@@ -197,7 +197,8 @@ describe("fetchLiveVix", () => {
 });
 
 // BD-06 (ST-4726): the VIX lane and FRED series budgets used to be cancelled after the headers and
-// before the body read, so an upstream that answered and stalled held the read past any budescribe("macro lane budgets cover the body read (BD-06)", () => {
+// before the body read, so an upstream that answered and stalled held the read past any budget.
+describe("macro lane budgets cover the body read (BD-06)", () => {
   let originalFredApiKey: string | undefined;
   beforeEach(() => {
     originalFredApiKey = process.env.FRED_API_KEY;
