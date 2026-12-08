@@ -3534,7 +3534,6 @@ function isRerankResponseBody(value: unknown): value is { results?: unknown[]; d
   return Array.isArray(body.results ?? body.data);
 }
 
-
 export async function rerankMatches(
   voyage: any,
   query: string,
