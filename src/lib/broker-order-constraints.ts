@@ -254,13 +254,32 @@ export const BROKER_ORDER_CONSTRAINTS: Record<ConstraintBrokerId, OrderConstrain
       reshape: stripBracketLegs
     },
     {
+      id: "robinhood-overnight-exit-requeue",
+      description: "An EXIT tagged all_day_hours that is not a whole-share limit order re-queues to regular hours.",
+      note:
+        "Split from the entry block below under the same never-block-an-exit rule as " +
+        "alpaca-overnight-exit-requeue: Robinhood's 24 Hour Market takes whole-share limit " +
+        "orders only, so a market or fractional/dollar EXIT's only honest encoding is a " +
+        "regular-hours order that fills at the next core open. Ordered before the block row; " +
+        "the receipt makes the requeue visible.",
+      remedy: "reshape",
+      violates: (input) =>
+        input.side === "sell" &&
+        input.marketHours === "all_day_hours" &&
+        (input.type !== "limit" ||
+          input.dollarAmount != null ||
+          !(input.quantity != null && Number.isInteger(input.quantity) && input.quantity > 0)),
+      reshape: (input) => ({ input: { ...input, marketHours: "regular_hours" }, changedFields: ["marketHours"] })
+    },
+    {
       id: "robinhood-overnight-whole-share-limit-only",
       description: "Overnight (all_day_hours / 24 Hour Market) orders must be whole-share limit orders.",
       note:
         "Robinhood's 24 Hour Market: select stocks/ETFs only, whole-share limit orders only, ATS " +
         "execution. Symbol eligibility itself is broker-side (the table has no market data), so " +
         "the enforceable shape here is limit type + whole-share quantity + no dollar amount; an " +
-        "ineligible symbol is the broker's own rejection, surfaced as-is.",
+        "ineligible symbol is the broker's own rejection, surfaced as-is. Exits are re-queued " +
+        "by the row above instead of blocked.",
       remedy: "block",
       violates: (input) =>
         input.marketHours === "all_day_hours" &&
