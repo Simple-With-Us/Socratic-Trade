@@ -102,6 +102,12 @@ final class NYSEMarketSessionTests: XCTestCase {
         // 16:59 ET is still post, 17:00 ET is closed (Jet's 21:59/22:00 UTC pair).
         XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 12, 24, 16, 59)), "post")
         XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 12, 24, 17)), "closed")
+        // Every early close gets the same 17:00 ET post-leg end, not just Dec 24: the day
+        // after Thanksgiving (Fri Nov 27, 2026) and July 3, 2028 (a Monday early close).
+        XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 11, 27, 16, 59)), "post")
+        XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 11, 27, 17)), "closed")
+        XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2028, 7, 3, 16, 59)), "post")
+        XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2028, 7, 3, 17)), "closed")
         XCTAssertEqual(NYSEMarketSession.sessionKey(now: try etDate(2026, 11, 26, 21)), "overnight")
     }
 
