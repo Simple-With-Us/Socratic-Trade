@@ -76,7 +76,8 @@ export function currentMarketSession(now = new Date()): MarketSession {
   const OPEN = 9 * 60 + 30;      // 09:30
   const closeEt = getMarketCloseEt(todayParts);
   const CLOSE = closeEt.hour * 60 + closeEt.minute;
-  const POST_CLOSE = 20 * 60;    // 20:00
+  const postCloseEt = getPostCloseEt(todayParts);
+  const POST_CLOSE = postCloseEt.hour * 60 + postCloseEt.minute;
 
   if (totalMinutes >= OPEN && totalMinutes < CLOSE) return "regular";
   if (totalMinutes >= PRE_OPEN && totalMinutes < OPEN) return "pre";
