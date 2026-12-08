@@ -263,7 +263,7 @@ OLDEST_MSG="$(git log -1 --format=%B "$OLDEST_UNDEPLOYED" 2>/dev/null || true)"
 # The deployed latch reads HOTFIX=1 from the built HEAD, so pass the expected
 # tip's message too: a tip-only HOTFIX ships at once and ages from commit.
 TIP_MSG="$(git log -1 --format=%B "$EXPECTED_SHA" 2>/dev/null || true)"
-log "oldest image-affecting undeployed ${OLDEST_UNDEPLOYED} (${OLDEST_ISO}) raw age ${OLDEST_AGE}s (threshold ${STALE_SECONDS}s after latch)"
+log "oldest image-affecting undeployed ${OLDEST_UNDEPLOYED} (${OLDEST_ISO}) raw age ${OLDEST_AGE}s (threshold ${STALE_SECONDS}s from commit)"
 log "  live ${LIVE_FULL}  expected ${EXPECTED_SHA}"
 
 # Share the weekday RTH deploy latch calendar (src/lib/rth-deploy-latch.ts).  A
@@ -316,7 +316,7 @@ fi
 VERDICT="stale"
 HOURS=$((EFFECTIVE_AGE / 3600))
 MINS=$(((EFFECTIVE_AGE % 3600) / 60))
-log "FAIL: production is STALE - deploy gap is ${HOURS}h${MINS}m past the latch-adjusted due anchor (raw commit age ${OLDEST_AGE}s)."
+log "FAIL: production is STALE - deploy gap is ${HOURS}h${MINS}m past the deploy-due anchor (raw commit age ${OLDEST_AGE}s)."
 log "  this is the silent-freeze class (webhook 200s, health green on an old sha)."
 log "  do NOT hand-trigger a deploy - investigate the webhook and Coolify build queue."
 
