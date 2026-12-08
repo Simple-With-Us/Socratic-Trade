@@ -3672,9 +3672,10 @@ export async function rerankMatches(
         }
       },
       undefined,
-      { estimatedCostUsd: estimateRagDispatchCost([query, ...documents], "rerank", modelName, p    const dataField: unknown = useMockClient ? resp?.data : (isOpenRouter ? resp?.results : resp?.data);
-    const data: Array<{ index?: unknown; relevance_score?: unknown; relevanceScore?: unknown }> =
-      Array.isArray(dataField) ? dataField : [];elName, userId, provider);
+      { estimatedCostUsd: estimateRagDispatchCost([query, ...documents], "rerank", modelName, provider) },
+      { lane: "rag-rerank", provider: rerankProvider }
+    );
+    meterRerank(query, documents, modelName, userId, provider);
     recordRagOperation(Date.now(), userId);
     
     const dataField: unknown = useMockClient ? resp?.data : (isOpenRouter ? resp?.results : resp?.data);
