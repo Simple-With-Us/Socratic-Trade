@@ -1,12 +1,20 @@
 <p><img src="ios/SocraticTrade/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png" alt="Socratic Trade logo" width="96" height="96"></p>
 
-# Socratic-Trade
+# Socratic Trade
 
-Next.js agentic trading console for real broker accounts — **production at
-[socratictrade.com](https://socratictrade.com)** (Coolify). Local `npm run dev` is
-for development only; previews are retired.
+Socratic Trade is a workspace for reviewing AI trade proposals and working with supported broker accounts.  Choose Green and Red Team models or rotation pools, inspect each team’s reasoning in run history, and keep paper and live accounts distinct.  The app cannot place orders without a connected account.
 
 **Public overview:** [Socratic Trade](https://socratictrade.com/welcome) · **From:** [Simple With Us](https://simplewithus.com/)
+
+Production: [socratictrade.com](https://socratictrade.com) (Coolify).  Local `npm run dev` is for development; previews are retired.
+
+## Screenshots
+
+[Socratic Trade product page](https://simplewithus.com/socratic-trade/) for platform availability and more context.
+
+<img src="https://raw.githubusercontent.com/Simple-With-Us/Simple-With-Us/80606665506490320bd66b50dd3ef053a13632b2/assets/screenshots/socratic-trade/autonomy-desk.webp" width="760" alt="Socratic Trade autonomy desk and signal monitor">
+
+Signal analysis, autonomous execution desk, and risk controls. Reference capture; interface details may have changed.
 
 ## Supported brokers
 
