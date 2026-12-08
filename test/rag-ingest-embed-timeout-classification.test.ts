@@ -331,6 +331,7 @@ describe("query embed provider timeout (SOCRATIC-TRADE-1X)", () => {
   async function retrieveWithFetch(fetchImpl: () => Promise<Response>) {
     const env = process.env as { NODE_ENV?: string };
     const previousNodeEnv = env.NODE_ENV;
+    const previousSiliconFlowKey = process.env.SILICONFLOW_API_KEY;
     env.NODE_ENV = "development";
     delete process.env.SILICONFLOW_API_KEY;
     vi.stubGlobal("fetch", fetchImpl);
