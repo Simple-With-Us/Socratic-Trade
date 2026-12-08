@@ -125,3 +125,5 @@ becf95dd74dd006ea9d2d6a231f778f08d54a0f6:test/macro-live-vix.test.ts:generic-api
 # false positive; gitleaks scans the whole PR range, so a later reword does not
 # clear a finding from an earlier commit in the range).
 a8cf4d23149a6d70fda568988805b5bafab7efa8:.gitleaksignore:generic-api-key:116
+a8cf4d23149a6d70fda568988805b5bafab7efa8:.gitleaksignore:generic-api-key:117
+a8cf4d23149a6d70fda568988805b5bafab7efa8:.gitleaksignore:generic-api-key:118
