@@ -3525,9 +3525,7 @@ function isRerankResponseBody(value: unknown): value is { results?: unknown[]; d
   return Array.isArray(body.results ?? body.data);
 }
 
-export async function rerankMatches(retrieval deadline), gets the fused order back instead of holding the
- * retrieval for undici's default timeouts across up to three attempts.
- */
+
 export async function rerankMatches(
   voyage: any,
   query: string,
