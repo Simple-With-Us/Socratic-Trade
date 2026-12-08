@@ -2418,9 +2418,7 @@ async function withRagApiHealth<T>(
     const isTransient = limitStatus === "transient";
     const retrievalTimeout = isStrategyRagRetrievalTimeout(error);
     // Same predicate as alertRagConnectionFailure (ST-4673): query and document embed timeouts are
-    // provider slowness, so the health row is soft for both and never counts toward a STOPPED streak.
-    const embedProviderTimeout =
-      (operation === "embed documents" || operation === "embed query" || operation === "rerank")
+    // provider slowness, so the health row is soft for both and never counts toward a STOPPED streak.      && (isRagEmbedProviderTimeout(error) || isRagEmbedProviderTimeoutText(fullMessage)); "embed query" || operation === "rerank")
       && (isRagEmbedProviderTimeout(error) || isRagEmbedProviderTimeoutText(rawMessage));
     // A bare TimeoutError/AbortError carries no timeout text.  Stamp     const errorText = embedProviderTimeout && !isRagEmbedProviderTimeoutText(fullMessage)reak and can escalate it after the window.
     const errorText = embedProviderTimeout && !isRagEmbedProviderTimeoutText(rawMessage)
