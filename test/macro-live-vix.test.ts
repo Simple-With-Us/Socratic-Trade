@@ -159,13 +159,13 @@ describe("fetchLiveVix", () => {
       expect(rows[0]!.error_text).toBe(
         "request failed for https://api.stlouisfed.org/fred/series/observations?series_id=VIXCLS&limit=1&sort_order=desc&api_key=***&file_type=json"
       );
-      expect(rows[0]!.error_text).not.toContain("fred-secret-test-key");
-    } finally {
-      delete process.env.FRED_API_KEY;
+      expect(rows[0]!.error_text).not.toContain("fred-secret-test-k    } finally {
+      if (originalFredApiKey === undefined) delete process.env.FRED_API_KEY;
+      else process.env.FRED_API_KEY = originalFredApiKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
     }
   });
 
-  it("caches a failed reading for only a minute, not the full TTL (BD-04)", async () => {
+  it("caches a failed reading for only a minute, not the full TTL (BD-04)", async () => {) => {
     stubFetch({ yahooVix: null });
     const { fetchLiveVix } = await import("../src/lib/macro");
     const now = Date.now();
