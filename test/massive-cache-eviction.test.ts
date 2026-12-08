@@ -24,6 +24,7 @@ beforeEach(async () => {
   clearMassiveTierClampCacheForTests();
   const { resetApiCircuitBreaker } = await import("../src/lib/api-circuit-breaker");
   resetApiCircuitBreaker();
+});
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
