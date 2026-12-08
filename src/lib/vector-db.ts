@@ -75,7 +75,11 @@ import {
   noteEmbedProviderSuccess,
   setCachedContentEmbedding
 } from "./rag/embed-resilience";
-import { parseProviderEmbeddingResponse, SiliconFlowEmbedSchema } from "./rag/embedding-response-schema";
+import {
+  parseProviderEmbeddingResponse,
+  RerankResponseBodySchema,
+  SiliconFlowEmbedSchema
+} from "./rag/embedding-response-schema";
 import { recordRagOperation, shouldDegradeForBudget } from "./rag/run-budget";
 import { auditRagIngestPointsGateSkip, estimateRagDispatchCost, getRagUsageSummary, hasRagIngestPointsBudget, hashQuery, meterEmbed, meterPineconeQuery, meterPineconeUpsert, meterRerank, ragIngestPointsBudgetDeferUntil, ragIngestTextBudgetDeferUntil, ragMaxDailyIngestPoints, recordRetrievalQuality, retrievalTelemetryEnabled, usedIngestEmbedWindowsLast24h, usedRagUpsertPointsLast24h, type RagEmbedRerankProvider } from "./rag-metering";
 import { selectIngestBudgetTexts } from "./rag/ingest-budget";
