@@ -153,7 +153,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const deferred = skipReason();
     if (deferred) {
-      const summary = `Sentry deploy observation skipped (${deferred}).  Coolify will not have this SHA until after the weekday RTH latch or the evening drain.  RTH Deploy Latch completion re-runs this reporter.\n`;
+      const summary = deferred === 'image-noop'
+        ? `Sentry deploy observation skipped (${deferred}).  This push changes nothing the Docker image consumes, so no image is built, no deploy is owed, and the live revision is unchanged.\n`
+        : `Sentry deploy observation skipped (${deferred}).\n`;
       console.log(summary.trim());
       if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
       process.exit(0);
