@@ -5,7 +5,8 @@
 // regular_hours — unchanged behavior. A stop that triggers pre/post-market rests at the broker until
 // the 09:30 open (market-certainty at the open; you eat any overnight gap).
 //
-// When the toggle is ON *and* it is the pre/post session: a MARKETABLE-LIMIT order tagged
+// When the toggle is ON *and* it is the pre/post session — or, since the 23/5 schedule
+// (2026-12-07), the overnight session: a MARKETABLE-LIMIT order tagged
 // extended_hours. This is the ONLY way the exit can actually fill after hours — Alpaca rejects a
 // market order with extended_hours=true (extended-hours orders must be DAY limit orders), and the MCP
 // path drops the flag entirely, so the previous "market + extended_hours" attempt either 422'd or
@@ -105,7 +106,11 @@ export function extendedHoursExitBufferBps(policy: TradingPolicy, now?: Date): n
   // A limit order is mandatory in the extended session; honor the permitted-order-types cage.
   if (!(policy.permittedOrderTypes?.includes("limit") ?? true)) return undefined;
   const session = protectiveExitMarketSession(now);
-  if (session !== "pre" && session !== "post") return undefined;
+  // 23/5: the overnight session takes the same marketable-limit routing as pre/post — it is
+  // a full exchange session and the venues that serve it are limit-only there. Brokers that
+  // do not route overnight (Tradier) re-queue the tagged exit to regular hours at the
+  // placement choke point (broker-order-constraints.ts), so this stays broker-honest.
+  if (session !== "pre" && session !== "post" && session !== "overnight") return undefined;
   return validatedMarketableLimitBufferBps(policy);
 }
 

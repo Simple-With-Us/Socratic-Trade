@@ -188,6 +188,34 @@ export const BROKER_ORDER_CONSTRAINTS: Record<ConstraintBrokerId, OrderConstrain
         (input.side === "buy" || input.side === "short") && input.marketHours === "extended_hours" && input.type !== "limit",
       message: (input) =>
         `Alpaca extended-hours orders must be limit orders — a ${input.type} order with extended_hours=true is rejected by the broker.`
+    },
+    {
+      id: "alpaca-overnight-exit-requeue",
+      description: "A non-limit EXIT tagged all_day_hours (the 23/5 overnight tag) re-queues to regular hours.",
+      note:
+        "The overnight-session twin of alpaca-extended-hours-exit-requeue above, under the same " +
+        "never-block-an-exit rule: Alpaca's overnight session takes limit orders only, so a market " +
+        "exit's only honest encoding is a regular-hours order that fills at the next core open. " +
+        "The adapter maps all_day_hours to extended_hours=true for limit orders (alpaca.ts), " +
+        "which is what makes a limit exit overnight-eligible instead.",
+      remedy: "reshape",
+      violates: (input) =>
+        (input.side === "sell" || input.side === "cover") && input.marketHours === "all_day_hours" && input.type !== "limit",
+      reshape: (input) => ({ input: { ...input, marketHours: "regular_hours" }, changedFields: ["marketHours"] })
+    },
+    {
+      id: "alpaca-overnight-limit-only",
+      description: "Overnight (all_day_hours) ENTRIES must be limit orders — the overnight session takes no market/pegged orders.",
+      note:
+        "Exchange overnight order rules (Nasdaq Night Session: limit orders only) and Alpaca's " +
+        "overnight session (limit orders only, day/gtc, overnight-tradable symbols, account must " +
+        "be enabled for overnight trading). Same fail-closed-for-entries posture as the " +
+        "extended-hours entry block above; exits are re-queued by the row above instead.",
+      remedy: "block",
+      violates: (input) =>
+        (input.side === "buy" || input.side === "short") && input.marketHours === "all_day_hours" && input.type !== "limit",
+      message: (input) =>
+        `Alpaca overnight orders must be limit orders — a ${input.type} order tagged all_day_hours cannot trade in the overnight session.`
     }
   ],
   robinhood: [
@@ -224,6 +252,23 @@ export const BROKER_ORDER_CONSTRAINTS: Record<ConstraintBrokerId, OrderConstrain
       remedy: "reshape",
       violates: hasBracketLegs,
       reshape: stripBracketLegs
+    },
+    {
+      id: "robinhood-overnight-whole-share-limit-only",
+      description: "Overnight (all_day_hours / 24 Hour Market) orders must be whole-share limit orders.",
+      note:
+        "Robinhood's 24 Hour Market: select stocks/ETFs only, whole-share limit orders only, ATS " +
+        "execution. Symbol eligibility itself is broker-side (the table has no market data), so " +
+        "the enforceable shape here is limit type + whole-share quantity + no dollar amount; an " +
+        "ineligible symbol is the broker's own rejection, surfaced as-is.",
+      remedy: "block",
+      violates: (input) =>
+        input.marketHours === "all_day_hours" &&
+        (input.type !== "limit" ||
+          input.dollarAmount != null ||
+          !(input.quantity != null && Number.isInteger(input.quantity) && input.quantity > 0)),
+      message: (input) =>
+        `Robinhood overnight (24 Hour Market) orders must be whole-share limit orders — a ${input.type} order tagged all_day_hours cannot trade overnight.`
     }
   ],
   tradier: [
@@ -250,6 +295,19 @@ export const BROKER_ORDER_CONSTRAINTS: Record<ConstraintBrokerId, OrderConstrain
       remedy: "reshape",
       violates: (input) => input.type === "market" && hasBracketLegs(input),
       reshape: stripBracketLegs
+    },
+    {
+      id: "tradier-no-overnight-requeue",
+      description: "An order tagged all_day_hours (the 23/5 overnight tag) re-queues to regular hours — Tradier does not route to the overnight session.",
+      note:
+        "Tradier offers pre-market and after-hours only; it has no overnight session to send this " +
+        "order to. Reshape (never block, never silently drop): as a regular-hours order it rests " +
+        "and becomes eligible at the next session Tradier serves, and the choke point's " +
+        "order_constraint_reshaped receipt is the explicit logged reason. The adapter's own " +
+        "durationFor makes the same fall-back for extended_hours-tagged limits placed overnight.",
+      remedy: "reshape",
+      violates: (input) => input.marketHours === "all_day_hours",
+      reshape: (input) => ({ input: { ...input, marketHours: "regular_hours" }, changedFields: ["marketHours"] })
     },
     {
       id: "tradier-limit-price-only-on-limit-orders",

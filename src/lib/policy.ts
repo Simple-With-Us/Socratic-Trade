@@ -413,7 +413,13 @@ export function evaluateTradeProposal(proposal: TradeProposal, context: PolicyCo
       );
     }
   }
-  if (proposal.side !== "sell" && proposal.side !== "cover" && !context.policy.permitExtendedHours && proposal.marketHours !== "regular_hours") {
+  // permitExtendedHours gates the OLD extended-hours order tag (pre/post sessions).  The
+  // "all_day_hours" tag is the 23/5 full-session tag — under the December 2026 schedule the
+  // overnight session is a full national-exchange session, not the old lesser extended-hours
+  // market — so it is NOT gated on the extended-hours opt-in (owner ruling, 2026-12-07:
+  // automated execution running overnight is the purpose of the 23/5 change).  Per-broker
+  // overnight order-shape rules still apply at placement (broker-order-constraints.ts).
+  if (proposal.side !== "sell" && proposal.side !== "cover" && !context.policy.permitExtendedHours && proposal.marketHours !== "regular_hours" && proposal.marketHours !== "all_day_hours") {
     reasons.push("Extended-hours orders are disabled.");
   }
   if ((proposal.dollarAmount || hasFractionalQuantity(proposal)) && proposal.marketHours !== "regular_hours") {

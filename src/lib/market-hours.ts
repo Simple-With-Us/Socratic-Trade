@@ -110,19 +110,51 @@ export function currentTradeDateEt(now = new Date()): string {
   return etDateKey(dateParts);
 }
 
-// Returns true if a strategy run is allowed right now given the policy preference.
-// DELIBERATE 23/5 DECISION (2026-12-07): the overnight session is recognised for session,
-// status, and data awareness, but automated strategy runs do NOT expand into it — the
-// overnight session is thin, limit-only at the venues that support it, and not every broker
-// in this app routes there.  "overnight" and "pause" therefore stay run-closed even when
-// runDuringExtendedHours is on; the extended-hours policy keeps its prior meaning
-// (pre-market + post-market only).  Widening this is an owner decision, not a side effect
-// of the hours change.
-export function isRunAllowedNow(runDuringExtendedHours: boolean, now = new Date()): boolean {
+// Returns true if a strategy run is allowed right now.
+// OWNER RULING (Jay, 2026-12-07, superseding the same-day first-pass guard): the whole point
+// of the 23/5 change is that automated execution runs overnight.  Under 23/5 there is no
+// separate lesser "extended hours" market — the overnight session is a full national-exchange
+// session (consolidated tape, standard clearing, exchange price bands), and pre/post are
+// subparts of the same Day session.  Runs are therefore allowed in EVERY live exchange
+// session (overnight, pre, regular, post) and closed only when no session exists: the
+// 20:00–21:00 ET pause, weekends (Friday 20:00 ET to Sunday 21:00 ET), and full-close
+// holidays (all already encoded in currentMarketSession's "pause"/"closed").
+// The legacy `runDuringExtendedHours` account flag no longer gates session eligibility —
+// it is accepted only so existing call sites keep compiling, and its value is ignored here.
+// Anything genuinely broker-side that the old flag family touched (e.g. permitExtendedHours
+// on order tags, Alpaca's extended_hours order flag) lives at the policy/order-routing
+// layer, not in this run gate.  Per-broker overnight order-shape rules are likewise
+// enforced at placement (broker-order-constraints.ts), never by closing the run gate.
+export function isRunAllowedNow(_runDuringExtendedHours: boolean, now = new Date()): boolean {
   const session = currentMarketSession(now);
-  if (session === "regular") return true;
-  if (runDuringExtendedHours && (session === "pre" || session === "post")) return true;
-  return false;
+  return session === "regular" || session === "pre" || session === "post" || session === "overnight";
+}
+
+/** The next instant strictly after `nowMs` at which a strategy run is allowed under the 23/5
+ *  schedule — i.e. the next live-session start after a pause/weekend/holiday closure: the
+ *  21:00 ET overnight open on the closure day itself (after the 20:00–21:00 pause, on a
+ *  holiday evening, or on Sunday), or the 00:00 ET after-midnight leg of the next trading
+ *  day.  Candidates are generated per ET calendar day and self-validated through
+ *  isRunAllowedNow, so the holiday/trade-date rules live in exactly one place
+ *  (currentMarketSession).  Bounded to 12 days — comfortably past any holiday cluster.
+ *  Distinct from nextSessionOpenMs below, whose 9:30/4:00 "session open" semantics are a
+ *  cache-TTL contract (expiresAtRespectingMarketClose) and are unchanged. */
+export function nextRunAllowedMs(nowMs: number): number {
+  let parts = etDateParts(new Date(nowMs));
+  parts = addEtCalendarDays(parts, -1);
+  let best: number | undefined;
+  for (let i = 0; i < 12; i++) {
+    for (const [hour, minute] of [[0, 0], [21, 0]] as const) {
+      const candidate = etWallClockToUtcMs(parts, hour, minute);
+      if (candidate > nowMs && isRunAllowedNow(true, new Date(candidate))) {
+        if (best === undefined || candidate < best) best = candidate;
+      }
+    }
+    parts = addEtCalendarDays(parts, 1);
+  }
+  if (best !== undefined) return best;
+  // Unreachable in practice — fall back to the legacy next-session-open walk.
+  return nextSessionOpenMs(nowMs, true);
 }
 
 // ── Trading-day calendar helpers ────────────────────────────────────────────
@@ -208,16 +240,17 @@ export function nextMarketOpenHint(now: Date = new Date(), allowExtendedHours: b
   if (session === "overnight") {
     // After-midnight leg: today's day session is still ahead.  Evening leg: the trade date
     // is tomorrow, which the next-trading-day walk below already names correctly.
-    const etHour = parseInt(
-      new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour12: false, hour: "2-digit" }).format(now),
-      10
-    );
+    // Normalize the "24" midnight hour some runtimes emit for hour12:false (the same
+    // normalization currentMarketSession and currentTradeDateEt apply) — without it,
+    // midnight ET reads as hour 24 and fails the < 4 check.
+    const rawHour = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour12: false, hour: "2-digit" }).format(now);
+    const etHour = parseInt(rawHour === "24" ? "0" : rawHour, 10);
     if (etHour < 4) return `today, ${openClock}`;
   }
   if (session === "pause") {
-    const next = nextTradingDayStart(now);
-    const label = next.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
-    return `${label}, ${openClock}`;
+    // 23/5: the pause ends at 21:00 ET the SAME evening, when the overnight session opens —
+    // runs resume then, not at the next trading day's day-session open.
+    return "today, 9:00 PM ET (overnight session)";
   }
   const next = nextTradingDayStart(now);
   const label = next.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });

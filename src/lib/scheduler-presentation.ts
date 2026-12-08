@@ -1,4 +1,4 @@
-import { isRunAllowedNow, nextSessionOpenMs } from "./market-hours";
+import { isRunAllowedNow, nextRunAllowedMs } from "./market-hours";
 import { cadenceLaneDecision } from "./triggers";
 import type { TradingPolicy } from "./types";
 
@@ -45,7 +45,9 @@ export function presentAccountSchedule(args: {
   if (candidateMs < now.getTime()) candidateMs = now.getTime();
 
   if (!isRunAllowedNow(args.runDuringExtendedHours, new Date(candidateMs))) {
-    candidateMs = nextSessionOpenMs(candidateMs, args.runDuringExtendedHours);
+    // 23/5: runs resume at the next live session (the 21:00 ET overnight open after the
+    // daily pause, a holiday evening, or Sunday), not at the next day-session open.
+    candidateMs = nextRunAllowedMs(candidateMs);
   }
 
   return { lastRunAt, nextRunAt: new Date(candidateMs).toISOString() };
