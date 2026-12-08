@@ -3520,7 +3520,14 @@ async function embedDocumentsWithRetry(
  * unaffected. `matchToChunk` reads `_rerankScore` into `RetrievedChunk.relevanceScore`.
  *
  * Each HTTP attempt is bounded by `RAG_QUERY_IO_DEADLINE_MS` and follows the caller's `signal`.   A stalled reranker,
- * or a caller that already moved on (the strategy retrieval deadline), gets the fused order back instead of holding the
+ * or a caller /** A rerank provider body is usable only as an object carrying a results/data array. */
+function isRerankResponseBody(value: unknown): value is { results?: unknown[]; data?: unknown[] } {
+  if (!value || typeof value !== "object") return false;
+  const body = value as { results?: unknown; data?: unknown };
+  return Array.isArray(body.results ?? body.data);
+}
+
+export async function rerankMatches(retrieval deadline), gets the fused order back instead of holding the
  * retrieval for undici's default timeouts across up to three attempts.
  */
 export async function rerankMatches(
