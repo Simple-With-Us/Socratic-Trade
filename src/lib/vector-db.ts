@@ -3103,6 +3103,42 @@ export class HttpProviderError extends Error {
 }
 
 /**
+ * A provider error body is read only up to a fixed byte cap: `summarizeProviderBody` keeps
+ * a 300-character head, so buffering a multi-megabyte error page whole just to cut it
+ * would let a failing provider set this process's per-failure memory cost (Kody review
+ * of PR #5556).  The cap leaves ample room for the kept head under any encoding.
+ */
+const PROVIDER_ERROR_BODY_READ_MAX_BYTES = 8192;
+async function readProviderErrorBody(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return response.text();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        total += value.byteLength;
+        if (total >= PROVIDER_ERROR_BODY_READ_MAX_BYTES) break;
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => undefined);
+  }
+  const merged = new Uint8Array(Math.min(total, PROVIDER_ERROR_BODY_READ_MAX_BYTES));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const take = Math.min(chunk.byteLength, merged.byteLength - offset);
+    if (take <= 0) break;
+    merged.set(chunk.subarray(0, take), offset);
+    offset += take;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+/**
  * The status and the start of a provider's error body, scrubbed of key material.   The health
  * log stores this text verbatim and the lifetime `api_health_error_patterns` row fingerprints all of
  * it, while a provider can answer with an HTML error page of any size or echo the caller's key, so
