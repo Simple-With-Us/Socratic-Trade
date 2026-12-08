@@ -175,6 +175,8 @@ const MARKET_SESSION_WORDS: Record<string, string> = {
   regular: "Open",
   pre: "Pre-market",
   post: "After-hours",
+  overnight: "Overnight",
+  pause: "Daily pause",
   closed: "Closed"
 };
 

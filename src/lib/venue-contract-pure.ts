@@ -72,11 +72,11 @@ export function knownBrokerLimits(broker: ConnectedAccount["broker"] | undefined
         optionsOrders: false,
         fractional: true,
         extendedHours: true,
-        overnightHours: false,
+        overnightHours: true,
         trailingStops: true,
         nativeBrackets: true,
         orderTypes: ALL_ORDER_TYPES,
-        marketHours: REGULAR_AND_EXTENDED,
+        marketHours: ALL_SESSIONS,
         futuresTrading: false,
         cryptoTrading: false
       };

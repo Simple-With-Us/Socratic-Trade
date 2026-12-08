@@ -123,13 +123,13 @@ describe("Alpaca MCP gateway adapter", () => {
           accountType: "brokerage",
           extendedHours: true,
           fractional: true,
-          marketHours: ["regular_hours", "extended_hours"],
+          marketHours: ["regular_hours", "extended_hours", "all_day_hours"],
           minOrderNotional: undefined,
           minShareQuantity: undefined,
           nativeBrackets: true,
           optionsOrders: false,
           orderTypes: ["market", "limit", "stop_market", "stop_limit"],
-          overnightHours: false,
+          overnightHours: true,
           positionIdCloses: undefined,
           trailingStops: true
         }
@@ -373,13 +373,13 @@ describe("Alpaca MCP gateway adapter", () => {
           accountType: "brokerage",
           extendedHours: true,
           fractional: true,
-          marketHours: ["regular_hours", "extended_hours"],
+          marketHours: ["regular_hours", "extended_hours", "all_day_hours"],
           minOrderNotional: undefined,
           minShareQuantity: undefined,
           nativeBrackets: true,
           optionsOrders: false,
           orderTypes: ["market", "limit", "stop_market", "stop_limit"],
-          overnightHours: false,
+          overnightHours: true,
           positionIdCloses: undefined,
           trailingStops: true
         }

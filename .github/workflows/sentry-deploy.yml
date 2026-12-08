@@ -10,7 +10,7 @@ on:
       - next.config.*
       - Dockerfile
   workflow_run:
-    workflows: [CI, RTH Deploy Latch]
+    workflows: [CI]
     types: [completed]
 
 permissions:
@@ -42,11 +42,8 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.id == github.repository_id &&
-      (
-        (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push') ||
-        (github.event.workflow_run.name == 'RTH Deploy Latch' &&
-          (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch'))
-      )
+      github.event.workflow_run.name == 'CI' &&
+      github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 65
     steps:
@@ -59,7 +56,7 @@ jobs:
           node-version: '26'
       - name: Test deployment evidence and reporting
         run: node --test scripts/sentry-report-deploy.node-test.mjs
-      - name: Evaluate weekday RTH / image-noop latch
+      - name: Evaluate image-noop build guard
         id: latch
         if: github.event.workflow_run.name == 'CI'
         env:
@@ -74,9 +71,7 @@ jobs:
           RC=$?
           set -e
           echo "$OUT"
-          if [ "$RC" -eq 2 ]; then
-            echo "skip=rth-blocked" >> "$GITHUB_OUTPUT"
-          elif [ "$RC" -eq 3 ]; then
+          if [ "$RC" -eq 3 ]; then
             echo "skip=image-noop" >> "$GITHUB_OUTPUT"
           elif [ "$RC" -ne 0 ]; then
             exit "$RC"

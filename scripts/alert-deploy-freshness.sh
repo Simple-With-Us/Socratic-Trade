@@ -9,9 +9,9 @@
 #
 # Predicate: the OLDEST commit on expected that is not an ancestor of live AND
 # that can change the running image is more than STALE_SECONDS (default 3600)
-# past its deploy-due time.  That is the commit time, except that a weekday RTH
-# merge without HOTFIX=1 / RTH_DEPLOY_OVERRIDE=1 is due at the later of the
-# session close and the 21:20 UTC after-close drain (rth-deploy-latch.yml).
+# past its deploy-due time.  That is always the commit time: ST deploys are
+# not time-gated (the weekday RTH latch and its after-close drain were
+# removed on 2026-12-07), so no session close defers the due time.
 # Tip-age alone is wrong - a second merge 10 min ago would hide a first merge
 # that has been stuck for hours.  Ageing a commit that cannot change the image
 # is just as wrong, and it was the false positive behind ST-4575: this script
@@ -263,7 +263,7 @@ OLDEST_MSG="$(git log -1 --format=%B "$OLDEST_UNDEPLOYED" 2>/dev/null || true)"
 # The deployed latch reads HOTFIX=1 from the built HEAD, so pass the expected
 # tip's message too: a tip-only HOTFIX ships at once and ages from commit.
 TIP_MSG="$(git log -1 --format=%B "$EXPECTED_SHA" 2>/dev/null || true)"
-log "oldest image-affecting undeployed ${OLDEST_UNDEPLOYED} (${OLDEST_ISO}) raw age ${OLDEST_AGE}s (threshold ${STALE_SECONDS}s after latch)"
+log "oldest image-affecting undeployed ${OLDEST_UNDEPLOYED} (${OLDEST_ISO}) raw age ${OLDEST_AGE}s (threshold ${STALE_SECONDS}s from commit)"
 log "  live ${LIVE_FULL}  expected ${EXPECTED_SHA}"
 
 # Share the weekday RTH deploy latch calendar (src/lib/rth-deploy-latch.ts).  A
@@ -316,7 +316,7 @@ fi
 VERDICT="stale"
 HOURS=$((EFFECTIVE_AGE / 3600))
 MINS=$(((EFFECTIVE_AGE % 3600) / 60))
-log "FAIL: production is STALE - deploy gap is ${HOURS}h${MINS}m past the latch-adjusted due anchor (raw commit age ${OLDEST_AGE}s)."
+log "FAIL: production is STALE - deploy gap is ${HOURS}h${MINS}m past the deploy-due anchor (raw commit age ${OLDEST_AGE}s)."
 log "  this is the silent-freeze class (webhook 200s, health green on an old sha)."
 log "  do NOT hand-trigger a deploy - investigate the webhook and Coolify build queue."
 

@@ -419,15 +419,16 @@ run_case "the gate's narrowing git failure is a failure, not unreachable-OK" 1 "
   "PATH=${WORK}/shim-gatelog:${PATH}"
 EXPECT_OUTPUT=""
 
-# ST-2793: weekday RTH latch is in-flight, not the silent-freeze class.
-EXPECT_OUTPUT="staleness decision: in-flight"
-run_case "rth latched merge inside cash session is not stale" 0 "$RTH_AFTER" 200 "$(payload "\"${C1}\"" 9000)" \
+# ST-2793 retired 2026-12-07: the weekday RTH latch is gone, so a merge inside the
+# cash session ages from its commit like any other and is stale past the threshold.
+EXPECT_OUTPUT="staleness decision: stale"
+run_case "rth merge inside cash session ages from commit and is stale (no time gate)" 3 "$RTH_AFTER" 200 "$(payload "\"${C1}\"" 9000)" \
   DEPLOY_FRESHNESS_STALE_SECONDS=3600 \
   DEPLOY_FRESHNESS_LATCH_NOW="2026-06-10T15:30:00Z"
 EXPECT_OUTPUT=""
 
 EXPECT_OUTPUT="staleness decision: stale"
-run_case "still stale after RTH latch grace from session close" 3 "$RTH_AFTER" 200 "$(payload "\"${C1}\"" 9000)" \
+run_case "still stale long after the commit (no latch grace)" 3 "$RTH_AFTER" 200 "$(payload "\"${C1}\"" 9000)" \
   DEPLOY_FRESHNESS_STALE_SECONDS=3600 \
   DEPLOY_FRESHNESS_LATCH_NOW="$PINNED_LATCH_NOW"
 EXPECT_OUTPUT=""

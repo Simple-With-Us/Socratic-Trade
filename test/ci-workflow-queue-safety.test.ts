@@ -168,7 +168,7 @@ describe("CI queue safety", () => {
     // installs from the lockfile, so its post-step could save a near-empty entry
     // under the same lockfile-hash key ci.yml uses, and whichever job saves first
     // owns the key - it must not claim the shared install cache.
-    for (const name of ["ci.yml", "e2e.yml", "rth-deploy-latch.yml"]) {
+    for (const name of ["ci.yml", "e2e.yml"]) {
       const lines = workflow(name).split("\n");
       const setupNodes = lines.reduce<number[]>(
         (acc, line, index) => (line.includes("uses: actions/setup-node@") ? [...acc, index] : acc),

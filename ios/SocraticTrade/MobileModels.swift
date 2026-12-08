@@ -522,8 +522,9 @@ enum RunStateWord: String {
 
 /// Pure mirror of the console's `deriveStateInfo` word selection, using the server-computed
 /// `marketSession` instead of a client clock.  Rules, in console order:
-/// - Only `active` is market-gated.  A closed/pre/post session with extended hours OFF means
-///   scheduled runs are paused, so the word is "Paused · market closed".
+/// - Only `active` is market-gated.  Under 23/5 every live session (overnight/pre/regular/
+///   post) runs; only the daily pause and closed sessions pause scheduled runs, so the word
+///   is "Paused · market closed" there.  The extended-hours flag no longer gates sessions.
 /// - `runDuringExtendedHours == nil` (older payload) makes the market split unanswerable —
 ///   keep the plain "Running" claim rather than fabricate a pause.
 /// - An unknown/absent session likewise cannot answer the question — keep "Running".
@@ -534,12 +535,19 @@ func deriveRunStateWord(
 ) -> RunStateWord {
     switch systemState.lowercased() {
     case "active":
-        guard let extendedHours = runDuringExtendedHours else { return .running }
+        guard runDuringExtendedHours != nil else { return .running }
         switch (marketSession ?? "").lowercased() {
         case "regular", "open":
             return .running
-        case "pre", "post":
-            return extendedHours ? .running : .pausedMarketClosed
+        case "pre", "post", "overnight":
+            // 23/5 (owner ruling, 2026-12-07): pre/post are subparts of the Day session and
+            // the overnight session is a full exchange session — automated strategy runs run
+            // in all of them (server isRunAllowedNow agrees); the legacy extended-hours flag
+            // no longer gates any live session.
+            return .running
+        case "pause":
+            // The 20:00–21:00 ET daily pause has no trading at all.
+            return .pausedMarketClosed
         case "closed":
             return .pausedMarketClosed
         default:

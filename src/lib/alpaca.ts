@@ -1106,7 +1106,7 @@ class AlpacaBrokerGateway implements BrokerGateway {
       isBracket,
       quantity: input.quantity,
       notional: input.dollarAmount,
-      extendedHours: input.marketHours === "extended_hours"
+      extendedHours: input.marketHours === "extended_hours" || input.marketHours === "all_day_hours"
     });
     if (tifResolution.normalized) {
       audit("alpaca_tif_normalized_to_day", {
@@ -1215,7 +1215,9 @@ class AlpacaBrokerGateway implements BrokerGateway {
         if (input.stopPrice && (input.type === "stop_market" || input.type === "stop_limit")) {
           orderOptions.stop_price = roundAlpacaPrice(input.stopPrice);
         }
-        if (input.marketHours === "extended_hours") orderOptions.extended_hours = true;
+        // 23/5: all_day_hours is the overnight tag — Alpaca expresses overnight eligibility with the
+        // same extended_hours=true flag (overnight orders are limit + day/gtc under it).
+        if (input.marketHours === "extended_hours" || input.marketHours === "all_day_hours") orderOptions.extended_hours = true;
 
         if (isBracket) {
           orderOptions.order_class = "bracket";
@@ -1277,7 +1279,7 @@ class AlpacaBrokerGateway implements BrokerGateway {
     if (input.stopPrice && (input.type === "stop_market" || input.type === "stop_limit")) {
       orderArgs.stop_price = String(roundAlpacaPrice(input.stopPrice));
     }
-    if (input.marketHours === "extended_hours") {
+    if (input.marketHours === "extended_hours" || input.marketHours === "all_day_hours") {
       orderArgs.extended_hours = true;
     }
 

@@ -1,13 +1,8 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isMarketOpen, regularSessionCloseUtcMs } from "../src/lib/market-calendar";
 import {
   decideDeployFreshnessStaleness,
-  decideDeployFreshnessStalenessFromEnv,
-  RTH_DRAIN_UTC_HOUR,
-  RTH_DRAIN_UTC_MINUTE,
-  rthDrainUtcMs
+  decideDeployFreshnessStalenessFromEnv
 } from "../src/lib/deploy-freshness-staleness";
 
 function etDateEdt(isoDate: string, etHour: number, etMinute = 0): Date {
@@ -35,7 +30,7 @@ describe("regularSessionCloseUtcMs", () => {
 });
 
 describe("decideDeployFreshnessStaleness", () => {
-  it("treats weekday RTH merges as in-flight until session close", () => {
+  it("ages weekday RTH merges from commit time (time gate removed 2026-12-07)", () => {
     const commitAt = etDateEdt("2026-06-10", 10, 0);
     const now = etDateEdt("2026-06-10", 11, 30);
     const decision = decideDeployFreshnessStaleness({
@@ -43,13 +38,14 @@ describe("decideDeployFreshnessStaleness", () => {
       oldestCommitEpochSec: Math.floor(commitAt.getTime() / 1000),
       staleSeconds: 3600
     });
-    expect(decision.verdict).toBe("in-flight");
-    expect(decision.latchReason).toBe("rth-blocked");
-    expect(decision.effectiveAgeSeconds).toBe(0);
-    expect(decision.rawCommitAgeSeconds).toBeGreaterThan(3600);
+    expect(decision.verdict).toBe("stale");
+    expect(decision.latchReason).toBe("rth-allowed");
+    expect(decision.deployDueAnchorMs).toBe(commitAt.getTime());
+    expect(decision.effectiveAgeSeconds).toBe(5400);
+    expect(decision.rawCommitAgeSeconds).toBe(5400);
   });
 
-  it("ages from the after-close drain once the latch lifts (Nov 11 false-positive class)", () => {
+  it("ages an RTH merge from the commit, not the close or a drain (Nov 11 class retired with the latch)", () => {
     const commitAt = new Date("2026-11-11T16:55:32Z");
     const now = new Date("2026-11-11T21:36:20Z");
     expect(isMarketOpen(commitAt)).toBe(true);
@@ -59,35 +55,20 @@ describe("decideDeployFreshnessStaleness", () => {
       oldestCommitEpochSec: Math.floor(commitAt.getTime() / 1000),
       staleSeconds: 3600
     });
-    expect(decision.verdict).toBe("in-flight");
-    expect(decision.effectiveAgeSeconds).toBeLessThan(3600);
-    // EST close is 21:00 UTC; the 21:20 UTC drain is later, so it anchors the grace.
-    expect(decision.deployDueAnchorMs).toBe(rthDrainUtcMs(commitAt));
+    expect(decision.verdict).toBe("stale");
+    expect(decision.deployDueAnchorMs).toBe(commitAt.getTime());
+    expect(decision.effectiveAgeSeconds).toBeGreaterThanOrEqual(3600);
   });
 
-  it("stays in flight between an EDT close and the 21:20 UTC drain", () => {
+  it("alerts when still undeployed after the grace from commit time", () => {
     const commitAt = etDateEdt("2026-06-10", 10, 0);
-    const closeMs = regularSessionCloseUtcMs(commitAt)!;
-    // 21:13 UTC: one hour after the 20:00 UTC EDT close, before the drain.
-    const now = new Date(closeMs + 3600 * 1000 + 13 * 60 * 1000);
+    const now = new Date(commitAt.getTime() + 4000 * 1000);
     const decision = decideDeployFreshnessStaleness({
       now,
       oldestCommitEpochSec: Math.floor(commitAt.getTime() / 1000),
       staleSeconds: 3600
     });
-    expect(decision.verdict).toBe("in-flight");
-    expect(decision.deployDueAnchorMs).toBe(rthDrainUtcMs(commitAt));
-  });
-
-  it("alerts when still undeployed after grace from the drain", () => {
-    const commitAt = etDateEdt("2026-06-10", 10, 0);
-    const now = new Date(rthDrainUtcMs(commitAt) + 4000 * 1000);
-    const decision = decideDeployFreshnessStaleness({
-      now,
-      oldestCommitEpochSec: Math.floor(commitAt.getTime() / 1000),
-      staleSeconds: 3600
-    });
-    expect(decision.deployDueAnchorMs).toBe(rthDrainUtcMs(commitAt));
+    expect(decision.deployDueAnchorMs).toBe(commitAt.getTime());
     expect(decision.verdict).toBe("stale");
     expect(decision.effectiveAgeSeconds).toBeGreaterThanOrEqual(3600);
   });
@@ -142,16 +123,5 @@ describe("decideDeployFreshnessStaleness", () => {
     });
     expect(decision.rawCommitAgeSeconds).toBe(1800);
     expect(decision.verdict).toBe("in-flight");
-  });
-});
-
-describe("rth-deploy-latch workflow cron", () => {
-  it("matches the deploy-freshness drain constants", () => {
-    const workflowPath = join(process.cwd(), ".github/workflows/rth-deploy-latch.yml");
-    const workflow = readFileSync(workflowPath, "utf8");
-    const match = workflow.match(/^\s+- cron:\s*["']?([^"'\n#]+)["']?/m);
-    expect(match?.[1]?.trim()).toBe(
-      `${RTH_DRAIN_UTC_MINUTE} ${RTH_DRAIN_UTC_HOUR} * * 1-5`
-    );
   });
 });

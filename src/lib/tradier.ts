@@ -330,6 +330,12 @@ function mapTradierTypeRead(raw: unknown): OrderType {
 // EquityOrderInput -> Tradier `duration`. Extended-hours is expressed through the duration
 // ("pre"/"post"), not a separate flag; Tradier only fills an extended-session order as a LIMIT, so
 // only a limit order gets the pre/post session — anything else falls back to the regular-session TIF.
+// 23/5 OVERNIGHT: Tradier does not route to the overnight session at all (pre/post only). An
+// extended-hours limit placed overnight therefore gets NO pre/post duration — it falls back to
+// the regular-session TIF below and rests until the next session Tradier serves; it is never
+// sent into a session Tradier does not have, and never failed for that reason. (Orders tagged
+// all_day_hours are re-queued to regular_hours earlier, at the placement choke point —
+// broker-order-constraints.ts tradier-no-overnight-requeue — with an audited receipt.)
 function durationFor(input: { marketHours?: EquityOrderInput["marketHours"]; type?: OrderType; timeInForce?: EquityOrderInput["timeInForce"] }): string {
   if (input.marketHours === "extended_hours" && input.type === "limit") {
     return tradierExtendedHoursDuration() ?? "day";

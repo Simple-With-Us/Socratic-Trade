@@ -69,14 +69,17 @@ describe("commitMessageRequestsHotfix", () => {
 });
 
 describe("evaluateRthDeployLatch", () => {
-  it("blocks weekday regular trading hours", () => {
+  it("allows weekday regular trading hours (time gate removed 2026-12-07)", () => {
     expect(isMarketOpen(wednesdayRth)).toBe(true);
     const decision = evaluateRthDeployLatch({ now: wednesdayRth });
-    expect(decision).toMatchObject({ allowed: false, reason: "rth-blocked", sessionIsRth: true });
+    expect(decision).toMatchObject({ allowed: true, reason: "rth-allowed", sessionIsRth: true });
   });
 
-  it("blocks at the 09:30 ET open and allows at the 16:00 ET close", () => {
-    expect(evaluateRthDeployLatch({ now: wednesdayOpen }).allowed).toBe(false);
+  it("allows at the 09:30 ET open and at the 16:00 ET close", () => {
+    expect(evaluateRthDeployLatch({ now: wednesdayOpen })).toMatchObject({
+      allowed: true,
+      reason: "rth-allowed"
+    });
     expect(evaluateRthDeployLatch({ now: wednesdayClose })).toMatchObject({
       allowed: true,
       reason: "non-rth"
@@ -90,10 +93,10 @@ describe("evaluateRthDeployLatch", () => {
     expect(evaluateRthDeployLatch({ now: thanksgivingMorning }).reason).toBe("non-rth");
   });
 
-  it("allows after the 13:00 ET early close and still blocks the shortened session", () => {
+  it("allows after the 13:00 ET early close and inside the shortened session", () => {
     expect(evaluateRthDeployLatch({ now: blackFridayMorning })).toMatchObject({
-      allowed: false,
-      reason: "rth-blocked"
+      allowed: true,
+      reason: "rth-allowed"
     });
     expect(evaluateRthDeployLatch({ now: blackFridayAfternoon })).toMatchObject({
       allowed: true,
@@ -126,9 +129,9 @@ describe("evaluateRthDeployLatch", () => {
   });
 
   it("describeRthDeployLatchDecision covers every reason", () => {
-    const reasons = ["non-rth", "hotfix", "owner-override", "rth-blocked", "image-noop"] as const;
+    const reasons = ["non-rth", "hotfix", "owner-override", "rth-allowed", "image-noop"] as const;
     for (const reason of reasons) {
-      const allowed = reason !== "rth-blocked" && reason !== "image-noop";
+      const allowed = reason !== "image-noop";
       const text = describeRthDeployLatchDecision({
         allowed,
         reason,
@@ -301,10 +304,10 @@ describe("deploy image impact", () => {
 
 describe("decideRthDeployLatchFromEnv", () => {
   it("honors RTH_DEPLOY_LATCH_NOW so CI is not wall-clock dependent", async () => {
-    const blocked = await decideRthDeployLatchFromEnv({
+    const duringRth = await decideRthDeployLatchFromEnv({
       RTH_DEPLOY_LATCH_NOW: wednesdayRth.toISOString()
     });
-    expect(blocked.allowed).toBe(false);
+    expect(duringRth).toMatchObject({ allowed: true, reason: "rth-allowed" });
     const evening = await decideRthDeployLatchFromEnv({
       RTH_DEPLOY_LATCH_NOW: wednesdayEvening.toISOString(),
       HOTFIX: "0"
@@ -346,7 +349,7 @@ describe("assert-rth-deploy-latch CLI", () => {
     expect(run.stderr).toContain("image-noop");
   });
 
-  it("exits 2 during RTH and 0 with HOTFIX=1", () => {
+  it("exits 0 during RTH and 0 with HOTFIX=1", () => {
     const run = (env: Record<string, string>) =>
       spawnSync(
         "npx",
@@ -358,15 +361,15 @@ describe("assert-rth-deploy-latch CLI", () => {
         }
       );
 
-    const blocked = run({
+    const duringRth = run({
       RTH_DEPLOY_LATCH_NOW: wednesdayRth.toISOString(),
       HOTFIX: "",
       RTH_DEPLOY_OVERRIDE: "",
       COMMIT_MESSAGE: "docs: no hotfix",
       CHANGED_FILES: "src/lib/strategy.ts"
     });
-    expect(blocked.status).toBe(2);
-    expect(blocked.stderr).toContain("rth-blocked");
+    expect(duringRth.status).toBe(0);
+    expect(duringRth.stdout).toContain("rth-allowed");
 
     const hotfix = run({
       RTH_DEPLOY_LATCH_NOW: wednesdayRth.toISOString(),
@@ -375,17 +378,6 @@ describe("assert-rth-deploy-latch CLI", () => {
     });
     expect(hotfix.status).toBe(0);
     expect(hotfix.stdout).toContain("hotfix");
-  });
-});
-
-describe("rth-deploy-drain.sh", () => {
-  it("fails the scheduled job when Coolify cannot be nudged", () => {
-    const drain = readFileSync(join(repoRoot, "scripts/rth-deploy-drain.sh"), "utf8");
-    expect(drain).toMatch(/could not nudge Coolify/);
-    expect(drain).toMatch(/exit 1/);
-    expect(drain).not.toMatch(/could not nudge Coolify[\s\S]{0,200}exit 0/);
-    expect(drain).toMatch(/COOLIFY_DEPLOY/);
-    expect(drain).toMatch(/\/api\/v1\/deploy\?uuid=/);
   });
 });
 
