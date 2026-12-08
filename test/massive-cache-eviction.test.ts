@@ -5,9 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // BD-07 (ST-4726): groupedBarsCache and newsCache were only ever cleared by the test helper, so each
 // expired entry — a full-market bar array for grouped bars — stayed in memory forever.   A stale
-// hit now deletes the entry and the next call refetches.
+// hit now deletes the entry and the next call refetchlet originalDatabaseUrl: string | undefined;
+let originalMassiveApiKey: string | undefined;
+let originalMassiveRestMax: string | undefined;
 
 beforeEach(async () => {
+  originalDatabaseUrl = process.env.DATABASE_URL;
+  originalMassiveApiKey = process.env.MASSIVE_API_KEY;
+  originalMassiveRestMax = process.env.MASSIVE_REST_MAX_CALLS_PER_MINUTE; => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `massive-cache-bd07-${randomUUID()}.db`)}`;
   process.env.MASSIVE_API_KEY = "massive-bd07-test-key";
   const { clearMassiveRestBudgetForTests, clearMassiveTierClampCacheForTests } = await import(
