@@ -207,7 +207,7 @@ describe("fetchLiveVix", () => {
     vi.unstubAllGlobals();
     if (originalFredApiKey === undefined) delete process.env.FRED_API_KEY;
     else process.env.FRED_API_KEY = originalFredApiKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
-  });
+
   });
 
   /** A 200 whose body stream never emits and errors only when the caller's signal aborts. */
