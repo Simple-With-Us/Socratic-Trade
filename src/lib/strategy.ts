@@ -53,10 +53,7 @@ import { recordRedVetoDecisionRow } from "./red-veto-decision";
 import { computeSignalAttribution, pricePosition52w, SCAN_QUOTES_UNAVAILABLE_CODE } from "./market";
 import { deriveMetrics } from "./derived-metrics";
 import { deriveMacroMetrics } from "./macro-metrics";
-import { co                // No status row here: this symbol never attempted retrieval, and a row would be
-                // counted into ragRetrievalFailureCount as a lookup failure (Kody review of
-                // PR #5556).  Only the per-call deadline below records, as it did before BD-11.
-              } else {puteMarketInternals } from "./market-internals";
+import { computeMarketInternals } from "./market-internals";
 import { getMarketSignals } from "./market-signals";
 import { compactWeeklyScreensForPrompt, weeklyMarketDigestForScan } from "./weekly-market-digest";
 import { fetchMacroData, fetchMacroDataWithLiveVix, fetchLiveVix, pruneMacro, determineMarketRegime, evaluateVolatilityBrake, MARKET_REGIME_LABELS, type MacroData } from "./macro";
