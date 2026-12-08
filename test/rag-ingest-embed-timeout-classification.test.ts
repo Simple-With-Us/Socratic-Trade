@@ -449,7 +449,8 @@ describe("provider error bodies are bounded and scrubbed (BD-03)", () => {
     });
   }
 
-  /** Runs `work` with the provider HTTP lanes open and the push sink mocked, restoring the environment after. *  async function overProviderHttp<T>(work: () => Promise<T>): Promise<T> {
+  /** Runs `work` with the provider HTTP lanes open and the push sink mocked, restoring the environment after. */
+  async function overProviderHttp<T>(work: () => Promise<T>): Promise<T> {
     const env = process.env as { NODE_ENV?: string };
     const previousNodeEnv = env.NODE_ENV;
     const previousSiliconFlowKey = process.env.SILICONFLOW_API_KEY;
