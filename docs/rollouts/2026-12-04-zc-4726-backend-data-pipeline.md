@@ -40,8 +40,9 @@ coordinator reviews, squashes and opens the PR; nothing is pushed from this lane
   live-VIX cases in `test/macro-live-vix.test.ts` (60 s null TTL; ten concurrent misses = one
   cascade).  All five fail against the previous caching.
 - **BD-05** `4c34ff4d5`: the per-cache-active-call `audit("llm_cache_usage", ...)` block
-  (`src/lib/llm-usage.ts`) and its `"llm_cache_usage"` activity-feed exclusion
-  (`src/lib/dashboard-feed.ts`) are removed; cache tokens persist in the migration-99 `llm_usage`
+  (`src/lib/llm-usage.ts`) is removed; the `"llm_cache_usage"` kind stays in the activity
+  feed's `OPS_AUDIT_KINDS` (`src/lib/dashboard-feed.ts`) so the retained historical rows stay
+  excluded from the decisions window; cache tokens persist in the migration-99 `llm_usage`
   columns.  Test: cache-active `recordLlmUsage` writes the columns and zero `llm_cache_usage` audit
   rows (`test/llm-usage-per-account.test.ts`).
 - **BD-06** `4ba5e08db`: six fetch sites keep their abort budget over the body read via a trailing
