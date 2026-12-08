@@ -1015,6 +1015,10 @@ describe("webhook endpoint (POST) — unauth audit budget", () => {
     }
 
     async function runBudgetTest(): Promise<void> {
+      // The aggregate bucket is process-wide and sliding: reset it here so this test measures
+      // its own flood from an empty bucket, not whatever earlier tests left inside the window
+      // (the file-level beforeEach also resets, but the invariant belongs to this test).
+      resetRateLimiter();
       const rejectedRows = () =>
         (getDb().prepare("SELECT COUNT(*) AS count FROM audit_events WHERE kind = 'congress_webhook_rejected'").get() as { count: number }).count;
       const before = rejectedRows();
