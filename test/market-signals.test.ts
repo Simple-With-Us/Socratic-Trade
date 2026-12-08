@@ -1,6 +1,6 @@
-import { describe, it, expect } from "vitest";
-import { parseFamaFrenchDaily, trailingSum } from "../src/lib/market-signals/famafrench";
-import { summarizeCotRow } from "../src/lib/market-signals/cftc";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fetchFamaFrenchFactors, parseFamaFrenchDaily, trailingSum } from "../src/lib/market-signals/famafrench";
+import { fetchCftcSpPositioning, summarizeCotRow } from "../src/lib/market-signals/cftc";
 
 describe("parseFamaFrenchDaily", () => {
   const csv = [
@@ -48,5 +48,69 @@ describe("summarizeCotRow", () => {
     expect(s.commNet).toBe(200000);
     expect(s.openInterest).toBe(2203164);
     expect(s.nonCommNetPctOI).toBe(-9.3); // -205644 / 2203164
+  });
+});
+
+// BD-06 (ST-4726): these lane budgets used to be cancelled after the headers and before the body
+// read, so an upstream that answered and stalled held the body read past any budget.   The
+// budget must now cut off the body too.
+describe("market-signal lane budgets cover the body read (BD-06)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** A 200 whose body stream never emits and errors only when the caller's signal aborts. */
+  function stalledBodyFetch() {
+    return vi.fn((_url: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((resolve) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener(
+              "abort",
+              () => controller.error(init.signal?.reason ?? new Error("aborted")),
+              { once: true }
+            );
+          }
+        });
+        resolve(new Response(body));
+      })
+    );
+  }
+
+  it("CFTC positioning gives up on a stalled body at its 10s budget", async () => {
+    const fetchMock = stalledBodyFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.useFakeTimers();
+
+    const pending = fetchCftcSpPositioning();
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(settled).toBe(false); // still inside the 10s budget
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await pending).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("Fama-French gives up on a stalled zip body at its 12s budget instead of hanging", async () => {
+    const fetchMock = stalledBodyFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.useFakeTimers();
+
+    const pending = fetchFamaFrenchFactors();
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(settled).toBe(false); // first file still inside its 12s budget
+    // The stalled first file resolves the whole fetch empty at its budget (the second file is
+    // only reached on a usable first file).
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await pending).toEqual({});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

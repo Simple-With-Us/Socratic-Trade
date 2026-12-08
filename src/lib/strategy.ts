@@ -2139,8 +2139,10 @@ export async function runStrategyOnce(
                 }
               };
               let chunks: Awaited<ReturnType<typeof retrieveContextDetailed>> = [];
-              if (ragTimedOutThisRun) {
-                ragSkippedAfterTimeout += 1;
+              // The degraded-retrieval fallback and its status row were duplicated verbatim for the
+              // run-level breaker and the per-call deadline (BD-11); one local pair keeps both call
+              // sites identical.
+              const degradedFallbackChunks = async (): Promise<Awaited<ReturnType<typeof retrieveContextDetailed>>> => {
                 if (proposerDossierEnabled()) {
                   const fallbackDossier = await assembleProposerDossier({
                     symbol: sym,
@@ -2151,17 +2153,25 @@ export async function runStrategyOnce(
                     retrieveOptions,
                     retrieve: localFilingsFailover
                   });
-                  chunks = fallbackDossier.chunks;
-                } else {
-                  chunks = await localFilingsFailover(query, sym, limit, userId, retrieveOptions);
+                  return fallbackDossier.chunks;
                 }
+                return localFilingsFailover(query, sym, limit, userId, retrieveOptions);
+              };
+              const recordDegradedRetrievalStatus = (retrieved: Awaited<ReturnType<typeof retrieveContextDetailed>>): void => {
                 if (!ragRetrievalStatusRows.some((row) => row.symbol === normalizeSymbol(sym))) {
                   ragRetrievalStatusRows.push({
                     symbol: normalizeSymbol(sym),
-                    status: chunks.length > 0 ? "degraded" : "lookup_failed",
+                    status: retrieved.length > 0 ? "degraded" : "lookup_failed",
                     reason: STRATEGY_RAG_RETRIEVAL_TIMEOUT_MESSAGE
                   });
                 }
+              };
+              if (ragTimedOutThisRun) {
+                ragSkippedAfterTimeout += 1;
+                chunks = await degradedFallbackChunks();
+                // No status row here: this symbol never attempted retrieval, and a row would be
+                // counted into ragRetrievalFailureCount as a lookup failure (Kody review of
+                // PR #5556).  Only the per-call deadline below records, as it did before BD-11.
               } else {
                 let timedOutThisCall = false;
                 chunks = await withStrategyRagRetrievalDeadline(async (signal) => {
@@ -2207,27 +2217,8 @@ export async function runStrategyOnce(
                   return [];
                 });
                 if (timedOutThisCall) {
-                  if (proposerDossierEnabled()) {
-                    const fallbackDossier = await assembleProposerDossier({
-                      symbol: sym,
-                      depth: isDeep ? "deep" : "scout",
-                      query,
-                      userId,
-                      limit,
-                      retrieveOptions,
-                      retrieve: localFilingsFailover
-                    });
-                    chunks = fallbackDossier.chunks;
-                  } else {
-                    chunks = await localFilingsFailover(query, sym, limit, userId, retrieveOptions);
-                  }
-                  if (!ragRetrievalStatusRows.some((row) => row.symbol === normalizeSymbol(sym))) {
-                    ragRetrievalStatusRows.push({
-                      symbol: normalizeSymbol(sym),
-                      status: chunks.length > 0 ? "degraded" : "lookup_failed",
-                      reason: STRATEGY_RAG_RETRIEVAL_TIMEOUT_MESSAGE
-                    });
-                  }
+                  chunks = await degradedFallbackChunks();
+                  recordDegradedRetrievalStatus(chunks);
                 } else {
                   consecutiveExternalRagTimeouts = 0;
                 }

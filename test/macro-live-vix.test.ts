@@ -134,6 +134,149 @@ describe("fetchLiveVix", () => {
     await fetchLiveVix(now + 11 * 60_000); // past the 10 min TTL
     expect(fetch).toHaveBeenCalledTimes(2); // 2 passes * 1 request (short-circuited on Yahoo hit)
   });
+
+  it("logs a thrown vix-fred error with the key-shaped parameter redacted (BD-03)", async () => {
+    const originalFredApiKey = process.env.FRED_API_KEY;
+    process.env.FRED_API_KEY = "fred-secret-test-key";
+    // The keyless lanes answer with an error status, so the cascade reaches the FRED lane, whose
+    // request throws an error that quotes its URL.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.includes("api.stlouisfed.org")) {
+          throw new Error(`request failed for ${url}`);
+        }
+        return { ok: false, status: 500, text: async () => "", json: async () => ({}) };
+      })
+    );
+    try {
+      const { fetchLiveVix } = await import("../src/lib/macro");
+      expect((await fetchLiveVix()).vix).toBeNull();
+
+      const { getDb } = await import("../src/lib/db");
+      const rows = getDb()
+        .prepare("SELECT error_text FROM api_health_log WHERE service = 'vix-fred' AND ok = 0")
+        .all() as Array<{ error_text: string }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_text).toBe(
+        "request failed for https://api.stlouisfed.org/fred/series/observations?series_id=VIXCLS&limit=1&sort_order=desc&api_key=***&file_type=json"
+      );
+      expect(rows[0]!.error_text).not.toContain("fred-secret-test-key");
+    } finally {
+      if (originalFredApiKey === undefined) delete process.env.FRED_API_KEY;
+      else process.env.FRED_API_KEY = originalFredApiKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
+    }
+  });
+
+  it("caches a failed reading for only a minute, not the full TTL (BD-04)", async () => {
+    stubFetch({ yahooVix: null });
+    const { fetchLiveVix } = await import("../src/lib/macro");
+    const now = Date.now();
+    await fetchLiveVix(now);
+    const oneCascade = (fetch as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(oneCascade).toBeGreaterThan(0);
+
+    // Half a minute later the miss is still served without a new cascade...
+    const warm = await fetchLiveVix(now + 30_000);
+    expect(warm.vix).toBeNull();
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(oneCascade);
+    // ...but a minute after the failure the next caller retries the lanes.
+    const retried = await fetchLiveVix(now + 61_000);
+    expect(retried.vix).toBeNull();
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(oneCascade * 2);
+  });
+
+  it("ten concurrent misses share one cascade (BD-04)", async () => {
+    stubFetch({ yahooVix: null });
+    const { fetchLiveVix } = await import("../src/lib/macro");
+    const now = Date.now();
+    await fetchLiveVix(now);
+    const oneCascade = (fetch as ReturnType<typeof vi.fn>).mock.calls.length;
+
+    const results = await Promise.all(Array.from({ length: 10 }, () => fetchLiveVix(now + 11 * 60_000)));
+    expect(new Set(results).size).toBe(1);
+    expect((fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(oneCascade * 2);
+  });
+});
+
+// BD-06 (ST-4726): the VIX lane and FRED series budgets used to be cancelled after the headers and
+// before the body read, so an upstream that answered and stalled held the read past any budget.
+describe("macro lane budgets cover the body read (BD-06)", () => {
+  let originalFredApiKey: string | undefined;
+  beforeEach(() => {
+    originalFredApiKey = process.env.FRED_API_KEY;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    if (originalFredApiKey === undefined) delete process.env.FRED_API_KEY;
+    else process.env.FRED_API_KEY = originalFredApiKey; // scan:allow(restore of the test-fixture value this file overwrote; no real credential)
+  });
+
+  /** A 200 whose body stream never emits and errors only when the caller's signal aborts. */
+  function stalledBodyFetch() {
+    return vi.fn((_url: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((resolve) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener(
+              "abort",
+              () => controller.error(init.signal?.reason ?? new Error("aborted")),
+              { once: true }
+            );
+          }
+        });
+        resolve(new Response(body));
+      })
+    );
+  }
+
+  it("fetchKeylessVix returns null once each stalled lane hits its budget instead of hanging", async () => {
+    const fetchMock = stalledBodyFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.useFakeTimers();
+    const { fetchKeylessVix } = await import("../src/lib/macro");
+
+    const pending = fetchKeylessVix();
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    // Three keyless lanes, 6s each, run in sequence; advance until the cascade settles.
+    for (let step = 0; step < 10 && !settled; step++) {
+      await vi.advanceTimersByTimeAsync(6_000);
+    }
+    expect(await pending).toBeNull();
+    expect(settled).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("fetchMacroData returns its blank snapshot when every FRED body stalls at the series budget", async () => {
+    process.env.FRED_API_KEY = "env-key-bd06-stall";
+    const fetchMock = stalledBodyFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.useFakeTimers();
+    const { fetchMacroData, clearMacroCacheForTests } = await import("../src/lib/macro");
+    const { resetApiCircuitBreaker } = await import("../src/lib/api-circuit-breaker");
+    resetApiCircuitBreaker();
+    clearMacroCacheForTests();
+
+    const pending = fetchMacroData("bd06-stall-user");
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    // 19 series at 5s run in parallel; the VIX-only fallback lanes start their own 6s budgets
+    // only after the series reads lapse, so advance until the snapshot settles.
+    for (let step = 0; step < 20 && !settled; step++) {
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    const result = await pending;
+    expect(settled).toBe(true);
+    expect(result.asOf).toBe("unavailable");
+    expect(result.fredSourced).toBe(false);
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(0);
+  });
 });
 
 describe("fetchMacroDataWithLiveVix", () => {

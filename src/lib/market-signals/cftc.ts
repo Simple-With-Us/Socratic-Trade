@@ -56,13 +56,15 @@ export async function fetchCftcSpPositioning(appToken?: string): Promise<CotSumm
       signal: controller.signal,
       headers: appToken ? { "X-App-Token": appToken } : undefined
     });
-    clearTimeout(timeout);
     if (!res.ok) return undefined;
     const rows = (await res.json()) as Array<Record<string, unknown>>;
     if (!Array.isArray(rows) || rows.length === 0) return undefined;
     return summarizeCotRow(rows[0]);
   } catch {
-    clearTimeout(timeout);
     return undefined;
+  } finally {
+    // The budget covers the body read too: a server that answers and then stalls cannot hold
+    // res.json() past the timeout (BD-06).
+    clearTimeout(timeout);
   }
 }

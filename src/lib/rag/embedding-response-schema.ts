@@ -49,3 +49,30 @@ export const SiliconFlowEmbedSchema = z
       .optional()
   })
   .passthrough();
+/**
+ * OpenRouter/SiliconFlow rerank JSON at the HTTP boundary (rule 22: strip, no passthrough).
+ *
+ * The fusion code reads only `index` and the relevance score from each item, so the item
+ * schema keeps exactly those.  Either envelope key is accepted (`results` for OpenRouter,
+ * `data` for SiliconFlow), and at least one of them must carry an array, matching the
+ * contract the fusion code has always assumed.
+ */
+export const RerankResultItemSchema = z
+  .object({
+    index: z.number().optional(),
+    relevance_score: z.number().optional(),
+    relevanceScore: z.number().optional()
+  })
+  .strip();
+
+export const RerankResponseBodySchema = z
+  .object({
+    results: z.array(RerankResultItemSchema).optional(),
+    data: z.array(RerankResultItemSchema).optional()
+  })
+  .strip()
+  .refine((body) => Array.isArray(body.results ?? body.data), {
+    message: "rerank response carries neither a results nor a data array"
+  });
+
+export type RerankResponseBody = z.infer<typeof RerankResponseBodySchema>;

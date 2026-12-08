@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RAG_QUERY_IO_DEADLINE_MS } from "../src/lib/rag-retrieval-deadline";
 
 process.env.DATABASE_URL = `file:${join(tmpdir(), `socratic-vector-retrieval-${randomUUID()}.db`)}`;
 
@@ -233,6 +234,133 @@ describe("rerankMatches", () => {
     const voyage = fakeVoyage(() => ({ data: [{ index: 1 }, { index: 0 }] }));
     const out = await rerankMatches(voyage, "q", matches, 2);
     expect(matchToChunk(out[0]).relevanceScore).toBeUndefined();
+  });
+});
+
+// BD-01 (ST-4726): the rerank HTTP call passed no signal and had no timeout, so a stalled provider held a chat turn or
+// an audit job for undici's default timeouts on each of up to three attempts, and a strategy run that had already fallen
+// back kept retrying and then metered a result nobody reads.
+describe("rerankMatches HTTP deadline and caller abort (BD-01)", () => {
+  const env = process.env as { NODE_ENV?: string };
+
+  /** A provider that accepts the request and never answers: like the real fetch, it settles only when its signal aborts. */
+  function stalledRerankFetch() {
+    return vi.fn((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+    }));
+  }
+
+  /** Runs `work` with the rerank HTTP lane open (it is skipped under NODE_ENV=test), restoring the environment after. */
+  async function overRerankHttp<T>(work: (rerank: (signal?: AbortSignal) => Promise<Array<{ id: string }>>) => Promise<T>): Promise<T> {
+    const previousNodeEnv = env.NODE_ENV;
+    const previousOpenRouterKey = process.env.OPENROUTER_API_KEY;
+    env.NODE_ENV = "development";
+    process.env.OPENROUTER_API_KEY = "sk-or-test-not-mock";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const { upsertUserApiKey } = await import("../src/lib/db");
+      upsertUserApiKey("local", "openrouter", "sk-or-test-not-mock", "test fixture");
+      const matches = [m("a", "alpha", 0.9), m("b", "beta", 0.8)];
+      return await work((signal) => rerankMatches({}, "q", matches, 2, "local", "env", signal));
+    } finally {
+      warn.mockRestore();
+      if (previousOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = previousOpenRouterKey;
+      env.NODE_ENV = previousNodeEnv;
+    }
+  }
+
+  it("gives up on a stalled reranker at RAG_QUERY_IO_DEADLINE_MS and returns the fused order without a retry", async () => {
+    await overRerankHttp(async (rerank) => {
+      const fetchMock = stalledRerankFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      vi.useFakeTimers();
+      try {
+        let outcome: Array<{ id: string }> | undefined;
+        const pending = rerank().then((out: Array<{ id: string }>) => { outcome = out; return out; });
+        await vi.advanceTimersByTimeAsync(RAG_QUERY_IO_DEADLINE_MS - 1);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        // The attempt carries its own abort signal, and one millisecond before the deadline it is still waiting.
+        expect(fetchMock.mock.calls[0]![1]?.signal).toBeInstanceOf(AbortSignal);
+        expect(outcome).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(outcome).toBeDefined();
+        expect(outcome!.map((x) => x.id)).toEqual(["a", "b"]);
+        await pending;
+        // A provider timeout ends the call: the loop starts no second attempt.
+        await vi.advanceTimersByTimeAsync(RAG_QUERY_IO_DEADLINE_MS * 2);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
+  it("returns the fused order without calling fetch when the caller already aborted", async () => {
+    await overRerankHttp(async (rerank) => {
+      const fetchMock = stalledRerankFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const caller = new AbortController();
+      caller.abort(new Error("strategy RAG retrieval timed out"));
+      try {
+        const out = await rerank(caller.signal);
+        expect(out.map((x) => x.id)).toEqual(["a", "b"]);
+        expect(fetchMock).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
+  it("abandons a stalled attempt as soon as the caller aborts, well before the per-attempt deadline", async () => {
+    await overRerankHttp(async (rerank) => {
+      const fetchMock = stalledRerankFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      vi.useFakeTimers();
+      const caller = new AbortController();
+      try {
+        let outcome: Array<{ id: string }> | undefined;
+        const pending = rerank(caller.signal).then((out: Array<{ id: string }>) => { outcome = out; return out; });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        caller.abort(new Error("strategy RAG retrieval timed out"));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(outcome).toBeDefined();
+        expect(outcome!.map((x) => x.id)).toEqual(["a", "b"]);
+        await pending;
+        // The abandoned loop must not retry or meter anything for a caller that moved on.
+        await vi.advanceTimersByTimeAsync(RAG_QUERY_IO_DEADLINE_MS * 2);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
+  it("skips the retry that follows a 503 when the caller aborts during the backoff", async () => {
+    await overRerankHttp(async (rerank) => {
+      const fetchMock = vi.fn(() => Promise.resolve(new Response("upstream unavailable", { status: 503 })));
+      vi.stubGlobal("fetch", fetchMock);
+      vi.useFakeTimers();
+      const caller = new AbortController();
+      try {
+        let outcome: Array<{ id: string }> | undefined;
+        const pending = rerank(caller.signal).then((out: Array<{ id: string }>) => { outcome = out; return out; });
+        // The first 503 schedules a one-second backoff; abort halfway through it.
+        await vi.advanceTimersByTimeAsync(500);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        caller.abort(new Error("strategy RAG retrieval timed out"));
+        await vi.advanceTimersByTimeAsync(RAG_QUERY_IO_DEADLINE_MS * 2);
+        expect(outcome).toBeDefined();
+        expect(outcome!.map((x) => x.id)).toEqual(["a", "b"]);
+        await pending;
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });
 

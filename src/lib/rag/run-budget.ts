@@ -4,8 +4,9 @@
  * Rerank is on by default and the strategy scan fans out per candidate symbol; on a large
  * universe (especially with a paid Voyage key and VECTOR_EMBED_BATCH_DELAY_MS=0) this is an
  * effectively unbounded embed+rerank+query volume per process. This module implements a
- * default-off, VERY-HIGH-ceiling rolling-window counter of retrieval "operations" (embed/rerank
- * calls tallied via `recordRagOperation`). Deliberately process-global (not threaded through
+ * default-ON (owner enablement 2026-07-24), VERY-HIGH-ceiling rolling-window counter of
+ * retrieval "operations" (embed/rerank calls tallied via `recordRagOperation`). Deliberately
+ * process-global (not threaded through
  * every call signature via a `runId`) — a per-run accounting scheme is a natural follow-up once
  * R5 telemetry shows a real, specific cost problem worth the wiring cost.
  *
@@ -14,8 +15,8 @@
  * recall, and emits exactly one audit row per trip (not one per call, which would itself be a
  * cost/log-volume problem under sustained load).
  *
- * Default OFF via RAG_RUN_BUDGET_ENABLED — when off, `shouldDegradeForBudget()` always returns
- * false and `recordRagOperation()` is a no-op, so default retrieval is completely unaffected.
+ * Default ON via RAG_RUN_BUDGET_ENABLED — set it off and `shouldDegradeForBudget()` always
+ * returns false and `recordRagOperation()` is a no-op, so retrieval is completely unaffected.
  */
 
 import { audit } from "../db";
@@ -63,15 +64,23 @@ function windowMs(userId?: string): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_WINDOW_MS;
 }
 
-// Rolling-window operation timestamps. Process-global by design (see module doc).
-let opTimestamps: number[] = [];
-let hasAuditedTrip = false;
+declare global {
+  // eslint-disable-next-line no-var
+  var __ragRunBudgetState: { opTimestamps: number[]; hasAuditedTrip: boolean } | undefined;
+}
+
+// Rolling-window operation timestamps. Process-global by design (see module doc) and pinned on
+// globalThis, so duplicate Next.js bundle copies of this module share one counter and one trip
+// flag instead of enforcing divergent ceilings (Kody review of PR #5556).
+const runBudgetState =
+  globalThis.__ragRunBudgetState ??
+  (globalThis.__ragRunBudgetState = { opTimestamps: [], hasAuditedTrip: false });
 
 /** Prune timestamps outside the current rolling window. */
 function pruneWindow(now: number, userId?: string): void {
   const cutoff = now - windowMs(userId);
-  if (opTimestamps.length === 0 || opTimestamps[0]! >= cutoff) return;
-  opTimestamps = opTimestamps.filter((t) => t >= cutoff);
+  if (runBudgetState.opTimestamps.length === 0 || runBudgetState.opTimestamps[0]! >= cutoff) return;
+  runBudgetState.opTimestamps = runBudgetState.opTimestamps.filter((t) => t >= cutoff);
 }
 
 /**
@@ -81,7 +90,7 @@ function pruneWindow(now: number, userId?: string): void {
 export function recordRagOperation(now: number = Date.now(), userId?: string): void {
   if (!runBudgetEnabled(userId)) return;
   pruneWindow(now, userId);
-  opTimestamps.push(now);
+  runBudgetState.opTimestamps.push(now);
 }
 
 /**
@@ -93,13 +102,13 @@ export function recordRagOperation(now: number = Date.now(), userId?: string): v
 export function shouldDegradeForBudget(now: number = Date.now(), userId?: string): boolean {
   if (!runBudgetEnabled(userId)) return false;
   pruneWindow(now, userId);
-  const tripped = opTimestamps.length >= ceiling(userId);
-  if (tripped && !hasAuditedTrip) {
-    hasAuditedTrip = true;
+  const tripped = runBudgetState.opTimestamps.length >= ceiling(userId);
+  if (tripped && !runBudgetState.hasAuditedTrip) {
+    runBudgetState.hasAuditedTrip = true;
     try {
       audit(
         "rag_run_budget_tripped",
-        { ceiling: ceiling(userId), windowMs: windowMs(userId), count: opTimestamps.length },
+        { ceiling: ceiling(userId), windowMs: windowMs(userId), count: runBudgetState.opTimestamps.length },
         userId ?? "local"
       );
     } catch {
@@ -111,6 +120,6 @@ export function shouldDegradeForBudget(now: number = Date.now(), userId?: string
 
 /** Test-only: reset the rolling-window state so tests don't leak counters across cases/files. */
 export function resetRunBudget(): void {
-  opTimestamps = [];
-  hasAuditedTrip = false;
+  runBudgetState.opTimestamps = [];
+  runBudgetState.hasAuditedTrip = false;
 }

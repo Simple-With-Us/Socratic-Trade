@@ -2,7 +2,7 @@
 // Never truncate a full-body commit — producers pass a capped signal slice.
 
 import type { VectorStoreLeaseGuard } from "../vector-db";
-import { chunkDocument, type ChunkInput, type DocumentChunk } from "./chunk";
+import type { ChunkInput, DocumentChunk } from "./chunk";
 import {
   groupChunksByItemCode,
   sectionDocumentKey,
@@ -106,6 +106,3 @@ export async function storeSignalSectionDocuments(
   return result;
 }
 
-export function chunkDocumentForLocalComplete(doc: ChunkInput): DocumentChunk[] {
-  return chunkDocument(doc, {});
-}

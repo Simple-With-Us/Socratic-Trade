@@ -666,10 +666,13 @@ export const OPS_AUDIT_KINDS = new Set([
   "notify.sent",
   "notify.error",
   "notification.delivery",
+  // llm_cache_usage writes stopped (BD-05), but the kind stays listed: audit rows are retained
+  // forever, and dropping the kind un-excluded a lifetime of historical cache rows into the
+  // newest-100 decisions window (Kody review of PR #5556).
+  "llm_cache_usage",
   "due_jobs_intraday_sample_drain",
   "vector_store",
   "recoverable_issue",
-  "llm_cache_usage",
   // Corpus ingest/embed receipts (#2553a): a 10-K backlog drain used to open TODAY with ~30
   // "Sec filing ingest" cards plus per-cycle "Disclosure rag embed" rows before any trading
   // event. None of these carry a runId/proposalId, so each rendered as its own standalone card

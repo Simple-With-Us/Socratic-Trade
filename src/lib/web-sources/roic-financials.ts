@@ -5,12 +5,7 @@
 // and formats structured financial summaries for strategy reasoning and RAG vector store ingestion.
 
 import "server-only";
-import { CircuitOpenError, isPaidQuoteBreakerCooling } from "../api-circuit-breaker";
-import { apiKeyFingerprint, fetchWithRetry } from "../data-providers";
-import { resolveApiKeyWithSource } from "../db-api-keys";
 import { normalizeSymbol } from "../money";
-
-const ROIC_BASE = "https://api.roic.ai/v2";
 
 export interface AnnualFinancialRow {
   year: number;
@@ -147,32 +142,6 @@ export function parseRoicFinancialStatements(json: unknown, symbol: string): Mul
     ...(latestRoic !== undefined && { latestRoic: Math.round(latestRoic * 100) / 100 }),
     ...(latestFcfConversion !== undefined && { latestFcfConversion: Math.round(latestFcfConversion * 100) / 100 })
   };
-}
-
-export async function fetchRoicFinancials(symbol: string, userId?: string): Promise<MultiYearFinancialMetrics | null> {
-  const normSymbol = normalizeSymbol(symbol);
-  if (!normSymbol) return null;
-
-  const keyInfo = resolveApiKeyWithSource("roic", userId);
-  if (!keyInfo.key) return null;
-
-  const url = `${ROIC_BASE}/financials/${encodeURIComponent(normSymbol)}?apikey=${encodeURIComponent(keyInfo.key)}`;
-  const credKey = await apiKeyFingerprint(keyInfo.key);
-  if (isPaidQuoteBreakerCooling("roic", keyInfo.source, Date.now(), credKey)) return null;
-  try {
-    const res = await fetchWithRetry(
-      url,
-      {},
-      { service: "roic", keySource: keyInfo.source, credentialId: credKey, userId, suppressHealthStatuses: [402, 404, 429] }
-    );
-    if (!res || !res.ok) return null;
-    const json = await res.json();
-    return parseRoicFinancialStatements(json, normSymbol);
-  } catch (err) {
-    if (err instanceof CircuitOpenError) return null;
-    console.warn(`[roic-financials] failed to fetch financials for ${normSymbol}:`, err);
-    return null;
-  }
 }
 
 export function formatMultiYearFinancialDoc(metrics: MultiYearFinancialMetrics): string {

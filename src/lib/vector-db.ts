@@ -75,7 +75,11 @@ import {
   noteEmbedProviderSuccess,
   setCachedContentEmbedding
 } from "./rag/embed-resilience";
-import { parseProviderEmbeddingResponse, SiliconFlowEmbedSchema } from "./rag/embedding-response-schema";
+import {
+  parseProviderEmbeddingResponse,
+  RerankResponseBodySchema,
+  SiliconFlowEmbedSchema
+} from "./rag/embedding-response-schema";
 import { recordRagOperation, shouldDegradeForBudget } from "./rag/run-budget";
 import { auditRagIngestPointsGateSkip, estimateRagDispatchCost, getRagUsageSummary, hasRagIngestPointsBudget, hashQuery, meterEmbed, meterPineconeQuery, meterPineconeUpsert, meterRerank, ragIngestPointsBudgetDeferUntil, ragIngestTextBudgetDeferUntil, ragMaxDailyIngestPoints, recordRetrievalQuality, retrievalTelemetryEnabled, usedIngestEmbedWindowsLast24h, usedRagUpsertPointsLast24h, type RagEmbedRerankProvider } from "./rag-metering";
 import { selectIngestBudgetTexts } from "./rag/ingest-budget";
@@ -99,6 +103,7 @@ import {
 } from "./rag/retrieval-pressure";
 import { pineconeMonthToDateWriteUnits } from "./pinecone-monthly-pace";
 import { selectItemsWithinWriteBudget } from "./pinecone-write-budget";
+import { scrubProviderErrorText } from "./provider-rate-limit";
 import { pineconeTrialState } from "./pinecone-trial-window";
 import { candidatePoolPersistEnabled, recordCandidatePool, candidatePoolFullPersistEnabled, recordCandidatePoolFull, type CandidateDisposition } from "./rag/candidate-pool";
 import { isOverLlmBudget } from "./llm-budget";
@@ -714,11 +719,6 @@ function setCachedDocumentEmbedding(input: string, embedding: number[], userId: 
     if (oldest === undefined) break;
     documentEmbeddingCache.delete(oldest);
   }
-}
-
-/** Test-only cache reset; production callers never need to clear exact document vectors manually. */
-export function clearDocumentEmbeddingCacheForTest(): void {
-  documentEmbeddingCache.clear();
 }
 
 const indexInitPromises = new Map<string, Promise<void>>();
@@ -1905,6 +1905,9 @@ async function alertRagConnectionFailure(
   try {
     const assertActive = leaseGuard ? () => assertVectorStoreLease(leaseGuard) : undefined;
     assertVectorStoreLease(leaseGuard);
+    // Everything below logs, pushes and stores this text, so it is bounded here as well as in
+    // withRagApiHealth, which also calls this function with text it already bounded.
+    message = ragErrorTextForHealth(message);
     // A strategy-run deadline is the caller giving up. It is not an OpenRouter or Qdrant outage,
     // so it must not page "connection failed" or stamp failureClass hard.
     if (isStrategyRagRetrievalTimeout(rawError) || isStrategyRagRetrievalTimeout(message)) {
@@ -1921,9 +1924,10 @@ async function alertRagConnectionFailure(
     // ST-4607 covered ingest ("embed documents").  ST-4673 adds retrieval ("embed query"), which
     // still paged as a hard "OpenRouter embed connection failed" (SOCRATIC-TRADE-1X) before the
     // SiliconFlow query rescue even ran.  Failures that carry an HTTP status are not timeouts and
-    // keep the hard path below.
+    // keep the hard path below.  "rerank" joins them: its per-attempt deadline (BD-01) reports the
+    // same provider-timeout shape, which must not page hard either.
     const embedProviderTimeout =
-      (operation === "embed documents" || operation === "embed query")
+      (operation === "embed documents" || operation === "embed query" || operation === "rerank")
       && (isRagEmbedProviderTimeout(rawError) || isRagEmbedProviderTimeoutText(message));
     if (embedProviderTimeout) {
       await reportRagEmbedDocumentsTimeout(rawError ?? message, {
@@ -2366,7 +2370,12 @@ async function withRagApiHealth<T>(
     // it to VectorStoreLeaseLostError and must not emit health failures/alerts for the successor's
     // operation.
     assertVectorStoreLease(leaseGuard);
-    const rawMessage = ragErrorMessage(error);
+    // Bounded and scrubbed once here: every store, alert and push below uses this text.  The
+    // failure classifiers below read the FULL scrubbed text instead: a marker past the 500-char
+    // cut (a provider-timeout phrase, a 429/quota marker) must still classify correctly, and
+    // only the stored/pushed text is bounded (Kody review of PR #5556).
+    const fullMessage = scrubProviderErrorText(ragErrorMessage(error));
+    const rawMessage = ragErrorTextForHealth(ragErrorMessage(error));
     const message = `${operation}: ${rawMessage}`;
     // A LOCAL SQLite failure ("database is locked", "no such table") is not provider evidence.
     // This wrapper spans the whole durable dispatch cycle — reserve -> mark started -> provider
@@ -2412,18 +2421,18 @@ async function withRagApiHealth<T>(
     // never paints hard red STOPPED) and trips the WU breaker instead of the generic hourly
     // "Pinecone connection failed" alert — one storage_warning notification per episode, and the
     // early write-gate in storeContexts/storeDocument stops the paid re-embed churn.
-    const wuExhausted = service === "pinecone" && isPineconeWuExhaustedError(rawMessage);
-    const limitStatus = ragLimitStatus(rawMessage);
+    const wuExhausted = service === "pinecone" && isPineconeWuExhaustedError(fullMessage);
+    const limitStatus = ragLimitStatus(fullMessage);
     const isTransient = limitStatus === "transient";
     const retrievalTimeout = isStrategyRagRetrievalTimeout(error);
     // Same predicate as alertRagConnectionFailure (ST-4673): query and document embed timeouts are
     // provider slowness, so the health row is soft for both and never counts toward a STOPPED streak.
     const embedProviderTimeout =
-      (operation === "embed documents" || operation === "embed query")
-      && (isRagEmbedProviderTimeout(error) || isRagEmbedProviderTimeoutText(rawMessage));
+      (operation === "embed documents" || operation === "embed query" || operation === "rerank")
+      && (isRagEmbedProviderTimeout(error) || isRagEmbedProviderTimeoutText(fullMessage));
     // A bare TimeoutError/AbortError carries no timeout text.  Stamp the marker into the row so
     // embedDocumentsTimeoutStreakStartedMs still sees the streak and can escalate it after the window.
-    const errorText = embedProviderTimeout && !isRagEmbedProviderTimeoutText(rawMessage)
+    const errorText = embedProviderTimeout && !isRagEmbedProviderTimeoutText(fullMessage)
       ? `${operation}: ${RAG_EMBED_PROVIDER_TIMEOUT_MESSAGE} (${rawMessage})`
       : message;
     assertVectorStoreLease(leaseGuard);
@@ -3093,6 +3102,72 @@ export class HttpProviderError extends Error {
   }
 }
 
+/**
+ * A provider error body is read only up to a fixed byte cap: `summarizeProviderBody` keeps
+ * a 300-character head, so buffering a multi-megabyte error page whole just to cut it
+ * would let a failing provider set this process's per-failure memory cost (Kody review
+ * of PR #5556).  The cap leaves ample room for the kept head under any encoding.
+ */
+const PROVIDER_ERROR_BODY_READ_MAX_BYTES = 8192;
+async function readProviderErrorBody(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return response.text();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        total += value.byteLength;
+        if (total >= PROVIDER_ERROR_BODY_READ_MAX_BYTES) break;
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => undefined);
+  }
+  const merged = new Uint8Array(Math.min(total, PROVIDER_ERROR_BODY_READ_MAX_BYTES));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const take = Math.min(chunk.byteLength, merged.byteLength - offset);
+    if (take <= 0) break;
+    merged.set(chunk.subarray(0, take), offset);
+    offset += take;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+/**
+ * The status and the start of a provider's error body, scrubbed of key material.   The health
+ * log stores this text verbatim and the lifetime `api_health_error_patterns` row fingerprints all of
+ * it, while a provider can answer with an HTML error page of any size or echo the caller's key, so
+ * the body is cut at construction.   Scrubbing runs before the cut, so a key split by the limit
+ * is still redacted whole.   The `Embedding|Rerank API failed ...: <status>` shape is unchanged,
+ * because the failure classifiers read it.
+ */
+const RAG_PROVIDER_ERROR_BODY_CHARS = 300;
+function summarizeProviderBody(status: number, body: string, secret: string | undefined): string {
+  const scrubbed = scrubProviderErrorText(body, secret);
+  const head =
+    scrubbed.length > RAG_PROVIDER_ERROR_BODY_CHARS
+      ? `${scrubbed.slice(0, RAG_PROVIDER_ERROR_BODY_CHARS)}...`
+      : scrubbed;
+  return `${status} ${head}`;
+}
+
+/**
+ * Failure text as the health log, alerts and Sentry receive it: scrubbed of key material and cut to
+ * `RAG_ERROR_TEXT_MAX_CHARS` characters, for the same reason as `summarizeProviderBody`.   Only a
+ * key-shaped query parameter is redacted here; a lane's own key value is redacted where the lane
+ * builds its message.
+ */
+const RAG_ERROR_TEXT_MAX_CHARS = 500;
+function ragErrorTextForHealth(message: string): string {
+  const scrubbed = scrubProviderErrorText(message);
+  return scrubbed.length > RAG_ERROR_TEXT_MAX_CHARS ? `${scrubbed.slice(0, RAG_ERROR_TEXT_MAX_CHARS)}...` : scrubbed;
+}
+
 export function retryAfterMs(error: unknown, attempt: number): number {
   const headers =
     (error as { headers?: { get?: (name: string) => string | null } })?.headers ??
@@ -3234,9 +3309,9 @@ async function embedWithRetry(
               { operation: "embeddings", model: modelName, system: isOpenRouter ? "openrouter" : "siliconflow" }
             );
             if (!response.ok) {
-              const body = await response.text();
+              const body = await readProviderErrorBody(response);
               throw new HttpProviderError(
-                `Embedding API failed (isOpenRouter=${isOpenRouter}): ${response.status} ${body}`,
+                `Embedding API failed (isOpenRouter=${isOpenRouter}): ${summarizeProviderBody(response.status, body, apiKey)}`,
                 response.status,
                 response.headers
               );
@@ -3487,6 +3562,10 @@ async function embedDocumentsWithRetry(
  * distinct from the Pinecone cosine `score`) attached as `_rerankScore` — a non-enumerable-ish
  * plain field on a shallow copy of the match, so callers that only read `.score`/`.metadata` are
  * unaffected. `matchToChunk` reads `_rerankScore` into `RetrievedChunk.relevanceScore`.
+ *
+ * Each HTTP attempt is bounded by `RAG_QUERY_IO_DEADLINE_MS` and follows the caller's `signal`.   A stalled reranker,
+ * or a caller that already moved on (the strategy retrieval deadline), gets the fused order back instead of holding the
+ * retrieval for undici's default timeouts across up to three attempts.
  */
 export async function rerankMatches(
   voyage: any,
@@ -3494,10 +3573,13 @@ export async function rerankMatches(
   matches: any[],
   topK: number,
   userId: string = "local",
-  source: ApiKeySource = "env"
+  source: ApiKeySource = "env",
+  signal?: AbortSignal
 ): Promise<any[]> {
   if (matches.length <= 1) return matches;
   const rerankableMatches = matches.slice(0, RERANK_MAX_DOCUMENTS);
+  // A caller that already moved on gets the fused order without another provider call.
+  if (signal?.aborted) return rerankableMatches;
   const documents = rerankableMatches.map((m) => {
     const t = (m?.metadata as Record<string, unknown> | undefined)?.text;
     return typeof t === "string" ? t : "";
@@ -3569,16 +3651,20 @@ export async function rerankMatches(
         }
         const maxAttempts = 3;
         for (let attempt = 0; ; attempt++) {
+          // Per-attempt abort, as the embed path uses it: the caller signal still wins, the timer is unref'd, and the
+          // finally below drops it once this attempt settles.   A timeout is not retried (see the catch below).
+          const attemptAbort = createEmbedAttemptAbort(signal, RAG_QUERY_IO_DEADLINE_MS);
           try {
             const response = await fetch(url, {
               method: "POST",
               headers: rerankHeaders,
-              body: JSON.stringify(rerankBody)
+              body: JSON.stringify(rerankBody),
+              signal: attemptAbort.signal
             });
             if (!response.ok) {
-              const body = await response.text();
+              const body = await readProviderErrorBody(response);
               const err = new HttpProviderError(
-                `Rerank API failed (isOpenRouter=${isOpenRouter}): ${response.status} ${body}`,
+                `Rerank API failed (isOpenRouter=${isOpenRouter}): ${summarizeProviderBody(response.status, body, apiKey)}`,
                 response.status,
                 response.headers
               );
@@ -3587,23 +3673,41 @@ export async function rerankMatches(
                 console.warn(
                   `[vector-db] Rerank ${isRateLimitError(err) ? "rate limited" : `HTTP ${response.status}`}; retrying in ${Math.round(delay / 1000)}s.`
                 );
-                await sleep(delay);
+                await sleep(delay, signal);
                 continue;
               }
               throw err;
             }
-            return await response.json();
+            const parsedBody: unknown = await response.json();
+            // The provider body is third-party input: parse it with the rerank envelope
+            // schema before the fusion logic reads it as typed results, and fail through
+            // the provider error path when it is malformed (Kody review of PR #5556).
+            const parsed = RerankResponseBodySchema.safeParse(parsedBody);
+            if (!parsed.success) {
+              throw new HttpProviderError(
+                `Rerank API returned a malformed response (isOpenRouter=${isOpenRouter})`,
+                response.status,
+                response.headers
+              );
+            }
+            return parsed.data;
           } catch (error) {
+            // The caller moved on: surface its own reason (the strategy deadline), not the abort it caused.
+            if (signal?.aborted) {
+              throw signal.reason instanceof Error ? signal.reason : error;
+            }
             if (attempt < maxAttempts - 1 && (isRateLimitError(error) || isTransientNetworkError(error))) {
               const isRate = isRateLimitError(error);
               const delay = isRate ? retryAfterMs(error, attempt) : Math.min(1000 * Math.pow(2, attempt), 5000);
               console.warn(
                 `[vector-db] Rerank ${isRate ? "rate limited" : "transient network failure"}; retrying in ${Math.round(delay / 1000)}s.`
               );
-              await sleep(delay);
+              await sleep(delay, signal);
               continue;
             }
             throw error;
+          } finally {
+            attemptAbort.cancel();
           }
         }
       },
@@ -3614,7 +3718,9 @@ export async function rerankMatches(
     meterRerank(query, documents, modelName, userId, provider);
     recordRagOperation(Date.now(), userId);
     
-    const data = useMockClient ? (resp.data ?? []) : (isOpenRouter ? (resp.results ?? []) : (resp.data ?? []));
+    const dataField: unknown = useMockClient ? resp?.data : (isOpenRouter ? resp?.results : resp?.data);
+    const data: Array<{ index?: unknown; relevance_score?: unknown; relevanceScore?: unknown }> =
+      Array.isArray(dataField) ? dataField : [];
     if (data.length === 0) return rerankableMatches;
     const reordered: any[] = [];
     for (const item of data) {
@@ -9493,7 +9599,7 @@ export async function retrieveContextDetailed(
       asOf: options?.asOf,
       minRelevanceScore: options?.minRelevanceScore,
       hybrid: wantHybrid && !usedCorpusWideLexical,
-      rerank: rerankPlan.shouldRerank ? (q, m, k) => rerankMatches(voyage, q, m, k, userId, voyageSource) : undefined,
+      rerank: rerankPlan.shouldRerank ? (q, m, k) => rerankMatches(voyage, q, m, k, userId, voyageSource, options?.signal) : undefined,
       rerankCandidateLimit,
       strictAsOf,
       dedupeSimilarity: options?.dedupeSimilarity,

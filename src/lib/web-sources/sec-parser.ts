@@ -45,14 +45,6 @@ const HEADING_WRAPPER_TAGS = new Set([
 ]);
 
 /**
- * Estimates token counts using a calibrated character-level ratio.
- * For English prose, ~4.5 characters per token.
- */
-export function estimateProseTokens(text: string): number {
-  return Math.ceil(text.length / 4.5);
-}
-
-/**
  * Estimates token counts for Markdown tables, ~3.5 characters per token
  * (due to pipe formatting and whitespace padding).
  */
@@ -251,17 +243,22 @@ function splitTableRows(rows: string[][], firstRowHasHeaders: boolean = false): 
  * tables in inline-styled elements, so whole sections could vanish from parsed evidence with no
  * error anywhere. Only an exact zero (`0`, `0.0`, `.0`, `0px`, …) means hidden.
  */
+// Zero-value property matchers for isHiddenStyle, compiled once (BD-09: they used to be built
+// twice per call).
+const ZERO_VALUED_OPACITY = /opacity\s*:\s*(-?[0-9]*\.?[0-9]+)\s*[a-z%]*/i;
+const ZERO_VALUED_FONT_SIZE = /font-size\s*:\s*(-?[0-9]*\.?[0-9]+)\s*[a-z%]*/i;
+
 export function isHiddenStyle(style: string): boolean {
   if (/display\s*:\s*none/i.test(style)) return true;
   if (/visibility\s*:\s*hidden/i.test(style)) return true;
   // Capture the numeric value (with optional unit) and test it as a number.
-  const zeroValued = (property: string): boolean => {
-    const match = new RegExp(`${property}\\s*:\\s*(-?[0-9]*\\.?[0-9]+)\\s*[a-z%]*`, "i").exec(style);
+  const zeroValued = (pattern: RegExp): boolean => {
+    const match = pattern.exec(style);
     if (!match) return false;
     const value = Number.parseFloat(match[1]!);
     return Number.isFinite(value) && value === 0;
   };
-  return zeroValued("opacity") || zeroValued("font-size");
+  return zeroValued(ZERO_VALUED_OPACITY) || zeroValued(ZERO_VALUED_FONT_SIZE);
 }
 
 function collectBlocks($: any, node: any, blocks: ParsedBlock[], formType?: string) {
