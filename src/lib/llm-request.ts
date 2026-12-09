@@ -563,6 +563,23 @@ export function withLlmRequestBounds<T extends Record<string, unknown>>(
       // it can even start (composite review B/high/S — this was previously OpenAI-only).
       const maxCompletionTokens = resolveLlmWireOutputCap(transport, bounds);
       if (capability.provider === "deepseek") {
+        // `thinking` is DeepSeek's own field, and OpenRouter does not list it for these models; its
+        // switch is `reasoning: { effort }`, where "none" disables reasoning (openrouter.ai reasoning
+        // tokens guide).  OpenRouter's model list gives `~deepseek/deepseek-flash-latest` reasoning ON
+        // by default at effort "high", so sending `thinking` left it reasoning at our effort "none"
+        // (no headroom): it spent the whole 4000-token proposal cap and returned empty content
+        // (finish_reason=length) on 7 production Green calls, Dec 3-8 2026.  Same route rule as the
+        // MiniMax/Muse branch above: the endpoint's provider, or, when absent, a vendor-prefixed wire
+        // id means OpenRouter.
+        const viaOpenRouter = bounds.endpointProvider
+          ? bounds.endpointProvider === "openrouter"
+          : bounds.model.includes("/");
+        if (viaOpenRouter) {
+          const reasoning = { reasoning: { effort: normalizedEffort } };
+          return normalizedEffort === "none"
+            ? { ...body, max_completion_tokens: maxCompletionTokens, temperature, ...reasoning }
+            : { ...body, max_completion_tokens: maxCompletionTokens, ...reasoning };
+        }
         const deepSeekThinking =
           normalizedEffort === "none"
             ? { temperature, thinking: { type: "disabled" } }
