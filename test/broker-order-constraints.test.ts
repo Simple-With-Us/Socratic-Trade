@@ -66,6 +66,14 @@ const FIXTURES: Record<string, { violating: EquityOrderInput; passing: EquityOrd
     violating: order({ side: "buy", type: "market", limitPrice: undefined, marketHours: "extended_hours" }),
     passing: order({ side: "buy", type: "limit", marketHours: "extended_hours" })
   },
+  "alpaca:alpaca-overnight-exit-requeue": {
+    violating: order({ side: "sell", type: "market", limitPrice: undefined, marketHours: "all_day_hours" }),
+    passing: order({ side: "sell", type: "limit", marketHours: "all_day_hours" })
+  },
+  "alpaca:alpaca-overnight-limit-only": {
+    violating: order({ side: "buy", type: "market", limitPrice: undefined, marketHours: "all_day_hours" }),
+    passing: order({ side: "buy", type: "limit", marketHours: "all_day_hours" })
+  },
   "robinhood:robinhood-no-short-selling": {
     violating: order({ side: "short" }),
     passing: order({ side: "sell" })
@@ -78,6 +86,14 @@ const FIXTURES: Record<string, { violating: EquityOrderInput; passing: EquityOrd
     violating: order({ bracketTakeProfit: 30 }),
     passing: order()
   },
+  "robinhood:robinhood-overnight-exit-requeue": {
+    violating: order({ side: "sell", type: "market", limitPrice: undefined, marketHours: "all_day_hours" }),
+    passing: order({ side: "sell", type: "limit", marketHours: "all_day_hours" })
+  },
+  "robinhood:robinhood-overnight-whole-share-limit-only": {
+    violating: order({ side: "buy", type: "market", limitPrice: undefined, marketHours: "all_day_hours" }),
+    passing: order({ side: "buy", type: "limit", marketHours: "all_day_hours" })
+  },
   "tradier:tradier-no-native-trailing": {
     violating: order({ type: "stop_market", limitPrice: undefined, trailPercent: 4 }),
     passing: order({ type: "stop_market", limitPrice: undefined, stopPrice: 24 })
@@ -89,6 +105,10 @@ const FIXTURES: Record<string, { violating: EquityOrderInput; passing: EquityOrd
   "tradier:tradier-limit-price-only-on-limit-orders": {
     violating: order({ side: "cover", type: "stop_market", stopPrice: 155, limitPrice: 150 }),
     passing: order({ side: "sell", type: "stop_market", limitPrice: undefined, stopPrice: 140 })
+  },
+  "tradier:tradier-no-overnight-requeue": {
+    violating: order({ marketHours: "all_day_hours" }),
+    passing: order()
   }
 };
 
@@ -205,6 +225,25 @@ describe("broker-order-constraints — the 2026-07-27 T regression (Alpaca sell 
     expect(reshaped.marketHours).toBe("regular_hours");
     expect(reshaped.side).toBe("sell");
     expect(receipts.map((entry) => entry.constraintId)).toContain("alpaca-extended-hours-exit-requeue");
+  });
+
+  it("re-queues a Tradier order tagged all_day_hours to regular hours with a receipt (Tradier does not route overnight)", () => {
+    const overnight = order({ side: "buy", type: "limit", marketHours: "all_day_hours" });
+    const { input: reshaped, reshaped: receipts } = applyOrderConstraints("tradier", overnight);
+    expect(reshaped.marketHours).toBe("regular_hours");
+    expect(receipts.map((entry) => entry.constraintId)).toContain("tradier-no-overnight-requeue");
+  });
+
+  it("blocks a non-limit Alpaca overnight ENTRY and a fractional Robinhood overnight order", () => {
+    expect(
+      () => applyOrderConstraints("alpaca", order({ side: "buy", type: "market", limitPrice: undefined, marketHours: "all_day_hours" }))
+    ).toThrowError(OrderValidationError);
+    expect(
+      () => applyOrderConstraints("robinhood", order({ side: "buy", type: "limit", quantity: 2.5, marketHours: "all_day_hours" }))
+    ).toThrowError(OrderValidationError);
+    // A whole-share limit passes both brokers' overnight shape rules untouched.
+    expect(applyOrderConstraints("alpaca", order({ marketHours: "all_day_hours" })).reshaped).toEqual([]);
+    expect(applyOrderConstraints("robinhood", order({ marketHours: "all_day_hours" })).reshaped).toEqual([]);
   });
 
   it("still blocks a non-limit extended-hours ENTRY (both buy and short)", () => {

@@ -12,8 +12,9 @@ import {
 import { generateProactiveRiskProposals } from "../src/lib/strategy";
 
 // Build a UTC Date at a given ET wall-clock time. June is always EDT (UTC-4), so utcHour = etHour + 4.
-// 2026-06-10 is a Wednesday. Pre = 08:00 ET, regular = 10:00 ET, post = 17:00 ET, closed = 02:00 ET
-// (before the 04:00 pre-market open). Keep etHour+4 < 24 so the UTC string stays same-day/valid.
+// 2026-06-10 is a Wednesday. Pre = 08:00 ET, regular = 10:00 ET, post = 17:00 ET. Under the 23/5
+// schedule 02:00 ET is the OVERNIGHT session (not closed, as it was before December 2026); a
+// genuinely closed instant is Saturday midday. Keep etHour+4 < 24 so the UTC string stays valid.
 function etDate(etHour: number, etMinute = 0): Date {
   const utcHour = etHour + 4;
   return new Date(`2026-06-10T${String(utcHour).padStart(2, "0")}:${String(etMinute).padStart(2, "0")}:00Z`);
@@ -21,7 +22,8 @@ function etDate(etHour: number, etMinute = 0): Date {
 const PRE = etDate(8);
 const REGULAR = etDate(10);
 const POST = etDate(17);
-const CLOSED = etDate(2);
+const OVERNIGHT = etDate(2);
+const CLOSED = new Date("2026-06-13T16:00:00Z"); // Saturday 12:00 ET
 
 const policyWith = (over: Partial<TradingPolicy>): TradingPolicy => ({ ...DEFAULT_POLICY, ...over });
 
@@ -41,6 +43,11 @@ describe("extendedHoursExitBufferBps", () => {
     const p = policyWith({ allowExtendedHoursSyntheticStops: true });
     expect(extendedHoursExitBufferBps(p, PRE)).toBe(15);
     expect(extendedHoursExitBufferBps(p, POST)).toBe(15);
+  });
+
+  it("returns the default 15 bps in the overnight session when the toggle is on (23/5)", () => {
+    const p = policyWith({ allowExtendedHoursSyntheticStops: true });
+    expect(extendedHoursExitBufferBps(p, OVERNIGHT)).toBe(15);
   });
 
   it("honors a tuned buffer", () => {

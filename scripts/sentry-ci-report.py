@@ -99,7 +99,6 @@ CRON_SCHEDULES = {
     "Playwright Smoke": "17 9 * * *",
     "Shared package pin check": "0 13 * * 1",
     "Deploy freshness": "13,33,53 * * * *",
-    "RTH Deploy Latch": "20 21 * * 1-5",
 }
 _CRON_SCHEDULES_FOLDED = {name.casefold(): expr for name, expr in CRON_SCHEDULES.items()}
 
@@ -121,7 +120,6 @@ DEFAULT_CHECKIN_MARGIN = 15
 # stay orphaned; HEAD upserts `ci-socratic-trade-*`.
 CHECKIN_MARGIN_OVERRIDES = {
     "Deploy freshness": 600,
-    "RTH Deploy Latch": 600,
     "Cleanup Actions Caches": 600,
     "CI": 600,
     "iOS TestFlight ship": 600,

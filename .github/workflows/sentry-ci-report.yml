@@ -26,7 +26,7 @@ name: Sentry CI Report
 #   Claude Code Autofix, PR Autofix, Effort Issues Sync, iOS build,
 #   iOS TestFlight ship, Kody MiniMax M3.1 Flash Fix Proposals, merge-shepherd,
 #   Shared package pin check, Playwright Smoke, Security, Deploy freshness,
-#   RTH Deploy Latch, Sentry Deploy
+#   Sentry Deploy
 # Reusable-only `_merge-shepherd-impl` executes inside `merge-shepherd` and has no independent
 # workflow_run event; the caller's completion is the observable run.
 #
@@ -39,7 +39,6 @@ name: Sentry CI Report
 #   Playwright Smoke         -> "17 9 * * *"  (e2e.yml nightly)
 #   Shared package pin check -> "0 13 * * 1"  (shared-package-pin-check.yml)
 #   Deploy freshness         -> "13,33,53 * * * *"  (deploy-freshness.yml)
-#   RTH Deploy Latch         -> "20 21 * * 1-5" (rth-deploy-latch.yml weekday after-close drain)
 #   iOS TestFlight ship      -> "*/30 * * * *" (ios-ship.yml hosted macos-latest)
 # refresh-rag-snapshot is not a Socratic-Trade workflow (FLEET-INFRA-DN lives
 # on Fleet-OPS / AI-Fleet-Coordinator).  Do not add it to CRON_SCHEDULES here.
@@ -64,7 +63,6 @@ on:
       - Playwright Smoke
       - Security
       - Deploy freshness
-      - RTH Deploy Latch
       - Sentry Deploy
     types: [requested, completed]
 

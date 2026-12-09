@@ -1023,6 +1023,47 @@ enum DeskCopy {
         return value ? "yes" : "no"
     }
 
+    /// 23/5 strategy run hours — mirrors web `scanPolicySummary` (src/lib/guardrail-copy.ts);
+    /// keep the sentences in sync.  The legacy stored flag is accepted and ignored:
+    /// under 23/5 the run gate makes strategy runs eligible in every live session
+    /// whatever the flag says, so false, true, and nil (older payload) all render
+    /// this exact text.  The gate governs strategy runs only — data-only market
+    /// scans bypass it on the server, and the copy says so.
+    static func scanPolicySummary(runDuringExtendedHours: Bool?) -> String {
+        "Strategy runs are eligible in every live exchange session under the 23/5 schedule: overnight 9:00 PM – 4:00 AM ET, pre-market 4:00 AM – 9:30 AM ET, regular 9:30 AM – 4:00 PM ET, and post-market 4:00 PM – 8:00 PM ET.  Early-close days end the day session earlier.  Runs are not eligible when no session is live: the 8:00 PM – 9:00 PM ET daily pause, weekends, and full-close holidays.  Eligible does not mean automatic — a run starts only on its cadence or on a triggering event, and only when the account's policy calls for one.  Market data scans are separate: the app refreshes market data on its own schedule, in and out of these hours, and a data scan never starts a strategy run.  These hours follow the exchange schedule — no account setting turns them on or off."
+    }
+
+    /// Short row value for the same strategy run policy — likewise identical for
+    /// every legacy flag value, because the flag no longer controls anything.
+    static func scanHoursValue(runDuringExtendedHours: Bool?) -> String {
+        "every live session"
+    }
+
+    /// Protective-stop monitoring is its own item, never part of the strategy
+    /// run hours: the server's stop monitor runs on its own cadence in every
+    /// protective account state, independent of the run gate.  Mirrors web
+    /// `PROTECTIVE_STOP_MONITORING_NOTE` (src/lib/guardrail-copy.ts).
+    static let protectiveStopMonitoringValue = "always on"
+
+    static let protectiveStopMonitoringNote =
+        "Always on and app-managed: the app keeps monitoring open positions' protective stops on its own cadence whenever the account is in a protective state, whether or not a strategy run is eligible.  It is not governed by the strategy run hours."
+
+    /// Overnight ORDERS at the account's broker — mirrors web `overnightOrdersLine`
+    /// (src/lib/guardrail-copy.ts over getBrokerMarketHours).  Conditional wording
+    /// only: an overnight session existing never guarantees an order can trade in it.
+    static func overnightOrdersValue(broker: String?) -> String {
+        switch broker {
+        case "alpaca", "alpaca-mcp":
+            return "offered — limit orders only; account must be enabled for overnight trading"
+        case "robinhood":
+            return "offered — 24 Hour Market, select stocks/ETFs, whole-share limit orders only"
+        case "tradier":
+            return "not offered — Tradier does not route overnight"
+        default:
+            return "not offered by this broker"
+        }
+    }
+
     static func percentPoints(_ value: Double?) -> String {
         guard let value else { return "—" }
         return "\(value.formatted(.number.precision(.fractionLength(0...2))))%"

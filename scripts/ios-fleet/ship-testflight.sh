@@ -536,7 +536,7 @@ upload_sentry_artifacts() {
   fi
   if ! command -v sentry-cli >/dev/null 2>&1; then
     log "sentry: sentry-cli not on PATH; trying official installer"
-    if ! curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="" bash >/dev/null 2>&1; then
+    if ! curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="3.4.0" bash >/dev/null 2>&1; then
       log "warning: sentry-cli install failed; TestFlight ship continues"
       return 0
     fi
@@ -544,6 +544,32 @@ upload_sentry_artifacts() {
   fi
   if ! command -v sentry-cli >/dev/null 2>&1; then
     log "warning: sentry-cli still missing; skipping artifact upload"
+    return 0
+  fi
+  # A sentry-cli that IS on PATH but is not v3 never reaches the installer
+  # above: a working 2.x is bypassed, and a v4 binary exits rc=1 at startup.
+  # Probe it inside this condition (an rc=1 binary must not abort the ship
+  # under errexit) and replace a non-v3 resolution with the pinned build
+  # instead of dropping the uploads.
+  local sentry_cli_version_probe
+  if ! sentry_cli_version_probe="$(sentry-cli --version 2>/dev/null | awk '{print $NF}')" || [[ "$sentry_cli_version_probe" != 3.* ]]; then
+    log "sentry: sentry-cli '${sentry_cli_version_probe:-unusable}' is not 3.x; trying pinned installer"
+    if curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="3.4.0" bash >/dev/null 2>&1; then
+      export PATH="${HOME}/.sentry-cli:${PATH}:/opt/homebrew/bin"
+    else
+      log "warning: sentry-cli install failed; TestFlight ship continues"
+    fi
+  fi
+  # Sentry CLI v4 renamed the command to `sentry` and changed commands and
+  # flags, so a v4 binary invoked as sentry-cli exits rc=1 at startup, before
+  # either upload runs.  The installer above pins 3.4.0 for that reason;
+  # assert the resolved binary really is v3 before uploading.  The probe
+  # runs inside the condition below, so a binary that exits nonzero at
+  # startup lands in the skip branch instead of aborting the ship under
+  # errexit.
+  local sentry_cli_version
+  if ! sentry_cli_version="$(sentry-cli --version 2>/dev/null | awk '{print $NF}')" || [[ "$sentry_cli_version" != 3.* ]]; then
+    log "warning: sentry-cli 3.x required (pinned 3.4.0) but found '${sentry_cli_version:-unusable}'; skipping artifact upload"
     return 0
   fi
   log "sentry: uploading debug files for project=${project} (token length ${#SENTRY_AUTH_TOKEN})"

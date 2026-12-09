@@ -1,12 +1,14 @@
-// Coolify deploy latch — weekday RTH + image-noop / docs-only.
+// Coolify deploy build guard — image-noop / docs-only only.
 //
-// Auto-deploy stays on (GitHub webhook -> Coolify).  The latch rejects the
-// IMAGE BUILD during Mon–Fri 09:30–16:00 ET (13:00 ET on NYSE early-close
-// days) unless HOTFIX=1 or an explicit owner override is set, and also
-// rejects docs-only / dockerignored trees so stop-old-then-start cannot
-// 503 origin for a no-op (#2811, ~34 min).  A failed build must not swap
-// the named container.  Do not move this check into
-// scripts/coolify-prod-start.sh and do not enable Coolify rolling.
+// Auto-deploy stays on (GitHub webhook -> Coolify).  The weekday RTH time
+// gate that used to reject the IMAGE BUILD during Mon–Fri 09:30–16:00 ET
+// was REMOVED on 2026-12-07 (owner ruling): with the market running 23/5
+// there is no closed-market window to wait for, so ST merges and deploys
+// are not time-gated at any hour.  What remains here is the docs-only /
+// dockerignored tree rejection, so stop-old-then-start cannot 503 origin
+// for a no-op (#2811, ~34 min).  A failed build must not swap the named
+// container.  Do not move this check into scripts/coolify-prod-start.sh
+// and do not enable Coolify rolling.
 
 import { isImageNoopChange, parseChangedFiles } from "./deploy-image-impact";
 import { isMarketOpen } from "./market-calendar";
@@ -15,7 +17,7 @@ export type RthDeployLatchReason =
   | "non-rth"
   | "hotfix"
   | "owner-override"
-  | "rth-blocked"
+  | "rth-allowed"
   | "image-noop";
 
 export type RthDeployLatchInput = {
@@ -74,10 +76,10 @@ export function evaluateRthDeployLatch(input: RthDeployLatchInput = {}): RthDepl
     };
   }
   return {
-    allowed: false,
-    reason: "rth-blocked",
+    allowed: true,
+    reason: "rth-allowed",
     sessionIsRth,
-    detail: "Weekday regular US equity hours (09:30-16:00 ET, or until 13:00 ET on NYSE early-close days). Set HOTFIX=1 or RTH_DEPLOY_OVERRIDE=1 to ship now; otherwise Coolify keeps the last healthy container and the evening drain retries."
+    detail: "Weekday regular US equity hours, but ST deploys are no longer time-gated (owner ruling, December 7, 2026): with 23/5 trading there is no closed-market window, so the build proceeds at any hour."
   };
 }
 
@@ -230,8 +232,8 @@ export function describeRthDeployLatchDecision(decision: RthDeployLatchDecision)
       return `RTH deploy latch: allow (${decision.reason}). ${decision.detail}`;
     case "owner-override":
       return `RTH deploy latch: allow (${decision.reason}). ${decision.detail}`;
-    case "rth-blocked":
-      return `RTH deploy latch: block (${decision.reason}). ${decision.detail}`;
+    case "rth-allowed":
+      return `RTH deploy latch: allow (${decision.reason}). ${decision.detail}`;
     case "image-noop":
       return `RTH deploy latch: block (${decision.reason}). ${decision.detail}`;
     default: {

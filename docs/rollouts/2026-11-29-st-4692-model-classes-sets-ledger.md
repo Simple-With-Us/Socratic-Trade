@@ -463,7 +463,7 @@ Files added or changed in the final review rounds and not named above: `src/lib/
 - Grading of exits and of unplaced ideas, so every decision has an outcome.
 - `src/lib/performance.ts`: canonical model ids, so performance figures use the same ids as the class registry.
 - The audit report's ranked recommendations (section 8 of `docs/reports/2026-11-29-llm-model-records-audit.md`, listed above).
-- `OPS_READ_TOKEN` in Infisical (owner-supplied; until then the ops routes use `OPS_DIAGNOSTIC_TOKEN`).
+- Done (ST-4712): `OPS_READ_TOKEN` is in Infisical, and production accepts it on the read routes (checked December 8, 2026).
 - `lastStep` on the `strategy_run_crashed` audit (the restart sweep is in owner-gated `db-execution.ts`; the runbook says it is not recorded yet).
 - `CriticFailureStat` on the results page.
 - `firstError` for a Red re-review in the ops run view.

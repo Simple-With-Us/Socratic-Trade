@@ -119,8 +119,9 @@ export interface StateInfo {
    *  Absent when the snapshot does not say. */
   cause?: string;
   tone: "pos" | "warn" | "neg" | "muted";
-  /** Only meaningful when state === "active" — whether the market (per current session + the
-   *  account's extended-hours policy) is open right now. undefined for every other state (those
+  /** Only meaningful when state === "active" — whether a live 23/5 exchange session is
+   *  running right now (isRunAllowedNow; the legacy extended-hours flag no longer gates
+   *  sessions). undefined for every other state (those
    *  don't run on a market clock) AND for active policies whose `runDuringExtendedHours` wasn't
    *  in the payload — without it the answer isn't knowable, so no paused/running split is made. A
    *  configured-running account with the market closed is still `state: "active"` (nothing about

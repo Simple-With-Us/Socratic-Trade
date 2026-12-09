@@ -11,7 +11,14 @@
  *  brokerage-account authority requires typing CONFIRM. Autonomy has its own
  *  ritual: Autopilot costs a typed word, going back to Ask-first is one tap. */
 
-import { GUARDRAILS_HEADER_SUFFIX } from "@/lib/guardrail-copy";
+import {
+  EXTENDED_HOURS_ORDER_PERMISSION_NOTE,
+  GUARDRAILS_HEADER_SUFFIX,
+  OVERNIGHT_ELIGIBILITY_NOTE,
+  PROTECTIVE_STOP_MONITORING_NOTE,
+  overnightOrdersLine,
+  scanPolicySummary
+} from "@/lib/guardrail-copy";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { formatIndexUniverseList, toggleIncludedIndex } from "@/lib/index-universes";
@@ -319,20 +326,46 @@ function AccountScopedGuardrailsPage() {
           ))}
           <div className="con-card-title pt-3">Schedule</div>
           {ESSENTIALS.filter((def) => SCHEDULE_FIELD_PATHS.has(def.path)).map((def) => {
-            const broker = activeConnectedAccount(snapshot)?.broker ?? policy.activeBroker;
             const brokerHours = getBrokerMarketHours(broker);
+            if (def.path === "runDuringExtendedHours") {
+              // Retired control: under 23/5 the run gate ignores the stored flag, so this
+              // path renders read-only — the actual strategy run hours, identical whatever
+              // the stored value says.  The flag stays in the policy untouched; presenting
+              // it as a toggle promised a control that no longer exists.
+              return (
+                <div key={def.path} className="py-2">
+                  <div className="text-[length:var(--con-fs-sm)] font-semibold">Strategy run hours</div>
+                  <p className="mt-0.5 max-w-xl text-[length:var(--con-fs-xs)] leading-snug text-[color:var(--con-faint)]">
+                    {scanPolicySummary(policy.runDuringExtendedHours)}
+                  </p>
+                </div>
+              );
+            }
             const hint =
               def.path === "permitExtendedHours"
-                ? `Permits the agent to place orders configured to fill outside regular market hours (${brokerHours.orderHoursHint}).`
-                : def.path === "runDuringExtendedHours"
-                  ? `Allows the system to run scheduled or event-triggered strategy scans during extended hours (${brokerHours.scanHoursHint}).`
-                  : undefined;
+                ? `Permits the agent to place orders configured to fill outside regular market hours (${brokerHours.orderHoursHint}).  ${EXTENDED_HOURS_ORDER_PERMISSION_NOTE}`
+                : undefined;
             return (
               <div key={def.path}>
                 <PolicyFieldRow def={def} policy={policy} draft={draft} hint={hint} />
               </div>
             );
           })}
+          <div className="py-2">
+            <div className="text-[length:var(--con-fs-sm)] font-semibold">Overnight orders</div>
+            <p className="mt-0.5 max-w-xl text-[length:var(--con-fs-xs)] leading-snug text-[color:var(--con-faint)]">
+              {overnightOrdersLine(broker)}
+            </p>
+            <p className="mt-0.5 max-w-xl text-[length:var(--con-fs-xs)] leading-snug text-[color:var(--con-faint)]">
+              {OVERNIGHT_ELIGIBILITY_NOTE}
+            </p>
+          </div>
+          <div className="py-2">
+            <div className="text-[length:var(--con-fs-sm)] font-semibold">Protective-stop monitoring</div>
+            <p className="mt-0.5 max-w-xl text-[length:var(--con-fs-xs)] leading-snug text-[color:var(--con-faint)]">
+              {PROTECTIVE_STOP_MONITORING_NOTE}
+            </p>
+          </div>
           {broker !== "kalshi" && (
             <>
               <div className="con-card-title pt-3 flex items-center justify-between">

@@ -1,8 +1,9 @@
 #!/usr/bin/env npx tsx
 // Fail a Coolify image build when:
-//   exit 2 = weekday US equity RTH without HOTFIX=1 / RTH_DEPLOY_OVERRIDE=1
 //   exit 3 = docs-only / image-noop (would not change the running image)
-// Exit 0 = allow the rebuild.  Exit 1 = usage error.
+// Exit 0 = allow the rebuild.  Exit 1 = usage error.  Exit 2 is retired:
+// the weekday RTH time gate was removed on 2026-12-07 (owner ruling —
+// ST deploys are not time-gated under 23/5 trading).
 // Runs BEFORE npm ci so a no-op like #2811 dies in seconds, not ~30 minutes.
 // Keep this at build time — never call it from coolify-prod-start.sh.
 

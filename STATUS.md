@@ -3,6 +3,11 @@
 **What.**  The ops run report counted every Red Team rejection twice: the veto is stored as a `rejected_by_red_team` proposal row and also audited, and `src/lib/ops-runs.ts` added the audit on top of the row (production run `dba79d13`, Dec 4: total 2, other 1, Red reviews 2 for one proposal and one review).  Only audits that no stored row pairs with (by symbol and side) are now added, and a stored rejection counts as `rejectedByRed`.  Rollout: `docs/rollouts/2026-12-08-ops-runs-red-rejection-count.md`.
 
 **Next.**  After deploy, re-read run `dba79d13` with `scripts/fetch-prod-ops-runs.sh` and confirm one proposal.
+## 2026-12-08 [CLAUDE] DeepSeek through OpenRouter now really turns reasoning off
+
+**What.**  The owner's Green set member `~deepseek/deepseek-flash-latest` failed 7 Green calls between Dec 3 and 8 (4 answered in 30 days), each by spending its whole 4000-token cap on reasoning and returning nothing.  At effort "none" the request sent DeepSeek's native `thinking: disabled`, which OpenRouter ignores; it now sends OpenRouter's `reasoning: { effort: "none" }` (and `reasoning: { effort }` for high and max).  DeepSeek's own endpoint keeps `thinking`.  Rollout: `docs/rollouts/2026-12-08-deepseek-openrouter-reasoning-off.md`.
+
+**Next.**  After deploy, check the ops errors route for new DeepSeek `empty_truncated_response` rows.
 
 ## 2026-12-03 [ZC] ST-4682: a scoped re-embed receipt names its scope and its rate
 
@@ -72,7 +77,9 @@ An explicit same-model pair remains allowed.  Shared pools alone do not permit 
 
 **What.**  At the owner's request, `OPS_READ_TOKEN` is now a shared secret in Infisical (`socratic-trade`, `prod`, path `/`), generated and written without the value ever being shown, so agents can read the ops routes without the diagnostic token once production has it.  No code changed; the runbook says where the token is.  Rollout: `docs/rollouts/2026-12-02-st-4712-ops-read-token.md`.
 
-**Next.**  The app accepts it from the next deploy (production reads Infisical at container start).  Check one read route with it after that deploy.  How agents read the value is the owner's call (ST-4712).
+**Verified (December 8).**  Production accepts it: `GET /api/ops/runs` and `GET /api/ops/llm-stats` answer 200 with it, and the control-only `GET /api/ops/account-activity` refuses it with 401.
+
+**Next.**  How agents read the value is the owner's call (ST-4712); until then an agent without it uses `OPS_DIAGNOSTIC_TOKEN`.
 
 ## 2026-12-02 [CLAUDE] ST-4719: cross-spawn 7.1.2 (Dependabot alert 84)
 

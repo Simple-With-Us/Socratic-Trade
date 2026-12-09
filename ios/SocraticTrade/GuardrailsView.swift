@@ -65,7 +65,23 @@ struct GuardrailsView: View {
                 SectionHeading("Current Policy", subtitle: "this account's current rules")
                 policyRow("Horizon", AppFormat.policyHorizonValue(snapshot.policy.holdingHorizon))
                 policyRow("Cadence", AppFormat.cadenceMinutesValue(snapshot.policy.runCadenceMinutes))
-                policyRow("Extended Hours", DeskCopy.yesNo(snapshot.policy.runDuringExtendedHours))
+                // 23/5: the stored runDuringExtendedHours flag no longer gates any live
+                // session, so it is not displayed as a value any more.  Strategy run
+                // hours, the pre/post ORDER permission, overnight broker eligibility,
+                // and always-on protective-stop monitoring are four separate facts
+                // and get four separate rows.
+                policyRow("Strategy Run Hours", DeskCopy.scanHoursValue(runDuringExtendedHours: snapshot.policy.runDuringExtendedHours))
+                policyRow("Extended-Hours Orders", DeskCopy.yesNo(snapshot.policy.permitExtendedHours))
+                policyRow("Overnight Orders", DeskCopy.overnightOrdersValue(broker: snapshot.readiness.activeConnectedAccount?.broker))
+                policyRow("Protective-Stop Monitoring", DeskCopy.protectiveStopMonitoringValue)
+                Text(DeskCopy.scanPolicySummary(runDuringExtendedHours: snapshot.policy.runDuringExtendedHours))
+                    .font(.appCaption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(DeskCopy.protectiveStopMonitoringNote)
+                    .font(.appCaption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 // "Max Order" read as an order COUNT next to "Daily Orders"; "Daily Cap"
                 // collided with the daily order cap, the daily loss stop, and the daily
                 // drawdown stop.  Web's longer labels say which cap this is.

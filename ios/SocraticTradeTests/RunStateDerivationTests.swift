@@ -4,17 +4,27 @@ import XCTest
 /// Pins the console-shared run-state vocabulary (app/console/lib/derive.ts deriveStateInfo):
 /// the app must never say "Running" while the console says "Paused · market closed".
 final class RunStateDerivationTests: XCTestCase {
-    func testActivePausesOutsideMarketHoursWhenExtendedHoursOff() {
+    func testActiveRunsInEveryLiveSessionRegardlessOfExtendedHoursFlag() {
+        // 23/5 (December 7, 2026 ruling): the legacy extended-hours flag no longer gates
+        // sessions — pre, post, and overnight are live exchange sessions and run.
+        XCTAssertEqual(
+            deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "pre"),
+            .running
+        )
+        XCTAssertEqual(
+            deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "post"),
+            .running
+        )
+        XCTAssertEqual(
+            deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "overnight"),
+            .running
+        )
         XCTAssertEqual(
             deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "closed"),
             .pausedMarketClosed
         )
         XCTAssertEqual(
-            deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "pre"),
-            .pausedMarketClosed
-        )
-        XCTAssertEqual(
-            deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "post"),
+            deriveRunStateWord(systemState: "active", runDuringExtendedHours: false, marketSession: "pause"),
             .pausedMarketClosed
         )
     }

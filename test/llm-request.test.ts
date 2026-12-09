@@ -297,13 +297,45 @@ describe("llm-request — withLlmRequestBounds", () => {
     expect(large.reasoning_effort).toBe("high");
     expect(large).not.toHaveProperty("temperature");
     expect(large.max_completion_tokens).toBe(1500 + 8_000);
-    for (const model of ["~deepseek/deepseek-flash-latest", "deepseek-flash"]) {
+    // Native DeepSeek ids keep DeepSeek's own thinking switch.
+    for (const model of ["deepseek-flash", "deepseek-v4-flash"]) {
       const off = withLlmRequestBounds({}, "chat-completions", { model, maxOutputTokens: 1500 });
       expect(off.thinking, model).toEqual({ type: "disabled" });
+      expect(off, model).not.toHaveProperty("reasoning");
       const on = withLlmRequestBounds({}, "chat-completions", { model, maxOutputTokens: 1500, reasoningEffort: "high" });
       expect(on.thinking, model).toEqual({ type: "enabled" });
       expect(on.reasoning_effort, model).toBe("high");
     }
+  });
+
+  // Production, Dec 3-8 2026: ~deepseek/deepseek-flash-latest via OpenRouter at effort "none" got
+  // DeepSeek's native `thinking` field, which OpenRouter does not know, so it kept reasoning,
+  // spent the whole 4000-token cap and returned empty content on 7 Green calls.
+  it("turns DeepSeek reasoning off through OpenRouter with OpenRouter's own reasoning field", () => {
+    const routed = [
+      { model: "~deepseek/deepseek-flash-latest" },
+      { model: "deepseek/deepseek-v4.1-flash" },
+      { model: "deepseek-v4-flash", endpointProvider: "openrouter" }
+    ];
+    for (const route of routed) {
+      const off = withLlmRequestBounds({}, "chat-completions", { ...route, maxOutputTokens: 4000 });
+      expect(off.reasoning, route.model).toEqual({ effort: "none" });
+      expect(off, route.model).not.toHaveProperty("thinking");
+      expect(off, route.model).not.toHaveProperty("reasoning_effort");
+      expect(off.temperature, route.model).toBe(0);
+      expect(off.max_completion_tokens, route.model).toBe(4000);
+      const on = withLlmRequestBounds({}, "chat-completions", { ...route, maxOutputTokens: 4000, reasoningEffort: "high" });
+      expect(on.reasoning, route.model).toEqual({ effort: "high" });
+      expect(on, route.model).not.toHaveProperty("thinking");
+      expect(on, route.model).not.toHaveProperty("reasoning_effort");
+      expect(on, route.model).not.toHaveProperty("temperature");
+      const max = withLlmRequestBounds({}, "chat-completions", { ...route, maxOutputTokens: 4000, reasoningEffort: "max" });
+      expect(max.reasoning, route.model).toEqual({ effort: "max" });
+    }
+    // A vendor-prefixed id on DeepSeek's own endpoint keeps the native switch.
+    const native = withLlmRequestBounds({}, "chat-completions", { model: "deepseek/deepseek-v4.1-flash", endpointProvider: "deepseek", maxOutputTokens: 4000 });
+    expect(native.thinking).toEqual({ type: "disabled" });
+    expect(native).not.toHaveProperty("reasoning");
   });
 
   it("bounds Astra reasoning for direct and OpenRouter requests without custom temperature", () => {
