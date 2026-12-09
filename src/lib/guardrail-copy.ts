@@ -9,6 +9,8 @@
  * overrides off; broker, integrity, and accounting impossibilities still block.
  */
 
+import { getBrokerMarketHours } from "./market-hours";
+
 /** Appended to many Guardrails field hints — one sentence, same everywhere. */
 export const ADVISORY_NOTE =
   "Advisory: the agent decides and logs everything — adjust or override this at any time.";
@@ -72,6 +74,54 @@ export const HOW_IT_WORKS_AUTHORITY_ITEMS = [
   "Socratic override: an optional mode where the agent may argue past a preference gate with a logged thesis; bounded by your override cap and never bypassing broker or integrity blocks.",
   "Notifications: configurable channels for fills, breaker trips, and material events."
 ] as const;
+
+/**
+ * Schedule copy for the Guardrails Schedule block (web) and the iPhone Current
+ * Policy card — one text, mirrored in DeskCopy on iOS.
+ *
+ * Engine truth (src/lib/market-hours.ts, src/lib/scheduler.ts, src/lib/triggers.ts):
+ * under the 23/5 schedule the run gate (`isRunAllowedNow`) allows scheduled and
+ * event-triggered scans in EVERY live exchange session and ignores the legacy
+ * stored `runDuringExtendedHours` flag.  That flag is retired as a control —
+ * no surface may present it as one.  `permitExtendedHours` is a separate ORDER
+ * permission (the `extended_hours` order tag); overnight routing is a separate
+ * per-broker eligibility question (broker-order-constraints.ts).  The three
+ * never substitute for each other, and the copy below keeps them separate.
+ */
+export const SCAN_POLICY_SUMMARY =
+  "Scheduled and event-triggered scans run in every live exchange session under the 23/5 schedule: overnight 9:00 PM – 4:00 AM ET, pre-market 4:00 AM – 9:30 AM ET, regular 9:30 AM – 4:00 PM ET, and post-market 4:00 PM – 8:00 PM ET.  Early-close days end the day session earlier.  Scans pause only when no session is live: the 8:00 PM – 9:00 PM ET daily pause, weekends, and full-close holidays.  Scan hours follow the exchange schedule — no account setting turns them on or off.";
+
+/**
+ * The scan policy as a function of the legacy stored flag, so surfaces and
+ * tests can pin the invariant: the flag's value changes nothing.  False and
+ * true fixtures render this exact summary.
+ */
+export function scanPolicySummary(_runDuringExtendedHours?: boolean): string {
+  return SCAN_POLICY_SUMMARY;
+}
+
+/** Appended to the extended-hours ORDER permission wherever it is presented. */
+export const EXTENDED_HOURS_ORDER_PERMISSION_NOTE =
+  "This is an order permission — it covers orders only and does not control when scans run.";
+
+/**
+ * One line on overnight ORDERS for the account's broker, derived from
+ * getBrokerMarketHours().overnight so the per-broker facts live in exactly
+ * one place.  Eligibility wording stays conditional: an overnight session
+ * existing never promises a fill.
+ */
+export function overnightOrdersLine(broker?: string): string {
+  const overnight = getBrokerMarketHours(broker).overnight;
+  if (overnight) return overnight;
+  if (broker === "tradier") {
+    return "No overnight session — Tradier does not route orders to the overnight session.";
+  }
+  return "No overnight session — this broker does not route orders to the overnight session.";
+}
+
+/** The no-guarantee rider shown with the overnight line on every surface. */
+export const OVERNIGHT_ELIGIBILITY_NOTE =
+  "Overnight eligibility is the broker's call for each symbol and account — an overnight session existing never guarantees that an order can trade in it.";
 
 /** iOS proposal typed-confirm sheet — no Live ceremony. */
 export const PROPOSAL_CONFIRM_ORDER_TITLE = "Confirm Order";

@@ -9,7 +9,7 @@
  *    (panic brake, broker-held brackets), where turning protection off is
  *    the risk-increasing move. */
 
-import { ADVISORY_NOTE } from "@/lib/guardrail-copy";
+import { ADVISORY_NOTE, SCAN_POLICY_SUMMARY } from "@/lib/guardrail-copy";
 import { SUPPORTED_INDEX_UNIVERSES, indexUniverseLabel } from "@/lib/index-universes";
 import type { IndexUniverse, OrderType } from "@/lib/types";
 import type { FieldDef } from "../lib/policy-diff";
@@ -46,8 +46,12 @@ export const ESSENTIALS: FieldDef[] = [
     hint: `What a per-symbol lock does.  Advisory (default) is a receipt the agent can override.  Block still honors autonomyOverride — never a hard cage.`
   },
   { path: "runCadenceMinutes", label: "Run every", kind: "minutes" },
-  { path: "runDuringExtendedHours", label: "Run during extended hours", kind: "bool", looserWhen: "on", hint: "Allows the system to run scheduled or event-triggered strategy scans during extended hours (pre-market 4:00 AM – 9:30 AM ET and after-hours 4:00 PM – 8:00 PM ET)." },
-  { path: "permitExtendedHours", label: "Allow extended-hours orders", kind: "bool", looserWhen: "on", hint: "Permits the agent to place orders configured to fill outside regular market hours (pre-market 4:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET)." }
+  // Retired control, kept as a def so classification/diff metadata stays total over the
+  // stored policy: under 23/5 the run gate ignores runDuringExtendedHours entirely, so the
+  // Guardrails page renders this path read-only as the scan-hours summary — never as a
+  // toggle.  The stored value is untouched; it just no longer claims to control anything.
+  { path: "runDuringExtendedHours", label: "Scan hours", kind: "bool", looserWhen: "on", hint: SCAN_POLICY_SUMMARY },
+  { path: "permitExtendedHours", label: "Allow extended-hours orders", kind: "bool", looserWhen: "on", hint: "Permits the agent to place orders configured to fill outside regular market hours (pre-market 4:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET).  This is an order permission — it covers orders only and does not control when scans run." }
 ];
 
 export const SOCRATIC_OVERRIDE: FieldDef[] = [

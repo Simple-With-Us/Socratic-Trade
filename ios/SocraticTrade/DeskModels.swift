@@ -1023,6 +1023,36 @@ enum DeskCopy {
         return value ? "yes" : "no"
     }
 
+    /// 23/5 scan policy — mirrors web `scanPolicySummary` (src/lib/guardrail-copy.ts);
+    /// keep the sentences in sync.  The legacy stored flag is accepted and ignored:
+    /// under 23/5 the run gate allows scans in every live session whatever the flag
+    /// says, so false, true, and nil (older payload) all render this exact text.
+    static func scanPolicySummary(runDuringExtendedHours: Bool?) -> String {
+        "Scheduled and event-triggered scans run in every live exchange session under the 23/5 schedule: overnight 9:00 PM – 4:00 AM ET, pre-market 4:00 AM – 9:30 AM ET, regular 9:30 AM – 4:00 PM ET, and post-market 4:00 PM – 8:00 PM ET.  Early-close days end the day session earlier.  Scans pause only when no session is live: the 8:00 PM – 9:00 PM ET daily pause, weekends, and full-close holidays.  Scan hours follow the exchange schedule — no account setting turns them on or off."
+    }
+
+    /// Short row value for the same scan policy — likewise identical for every
+    /// legacy flag value, because the flag no longer controls anything.
+    static func scanHoursValue(runDuringExtendedHours: Bool?) -> String {
+        "every live session"
+    }
+
+    /// Overnight ORDERS at the account's broker — mirrors web `overnightOrdersLine`
+    /// (src/lib/guardrail-copy.ts over getBrokerMarketHours).  Conditional wording
+    /// only: an overnight session existing never guarantees an order can trade in it.
+    static func overnightOrdersValue(broker: String?) -> String {
+        switch broker {
+        case "alpaca", "alpaca-mcp":
+            return "offered — limit orders only; account must be enabled for overnight trading"
+        case "robinhood":
+            return "offered — 24 Hour Market, select stocks/ETFs, whole-share limit orders only"
+        case "tradier":
+            return "not offered — Tradier does not route overnight"
+        default:
+            return "not offered by this broker"
+        }
+    }
+
     static func percentPoints(_ value: Double?) -> String {
         guard let value else { return "—" }
         return "\(value.formatted(.number.precision(.fractionLength(0...2))))%"

@@ -440,6 +440,45 @@ extension UserFacingCopyTests {
         }
     }
 
+    func testScanPolicyIsIdenticalForFalseAndTrueLegacyFixtures() {
+        // 23/5: the stored runDuringExtendedHours flag no longer gates any session, so
+        // the Guardrails scan policy must render identically whatever the saved value
+        // says — false, true, and nil (an older payload without the field).
+        let fromFalse = DeskCopy.scanPolicySummary(runDuringExtendedHours: false)
+        let fromTrue = DeskCopy.scanPolicySummary(runDuringExtendedHours: true)
+        let fromOlderPayload = DeskCopy.scanPolicySummary(runDuringExtendedHours: nil)
+        XCTAssertEqual(fromFalse, fromTrue)
+        XCTAssertEqual(fromFalse, fromOlderPayload)
+        XCTAssertEqual(
+            DeskCopy.scanHoursValue(runDuringExtendedHours: false),
+            DeskCopy.scanHoursValue(runDuringExtendedHours: true)
+        )
+        XCTAssertTrue(fromFalse.contains("every live exchange session"))
+        XCTAssertTrue(fromFalse.contains("9:00 PM – 4:00 AM ET"))
+        XCTAssertTrue(fromFalse.contains("no account setting turns them on or off"))
+        XCTAssertFalse(
+            fromFalse.lowercased().contains("order"),
+            "scan copy must never claim a scan is an order: \(fromFalse)"
+        )
+    }
+
+    func testOvernightOrdersValueIsPerBrokerAndNeverGuarantees() {
+        // Overnight eligibility is the broker's call, stated per broker, with no
+        // guarantee wording on any branch.
+        let tradier = DeskCopy.overnightOrdersValue(broker: "tradier")
+        XCTAssertTrue(tradier.contains("Tradier"))
+        XCTAssertTrue(tradier.contains("does not route"))
+        XCTAssertTrue(DeskCopy.overnightOrdersValue(broker: "alpaca").contains("limit orders only"))
+        XCTAssertTrue(DeskCopy.overnightOrdersValue(broker: "alpaca").contains("must be enabled"))
+        for broker in ["tradier", "alpaca", "alpaca-mcp", "robinhood", "public", "etoro", "webull", nil] {
+            let value = DeskCopy.overnightOrdersValue(broker: broker)
+            XCTAssertFalse(
+                value.lowercased().contains("guarantee"),
+                "\(value) must not guarantee overnight eligibility"
+            )
+        }
+    }
+
     func testWindowUnavailableCopyUsesTheTwoSpaceSentenceGapAndOrdinaryLanguage() {
         let message = WebAuthContextProvider.windowUnavailableMessage
         assertOrdinary(message)
