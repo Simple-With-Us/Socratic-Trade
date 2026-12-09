@@ -28,6 +28,42 @@ server knobs: DB override > settings cache > boot env > catalog default
               (src/lib/server-knobs.ts)
 ```
 
+## Boot-layer credential end state (service tokens)
+
+Production boots on two scoped read-only Infisical service tokens, one per project —
+never on a machine identity:
+
+| Coolify variable | Scope | Access |
+|---|---|---|
+| `INFISICAL_TOKEN` | socratic-trade project, `prod`, path `/` | read-only |
+| `INFISICAL_SHARED_TOKEN` | shared-at-ct project, `prod`, path `/` | read-only |
+
+The boot runner already accepts this configuration verbatim: with no client pair present,
+`resolveToken()` in `scripts/infisical-run.mjs` hands each token to `infisical export` for
+its own project, no universal-auth login happens, and the merged export (shared first, app
+wins) reaches the app with every bootstrap credential — tokens included — scrubbed from the
+final environment, exactly as with pair credentials.  That scrub is unchanged by the token
+swap.  Token-only, pair-only, and mixed (one token beside one pair) configurations are
+covered in `test/infisical-service-token.test.ts`; a partial pair fails closed even when a token
+is present.
+
+The swap itself is a Coolify-side change, not a code change: set the two token variables,
+then delete the universal-auth pairs and their aliases (`INFISICAL_CLIENT_ID` /
+`INFISICAL_CLIENT_SECRET`, `INFISICAL_SHARED_CLIENT_ID` / `INFISICAL_SHARED_CLIENT_SECRET`,
+and the `INFISICAL_ST_*` / `INFISICAL_CT_SHARED_*` spellings) and re-verify
+`https://socratictrade.com/api/live`.  Until that swap lands, pair-based boots keep working
+unchanged — within any one precedence layer a complete pair still wins over a stale token.
+Both token names are excluded from the env sync, alongside the pair names, project IDs, and
+`INFISICAL_ENV`.
+
+Restoring in-process refresh and write-through on top of the service tokens (the settings
+client below) is a separate, optional step: it needs a `serviceToken` mode in the shared
+library's `createInfisicalSettings`, per-project token parameters in
+`src/lib/infisical-settings.ts`, and a deliberate scrub-policy change so the scoped tokens —
+and only they — survive into the app process.  No tagged library release carries that mode
+yet (current pin: v2.9.0), so production stays in the uncredentialed mode below until it
+does.
+
 ## Credential modes (read this before "fixing" refresh)
 
 The app process holds **no** long-lived Infisical identity in production — `infisical-run.mjs`
@@ -137,5 +173,5 @@ value anywhere; the old value stays valid until the provider side is rotated too
   use `peekSetting()` (pre-init safe) or `getSetting()`/`getRequiredSetting()`.
 - Never fetch Infisical per-request/per-tick.  Never put per-user settings in Infisical.
 - The shared settings client is `createInfisicalSettings` from
-  `@jaywedgeworth22/congress-trading-shared` (pinned `#v2.7.1` — fleet pin convention is an
+  `@jaywedgeworth22/congress-trading-shared` (pinned `#v2.9.0` — fleet pin convention is an
   exact tag shared with Usage-Monitor; see `scripts/check-shared-package-pin.mjs`).

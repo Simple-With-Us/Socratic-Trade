@@ -24,8 +24,9 @@ else
   warn "scripts/install-fleet-coordination.sh missing; coordination CLIs not bootstrapped."
 fi
 
-# Do not enter the shared overlay branch unless shared machine identity is present.
-if [[ -z "${INFISICAL_SHARED_CLIENT_ID:-}" || -z "${INFISICAL_SHARED_CLIENT_SECRET:-}" ]]; then
+# Do not enter the shared overlay branch unless a shared credential is present:
+# either the shared machine-identity pair or the shared service token.
+if [[ -z "${INFISICAL_SHARED_TOKEN:-}" && ( -z "${INFISICAL_SHARED_CLIENT_ID:-}" || -z "${INFISICAL_SHARED_CLIENT_SECRET:-}" ) ]]; then
   unset INFISICAL_SHARED_PROJECT_ID INFISICAL_SHARED_TOKEN \
     INFISICAL_SHARED_CLIENT_ID INFISICAL_SHARED_CLIENT_SECRET 2>/dev/null || true
 fi
