@@ -440,10 +440,10 @@ extension UserFacingCopyTests {
         }
     }
 
-    func testScanPolicyIsIdenticalForFalseAndTrueLegacyFixtures() {
+    func testStrategyRunHoursAreIdenticalForFalseAndTrueLegacyFixtures() {
         // 23/5: the stored runDuringExtendedHours flag no longer gates any session, so
-        // the Guardrails scan policy must render identically whatever the saved value
-        // says — false, true, and nil (an older payload without the field).
+        // the Guardrails strategy run hours must render identically whatever the saved
+        // value says — false, true, and nil (an older payload without the field).
         let fromFalse = DeskCopy.scanPolicySummary(runDuringExtendedHours: false)
         let fromTrue = DeskCopy.scanPolicySummary(runDuringExtendedHours: true)
         let fromOlderPayload = DeskCopy.scanPolicySummary(runDuringExtendedHours: nil)
@@ -458,8 +458,38 @@ extension UserFacingCopyTests {
         XCTAssertTrue(fromFalse.contains("no account setting turns them on or off"))
         XCTAssertFalse(
             fromFalse.lowercased().contains("order"),
-            "scan copy must never claim a scan is an order: \(fromFalse)"
+            "run-hours copy must never claim a scan is an order: \(fromFalse)"
         )
+    }
+
+    func testStrategyRunHoursStateEligibilityNotObligationAndLeaveDataScansUngated() {
+        // Jet's follow-up (2026-12-09): the run gate governs strategy runs, not
+        // data-only market scans.  The copy must frame the hours as eligibility
+        // (never a promise that a run occurs) and must not imply data scans are
+        // gated by them.
+        let summary = DeskCopy.scanPolicySummary(runDuringExtendedHours: false)
+        XCTAssertTrue(summary.contains("Strategy runs are eligible"))
+        XCTAssertTrue(summary.contains("Eligible does not mean automatic"))
+        XCTAssertTrue(summary.contains("only on its cadence or on a triggering event"))
+        XCTAssertFalse(summary.lowercased().contains("will run"))
+        XCTAssertFalse(summary.lowercased().contains("guarantee"))
+        XCTAssertTrue(summary.contains("Market data scans are separate"))
+        XCTAssertTrue(summary.contains("in and out of these hours"))
+        XCTAssertTrue(summary.contains("a data scan never starts a strategy run"))
+        XCTAssertFalse(summary.lowercased().contains("scan hours"))
+        XCTAssertFalse(summary.contains("Scans pause"))
+    }
+
+    func testProtectiveStopMonitoringIsItsOwnItemOutsideTheRunHours() {
+        // Protective-stop monitoring is always on and app-managed; it is labeled
+        // separately and never folded into the strategy run hours text.
+        XCTAssertEqual(DeskCopy.protectiveStopMonitoringValue, "always on")
+        let note = DeskCopy.protectiveStopMonitoringNote
+        XCTAssertTrue(note.contains("Always on and app-managed"))
+        XCTAssertTrue(note.contains("whether or not a strategy run is eligible"))
+        XCTAssertTrue(note.contains("not governed by the strategy run hours"))
+        let summary = DeskCopy.scanPolicySummary(runDuringExtendedHours: true)
+        XCTAssertFalse(summary.lowercased().contains("protective"))
     }
 
     func testOvernightOrdersValueIsPerBrokerAndNeverGuarantees() {

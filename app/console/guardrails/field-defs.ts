@@ -48,9 +48,9 @@ export const ESSENTIALS: FieldDef[] = [
   { path: "runCadenceMinutes", label: "Run every", kind: "minutes" },
   // Retired control, kept as a def so classification/diff metadata stays total over the
   // stored policy: under 23/5 the run gate ignores runDuringExtendedHours entirely, so the
-  // Guardrails page renders this path read-only as the scan-hours summary — never as a
-  // toggle.  The stored value is untouched; it just no longer claims to control anything.
-  { path: "runDuringExtendedHours", label: "Scan hours", kind: "bool", looserWhen: "on", hint: SCAN_POLICY_SUMMARY },
+  // Guardrails page renders this path read-only as the strategy-run-hours summary — never
+  // as a toggle.  The stored value is untouched; it just no longer claims to control anything.
+  { path: "runDuringExtendedHours", label: "Strategy run hours", kind: "bool", looserWhen: "on", hint: SCAN_POLICY_SUMMARY },
   { path: "permitExtendedHours", label: "Allow extended-hours orders", kind: "bool", looserWhen: "on", hint: "Permits the agent to place orders configured to fill outside regular market hours (pre-market 4:00 AM – 9:30 AM ET, after-hours 4:00 PM – 8:00 PM ET).  This is an order permission — it covers orders only and does not control when scans run." }
 ];
 
