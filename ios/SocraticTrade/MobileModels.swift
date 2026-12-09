@@ -420,6 +420,10 @@ struct PolicySummary: Decodable {
     /// Mirrors the server snapshot's policy.runDuringExtendedHours (app/api/mobile/snapshot).
     /// nil ≠ false: older payloads without the field cannot answer the market-window question.
     let runDuringExtendedHours: Bool?
+    /// Mirrors the server snapshot's policy.permitExtendedHours — the pre/post ORDER
+    /// permission, displayed as its own Guardrails row, separate from scan hours.
+    /// nil on older payloads that predate the field.
+    let permitExtendedHours: Bool?
     /// Pending-proposal lifetime in minutes (web `policy.proposalExpiryMinutes`, approval-card
     /// expiry countdown).  Not serialized by /api/mobile/snapshot today — nil on every current
     /// payload; decoded additively so the countdown renders the day the server ships it.
@@ -442,11 +446,12 @@ struct PolicySummary: Decodable {
         maxDailyOrders: nil,
         requireTypedConfirmation: true,
         runDuringExtendedHours: false,
+        permitExtendedHours: nil,
         proposalExpiryMinutes: nil
     )
 
     private enum CodingKeys: String, CodingKey {
-        case systemState, strategyAuthority, accountNumber, connectedAccountId, includedIndices, additionalSymbols, blocklist, holdingHorizon, runCadenceMinutes, maxOrderNotional, maxOrderPctOfNav, maxDailyNotional, maxDailyPctOfNav, maxDailyOrders, requireTypedConfirmation, runDuringExtendedHours, proposalExpiryMinutes
+        case systemState, strategyAuthority, accountNumber, connectedAccountId, includedIndices, additionalSymbols, blocklist, holdingHorizon, runCadenceMinutes, maxOrderNotional, maxOrderPctOfNav, maxDailyNotional, maxDailyPctOfNav, maxDailyOrders, requireTypedConfirmation, runDuringExtendedHours, permitExtendedHours, proposalExpiryMinutes
     }
 
     init(
@@ -466,6 +471,7 @@ struct PolicySummary: Decodable {
         maxDailyOrders: Int?,
         requireTypedConfirmation: Bool?,
         runDuringExtendedHours: Bool?,
+        permitExtendedHours: Bool? = nil,
         proposalExpiryMinutes: Int? = nil
     ) {
         self.systemState = systemState
@@ -484,6 +490,7 @@ struct PolicySummary: Decodable {
         self.maxDailyOrders = maxDailyOrders
         self.requireTypedConfirmation = requireTypedConfirmation
         self.runDuringExtendedHours = runDuringExtendedHours
+        self.permitExtendedHours = permitExtendedHours
         self.proposalExpiryMinutes = proposalExpiryMinutes
     }
 
@@ -505,6 +512,7 @@ struct PolicySummary: Decodable {
         maxDailyOrders = try? values.decodeIfPresent(Int.self, forKey: .maxDailyOrders)
         requireTypedConfirmation = try? values.decodeIfPresent(Bool.self, forKey: .requireTypedConfirmation)
         runDuringExtendedHours = try? values.decodeIfPresent(Bool.self, forKey: .runDuringExtendedHours)
+        permitExtendedHours = try? values.decodeIfPresent(Bool.self, forKey: .permitExtendedHours)
         proposalExpiryMinutes = try? values.decodeIfPresent(Int.self, forKey: .proposalExpiryMinutes)
     }
 }

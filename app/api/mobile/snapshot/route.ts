@@ -74,6 +74,9 @@ export async function GET(request: Request) {
       // (deriveStateInfo): without it "active" outside market hours renders
       // "Running" on the phone while the console says "Paused · market closed".
       runDuringExtendedHours: snapshot.policy.runDuringExtendedHours,
+      // The pre/post ORDER permission, shown on the phone as its own Guardrails row,
+      // separate from scan hours (which the retired flag above no longer controls).
+      permitExtendedHours: snapshot.policy.permitExtendedHours,
       maxOrderNotional: snapshot.policy.maxOrderNotional,
       maxOrderPctOfNav: snapshot.policy.maxOrderPctOfNav,
       maxDailyNotional: snapshot.policy.maxDailyNotional,
