@@ -278,6 +278,52 @@ describe("summaries and grouping", () => {
     expect(counts).toMatchObject({ total: 7, placed: 1, heldForHuman: 1, proposed: 1, rejectedByBroker: 1, rejectedByRed: 2, other: 1, byStatus: { proposed: 2, placed: 1, rejected_by_broker: 1, paper: 1 } });
   });
 
+  // Production, Dec 4 2026 (run dba79d13): one ABBV veto was stored as a rejected_by_red_team row
+  // AND audited, and the run read total 2, rejectedByRed 1, other 1, with Red "reviews: 2".
+  it("counts a Red rejection once when it is both stored and audited", () => {
+    const stored = [
+      { runId: "r", status: "rejected_by_red_team", held: false, redVerdict: "reject", reviewedByModel: "gpt-6.1-sol", symbol: "ABBV", side: "buy" }
+    ];
+    const audits = [
+      row("proposal_rejected_by_red_team", "2026-12-04T18:39:37.000Z", { symbol: "ABBV", side: "buy", model: "gpt-6.1-sol", reason: "stale quote" }, 1)
+    ];
+    const auditOnly = ops.auditOnlyRedRejections(audits, stored);
+    expect(auditOnly).toEqual([]);
+    expect(ops.countRunProposals(stored, auditOnly.length)).toMatchObject({ total: 1, rejectedByRed: 1, other: 0, byStatus: { rejected_by_red_team: 1 } });
+    const llm = ops.summarizeRunLlm(audits, stored, []);
+    expect(llm.red.reviews).toBe(1);
+    expect(llm.red.verdicts.reject).toBe(1);
+  });
+
+  // An older stored rejection may carry no redTeamVerdict object (model-decision-ledger.ts reads it
+  // by status for the same reason).  Its audit pairs away, so the row itself must count as the reject.
+  it("counts a stored Red rejection with no verdict object as a reject", () => {
+    const stored = [{ runId: "r", status: "rejected_by_red_team", held: false, redVerdict: "not-reviewed", reviewedByModel: null, symbol: "ABBV", side: "buy" }];
+    const audits = [row("proposal_rejected_by_red_team", "2026-12-04T18:39:37.000Z", { symbol: "ABBV", side: "buy", model: "m" }, 1)];
+    const llm = ops.summarizeRunLlm(audits, stored, []);
+    expect(llm.red.verdicts).toMatchObject({ reject: 1, approve: 0, unavailable: 0 });
+    expect(llm.red.reviews).toBe(1);
+  });
+
+  it("keeps the Red rejection audits that no stored row pairs with, one to one by symbol and side", () => {
+    const audits = [
+      row("proposal_rejected_by_red_team", "2026-12-04T18:00:01.000Z", { symbol: "abbv", side: "BUY" }, 1),
+      row("proposal_rejected_by_red_team", "2026-12-04T18:00:02.000Z", { symbol: "ABBV", side: "buy" }, 2),
+      row("proposal_rejected_by_red_team", "2026-12-04T18:00:03.000Z", { symbol: "MSFT", side: "buy" }, 3),
+      row("proposal_rejected_by_red_team", "2026-12-04T18:00:04.000Z", { side: "buy" }, 4),
+      row("red_team_approved_at_half", "2026-12-04T18:00:05.000Z", { symbol: "ABBV", side: "buy" }, 5)
+    ];
+    const stored = [
+      { status: "rejected_by_red_team", symbol: "ABBV", side: "buy" },
+      { status: "rejected_by_red_team", symbol: "MSFT", side: "sell" },
+      { status: "placed", symbol: "ABBV", side: "buy" }
+    ];
+    // The first ABBV audit pairs with the one stored ABBV rejection; the second has no row left.
+    // MSFT buy does not pair with MSFT sell, and an audit with no symbol cannot pair.
+    expect(ops.auditOnlyRedRejections(audits, stored).map((audit) => audit.rowid)).toEqual([2, 3, 4]);
+    expect(ops.auditOnlyRedRejections(audits, [])).toHaveLength(4);
+  });
+
   it("orders the Green models tried and finds the one that served", () => {
     const summary = ops.summarizeRunLlm(
       [

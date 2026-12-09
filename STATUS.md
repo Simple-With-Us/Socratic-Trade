@@ -1,3 +1,8 @@
+## 2026-12-08 [CLAUDE] Ops runs: a Red Team rejection is counted once
+
+**What.**  The ops run report counted every Red Team rejection twice: the veto is stored as a `rejected_by_red_team` proposal row and also audited, and `src/lib/ops-runs.ts` added the audit on top of the row (production run `dba79d13`, Dec 4: total 2, other 1, Red reviews 2 for one proposal and one review).  Only audits that no stored row pairs with (by symbol and side) are now added, and a stored rejection counts as `rejectedByRed`.  Rollout: `docs/rollouts/2026-12-08-ops-runs-red-rejection-count.md`.
+
+**Next.**  After deploy, re-read run `dba79d13` with `scripts/fetch-prod-ops-runs.sh` and confirm one proposal.
 ## 2026-12-08 [CLAUDE] DeepSeek through OpenRouter now really turns reasoning off
 
 **What.**  The owner's Green set member `~deepseek/deepseek-flash-latest` failed 7 Green calls between Dec 3 and 8 (4 answered in 30 days), each by spending its whole 4000-token cap on reasoning and returning nothing.  At effort "none" the request sent DeepSeek's native `thinking: disabled`, which OpenRouter ignores; it now sends OpenRouter's `reasoning: { effort: "none" }` (and `reasoning: { effort }` for high and max).  DeepSeek's own endpoint keeps `thinking`.  Rollout: `docs/rollouts/2026-12-08-deepseek-openrouter-reasoning-off.md`.
