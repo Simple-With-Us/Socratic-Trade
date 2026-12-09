@@ -342,7 +342,7 @@ function AccountScopedGuardrailsPage() {
             }
             const hint =
               def.path === "permitExtendedHours"
-                ? `Permits the agent to place orders configured to fill outside regular market hours (${brokerHours.orderHoursHint}).  ${EXTENDED_HOURS_ORDER_PERMISSION_NOTE}`
+                ? `Permits the agent to place orders configured to fill outside regular market hours (${brokerHours.orderHoursHint}).  ${EXTENDED_HOURS_ORDER_PERMISSION_NOTE}`
                 : undefined;
             return (
               <div key={def.path}>

@@ -89,7 +89,7 @@ export const HOW_IT_WORKS_AUTHORITY_ITEMS = [
  * never substitute for each other, and the copy below keeps them separate.
  */
 export const SCAN_POLICY_SUMMARY =
-  "Scheduled and event-triggered scans run in every live exchange session under the 23/5 schedule: overnight 9:00 PM – 4:00 AM ET, pre-market 4:00 AM – 9:30 AM ET, regular 9:30 AM – 4:00 PM ET, and post-market 4:00 PM – 8:00 PM ET.  Early-close days end the day session earlier.  Scans pause only when no session is live: the 8:00 PM – 9:00 PM ET daily pause, weekends, and full-close holidays.  Scan hours follow the exchange schedule — no account setting turns them on or off.";
+  "Scheduled and event-triggered scans run in every live exchange session under the 23/5 schedule: overnight 9:00 PM – 4:00 AM ET, pre-market 4:00 AM – 9:30 AM ET, regular 9:30 AM – 4:00 PM ET, and post-market 4:00 PM – 8:00 PM ET.  Early-close days end the day session earlier.  Scans pause only when no session is live: the 8:00 PM – 9:00 PM ET daily pause, weekends, and full-close holidays.  Scan hours follow the exchange schedule — no account setting turns them on or off.";
 
 /**
  * The scan policy as a function of the legacy stored flag, so surfaces and
