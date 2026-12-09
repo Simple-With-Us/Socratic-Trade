@@ -41,14 +41,19 @@ secret records; the runner copies only each record's validated string `key` and 
 metadata. Non-array shapes, malformed or duplicate entries, invalid environment keys, and NUL bytes
 fail with raw CLI output suppressed.
 
-**Auth (per project):** the runner authenticates the machine identity with its **Client ID + Client
-Secret** (universal auth, long-lived) — set `INFISICAL_CLIENT_ID` + `INFISICAL_CLIENT_SECRET` and it
-exchanges them for a fresh access token on every launch via `infisical login --method=universal-auth
-… --plain`, then passes that token only to the required `export` or watch operation (nothing expires
-between deploys). A pre-minted `INFISICAL_TOKEN` (a short-lived JWT) is still accepted as a fallback.
-**The Client Secret is not the access token** — pasting a 64-char Client Secret into
-`INFISICAL_TOKEN` is the "malformed token" 403; use the Client ID + Secret pair instead. Within one
-precedence source, a complete Client ID + Secret pair wins over a stale token.
+**Auth (per project):** two credential forms are accepted, per project. The production end
+state is a scoped read-only **service token** per project — `INFISICAL_TOKEN` for the app
+project and `INFISICAL_SHARED_TOKEN` for the shared project — presented to `infisical export`
+verbatim, with no login exchange. The legacy form is the machine identity's **Client ID +
+Client Secret** (universal auth, long-lived): set `INFISICAL_CLIENT_ID` +
+`INFISICAL_CLIENT_SECRET` and the runner exchanges them for a fresh access token on every
+launch via `infisical login --method=universal-auth … --plain`, then passes that token only to
+the required `export` or watch operation. **The Client Secret is not the access token** —
+pasting a 64-char Client Secret into `INFISICAL_TOKEN` is the "malformed token" 403; that
+warning is about the secret, not about service tokens, which are minted as tokens in
+Infisical and belong in the token variables. Within one precedence source, a complete Client
+ID + Secret pair wins over a stale token, and a partial pair fails closed even when a token
+is present.
 
 ### Local machine-identity bootstrap
 
