@@ -44,7 +44,7 @@ its own project, no universal-auth login happens, and the merged export (shared 
 wins) reaches the app with every bootstrap credential — tokens included — scrubbed from the
 final environment, exactly as with pair credentials.  That scrub is unchanged by the token
 swap.  Token-only, pair-only, and mixed (one token beside one pair) configurations are
-covered in `test/infisical-bootstrap.test.ts`; a partial pair fails closed even when a token
+covered in `test/infisical-service-token.test.ts`; a partial pair fails closed even when a token
 is present.
 
 The swap itself is a Coolify-side change, not a code change: set the two token variables,
