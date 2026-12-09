@@ -12,7 +12,7 @@ Production: [socratictrade.com](https://socratictrade.com) (Coolify).  Local `n
 
 [Socratic Trade product page](https://simplewithus.com/socratic-trade/) for platform availability and more context.
 
-<img src="https://raw.githubusercontent.com/Simple-With-Us/Simple-With-Us/80606665506490320bd66b50dd3ef053a13632b2/assets/screenshots/socratic-trade/autonomy-desk.webp" width="760" alt="Socratic Trade autonomy desk and signal monitor">
+<img src="docs/screenshots/catalog-autonomy-desk.webp" width="760" alt="Socratic Trade autonomy desk and signal monitor">
 
 Signal analysis, autonomous execution desk, and risk controls. Reference capture; interface details may have changed.
 
