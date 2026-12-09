@@ -15,6 +15,7 @@ import {
   EXTENDED_HOURS_ORDER_PERMISSION_NOTE,
   GUARDRAILS_HEADER_SUFFIX,
   OVERNIGHT_ELIGIBILITY_NOTE,
+  PROTECTIVE_STOP_MONITORING_NOTE,
   overnightOrdersLine,
   scanPolicySummary
 } from "@/lib/guardrail-copy";
@@ -328,12 +329,12 @@ function AccountScopedGuardrailsPage() {
             const brokerHours = getBrokerMarketHours(broker);
             if (def.path === "runDuringExtendedHours") {
               // Retired control: under 23/5 the run gate ignores the stored flag, so this
-              // path renders read-only — the actual scan hours, identical whatever the
-              // stored value says.  The flag stays in the policy untouched; presenting
+              // path renders read-only — the actual strategy run hours, identical whatever
+              // the stored value says.  The flag stays in the policy untouched; presenting
               // it as a toggle promised a control that no longer exists.
               return (
                 <div key={def.path} className="py-2">
-                  <div className="text-[length:var(--con-fs-sm)] font-semibold">Scan hours</div>
+                  <div className="text-[length:var(--con-fs-sm)] font-semibold">Strategy run hours</div>
                   <p className="mt-0.5 max-w-xl text-[length:var(--con-fs-xs)] leading-snug text-[color:var(--con-faint)]">
                     {scanPolicySummary(policy.runDuringExtendedHours)}
                   </p>
@@ -357,6 +358,12 @@ function AccountScopedGuardrailsPage() {
             </p>
             <p className="mt-0.5 max-w-xl text-[length:var(--con-fs-xs)] leading-snug text-[color:var(--con-faint)]">
               {OVERNIGHT_ELIGIBILITY_NOTE}
+            </p>
+          </div>
+          <div className="py-2">
+            <div className="text-[length:var(--con-fs-sm)] font-semibold">Protective-stop monitoring</div>
+            <p className="mt-0.5 max-w-xl text-[length:var(--con-fs-xs)] leading-snug text-[color:var(--con-faint)]">
+              {PROTECTIVE_STOP_MONITORING_NOTE}
             </p>
           </div>
           {broker !== "kalshi" && (
