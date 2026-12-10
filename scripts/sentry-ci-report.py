@@ -134,7 +134,22 @@ MAX_RUNTIME_OVERRIDES = {
 }
 _MAX_RUNTIMES_FOLDED = {name.casefold(): runtime for name, runtime in MAX_RUNTIME_OVERRIDES.items()}
 
-FLAP_DEBOUNCE_OVERRIDES = {}
+# FLEET-INFRA-DA: the 30-minute iOS ship cron is the dropped-tick class.
+# GitHub delivered ~22% of its schedule slots in the 2026-10-13 measurement
+# above, and on Dec 10, 2026 a delivered, successful 10:40Z run was followed
+# by no delivered slot for over 10 hours, so the monitor regressed at 21:00Z
+# on missed check-ins alone while every delivered run had succeeded.  24 is
+# the fleet bar for this class (CodeCaps, BotFleet and DealDex ship monitors,
+# Dec 6, 2026): a genuinely dead ship cron still pages after 24 consecutive
+# missed check-ins, and one ok check-in closes the issue again.  A genuinely
+# failing run still pages immediately through the conclusion-based error
+# event, which this threshold does not touch.
+FLAP_DEBOUNCE_OVERRIDES = {
+    "iOS TestFlight ship": {
+        "failure_issue_threshold": 24,
+        "recovery_threshold": 1,
+    },
+}
 _FLAP_DEBOUNCE_FOLDED = {name.casefold(): cfg for name, cfg in FLAP_DEBOUNCE_OVERRIDES.items()}
 
 WORKFLOWS_DIR = Path(__file__).resolve().parent.parent / ".github" / "workflows"
