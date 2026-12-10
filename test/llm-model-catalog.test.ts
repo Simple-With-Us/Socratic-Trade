@@ -200,10 +200,13 @@ describe("three-column LLM catalog", () => {
     expect(perM("moonshotai/kimi-k3.1-pro")).toEqual([2, 10]);
     expect(perM("google/gemini-4-hydrogen")).toEqual([1.5, 7.5]);
     expect(perM("google/gemini-4-neon")).toEqual([3, 15]);
-    // ST-4692: Carbon at its OpenRouter list price, by display slug, wire slug and a dated id.
-    expect(perM("gemini-4-carbon")).toEqual([2, 10]);
-    expect(perM("google/gemini-4-carbon")).toEqual([2, 10]);
-    expect(perM("google/gemini-4-carbon-20261120")).toEqual([2, 10]);
+    // ST-4692: Carbon at its Standard-tier price, by display slug, wire slug and a dated id.
+    // $2/$10 is its Flex tier;  an estimate never assumes Flex (follow-up, 2026-12-09).
+    expect(perM("gemini-4-carbon")).toEqual([4, 20]);
+    expect(perM("google/gemini-4-carbon")).toEqual([4, 20]);
+    expect(perM("google/gemini-4-carbon-20261120")).toEqual([4, 20]);
+    // 10k input and 1k output:  $0.06 at Standard ($0.03 would be Flex, $0.108 Priority).
+    expect(estimateLlmCostUsd("google/gemini-4-carbon", 10_000, 1_000)).toBeCloseTo(0.06, 10);
     // Argon introductory list until 2026-11-30; $4/$20 from 2026-12-01.
     expect(perM("google/gemini-4-argon")).toEqual([2, 10]);
     expect(perM("~deepseek/deepseek-flash-latest")).toEqual([0.3, 1.2]);
@@ -364,14 +367,16 @@ describe("three-column LLM catalog", () => {
     for (const row of [...catalog.LLM_MODEL_CATALOG, ...catalog.RETIRED_LLM_MODEL_CATALOG]) {
       expect(MODEL_CLASS_LABELS[row.lineage ?? ""], `${row.displaySlug} (${row.lineage})`).toBeTruthy();
     }
-    // Carbon sits next to Neon (ascending price) and is offered; Argon stays retired.
+    // Carbon sits next to Neon (the order it was added in, kept for pickers and saved pools) and
+    // is offered; Argon stays retired.
     const slugs = catalog.CATALOG_DISPLAY_SLUGS;
     expect(slugs.indexOf("gemini-4-carbon")).toBe(slugs.indexOf("gemini-4-neon") - 1);
     expect(catalog.isRetiredCatalogModel("gemini-4-carbon")).toBe(false);
     expect(catalog.isRetiredCatalogModel("gemini-4-argon")).toBe(true);
     expect(catalog.CATALOG_ROTATION_POOL).toContain("gemini-4-carbon");
     expect(catalogEntryFor("gemini-4-carbon")?.tier).toBe("$$$");
-    expect(catalogEntryFor("gemini-4-carbon")?.label).toBe("gemini-4-carbon — Gemini 4 Pro-class, lower-cost sibling of Neon");
+    // Neutral text:  at the same tier Carbon costs more than Neon, so no price claim.
+    expect(catalogEntryFor("gemini-4-carbon")?.label).toBe("gemini-4-carbon — Gemini 4 Pro-class, offered beside Neon");
     // Argon is a same-class predecessor of both current Pro models (estimate only).
     expect(getPredecessorModelIds("gemini-4-carbon")).toEqual(["gemini-4-argon"]);
     expect(getPredecessorModelIds("gemini-4-neon")).toContain("gemini-4-argon");

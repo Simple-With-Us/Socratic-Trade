@@ -220,6 +220,47 @@ describe("recordLlmUsage — billed cost beats the price table", () => {
   });
 });
 
+describe("recordLlmUsage — Gemini 4 Carbon (ST-4692 follow-up)", () => {
+  // Carbon has three service tiers ($2/$10 Flex, $4/$20 Standard, $7.20/$36 Priority) and no
+  // call records which one answered.  A billed figure is kept exactly as charged, whatever tier
+  // it reflects;  only a call with no billed figure falls back to the Standard-tier estimate.
+  const carbon = (context: string, billedCostUsd?: number) =>
+    recordLlmUsage({
+      userId: "local",
+      provider: "openrouter",
+      model: "google/gemini-4-carbon",
+      context,
+      keySource: "user",
+      promptTokens: 10_000,
+      completionTokens: 1_000,
+      ...(billedCostUsd === undefined ? {} : { billedCostUsd })
+    });
+
+  beforeAll(() => {
+    carbon("test-carbon-billed-flex", 0.03);
+    carbon("test-carbon-billed-zero", 0);
+    carbon("test-carbon-estimated");
+  });
+
+  it("keeps a Flex-priced bill as billed, unchanged", () => {
+    const row = rawRow("test-carbon-billed-flex");
+    expect(row?.cost_source).toBe("billed");
+    expect(row?.cost_usd).toBe(0.03);
+  });
+
+  it("keeps a billed $0 as billed $0", () => {
+    const row = rawRow("test-carbon-billed-zero");
+    expect(row?.cost_source).toBe("billed");
+    expect(row?.cost_usd).toBe(0);
+  });
+
+  it("estimates an unbilled call at Standard, stamped 'estimated', never at Flex", () => {
+    const row = rawRow("test-carbon-estimated");
+    expect(row?.cost_source).toBe("estimated");
+    expect(row?.cost_usd).toBeCloseTo(0.06, 10);
+  });
+});
+
 describe("late (post-soft-timeout) responses reach the ledger", () => {
   it("meters a late Green reply under 'strategy-late' with the transport's billed cost", async () => {
     await recordLlmCallOutcome(

@@ -218,8 +218,13 @@ const MODEL_PRICE_PER_M: Record<string, [number, number]> = {
   // Flash class, Neon the Pro class. The flash/pro rows above stay as historical price
   // snapshots for records written under those ids; class attribution resolves in the catalog.
   "gemini-4-hydrogen": [1.5, 7.5],
-  // ST-4692: google/gemini-4-carbon list price on OpenRouter's public model list (2026-11-29).
-  "gemini-4-carbon": [2, 10],
+  // ST-4692 follow-up (2026-12-09): Carbon at its Standard-tier price.  OpenRouter's endpoint
+  // list for google/gemini-4-carbon prices three Google service tiers, per 1M tokens:  $2/$10
+  // Flex, $4/$20 Standard, $7.20/$36 Priority.  The $2/$10 first recorded here (2026-11-29) was
+  // the Flex endpoint.  No request asks for a tier and no call records which tier answered it,
+  // so an estimate (written only when a call comes back without a billed cost) assumes Standard,
+  // the tier the Hydrogen and Neon rows carry.  A billed cost, $0 included, always replaces it.
+  "gemini-4-carbon": [4, 20],
   "gemini-4-neon": [3, 15],
   "mistral-large-2512": [0.5, 1.5], // Large 3, deprecated 2026-10-31 (historical usage)
   "mistral-large-4-0": [0.7, 2.1],
