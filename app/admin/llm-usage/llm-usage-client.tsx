@@ -524,7 +524,9 @@ export function LlmUsageClient({
               calls and calls recorded before cost reporting was stored are priced from the table and
               can drift from the provider&rsquo;s invoice.{SENTENCE_GAP}Google bills Gemini 4 Carbon, Neon
               and Hydrogen at different prices by service tier, and the tier that served a call is not
-              recorded, so their estimates use the Standard-tier price.
+              recorded, so new estimates for them use the Standard-tier price.{SENTENCE_GAP}Older
+              estimates are unchanged: Carbon lines estimated before this change used its lower
+              Flex-tier price.
             </div>
           )}
 
