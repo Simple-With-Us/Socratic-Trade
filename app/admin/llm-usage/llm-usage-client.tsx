@@ -519,10 +519,12 @@ export function LlmUsageClient({
           {filteredEstimatedCalls > 0 && (
             <div className="con-tile text-[length:var(--con-fs-xs)] leading-relaxed text-[color:var(--con-muted)]">
               An asterisk marks a cost this app priced from its own model price table rather than a
-              charge the provider reported.{SENTENCE_GAP}OpenRouter returns the amount it charged on every
-              response, so those lines are the real figure; direct-provider calls and calls recorded
-              before cost reporting was stored are priced from the table and can drift from the
-              provider&rsquo;s invoice.
+              charge the provider reported.{SENTENCE_GAP}When OpenRouter returns the amount it charged,
+              that line is the real figure.{SENTENCE_GAP}Calls it answers without a charge, direct-provider
+              calls and calls recorded before cost reporting was stored are priced from the table and
+              can drift from the provider&rsquo;s invoice.{SENTENCE_GAP}Google bills Gemini 4 Carbon, Neon
+              and Hydrogen at different prices by service tier, and the tier that served a call is not
+              recorded, so their estimates use the Standard-tier price.
             </div>
           )}
 
