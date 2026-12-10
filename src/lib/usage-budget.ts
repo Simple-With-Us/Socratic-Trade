@@ -418,7 +418,7 @@ export const CHEAPER_MODEL: Record<string, string> = {
   // Argon's $2/$10 introductory list prices it below Neon until 2026-12-01). The retired
   // flash/pro slugs keep entries so a stored selection still downgrades onto the successor row.
   "gemini-4-argon": "gemini-4-hydrogen",
-  // ST-4692: Carbon is the second offered Pro-class row ($2/$10); it steps down to Hydrogen like Argon.
+  // ST-4692: Carbon is the second offered Pro-class row ($4/$20 Standard); it steps down to Hydrogen like Argon.
   "gemini-4-carbon": "gemini-4-hydrogen",
   "gemini-4-neon": "gemini-4-hydrogen",
   "gemini-4-hydrogen": "gemini-flash-lite-latest",

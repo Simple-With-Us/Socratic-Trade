@@ -221,8 +221,9 @@ describe("recordLlmUsage: decision-join persistence", () => {
       generation_time_ms: null,
       provider_checked_at: null
     });
-    // Carbon is priced from the table ($2 / $10 per 1M) when the transport reports no cost.
-    expect(row.cost_usd).toBeCloseTo((1_000 * 2 + 200 * 10) / 1_000_000, 10);
+    // Carbon is estimated from the table at its Standard tier ($4 / $20 per 1M) when the
+    // transport reports no cost.
+    expect(row.cost_usd).toBeCloseTo((1_000 * 4 + 200 * 20) / 1_000_000, 10);
     expect(row.cost_source).toBe("estimated");
   });
 

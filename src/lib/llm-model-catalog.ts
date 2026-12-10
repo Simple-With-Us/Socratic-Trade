@@ -252,15 +252,18 @@ export const LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
   },
   {
     // ST-4692 (owner, 2026-11-29): Gemini 4 Carbon is a second current Pro-class model beside
-    // Neon ("Pro evolved to Argon and now Carbon and Neon").  Verified on OpenRouter's public
-    // model list as google/gemini-4-carbon, $2 / $10 per 1M.  It claims only its own ids: every
-    // older Pro spelling stays an alias of Neon below, so per-model history is unchanged and the
-    // two meet only at the class level (google-pro).  Listed before Neon: ascending price.
+    // Neon ("Pro evolved to Argon and now Carbon and Neon").  Listed on OpenRouter as
+    // google/gemini-4-carbon.  Its Standard tier is $4 / $20 per 1M against Neon's $3 / $15
+    // (Flex $2 / $10, Priority $7.20 / $36;  see the price table in llm-usage.ts), so it is not
+    // the cheaper of the two and the label says only what it is.  It claims only its own ids:
+    // every older Pro spelling stays an alias of Neon below, so per-model history is unchanged
+    // and the two meet only at the class level (google-pro).  Listed before Neon, as it was
+    // added on 2026-11-29;  the order is kept so pickers and saved pools do not shift.
     displaySlug: "gemini-4-carbon",
     openRouterSlug: "google/gemini-4-carbon",
     nativeSlug: "gemini-4-carbon",
     provider: "gemini",
-    label: "gemini-4-carbon — Gemini 4 Pro-class, lower-cost sibling of Neon",
+    label: "gemini-4-carbon — Gemini 4 Pro-class, offered beside Neon",
     tier: "$$$",
     aliases: ["google/gemini-4-carbon"],
     lineage: "google-pro",
