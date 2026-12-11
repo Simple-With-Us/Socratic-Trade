@@ -8,10 +8,10 @@
 # smart quotes / em dashes / arrows. Check: grep -nP '[^\x00-\x7F]' scripts/*.sh
 #
 # WHAT IT DOES
-#   1. GET https://usage.jays.services/api/subscriptions  (using USAGE_READ_TOKEN
-#      from env, else a REST read of the Fleet-OPS prod /usage-monitor folder
-#      made with this job's OWN scoped service token; there is no ingest-token
-#      fallback).
+#   1. GET https://usage.jays.services/api/subscriptions  (using this job's OWN
+#      scoped service token for a REST read of the Fleet-OPS prod /usage-monitor
+#      folder, else USAGE_READ_TOKEN from the environment as a fallback; there
+#      is no ingest-token fallback).
 #      Prod UM denies ingest-token reads (Wave C), so the ingest token can never
 #      answer this read.  Bare JSON array; each element has
 #      provider{id,name,displayName}, name, status, knobEnv (obj|null),
@@ -53,8 +53,9 @@
 #
 # ENV OVERRIDES (defaults in [brackets])
 #   USAGE_API            [https://usage.jays.services/api/subscriptions]
-#   USAGE_READ_TOKEN     []  the monitor's READ token.  If it is already in the
-#                          environment it is used as-is.
+#   USAGE_READ_TOKEN     []  the monitor's READ token.  FALLBACK ONLY: it is used
+#                          only when this job's own scoped Infisical read
+#                          returns nothing.  The approved source always wins.
 #   KNOB_SYNC_INFISICAL_TOKEN_FILE
 #                       [~/.config/infisical/tokens/usage-monitor-knob-sync-ro.token]
 #                          this job's own scoped, read-only Infisical service token.
@@ -122,10 +123,10 @@ trap cleanup EXIT INT TERM
 # hands it to the shared REST reader in INFISICAL_TOKEN.  The reader is a plain
 # HTTPS client:  it never runs the Infisical CLI and never touches the keychain.
 #
-#   USAGE_READ_TOKEN already in the environment  -> used as-is.
-#   otherwise                                     -> REST read of Infisical
-#                                                  /usage-monitor with the job's
-#                                                  own scoped token.
+#   The scoped Infisical read is the approved source and is authoritative.  A
+#   USAGE_READ_TOKEN value that happens to be in the environment is only a
+#   fallback, used when the scoped read returns nothing:  an unapproved
+#   transport copy must never override the approved value.
 _read_monitor_token() {
   # One named read through the shared REST client.  The scoped token travels in
   # the child environment only:  never in argv, never in a log line, never in
@@ -150,12 +151,12 @@ _read_monitor_token() {
       --path "$KNOB_SYNC_INFISICAL_PATH" --project fleet-ops 2>/dev/null
   )
 }
-USAGE_TOKEN="${USAGE_READ_TOKEN:-}"
+USAGE_TOKEN="$(_read_monitor_token USAGE_READ_TOKEN)"
 if [ -z "$USAGE_TOKEN" ]; then
-  USAGE_TOKEN="$(_read_monitor_token USAGE_READ_TOKEN)"
+  USAGE_TOKEN="${USAGE_READ_TOKEN:-}"
 fi
 if [ -z "$USAGE_TOKEN" ]; then
-  log "missing USAGE_READ_TOKEN: it is not in the job environment, and this job's scoped Infisical read token is not usable at $KNOB_SYNC_INFISICAL_TOKEN_FILE. Provide the monitor's read token as USAGE_READ_TOKEN in the job environment, or install this job's own read-only service token at that path (file mode 0600, directory mode 0700) so the script can read Infisical $KNOB_SYNC_INFISICAL_PATH for it."
+  log "missing USAGE_READ_TOKEN: this job's scoped Infisical read token is not usable at $KNOB_SYNC_INFISICAL_TOKEN_FILE, and the job environment carries no read token. Install this job's own read-only service token at that path (file mode 0600, directory mode 0700) so the script can read Infisical $KNOB_SYNC_INFISICAL_PATH for it, or provide USAGE_READ_TOKEN in the job environment as a fallback."
   exit 1
 fi
 
