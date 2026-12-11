@@ -72,9 +72,11 @@
   <key>StandardErrorPath</key>
   <string>/Users/jay/Library/Logs/provider-knob-sync.log</string>
 
+  <!-- Standard, like the other node LaunchAgent on this Mac.  With
+       ProcessType Background and LowPriorityIO the job's node diff helper was
+       starved in the background QoS class and the run took minutes instead of
+       seconds. -->
   <key>ProcessType</key>
-  <string>Background</string>
-  <key>LowPriorityIO</key>
-  <true/>
+  <string>Standard</string>
 </dict>
 </plist>

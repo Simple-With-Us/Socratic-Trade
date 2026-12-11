@@ -25,6 +25,13 @@
 #      else the payload asks for is refused (defense vs a buggy/compromised monitor).
 #   3. Read current values from Infisical prod (proven SSH + universal-auth CLI
 #      path on the Coolify box) and WRITE ONLY DIFFS.
+#      KNOWN LIMIT (open, separate from this change):  that box read needs the
+#      Socratic-Trade Coolify app uuid (not the string "socratic-trade"), an
+#      account that can read /data/coolify (root), and a universal-auth machine
+#      identity on the box, which the fleet has retired.  Until it is replaced
+#      with a scoped write token, the read fails, the run logs "could not read
+#      current Infisical state", and an apply with changes to write exits 1
+#      instead of writing blind.  A run with nothing to change exits 0.
 #   4. Journal every applied change to stderr; no fleet message is sent.
 #
 # Knob writes land in Infisical; the trading app reads them at boot, so a change
