@@ -8,10 +8,12 @@
 # smart quotes / em dashes / arrows. Check: grep -nP '[^\x00-\x7F]' scripts/*.sh
 #
 # WHAT IT DOES
-#   1. GET https://usage.jays.services/api/subscriptions  (using USAGE_READ_TOKEN
-#      from env, else Infisical /usage-monitor via fleet-secrets, falling back to
-#      USAGE_INGEST_TOKEN).
-#      Prod UM denies ingest-token reads (Wave C). Bare JSON array; each element has
+#   1. GET https://usage.jays.services/api/subscriptions  (using this job's OWN
+#      scoped service token for a REST read of the Fleet-OPS prod /usage-monitor
+#      folder, else USAGE_READ_TOKEN from the environment as a fallback; there
+#      is no ingest-token fallback).
+#      Prod UM denies ingest-token reads (Wave C), so the ingest token can never
+#      answer this read.  Bare JSON array; each element has
 #      provider{id,name,displayName}, name, status, knobEnv (obj|null),
 #      freeTierKnobEnv (obj|null).
 #   2. Desired knobs per plan (scripts/provider-knob-diff.mjs, unit-tested):
@@ -23,6 +25,13 @@
 #      else the payload asks for is refused (defense vs a buggy/compromised monitor).
 #   3. Read current values from Infisical prod (proven SSH + universal-auth CLI
 #      path on the Coolify box) and WRITE ONLY DIFFS.
+#      KNOWN LIMIT (open, separate from this change):  that box read needs the
+#      Socratic-Trade Coolify app uuid (not the string "socratic-trade"), an
+#      account that can read /data/coolify (root), and a universal-auth machine
+#      identity on the box, which the fleet has retired.  Until it is replaced
+#      with a scoped write token, the read fails, the run logs "could not read
+#      current Infisical state", and an apply with changes to write exits 1
+#      instead of writing blind.  A run with nothing to change exits 0.
 #   4. Journal every applied change to stderr; no fleet message is sent.
 #
 # Knob writes land in Infisical; the trading app reads them at boot, so a change
@@ -34,15 +43,35 @@
 #
 # SAFETY
 #   - No token available -> exit 1 (fail loudly).  Monitor unreachable / empty payload -> exit 0, no writes, no Zulip post (launchd-safe).
+#   - This job runs headless.  It never uses the Infisical CLI session: the login
+#     keychain is locked to non-GUI callers, so a headless CLI falls back to
+#     trying to sign in.  It passes its own scoped token to the REST reader in
+#     INFISICAL_TOKEN instead, and the reader never touches the keychain.
 #   - Dry run never writes and never posts to #Work-In-Progress.
 #   - --apply refuses to write if it could not first read current Infisical state
 #     (never writes blind).
 #
 # ENV OVERRIDES (defaults in [brackets])
 #   USAGE_API            [https://usage.jays.services/api/subscriptions]
-#   FLEET_SECRETS        [~/.local/bin/fleet-secrets]   reads USAGE_READ_TOKEN (preferred)
-#                                                     or USAGE_INGEST_TOKEN (legacy) from
-#                                                     Infisical /usage-monitor; env wins
+#   USAGE_READ_TOKEN     []  the monitor's READ token.  FALLBACK ONLY: it is used
+#                          only when this job's own scoped Infisical read
+#                          returns nothing.  The approved source always wins.
+#   KNOB_SYNC_INFISICAL_TOKEN_FILE
+#                       [~/.config/infisical/tokens/usage-monitor-knob-sync-ro.token]
+#                          this job's own scoped, read-only Infisical service token.
+#                          A 0600 file inside a 0700 directory.  It is the only
+#                          place the job's token comes from.
+#   KNOB_SYNC_INFISICAL_PROJECT_ID
+#                       []  the Infisical project that holds the folder.  Empty
+#                          means the reader resolves its own default project, the
+#                          same way every other fleet consumer does.  Set it only
+#                          to override that default.
+#   KNOB_SYNC_INFISICAL_PATH
+#                       [/usage-monitor]  the one folder the scoped token covers
+#   KNOB_SYNC_FLEET_READER
+#                       [~/apps/lanes/_managed/fleet/simple-tools-runtime/scripts/fleet_infisical_cli.py]
+#                          the shared REST reader (never the Infisical CLI)
+#   KNOB_SYNC_PYTHON     [python3]
 #   KNOB_SYNC_SSH_KEY    [~/.ssh/hetzner]
 #   KNOB_SYNC_SSH_HOST   [coolify]   (see private fleet-ops:ATTACK-MAP.md)
 #   KNOB_SYNC_BOX_ENV    [/data/coolify/applications/${COOLIFY_APP_UUID:-socratic-trade}/.env]
@@ -50,7 +79,11 @@
 set -u
 
 USAGE_API="${USAGE_API:-https://usage.jays.services/api/subscriptions}"
-FLEET_SECRETS_BIN="${FLEET_SECRETS:-$HOME/.local/bin/fleet-secrets}"
+KNOB_SYNC_INFISICAL_TOKEN_FILE="${KNOB_SYNC_INFISICAL_TOKEN_FILE:-$HOME/.config/infisical/tokens/usage-monitor-knob-sync-ro.token}"
+KNOB_SYNC_INFISICAL_PROJECT_ID="${KNOB_SYNC_INFISICAL_PROJECT_ID:-}"
+KNOB_SYNC_INFISICAL_PATH="${KNOB_SYNC_INFISICAL_PATH:-/usage-monitor}"
+KNOB_SYNC_FLEET_READER="${KNOB_SYNC_FLEET_READER:-$HOME/apps/lanes/_managed/fleet/simple-tools-runtime/scripts/fleet_infisical_cli.py}"
+KNOB_SYNC_PYTHON="${KNOB_SYNC_PYTHON:-python3}"
 SSH_KEY="${KNOB_SYNC_SSH_KEY:-$HOME/.ssh/hetzner}"
 SSH_HOST="${KNOB_SYNC_SSH_HOST:-coolify}"
 COOLIFY_APP_UUID="${COOLIFY_APP_UUID:-socratic-trade}"
@@ -63,7 +96,7 @@ APPLY=0
 for arg in "$@"; do
   case "$arg" in
     --apply) APPLY=1 ;;
-    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -u$/p' "$0" | sed '$d'; exit 0 ;;
     *) echo "[knob-sync] unknown arg: $arg" >&2; exit 64 ;;
   esac
 done
@@ -78,26 +111,52 @@ cleanup() { [ -n "${WORK:-}" ] && rm -rf "$WORK"; }
 trap cleanup EXIT INT TERM
 
 # -- 1) read the usage-monitor token (never echoed) ----------------------------
-# Prod GET /api/subscriptions wants USAGE_READ_TOKEN. Ingest is write-only
-# there (Wave C) and 401s if used as a read bearer.  Env first, then Infisical
-# /usage-monitor through fleet-secrets (AFC-359:  no handoff file is read).
-USAGE_TOKEN=""
-_load_tok() {
-  _name="$1"
-  eval "_val=\"\${$_name:-}\""
-  _fs="$FLEET_SECRETS_BIN"
-  [ -x "$_fs" ] || _fs="$(command -v fleet-secrets 2>/dev/null || true)"
-  if [ -z "$_val" ] && [ -n "$_fs" ] && [ -x "$_fs" ]; then
-    _val="$("$_fs" get "$_name" --path /usage-monitor 2>/dev/null </dev/null || true)"
-  fi
-  printf '%s' "$_val"
+# Prod GET /api/subscriptions wants USAGE_READ_TOKEN.  The ingest token is
+# write-only there (Wave C) and 401s as a read bearer, so there is no ingest
+# fallback:  the read token is the only credential this read accepts.
+#
+# A HEADLESS caller must never depend on the Infisical CLI session.  The login
+# keychain is locked to non-GUI callers, so the CLI cannot read its own session
+# token outside the owner's GUI session and falls back to trying to sign in
+# (that nag is what this job used to cause).  Instead this job carries its OWN
+# scoped, read-only service token, reads it from the consumer's own store, and
+# hands it to the shared REST reader in INFISICAL_TOKEN.  The reader is a plain
+# HTTPS client:  it never runs the Infisical CLI and never touches the keychain.
+#
+#   The scoped Infisical read is the approved source and is authoritative.  A
+#   USAGE_READ_TOKEN value that happens to be in the environment is only a
+#   fallback, used when the scoped read returns nothing:  an unapproved
+#   transport copy must never override the approved value.
+_read_monitor_token() {
+  # One named read through the shared REST client.  The scoped token travels in
+  # the child environment only:  never in argv, never in a log line, never in
+  # the plist.  The project id goes in the client's default-project slot, which
+  # is how the shared client resolves a project (scripts/infisical-scoped.py).
+  _tok_file="$KNOB_SYNC_INFISICAL_TOKEN_FILE"
+  [ -f "$_tok_file" ] || return 1
+  [ -r "$_tok_file" ] || return 1
+  [ -f "$KNOB_SYNC_FLEET_READER" ] || return 1
+  command -v "$KNOB_SYNC_PYTHON" >/dev/null 2>&1 || return 1
+  _tok="$(cat "$_tok_file" 2>/dev/null)" || return 1
+  [ -n "$_tok" ] || return 1
+  (
+    # The project id rides in the reader's default-project slot, which is how
+    # the shared client resolves a project.  Empty means the reader's own
+    # default applies.
+    [ -n "$KNOB_SYNC_INFISICAL_PROJECT_ID" ] && \
+      export INFISICAL_FLEET_OPS_PROJECT_ID="$KNOB_SYNC_INFISICAL_PROJECT_ID"
+    INFISICAL_TOKEN="$_tok" \
+    INFISICAL_READ_PATHS="$KNOB_SYNC_INFISICAL_PATH" \
+    "$KNOB_SYNC_PYTHON" -I "$KNOB_SYNC_FLEET_READER" get "$1" \
+      --path "$KNOB_SYNC_INFISICAL_PATH" --project fleet-ops 2>/dev/null
+  )
 }
-USAGE_TOKEN="$(_load_tok USAGE_READ_TOKEN)"
+USAGE_TOKEN="$(_read_monitor_token USAGE_READ_TOKEN)"
 if [ -z "$USAGE_TOKEN" ]; then
-  USAGE_TOKEN="$(_load_tok USAGE_INGEST_TOKEN)"
+  USAGE_TOKEN="${USAGE_READ_TOKEN:-}"
 fi
 if [ -z "$USAGE_TOKEN" ]; then
-  log "missing USAGE_READ_TOKEN / USAGE_INGEST_TOKEN: set it in env or add it to Infisical /usage-monitor (fleet-secrets get USAGE_READ_TOKEN --path /usage-monitor failed)."
+  log "missing USAGE_READ_TOKEN: this job's scoped Infisical read token is not usable at $KNOB_SYNC_INFISICAL_TOKEN_FILE, and the job environment carries no read token. Install this job's own read-only service token at that path (file mode 0600, directory mode 0700) so the script can read Infisical $KNOB_SYNC_INFISICAL_PATH for it, or provide USAGE_READ_TOKEN in the job environment as a fallback."
   exit 1
 fi
 

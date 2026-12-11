@@ -1,51 +1,64 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
 <!--
-  TEMPLATE launchd job for scripts/sync-provider-knobs.sh (NOT installed by default).
+  Installed launchd job for the Socratic-Trade provider knob sync.  This is the
+  live copy of scripts/com.jay.provider-knob-sync.plist, adjusted to call the
+  wrapper ~/apps/provider-knob-sync-start.sh.
 
-  Runs the provider-knob sync every 30 minutes with the apply flag, so the trading app's
-  Infisical prod knobs stay in sync with the plans tracked in the API-Usage-Monitor.
+  Runs the provider-knob sync every 30 minutes with the apply flag, so the
+  trading app's Infisical prod knobs stay in sync with the plans tracked in the
+  API-Usage-Monitor.
+
+  THE JOB IS HEADLESS, SO IT MUST NEVER DEPEND ON THE INFISICAL CLI SESSION.
+  The login keychain is locked to non-GUI callers, so a headless Infisical CLI
+  cannot read its own session token and falls back to trying to sign in.  The
+  script instead reads this job's own scoped, read-only service token from the
+  consumer's own store (a 0600 file inside a 0700 directory) and hands it to
+  the shared REST reader in INFISICAL_TOKEN.  Nothing secret belongs in this
+  plist:  no token, no token path, no credential file path.
+
+  The apply path journals every change to stderr.  The job sends no fleet
+  message; the retired Slack post is gone.
 
   INSTALL (owner action; see docs/rollouts/2026-07-10-provider-knob-sync.md):
     1. Edit the paths below if this repo does not live at /Users/jay/Code/Socratic-Trade.
-       SSH target is launchd-inherited from the script: Host coolify (Hetzner).
-    2. Applied changes are journaled to stderr; this job sends no Zulip message.
-       Historical FLEET_POST settings do not enable notification delivery.
+    2. Install this job's own scoped read token, or the job cannot read the
+       monitor's read token and exits 1 on every run:
+       a 0600 file at ~/.config/infisical/tokens/usage-monitor-knob-sync-ro.token
+       inside a 0700 directory.  The token is read-only, scoped to the
+       Fleet-OPS project, prod, folder /usage-monitor, which is where the
+       monitor's USAGE_READ_TOKEN lives.
     3. cp scripts/com.jay.provider-knob-sync.plist ~/Library/LaunchAgents/
-       launchctl load  -w ~/Library/LaunchAgents/com.jay.provider-knob-sync.plist
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jay.provider-knob-sync.plist
     4. Dry-run first WITHOUT the apply flag to confirm the diff before trusting the writer:
        bash scripts/sync-provider-knobs.sh
 
   UNINSTALL:
-    launchctl unload -w ~/Library/LaunchAgents/com.jay.provider-knob-sync.plist
+    launchctl bootout gui/$(id -u)/com.jay.provider-knob-sync
     rm ~/Library/LaunchAgents/com.jay.provider-knob-sync.plist
 
   The job is safe to leave running: monitor-unreachable or in-sync runs exit 0
   and write nothing; it only ever writes the allow-listed provider knobs.
 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
   <key>Label</key>
   <string>com.jay.provider-knob-sync</string>
 
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/jay/Code/Socratic-Trade/scripts/sync-provider-knobs.sh</string>
-    <string>--apply</string>
+    <string>/Users/jay/apps/provider-knob-sync-start.sh</string>
   </array>
 
   <key>WorkingDirectory</key>
   <string>/Users/jay/Code/Socratic-Trade</string>
 
-  <!-- launchd starts with a bare PATH; node/ssh/curl must be reachable. -->
+  <!-- launchd starts with a bare PATH; node/ssh/curl/python must be reachable. -->
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    <key>FLEET_POST_REPO</key>
-    <string>Socratic-Trade</string>
-    <!-- FLEET_POST_REPO is a retired compatibility value; it sends no message. -->
   </dict>
 
   <!-- Every 30 minutes. Does NOT run at load (avoid a surprise write on install). -->
@@ -59,9 +72,11 @@
   <key>StandardErrorPath</key>
   <string>/Users/jay/Library/Logs/provider-knob-sync.log</string>
 
+  <!-- Standard, like the other node LaunchAgent on this Mac.  With
+       ProcessType Background and LowPriorityIO the job's node diff helper was
+       starved in the background QoS class and the run took minutes instead of
+       seconds. -->
   <key>ProcessType</key>
-  <string>Background</string>
-  <key>LowPriorityIO</key>
-  <true/>
+  <string>Standard</string>
 </dict>
 </plist>
