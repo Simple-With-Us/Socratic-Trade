@@ -31,6 +31,7 @@
   "maxNetExposurePct": 80,
   "maxEntryDriftPct": 3,
   "maxOrderPctOfAdv": 5,
+  "overnightLiquidityCapEnabled": false,
   "volPanicBrakeEnabled": true,
   "volPanicVixThreshold": 40,
   "volPanicVvixThreshold": 150,
