@@ -242,7 +242,12 @@ interface GaugeCacheEntry {
   expiresAt: number;
 }
 
-const gaugeCache = new Map<string, GaugeCacheEntry>();
+// Pinned on globalThis so separate Next.js bundle copies share one cache and cannot
+// each re-derive the gauge from bars on their own schedule.
+declare global {
+  var __stOvernightLiquidityGaugeCache: Map<string, GaugeCacheEntry> | undefined;
+}
+const gaugeCache = (globalThis.__stOvernightLiquidityGaugeCache ??= new Map<string, GaugeCacheEntry>());
 
 /** Test seam: drop the loader cache between cases. */
 export function clearOvernightLiquidityCache(): void {
