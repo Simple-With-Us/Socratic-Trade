@@ -1683,6 +1683,21 @@ export interface TradingPolicy {
    */
   maxOrderPctOfAdv?: number;
   /**
+   * Overnight liquidity size guardrail — the explicit on/off (owner opt-in; ships OFF, and
+   * DEFAULT_POLICY carries it as false).  When true, an opening order tagged all_day_hours is
+   * capped at maxOrderPctOfOvernightVolume % of the name's observed overnight dollar volume
+   * (see src/lib/overnight-liquidity.ts).  Exits and non-overnight orders are never touched.
+   */
+  overnightLiquidityCapEnabled?: boolean;
+  /**
+   * The overnight liquidity cap value: an opening overnight order may not exceed this
+   * percentage of the name's observed overnight $-volume (mean share volume across the
+   * trailing completed overnight sessions x current price).  Deliberately NO shipped
+   * default — the owner sets the value in Guardrails when enabling the guardrail; with the
+   * toggle on and no value set, overnight openings block with a named reason.
+   */
+  maxOrderPctOfOvernightVolume?: number;
+  /**
    * Volatility panic auto-brake: when ON, an extreme reading on any configured tail-risk gauge
    * (VIX / Cboe VVIX / Cboe SKEW) at the top of a run flips an active system to "close_only"
    * (risk-reducing exits still flow; no new entries) and fires a kill-switch notification — the
