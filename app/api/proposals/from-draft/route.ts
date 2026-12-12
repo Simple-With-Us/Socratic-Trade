@@ -24,6 +24,7 @@ import {
 import { getBrokerGateway } from "@/lib/broker";
 import { dynamicIndexUniversesForPolicy } from "@/lib/index-universes";
 import { allowedSymbolsForPolicy, evaluateTradeProposal } from "@/lib/policy";
+import { overnightLiquidityContextFor } from "@/lib/overnight-liquidity";
 import { emitDashboardEvent } from "@/lib/events";
 import { chatDraftToProposal } from "@/lib/chat/promote-draft";
 import { deriveExecutionState } from "@/lib/execution-mode";
@@ -189,6 +190,7 @@ export async function POST(request: Request) {
     hourlyNotionalUsed: hourly.notional,
     dailyOrderCount: daily.openingOrderCount,
     estimatedNotional: review?.estimatedNotional,
+    overnightLiquidity: await overnightLiquidityContextFor(policy, proposal.symbol, userId),
     // ConnectedAccount taxationType is the SOURCE OF TRUTH for the buyer's tax regime — required
     // so the IRA-replacement wash-sale hard block (Rev. Rul. 2008-5) can never miss an IRA whose
     // capabilities are absent/"brokerage" and whose policy taxSettings lack taxationType.
