@@ -551,6 +551,7 @@ const POLICY_PATCH_NUMERIC_FIELDS: Array<[keyof TradingPolicy, number | undefine
   ["maxPortfolioBeta", 0.01, 10],
   ["maxEntryDriftPct", 0, 100],
   ["maxOrderPctOfAdv", 0, 100],
+  ["maxOrderPctOfOvernightVolume", 0, 100],
   ["volPanicVixThreshold", 0, undefined],
   ["volPanicVvixThreshold", 0, undefined],
   ["volPanicSkewThreshold", 0, undefined]
@@ -559,6 +560,7 @@ const POLICY_PATCH_NUMERIC_FIELDS: Array<[keyof TradingPolicy, number | undefine
 /** Boolean switches `policy.patch` may set. */
 const POLICY_PATCH_BOOLEAN_FIELDS = [
   "permitExtendedHours",
+  "overnightLiquidityCapEnabled",
   "runDuringExtendedHours",
   "allowExtendedHoursSyntheticStops",
   "shortSellingEnabled",

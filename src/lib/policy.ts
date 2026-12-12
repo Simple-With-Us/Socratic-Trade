@@ -24,6 +24,7 @@ import { isCrisisOrInvertedMarketRegime, regimeFromLabel } from "./market-regime
 import { effectiveDailyOpeningNotionalCap, effectiveOpeningOrderNotionalCap } from "./policy-caps";
 import { isDelayedYahooFallbackQuote } from "./quote-delayed-fallback";
 import { quoteAgeSecForStalenessGate } from "./quotes-cascade";
+import { evaluateOvernightLiquidityCap, type OvernightLiquidityGauge } from "./overnight-liquidity";
 
 export interface PolicyContext {
   policy: TradingPolicy;
@@ -36,6 +37,14 @@ export interface PolicyContext {
   dailyOrderCount: number;
   estimatedNotional?: number;
   marketScan?: MarketScan;
+  /**
+   * Observed overnight liquidity gauges by normalized symbol (overnight-liquidity.ts).
+   * Populated by the gate call sites only while the account's overnightLiquidityCapEnabled
+   * toggle is on (overnightLiquidityContextFor performs no fetch while off).  With the
+   * toggle on, a symbol missing from this record is the gate's missing-data case — the
+   * opening blocks with a named reason; it is never treated as a pass.
+   */
+  overnightLiquidity?: Record<string, OvernightLiquidityGauge>;
   /** Symbols closed at a loss within the last 30 days; buying them now would create a wash sale. */
   washSaleLockedSymbols?: Set<string>;
   /**
@@ -711,6 +720,36 @@ export function evaluateTradeProposal(proposal: TradeProposal, context: PolicyCo
           `Order of $${estimatedNotional.toFixed(2)} exceeds ${context.policy.maxOrderPctOfAdv}% of ${symbol}'s ~$${Math.round(dollarVol).toLocaleString("en-US")} daily $-volume (ADV cap $${advCap.toFixed(2)}) — would risk outsized market impact.`
         );
       }
+    }
+  }
+  // Overnight liquidity ceiling (opt-in; ships OFF via overnightLiquidityCapEnabled): an
+  // opening order tagged for the overnight session (all_day_hours) may not exceed
+  // maxOrderPctOfOvernightVolume % of the name's observed overnight $-volume (mean share
+  // volume across the trailing completed overnight sessions x scan price — the overnight
+  // counterpart of the ADV ceiling above; the overnight tape runs near 1% of daily volume,
+  // so this binds far earlier).  Missing gauge fails CLOSED with a named reason — the
+  // quote_age_unknown precedent (a gate that is on blocks the opening when its observation
+  // is missing) — and an overnight order is never sized off daytime volume.  Exits and
+  // non-overnight orders never reach the check (evaluateOvernightLiquidityCap orders its
+  // applicability tests first), and with the toggle off this block is inert.
+  if (isOpening && proposal.marketHours === "all_day_hours" && context.policy.overnightLiquidityCapEnabled) {
+    const gauge = context.overnightLiquidity?.[symbol];
+    const scanPrice =
+      context.marketScan?.quotesBySymbol[symbol]?.price ??
+      context.marketScan?.topCandidates.find((c) => normalizeSymbol(c.symbol) === symbol)?.price;
+    const gaugeDollarVolume =
+      gauge && scanPrice != null && scanPrice > 0 ? gauge.meanSharesPerSession * scanPrice : undefined;
+    const overnightCap = evaluateOvernightLiquidityCap({
+      enabled: true,
+      pct: context.policy.maxOrderPctOfOvernightVolume,
+      isOpening,
+      marketHours: proposal.marketHours,
+      estimatedNotional,
+      gaugeDollarVolume,
+      symbol
+    });
+    if (overnightCap.verdict === "block") {
+      reasons.push(overnightCap.reason);
     }
   }
   const effectiveMaxDailyNotional = effectiveDailyOpeningNotionalCap(

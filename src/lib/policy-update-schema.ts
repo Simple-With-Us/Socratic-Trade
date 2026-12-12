@@ -106,6 +106,8 @@ export const PolicyUpdateSchema = z
     atrStops: optionalBoolean,
     marketableLimitEntries: optionalBoolean,
     maxOrderPctOfAdv: optionalNumber,
+    overnightLiquidityCapEnabled: optionalBoolean,
+    maxOrderPctOfOvernightVolume: optionalNumber,
     volPanicBrakeEnabled: optionalBoolean,
     volPanicVixThreshold: optionalNumber,
     volPanicVvixThreshold: optionalNumber,

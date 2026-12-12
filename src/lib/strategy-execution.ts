@@ -43,6 +43,7 @@ import { sendNotification } from "./notifications";
 import { OperationLeaseOwnershipError } from "./operation-lease";
 import { recordFillFromProposal } from "./performance";
 import { estimateNotional, applyOpeningOrderHeadroom, evaluateTradeProposal } from "./policy";
+import { overnightLiquidityContextFor } from "./overnight-liquidity";
 import { effectiveDailyOpeningNotionalCap } from "./policy-caps";
 import { assertLivePreflight } from "./preflight-live-guard";
 import { repriceStoredProtectiveExit, assessProtectiveExitRepriceDrift } from "./protective-exit-routing";
@@ -945,6 +946,7 @@ export async function executeProposal(
       dailyOrderCount: daily.openingOrderCount,
       estimatedNotional: review.estimatedNotional,
       marketScan: approvalScan,
+      overnightLiquidity: await overnightLiquidityContextFor(policy, proposal.symbol, userId),
       washSaleLocks: getUserWashSaleLockProvenance(userId, new Date()),
       // Escalated-card override handles from the STORED row (server-minted at escalation time).
       // Empty for ordinary proposals. Only the wash-sale gate consults these, and only while
