@@ -152,6 +152,7 @@ import type { ThesisStat, ThesisRegimeStat, SkippedCandidateReturn } from "./per
 import { buildSpyReturnToNowMap } from "./backtest";
 import type { ExperienceRetrievalResult, SituationCandidate } from "./experience-memory";
 import { allowedSymbolsForPolicy, applyOpeningOrderHeadroom, betaScaledStopPct, estimateNotional, evaluateTradeProposal, hasFractionalQuantity, iraWashSaleMinLossUsd, isIraTaxRegime } from "./policy";
+import { overnightLiquidityContextFor } from "./overnight-liquidity";
 import { currentMarketSession } from "./market-hours";
 import { sessionPhrasingReceipt } from "./proposal-phase-guard";
 import { effectiveDailyOpeningNotionalCap, effectiveOpeningOrderNotionalCap, resolveDailyOpeningCap } from "./policy-caps";
@@ -4124,6 +4125,7 @@ export async function runStrategyOnce(
             dailyOrderCount: planningDaily.openingOrderCount,
             estimatedNotional: finalSize.review.estimatedNotional,
             marketScan,
+            overnightLiquidity: await overnightLiquidityContextFor(gatePolicy, proposal.symbol, userId),
             washSaleLocks,
             tradeLocks,
             accountTaxationType: activeAccount?.taxationType,
@@ -4528,6 +4530,7 @@ export async function runStrategyOnce(
         dailyOrderCount: dailyNow.openingOrderCount,
         estimatedNotional: review.estimatedNotional,
         marketScan,
+        overnightLiquidity: await overnightLiquidityContextFor(gatePolicy, normalizedProposal.symbol, userId),
         washSaleLocks,
         tradeLocks,
         // ConnectedAccount taxationType is the SOURCE OF TRUTH for the buyer's tax regime (wins
