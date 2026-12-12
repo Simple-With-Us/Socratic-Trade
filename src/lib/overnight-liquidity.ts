@@ -257,7 +257,7 @@ export function clearOvernightLiquidityCache(): void {
 /**
  * Load the observed overnight liquidity gauge for a symbol from Alpaca intraday bars
  * (hourly bars across the trailing fetch window, the app's configured feed).  Cached for
- * 15 minutes per symbol so a run evaluating many proposals fetches once; a failed fetch is
+ * 15 minutes per symbol and user scope so a run evaluating many proposals fetches once; a failed fetch is
  * cached only briefly and yields undefined (missing data — the gate decides what that means;
  * this loader never fabricates a gauge).
  */
@@ -268,17 +268,21 @@ export async function loadOvernightLiquidityGauge(
 ): Promise<OvernightLiquidityGauge | undefined> {
   const normalized = normalizeSymbol(symbol);
   if (!normalized) return undefined;
-  const cached = gaugeCache.get(normalized);
+  // The bars fetch is credential-scoped by userId, and different users can hold different
+  // Alpaca data subscriptions (iex vs sip observe different overnight volume), so the cache
+  // key carries the user scope: one user's gauge — or cached failure — is never served to another.
+  const cacheKey = `${userId ?? "default"}:${normalized}`;
+  const cached = gaugeCache.get(cacheKey);
   if (cached && cached.expiresAt > now.getTime()) return cached.gauge;
 
   const start = new Date(now.getTime() - OVERNIGHT_LIQUIDITY_FETCH_WINDOW_DAYS * 24 * 60 * 60_000);
   const result = await fetchIntradayBars(normalized, start.toISOString(), now.toISOString(), "1Hour", userId);
   if (result.kind !== "ok") {
-    gaugeCache.set(normalized, { gauge: undefined, expiresAt: now.getTime() + GAUGE_FAILURE_CACHE_TTL_MS });
+    gaugeCache.set(cacheKey, { gauge: undefined, expiresAt: now.getTime() + GAUGE_FAILURE_CACHE_TTL_MS });
     return undefined;
   }
   const gauge = summarizeObservedOvernightVolume(result.bars, now);
-  gaugeCache.set(normalized, { gauge, expiresAt: now.getTime() + GAUGE_CACHE_TTL_MS });
+  gaugeCache.set(cacheKey, { gauge, expiresAt: now.getTime() + GAUGE_CACHE_TTL_MS });
   return gauge;
 }
 
