@@ -49,7 +49,7 @@
   "dependencies": {
     "@alpacahq/alpaca-trade-api": "^5.0.0",
     "@datadog/browser-rum": "^7.17.1",
-    "@jaywedgeworth22/congress-trading-shared": "github:Simple-With-Us/congress-trading-shared#v2.9.0",
+    "@jaywedgeworth22/congress-trading-shared": "github:Simple-With-Us/congress-trading-shared#v2.10.0",
     "@langfuse/otel": "^6.0.0",
     "@langfuse/tracing": "^6.0.2",
     "@opentelemetry/instrumentation": "^0.223.0",
