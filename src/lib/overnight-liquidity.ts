@@ -272,11 +272,19 @@ export async function loadOvernightLiquidityGauge(
   // Alpaca data subscriptions (iex vs sip observe different overnight volume), so the cache
   // key carries the user scope: one user's gauge — or cached failure — is never served to another.
   const cacheKey = `${userId ?? "default"}:${normalized}`;
-  // Prune expired entries on every load so the process-global cache cannot
-  // accumulate stale gauges and failures indefinitely in long-running workers.
+  // Prune expired entries in a bounded rotating batch per load, so the
+  // process-global cache cannot accumulate stale gauges and failures
+  // indefinitely in long-running workers, without scanning the whole cache
+  // on every lookup.
   const nowMs = now.getTime();
-  for (const [key, entry] of gaugeCache) {
-    if (entry.expiresAt <= nowMs) gaugeCache.delete(key);
+  const entriesToCheck = Math.min(gaugeCache.size, 16);
+  const cacheIterator = gaugeCache.entries();
+  for (let i = 0; i < entriesToCheck; i++) {
+    const next = cacheIterator.next();
+    if (next.done) break;
+    const [key, entry] = next.value;
+    gaugeCache.delete(key);
+    if (entry.expiresAt > nowMs) gaugeCache.set(key, entry);
   }
   const cached = gaugeCache.get(cacheKey);
   if (cached && cached.expiresAt > now.getTime()) return cached.gauge;
