@@ -3,8 +3,11 @@ import {
   buildPatch,
   classify,
   classifyExtraPatch,
+  classifyOvernightCap,
   clearedFallback,
   computeDiff,
+  overnightCapBlankLabel,
+  overnightCapState,
   type FieldDef
 } from "../app/console/lib/policy-diff";
 import { ALL_DEFS, PANIC_BRAKE, PROTECTIVE_STOPS } from "../app/console/guardrails/field-defs";
@@ -215,6 +218,95 @@ describe("console guardrails: washSaleHandling select classification", () => {
     expect(classify(def, undefined, "ask")).toBe("tighter");
     expect(classify(def, "ask", undefined)).toBe("looser"); // ask(1) -> blank/auto(2): looser, typed word
     expect(classify(def, undefined, "auto")).toBe("changed"); // same rank as the default: no direction
+  });
+});
+
+describe("console guardrails: overnight liquidity cap pair classification (Jet seq 586)", () => {
+  const toggleDef = defByPath("overnightLiquidityCapEnabled");
+  const capDef = defByPath("maxOrderPctOfOvernightVolume");
+  const pairDefs = [toggleDef, capDef];
+
+  const enabledAt = (cap: number | null): TradingPolicy => ({
+    ...policy,
+    overnightLiquidityCapEnabled: true,
+    maxOrderPctOfOvernightVolume: cap
+  });
+  const offAt = (cap: number | null): TradingPolicy => ({
+    ...policy,
+    overnightLiquidityCapEnabled: false,
+    maxOrderPctOfOvernightVolume: cap
+  });
+  const capEntry = (p: TradingPolicy, values: Record<string, unknown>) =>
+    computeDiff(p, values, pairDefs).find((e) => e.def.path === "maxOrderPctOfOvernightVolume");
+  const toggleEntry = (p: TradingPolicy, values: Record<string, unknown>) =>
+    computeDiff(p, values, pairDefs).find((e) => e.def.path === "overnightLiquidityCapEnabled");
+
+  it("mirrors the gate's effective states (off = inactive, on + blank = blocks, on + % = limits)", () => {
+    expect(overnightCapState(false, 2)).toEqual({ state: "inactive" });
+    expect(overnightCapState(false, null)).toEqual({ state: "inactive" });
+    expect(overnightCapState(true, 2)).toEqual({ state: "limits", pct: 2 });
+    expect(overnightCapState(true, null)).toEqual({ state: "blocks" });
+    // The gate blocks on pct <= 0 with the same cap-unset reason as a blank.
+    expect(overnightCapState(true, 0)).toEqual({ state: "blocks" });
+    expect(classifyOvernightCap(true, 2, true, 0)).toBe("tighter");
+    expect(classifyOvernightCap(true, 0, true, 2)).toBe("looser");
+  });
+
+  it("classifies enabled 2% -> blank as TIGHTER (a limit becomes a block) and blank -> 2% as LOOSER", () => {
+    expect(capEntry(enabledAt(2), { maxOrderPctOfOvernightVolume: null })?.direction).toBe("tighter");
+    expect(capEntry(enabledAt(null), { maxOrderPctOfOvernightVolume: 2 })?.direction).toBe("looser");
+  });
+
+  it("keeps numeric up/down semantics while enabled", () => {
+    expect(capEntry(enabledAt(2), { maxOrderPctOfOvernightVolume: 5 })?.direction).toBe("looser");
+    expect(capEntry(enabledAt(5), { maxOrderPctOfOvernightVolume: 2 })?.direction).toBe("tighter");
+  });
+
+  it("treats value edits while the cap is OFF as neutral — the value is inert", () => {
+    expect(capEntry(offAt(2), { maxOrderPctOfOvernightVolume: 5 })?.direction).toBe("changed");
+    expect(capEntry(offAt(5), { maxOrderPctOfOvernightVolume: 2 })?.direction).toBe("changed");
+    expect(capEntry(offAt(null), { maxOrderPctOfOvernightVolume: 2 })?.direction).toBe("changed");
+    expect(capEntry(offAt(2), { maxOrderPctOfOvernightVolume: null })?.direction).toBe("changed");
+  });
+
+  it("classifies simultaneous toggle + value edits from the pair state on both sides", () => {
+    // Off at 2% -> on with the value cleared: inactive becomes a block.
+    const onBlank = { overnightLiquidityCapEnabled: true, maxOrderPctOfOvernightVolume: null };
+    expect(capEntry(offAt(2), onBlank)?.direction).toBe("tighter");
+    expect(toggleEntry(offAt(2), onBlank)?.direction).toBe("tighter");
+    // On with a cleared value -> off with 2% typed: a block becomes inactive.
+    const offTyped = { overnightLiquidityCapEnabled: false, maxOrderPctOfOvernightVolume: 2 };
+    expect(capEntry(enabledAt(null), offTyped)?.direction).toBe("looser");
+    expect(toggleEntry(enabledAt(null), offTyped)?.direction).toBe("looser");
+    // Off with a cleared value -> on at 2%: inactive becomes a limit.
+    const onTyped = { overnightLiquidityCapEnabled: true, maxOrderPctOfOvernightVolume: 2 };
+    expect(capEntry(offAt(null), onTyped)?.direction).toBe("tighter");
+    // On at 2% -> off, value untouched: only the toggle entry exists.
+    const diff = computeDiff(enabledAt(2), { overnightLiquidityCapEnabled: false }, pairDefs);
+    expect(diff).toHaveLength(1);
+    expect(diff[0].def.path).toBe("overnightLiquidityCapEnabled");
+    expect(diff[0].direction).toBe("looser");
+  });
+
+  it("keeps the typed-confirmation friction honest: a tightening pair edit carries no looser entry", () => {
+    const tightening = computeDiff(
+      offAt(2),
+      { overnightLiquidityCapEnabled: true, maxOrderPctOfOvernightVolume: null },
+      pairDefs
+    );
+    expect(tightening.length).toBeGreaterThan(0);
+    expect(tightening.some((e) => e.direction === "looser")).toBe(false);
+    const loosening = computeDiff(
+      enabledAt(2),
+      { overnightLiquidityCapEnabled: false, maxOrderPctOfOvernightVolume: null },
+      pairDefs
+    );
+    expect(loosening.some((e) => e.direction === "looser")).toBe(true);
+  });
+
+  it("names the blank state from the effective toggle, never as off", () => {
+    expect(overnightCapBlankLabel(true)).toBe("blocked");
+    expect(overnightCapBlankLabel(false)).toBe("inactive");
   });
 });
 
