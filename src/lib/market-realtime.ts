@@ -271,6 +271,11 @@ export type IntradayBarsResult =
 /**
  * Historical intraday bars — the honest way to answer "what was the price at time T" for a T that has
  * already passed.
+ *
+ * opts.feed overrides the configured feed for THIS call only (the overnight liquidity gauge reads
+ * the BOATS overnight source this way; the app-wide ALPACA_DATA_FEED selection is unchanged for
+ * every other caller).  opts.requireComplete makes any mid-pagination failure an `unavailable`
+ * result instead of partial bars, for a caller that must attest the whole window was read.
  */
 export async function fetchIntradayBars(
   rawSymbol: string,
@@ -278,7 +283,7 @@ export async function fetchIntradayBars(
   endIso: string,
   timeframe = "1Min",
   userId?: string,
-  opts?: { operatorPeerRead?: boolean }
+  opts?: { operatorPeerRead?: boolean; feed?: AlpacaFeed | "boats"; requireComplete?: boolean }
 ): Promise<IntradayBarsResult> {
   const symbol = normalizeSymbol(rawSymbol);
   if (!symbol) return { kind: "unavailable", reason: "symbol required" };
@@ -316,7 +321,7 @@ export async function fetchIntradayBars(
       end: endIso,
       adjustment: "split",
       limit: "10000",
-      feed: alpacaFeed()
+      feed: opts?.feed ?? alpacaFeed()
     });
     if (pageToken) params.set("page_token", pageToken);
     const url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(toAlpacaSymbol(symbol))}/bars?${params}`;
@@ -327,13 +332,13 @@ export async function fetchIntradayBars(
     });
     switch (json.kind) {
       case "http_error":
-        return bars.length > 0
-          ? { kind: "ok", bars }
-          : { kind: "unavailable", reason: `alpaca bars HTTP ${json.status}` };
+        // A caller that requires a complete read treats a mid-pagination failure as no
+        // read at all — partial bars would silently truncate the window it attests.
+        if (!opts?.requireComplete && bars.length > 0) return { kind: "ok", bars };
+        return { kind: "unavailable", reason: `alpaca bars HTTP ${json.status}` };
       case "network_error":
-        return bars.length > 0
-          ? { kind: "ok", bars }
-          : { kind: "unavailable", reason: "alpaca bars request failed" };
+        if (!opts?.requireComplete && bars.length > 0) return { kind: "ok", bars };
+        return { kind: "unavailable", reason: "alpaca bars request failed" };
       case "ok":
         break;
       default:
