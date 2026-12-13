@@ -278,7 +278,11 @@ export type IntradayBarsResult =
  * window was read: a mid-pagination failure, a read cut off by the page limit with a
  * continuation still outstanding, an envelope carrying no bars list, or a response whose
  * rows none parse are all `unavailable` instead of partial or empty bars — while an
- * explicitly empty bars list stays a valid, complete, empty read.
+ * explicitly empty bars list stays a valid, complete, empty read.  Strict mode also
+ * validates the envelope and every row before accepting a page: a null body, an object
+ * envelope that does not carry this symbol's bar list in the documented shape, or any
+ * row whose timestamp, close, or volume does not parse makes the read `unavailable`
+ * rather than partial, empty, or a throw.
  */
 export async function fetchIntradayBars(
   rawSymbol: string,
@@ -348,12 +352,28 @@ export async function fetchIntradayBars(
       default:
         return assertNever(json);
     }
+    if (opts?.requireComplete && (json.data === null || typeof json.data !== "object")) {
+      // A null (or otherwise non-object) body carries no envelope at all: unreadable,
+      // not an empty window — and never a throw for a strict caller.
+      return { kind: "unavailable", reason: "alpaca bars response body unreadable" };
+    }
     const barsField = json.data.bars;
-    const raw = Array.isArray(barsField)
-      ? barsField
-      : barsField && typeof barsField === "object"
-        ? ((barsField as Record<string, unknown[]>)[toAlpacaSymbol(symbol)] ?? (barsField as Record<string, unknown[]>)[symbol] ?? [])
-        : undefined;
+    let raw: unknown[] | undefined;
+    if (Array.isArray(barsField)) {
+      raw = barsField;
+    } else if (barsField && typeof barsField === "object") {
+      const bySymbol = barsField as Record<string, unknown>;
+      const inner = bySymbol[toAlpacaSymbol(symbol)] ?? bySymbol[symbol];
+      if (Array.isArray(inner)) {
+        raw = inner;
+      } else if (opts?.requireComplete) {
+        // An object envelope that does not carry this symbol's bar list in the
+        // documented shape is unrecognized, not empty.
+        return { kind: "unavailable", reason: "alpaca bars envelope unrecognized" };
+      } else {
+        raw = (inner ?? []) as unknown[];
+      }
+    }
     if (raw === undefined) {
       // The success envelope carried no bars list at all: the window was not read,
       // which a strict caller must not mistake for a measured empty window.  Other
@@ -367,8 +387,22 @@ export async function fetchIntradayBars(
     confirmedEmpty = true;
     sawRows += raw.length;
     for (const b of raw as Array<Record<string, unknown>>) {
+      if (opts?.requireComplete && (!b || typeof b !== "object")) {
+        return { kind: "unavailable", reason: "alpaca bars rows unreadable" };
+      }
       const c = positive(b.c);
       const t = typeof b.t === "string" ? b.t : undefined;
+      if (opts?.requireComplete) {
+        // Strict mode validates every row before accepting the page: a row whose
+        // timestamp does not parse, whose close is not positive, or whose volume is
+        // not a finite non-negative number makes the whole read unavailable rather
+        // than silently partial — the gauge measures volume, so a bar with an
+        // unreadable volume is not a measurement.
+        const v = b.v;
+        if (c === undefined || !t || Number.isNaN(Date.parse(t)) || typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+          return { kind: "unavailable", reason: "alpaca bars rows unreadable" };
+        }
+      }
       if (c === undefined || !t) continue;
       bars.push({ t, o: positive(b.o), h: positive(b.h), l: positive(b.l), c, v: typeof b.v === "number" ? b.v : undefined });
     }
