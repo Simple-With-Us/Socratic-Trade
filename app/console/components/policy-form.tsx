@@ -20,6 +20,9 @@ import {
   computeDiff,
   getAtPath,
   isBlank,
+  OVERNIGHT_CAP_TOGGLE_PATH,
+  OVERNIGHT_CAP_VALUE_PATH,
+  overnightCapBlankLabel,
   type DiffEntry,
   type ExtraDiffEntry,
   type FieldDef
@@ -54,7 +57,7 @@ export function usePolicyDraft(): PolicyDraft {
 
 // ── Field renderer ───────────────────────────────────────────────────────────
 
-function fmtValue(def: FieldDef, v: unknown): string {
+function fmtValue(def: FieldDef, v: unknown, blankText?: string): string {
   if (def.kind === "select") {
     const label = (value: unknown) => def.options?.find((o) => o.value === String(value))?.label ?? String(value);
     return isBlank(v) ? `default (${label(getAtPath(DEFAULT_POLICY, def.path))})` : label(v);
@@ -63,8 +66,10 @@ function fmtValue(def: FieldDef, v: unknown): string {
     if (!def.optional) return EM_DASH;
     // Honest blank label: the server re-applies the shipped default for fields
     // that have one — only claim "off" when clearing truly turns the guard off.
+    // Pair-dependent fields (the overnight cap value) pass their own blank
+    // word via blankText: an enabled blank blocks, it is never "off".
     const fallback = clearedFallback(def);
-    return fallback !== undefined ? `default (${fmtValue(def, fallback)})` : "off";
+    return fallback !== undefined ? `default (${fmtValue(def, fallback)})` : blankText ?? "off";
   }
   if (def.kind === "bool") return v === true ? "on" : "off";
   if (def.kind === "money") return `$${fmtNum(v as number)}`;
@@ -156,7 +161,20 @@ export function PolicyFieldRow({
   const numeric = def.kind !== "text";
   const display = isBlank(value) ? "" : String(value);
   const blankFallback = def.optional ? clearedFallback(def) : undefined;
-  const blankPlaceholder = def.optional ? (blankFallback !== undefined ? `default ${blankFallback}` : "off") : undefined;
+  // The overnight cap value's blank word comes from the effective toggle
+  // (a same-draft toggle edit counts): enabled + blank blocks overnight
+  // openings, so the placeholder must never read "off" for it.
+  const capToggleOn =
+    (OVERNIGHT_CAP_TOGGLE_PATH in draft.values
+      ? draft.values[OVERNIGHT_CAP_TOGGLE_PATH]
+      : getAtPath(policy, OVERNIGHT_CAP_TOGGLE_PATH)) === true;
+  const blankPlaceholder = def.optional
+    ? blankFallback !== undefined
+      ? `default ${blankFallback}`
+      : def.path === OVERNIGHT_CAP_VALUE_PATH
+        ? overnightCapBlankLabel(capToggleOn)
+        : "off"
+    : undefined;
 
   return (
     <div className="py-2">
@@ -346,6 +364,15 @@ export function PolicySaveBar({
   // Loosening a guardrail on a live account normally costs a typed word; the owner can turn that off
   // in Settings → Advanced action confirmation (policy.requireTypedConfirmation).
   const needsTyped = reality.tone === "live" && hasLooser && policy.requireTypedConfirmation !== false;
+  // Blank words for the overnight cap value in the review sheet, per side:
+  // the from side reads the stored toggle; the to side counts a toggle edit
+  // made in the same draft.
+  const capFromBlank = overnightCapBlankLabel(getAtPath(policy, OVERNIGHT_CAP_TOGGLE_PATH) === true);
+  const capToBlank = overnightCapBlankLabel(
+    (OVERNIGHT_CAP_TOGGLE_PATH in draft.values
+      ? draft.values[OVERNIGHT_CAP_TOGGLE_PATH]
+      : getAtPath(policy, OVERNIGHT_CAP_TOGGLE_PATH)) === true
+  );
 
   const commit = async () => {
     setBusy(true);
@@ -404,9 +431,11 @@ export function PolicySaveBar({
             <div key={d.def.path} className="flex items-center justify-between gap-3 py-2 text-[length:var(--con-fs-sm)]">
               <span className="font-semibold">{d.def.label}</span>
               <span className="con-num flex items-center gap-2">
-                <span className="text-[color:var(--con-faint)]">{fmtValue(d.def, d.from)}</span>
+                <span className="text-[color:var(--con-faint)]">
+                  {fmtValue(d.def, d.from, d.def.path === OVERNIGHT_CAP_VALUE_PATH ? capFromBlank : undefined)}
+                </span>
                 <span className="text-[color:var(--con-faint)]">→</span>
-                <span>{fmtValue(d.def, d.to)}</span>
+                <span>{fmtValue(d.def, d.to, d.def.path === OVERNIGHT_CAP_VALUE_PATH ? capToBlank : undefined)}</span>
                 <DirectionTag direction={d.direction} />
               </span>
             </div>
