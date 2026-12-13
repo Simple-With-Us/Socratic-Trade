@@ -63,10 +63,15 @@ export function isBlank(v: unknown): boolean {
  *  (the guard reverts to that default), or undefined when clearing genuinely
  *  turns the guard off (no shipped default, or a 0 default = off).
  *  `universeFloor.*` is special: the stored policy carries the whole object,
- *  which overrides the default wholesale, so a cleared floor key stays off. */
+ *  which overrides the default wholesale, so a cleared floor key stays off.
+ *  `maxOrderPctOfOvernightVolume` is special the other way: it HAS a shipped
+ *  default (10), but a stored clear is an explicit no-value state the server
+ *  preserves — mergePolicy never refills it, and while the overnight cap is on
+ *  the cleared value blocks openings — so no fallback comes back either. */
 export function clearedFallback(def: FieldDef): number | undefined {
   if (!def.optional) return undefined;
   if (def.path.startsWith("universeFloor.")) return undefined;
+  if (def.path === "maxOrderPctOfOvernightVolume") return undefined;
   const d = getAtPath(DEFAULT_POLICY, def.path);
   return typeof d === "number" && Number.isFinite(d) && d > 0 ? d : undefined;
 }
