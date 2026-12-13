@@ -1,9 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearOvernightLiquidityCache,
   evaluateOvernightLiquidityCap,
+  loadOvernightLiquidityGauge,
   overnightSessionTradeDate,
   summarizeObservedOvernightVolume
 } from "../src/lib/overnight-liquidity";
+import { fetchIntradayBars } from "../src/lib/market-realtime";
+
+vi.mock("../src/lib/market-realtime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/lib/market-realtime")>();
+  return { ...actual, fetchIntradayBars: vi.fn() };
+});
+
+const mockFetchBars = vi.mocked(fetchIntradayBars);
 
 // Fixture calendar (EST, UTC-5): Friday Dec 11, 2026, 12:00 ET.  The five most recent
 // completed overnight sessions are the trade dates Dec 11, 10, 9, 8, 7 (Mon–Fri, all
@@ -26,6 +36,11 @@ describe("overnightSessionTradeDate", () => {
 });
 
 describe("summarizeObservedOvernightVolume", () => {
+  // The fixture read's attested overnight-source window: opens before the oldest
+  // counted session (trade date Dec 7, from Dec 6 21:00 ET) and ends after the newest
+  // counted close (Dec 11 04:00 ET = 09:00Z).
+  const FULL_COVERAGE = { startMs: Date.parse("2026-12-01T00:00:00.000Z"), endMs: NOW.getTime() };
+
   const bars = [
     // Trade date Dec 10 session: 100 + 300 + 100 = 500 shares.
     { t: "2026-12-10T02:00:00Z", v: 100 },
@@ -41,25 +56,51 @@ describe("summarizeObservedOvernightVolume", () => {
   ];
 
   it("averages share volume over the trailing 5 completed overnight sessions, absent sessions counting as zero", () => {
-    const gauge = summarizeObservedOvernightVolume(bars, NOW);
+    const gauge = summarizeObservedOvernightVolume(bars, NOW, 5, FULL_COVERAGE);
     expect(gauge).toEqual({ meanSharesPerSession: 180, sessionsCounted: 5, lastSessionTradeDate: "2026-12-11" });
   });
 
   it("excludes the in-progress session and walks past the weekend", () => {
     // Thu Dec 10, 23:00 ET — the Dec 11 session is underway, not complete.  Completed:
     // Dec 10, 9, 8, 7 and Fri Dec 4 (Dec 5/6 are the weekend).
-    const gauge = summarizeObservedOvernightVolume(bars, new Date("2026-12-11T04:00:00.000Z"));
+    const gauge = summarizeObservedOvernightVolume(bars, new Date("2026-12-11T04:00:00.000Z"), 5, {
+      startMs: Date.parse("2026-12-01T00:00:00.000Z"),
+      endMs: Date.parse("2026-12-11T04:00:00.000Z")
+    });
     expect(gauge).toEqual({ meanSharesPerSession: 100, sessionsCounted: 5, lastSessionTradeDate: "2026-12-10" });
   });
 
-  it("returns undefined when there are no bars at all (no observation — missing data)", () => {
+  it("returns undefined when no overnight-source read is attested, however good the bars look", () => {
+    expect(summarizeObservedOvernightVolume(bars, NOW)).toBeUndefined();
     expect(summarizeObservedOvernightVolume([], NOW)).toBeUndefined();
   });
 
-  it("returns a real zero gauge when bars exist but none printed overnight", () => {
-    const gauge = summarizeObservedOvernightVolume([{ t: "2026-12-10T15:00:00Z", v: 1000 }], NOW);
-    expect(gauge?.meanSharesPerSession).toBe(0);
-    expect(gauge?.sessionsCounted).toBe(5);
+  it("returns undefined when the only bars are daytime prints — daytime coverage is not overnight coverage", () => {
+    const gauge = summarizeObservedOvernightVolume([{ t: "2026-12-10T15:00:00Z", v: 1000 }], NOW, 5, FULL_COVERAGE);
+    expect(gauge).toBeUndefined();
+  });
+
+  it("returns a real zero gauge when a complete overnight-source read covered every session and printed nothing", () => {
+    const gauge = summarizeObservedOvernightVolume([], NOW, 5, FULL_COVERAGE);
+    expect(gauge).toEqual({ meanSharesPerSession: 0, sessionsCounted: 5, lastSessionTradeDate: "2026-12-11" });
+  });
+
+  it("returns undefined when the read starts after the oldest counted session opened (partial coverage)", () => {
+    // The Dec 7 session opened Dec 6 21:00 ET; a read starting Dec 9 never covered it.
+    const gauge = summarizeObservedOvernightVolume(bars, NOW, 5, {
+      startMs: Date.parse("2026-12-09T00:00:00.000Z"),
+      endMs: NOW.getTime()
+    });
+    expect(gauge).toBeUndefined();
+  });
+
+  it("returns undefined when the read ends before the newest counted session closed (too-recent read)", () => {
+    // The Dec 11 session closes 04:00 ET = 09:00Z; a read ending 08:00Z did not cover it.
+    const gauge = summarizeObservedOvernightVolume(bars, NOW, 5, {
+      startMs: Date.parse("2026-12-01T00:00:00.000Z"),
+      endMs: Date.parse("2026-12-11T08:00:00.000Z")
+    });
+    expect(gauge).toBeUndefined();
   });
 });
 
@@ -141,7 +182,10 @@ describe("dry run — bars to decision, no broker anywhere in the path", () => {
       { t: "2026-12-08T04:00:00Z", v: 40_000 },
       { t: "2026-12-07T05:00:00Z", v: 40_000 }
     ];
-    const gauge = summarizeObservedOvernightVolume(bars, NOW);
+    const gauge = summarizeObservedOvernightVolume(bars, NOW, 5, {
+      startMs: Date.parse("2026-12-01T00:00:00.000Z"),
+      endMs: NOW.getTime()
+    });
     expect(gauge?.meanSharesPerSession).toBe(40_000);
     const gaugeDollarVolume = (gauge?.meanSharesPerSession ?? 0) * 180;
 
@@ -167,5 +211,67 @@ describe("dry run — bars to decision, no broker anywhere in the path", () => {
       symbol: "NVDA"
     });
     expect(sized.verdict).toBe("pass");
+  });
+});
+
+describe("loadOvernightLiquidityGauge — the overnight (BOATS) source", () => {
+  beforeEach(() => {
+    mockFetchBars.mockReset();
+    clearOvernightLiquidityCache();
+  });
+
+  it("reads feed=boats with the request end held 15 minutes back, and gauges the prints", async () => {
+    mockFetchBars.mockResolvedValue({
+      kind: "ok",
+      bars: [
+        { t: "2026-12-11T03:00:00Z", c: 180, v: 100 },
+        { t: "2026-12-10T05:00:00Z", c: 180, v: 100 },
+        { t: "2026-12-09T06:00:00Z", c: 180, v: 100 },
+        { t: "2026-12-08T06:00:00Z", c: 180, v: 100 },
+        { t: "2026-12-07T06:00:00Z", c: 180, v: 100 }
+      ]
+    });
+    const gauge = await loadOvernightLiquidityGauge("NVDA", undefined, NOW);
+    expect(mockFetchBars).toHaveBeenCalledTimes(1);
+    const call = mockFetchBars.mock.calls[0];
+    expect(call?.[0]).toBe("NVDA");
+    expect(call?.[1]).toBe("2026-11-25T16:45:00.000Z");
+    expect(call?.[2]).toBe("2026-12-11T16:45:00.000Z");
+    expect(call?.[3]).toBe("1Hour");
+    expect(call?.[5]).toEqual({ feed: "boats", requireComplete: true });
+    expect(gauge).toEqual({ meanSharesPerSession: 100, sessionsCounted: 5, lastSessionTradeDate: "2026-12-11" });
+  });
+
+  it("does not count a session whose close is still inside the 15-minute delay", async () => {
+    // 04:10 ET on Dec 11: the Dec 11 session closed at 04:00 ET, ten minutes ago — inside
+    // the delayed-access window.  The read is made as of 03:55 ET, so the counted five
+    // are Dec 10, 9, 8, 7, 4 and the Dec 11 prints are not counted yet.
+    mockFetchBars.mockResolvedValue({
+      kind: "ok",
+      bars: [
+        { t: "2026-12-11T03:00:00Z", c: 10, v: 1000 },
+        { t: "2026-12-11T07:00:00Z", c: 10, v: 1000 },
+        { t: "2026-12-10T05:00:00Z", c: 10, v: 500 }
+      ]
+    });
+    const gauge = await loadOvernightLiquidityGauge("TSLA", undefined, new Date("2026-12-11T09:10:00.000Z"));
+    expect(mockFetchBars.mock.calls[0]?.[2]).toBe("2026-12-11T08:55:00.000Z");
+    expect(gauge).toEqual({ meanSharesPerSession: 100, sessionsCounted: 5, lastSessionTradeDate: "2026-12-10" });
+  });
+
+  it("yields no gauge when the overnight source refuses the read (unauthorized)", async () => {
+    mockFetchBars.mockResolvedValue({ kind: "unavailable", reason: "alpaca bars HTTP 403" });
+    expect(await loadOvernightLiquidityGauge("AAPL", undefined, NOW)).toBeUndefined();
+  });
+
+  it("yields no gauge when the read returns only daytime prints", async () => {
+    mockFetchBars.mockResolvedValue({ kind: "ok", bars: [{ t: "2026-12-10T15:00:00Z", c: 10, v: 1000 }] });
+    expect(await loadOvernightLiquidityGauge("MSFT", undefined, NOW)).toBeUndefined();
+  });
+
+  it("returns a real zero gauge when the covered overnight read printed nothing", async () => {
+    mockFetchBars.mockResolvedValue({ kind: "ok", bars: [] });
+    const gauge = await loadOvernightLiquidityGauge("XYZ", undefined, NOW);
+    expect(gauge).toEqual({ meanSharesPerSession: 0, sessionsCounted: 5, lastSessionTradeDate: "2026-12-11" });
   });
 });
