@@ -110,7 +110,8 @@ export const DEFAULT_POLICY: TradingPolicy = {
   maxNetExposurePct: 80,    // consistent with gross; net > gross is impossible for long-only anyway
   maxEntryDriftPct: 3,      // reject a stale opening market/dollar order whose price drifted >3% from the proposed entry
   maxOrderPctOfAdv: 5,      // cap an opening order at 5% of the name's recent daily $-volume (market-impact guard; rarely binds for small accounts/liquid names)
-  overnightLiquidityCapEnabled: false, // overnight liquidity size guardrail ships OFF — the owner enables it in Guardrails with a cap value (maxOrderPctOfOvernightVolume) they have approved; no shipped default for the value
+  overnightLiquidityCapEnabled: false, // overnight liquidity size guardrail ships OFF — the owner enables it per account in Guardrails; the cap value ships at the owner-approved default below
+  maxOrderPctOfOvernightVolume: 10,    // owner-approved default (2026-12-12): one opening overnight order may take at most 10% of the name's observed overnight $-volume (overnight volume runs ~1% of daily volume, so ≈0.1% of ADV)
   volPanicBrakeEnabled: true, // flip active→close_only on a rare VIX/VVIX/SKEW tail extreme (defaults below)
   volPanicVixThreshold: 40,
   volPanicVvixThreshold: 150,
