@@ -263,4 +263,78 @@ describe("fetchIntradayBars overnight-source options", () => {
     const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { requireComplete: true });
     expect(strict).toEqual({ kind: "unavailable", reason: "alpaca bars HTTP 500" });
   });
+
+  it("requireComplete treats pagination cut off at the page limit as unavailable, not a complete read", async () => {
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls += 1;
+        return new Response(
+          JSON.stringify({
+            bars: [{ t: "2026-08-20T14:43:00Z", o: 1, h: 2, l: 1, c: 1.5, v: 10 }],
+            next_page_token: "tok-more"
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      })
+    );
+    const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { requireComplete: true });
+    expect(strict).toEqual({ kind: "unavailable", reason: "alpaca bars pagination truncated" });
+    expect(calls).toBe(10);
+    // Non-strict behavior is unchanged: the truncated read still returns its bars.
+    calls = 0;
+    const partial = await fetchIntradayBars("AAPL", start, end);
+    expect(partial.kind).toBe("ok");
+    if (partial.kind === "ok") expect(partial.bars).toHaveLength(10);
+    expect(calls).toBe(10);
+  });
+
+  it("requireComplete treats a success envelope with no bars list as unavailable", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ next_page_token: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        })
+      )
+    );
+    const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { requireComplete: true });
+    expect(strict).toEqual({ kind: "unavailable", reason: "alpaca bars response missing bars" });
+    // Non-strict behavior is unchanged: a confirmed empty window.
+    const relaxed = await fetchIntradayBars("AAPL", start, end);
+    expect(relaxed).toEqual({ kind: "ok", bars: [] });
+  });
+
+  it("requireComplete treats a response whose rows none parse as unavailable, not a measured zero", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ bars: [{ x: 1 }, { y: 2 }], next_page_token: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        })
+      )
+    );
+    const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { requireComplete: true });
+    expect(strict).toEqual({ kind: "unavailable", reason: "alpaca bars rows unreadable" });
+    // Non-strict behavior is unchanged: a confirmed empty window.
+    const relaxed = await fetchIntradayBars("AAPL", start, end);
+    expect(relaxed).toEqual({ kind: "ok", bars: [] });
+  });
+
+  it("requireComplete keeps an explicitly empty bars list a valid complete read (the positive control)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ bars: [], next_page_token: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        })
+      )
+    );
+    const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { feed: "boats", requireComplete: true });
+    expect(strict).toEqual({ kind: "ok", bars: [] });
+  });
 });
