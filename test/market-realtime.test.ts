@@ -337,4 +337,110 @@ describe("fetchIntradayBars overnight-source options", () => {
     const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { feed: "boats", requireComplete: true });
     expect(strict).toEqual({ kind: "ok", bars: [] });
   });
+
+  it("requireComplete rejects a mixed page of valid and invalid rows instead of succeeding with partial volume", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            bars: [
+              { t: "2026-08-20T01:00:00Z", o: 1, h: 2, l: 1, c: 1.5, v: 100 },
+              { t: "2026-08-20T01:01:00Z", o: 1, h: 2, l: 1, c: 1.6 }
+            ],
+            next_page_token: null
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+      )
+    );
+    const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { requireComplete: true });
+    expect(strict).toEqual({ kind: "unavailable", reason: "alpaca bars rows unreadable" });
+    // Non-strict behavior is unchanged: both rows come back, the second with no volume.
+    const relaxed = await fetchIntradayBars("AAPL", start, end);
+    expect(relaxed.kind).toBe("ok");
+    if (relaxed.kind === "ok") {
+      expect(relaxed.bars).toHaveLength(2);
+      expect(relaxed.bars[1]?.v).toBeUndefined();
+    }
+  });
+
+  it("requireComplete rejects a bar whose volume is not a finite non-negative number", async () => {
+    const badBars = [
+      { t: "2026-08-20T01:00:00Z", o: 1, h: 2, l: 1, c: 1.5, v: -5 },
+      { t: "2026-08-20T01:00:00Z", o: 1, h: 2, l: 1, c: 1.5, v: "100" }
+    ];
+    for (const bar of badBars) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          new Response(JSON.stringify({ bars: [bar], next_page_token: null }), {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          })
+        )
+      );
+      const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { requireComplete: true });
+      expect(strict).toEqual({ kind: "unavailable", reason: "alpaca bars rows unreadable" });
+    }
+    // Non-strict behavior is unchanged: the negative volume passes through untouched.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ bars: [badBars[0]], next_page_token: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        })
+      )
+    );
+    const relaxed = await fetchIntradayBars("AAPL", start, end);
+    expect(relaxed.kind).toBe("ok");
+    if (relaxed.kind === "ok") {
+      expect(relaxed.bars).toHaveLength(1);
+      expect(relaxed.bars[0]?.v).toBe(-5);
+    }
+  });
+
+  it("requireComplete rejects an object envelope that does not carry this symbol's bars", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            bars: { MSFT: [{ t: "2026-08-20T01:00:00Z", o: 1, h: 2, l: 1, c: 1.5, v: 100 }] },
+            next_page_token: null
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+      )
+    );
+    const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { requireComplete: true });
+    expect(strict).toEqual({ kind: "unavailable", reason: "alpaca bars envelope unrecognized" });
+    // Non-strict behavior is unchanged: the object maps to an empty window.
+    const relaxed = await fetchIntradayBars("AAPL", start, end);
+    expect(relaxed).toEqual({ kind: "ok", bars: [] });
+  });
+
+  it("requireComplete rejects an object envelope whose symbol entry is not a bar list", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ bars: { AAPL: 5 }, next_page_token: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        })
+      )
+    );
+    const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { requireComplete: true });
+    expect(strict).toEqual({ kind: "unavailable", reason: "alpaca bars envelope unrecognized" });
+  });
+
+  it("requireComplete turns a null JSON body into unavailable instead of throwing", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("null", { status: 200, headers: { "content-type": "application/json" } }))
+    );
+    const strict = await fetchIntradayBars("AAPL", start, end, "1Min", undefined, { requireComplete: true });
+    expect(strict).toEqual({ kind: "unavailable", reason: "alpaca bars response body unreadable" });
+  });
 });
