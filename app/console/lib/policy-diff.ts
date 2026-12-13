@@ -85,6 +85,60 @@ export interface DiffEntry {
   direction: "looser" | "tighter" | "changed";
 }
 
+// ── Overnight liquidity cap: pair classification ─────────────────────────────
+// The cap value's meaning depends on its toggle, so the single-field rules
+// above invert its blank transitions: 2% -> blank read as "looser" (clearing
+// usually removes a guard) when an enabled blank is the STRICTEST state the
+// pair has — the gate fails closed on it (overnight_liquidity_cap_unset) —
+// and blank -> 2% read as "tighter" when it actually re-opens overnight
+// openings at a limit.  The cap's diff entry is therefore classified from
+// the effective pair state on both sides of the edit, with a same-draft
+// toggle edit counted on the side it produces.
+
+export const OVERNIGHT_CAP_TOGGLE_PATH = "overnightLiquidityCapEnabled";
+export const OVERNIGHT_CAP_VALUE_PATH = "maxOrderPctOfOvernightVolume";
+
+export type OvernightCapState = "inactive" | "blocks" | "limits";
+
+/** The pair's effective state, mirroring evaluateOvernightLiquidityCap:
+ *  toggle off = inactive (the value is inert); on + a positive finite % =
+ *  openings limited to that % of observed overnight volume; on + blank (or a
+ *  non-positive value) = every overnight opening blocks. */
+export function overnightCapState(toggleOn: boolean, cap: unknown): { state: OvernightCapState; pct?: number } {
+  if (!toggleOn) return { state: "inactive" };
+  if (typeof cap === "number" && Number.isFinite(cap) && cap > 0) return { state: "limits", pct: cap };
+  return { state: "blocks" };
+}
+
+/** Strictness score for the pair state (higher = tighter): blocks is the
+ *  strictest, a limits state tightens as its % falls, inactive is loosest. */
+function overnightCapStrictness(toggleOn: boolean, cap: unknown): number {
+  const s = overnightCapState(toggleOn, cap);
+  if (s.state === "blocks") return Number.POSITIVE_INFINITY;
+  if (s.state === "limits") return -s.pct!;
+  return Number.NEGATIVE_INFINITY;
+}
+
+export function classifyOvernightCap(
+  fromToggleOn: boolean,
+  fromCap: unknown,
+  toToggleOn: boolean,
+  toCap: unknown
+): DiffEntry["direction"] {
+  const fromScore = overnightCapStrictness(fromToggleOn, fromCap);
+  const toScore = overnightCapStrictness(toToggleOn, toCap);
+  if (toScore === fromScore) return "changed";
+  return toScore > fromScore ? "tighter" : "looser";
+}
+
+/** Display word for the cap value's blank state, from the effective toggle:
+ *  on = the cleared value blocks overnight openings; off = the value is inert
+ *  because the cap itself is off.  Never "off" for the value alone — off is
+ *  the toggle's state, and an enabled blank is an active blocking state. */
+export function overnightCapBlankLabel(toggleOn: boolean): string {
+  return toggleOn ? "blocked" : "inactive";
+}
+
 export function classify(def: FieldDef, from: unknown, to: unknown): DiffEntry["direction"] {
   if (def.kind === "select") {
     const rank = def.looseRank;
@@ -119,6 +173,27 @@ export function classify(def: FieldDef, from: unknown, to: unknown): DiffEntry["
   return def.looserWhen === "up" ? (up ? "looser" : "tighter") : (up ? "tighter" : "looser");
 }
 
+/** One entry's direction.  The overnight cap value is classified from the
+ *  effective toggle-plus-cap pair (see the pair block above): the from side
+ *  reads the stored policy, the to side reads the draft — including a toggle
+ *  edit made in the same draft.  Every other field uses the single-field
+ *  classifier. */
+function classifyEntry(
+  policy: TradingPolicy,
+  values: SparseDraftValues,
+  def: FieldDef,
+  from: unknown,
+  to: unknown
+): DiffEntry["direction"] {
+  if (def.path === OVERNIGHT_CAP_VALUE_PATH) {
+    const fromToggleOn = getAtPath(policy, OVERNIGHT_CAP_TOGGLE_PATH) === true;
+    const toToggleOn =
+      OVERNIGHT_CAP_TOGGLE_PATH in values ? values[OVERNIGHT_CAP_TOGGLE_PATH] === true : fromToggleOn;
+    return classifyOvernightCap(fromToggleOn, from, toToggleOn, to);
+  }
+  return classify(def, from, to);
+}
+
 export interface SparseDraftValues {
   [path: string]: unknown;
 }
@@ -131,7 +206,7 @@ export function computeDiff(policy: TradingPolicy, values: SparseDraftValues, de
     const to = values[def.path];
     const same = (isBlank(from) && isBlank(to)) || from === to;
     if (same) continue;
-    entries.push({ def, from, to, direction: classify(def, from, to) });
+    entries.push({ def, from, to, direction: classifyEntry(policy, values, def, from, to) });
   }
   return entries;
 }
