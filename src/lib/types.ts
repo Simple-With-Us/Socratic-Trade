@@ -1696,8 +1696,14 @@ export interface TradingPolicy {
    * default of 10 (2026-12-12) in DEFAULT_POLICY; a stored value wins, and the owner can
    * retune it in Guardrails.  With the toggle on and the value cleared, overnight openings
    * block with a named reason.
+   *
+   * Tri-state, deliberately: ABSENT in a stored policy means "never set" (mergePolicy
+   * applies the shipped default); a NUMBER is the account's own cap; an explicit NULL is
+   * a deliberate clear, which mergePolicy must never refill from the default — the clear
+   * survives every save/reload until the owner types a new value (reset-to-default is an
+   * explicit act, never a side effect of blanking the field).
    */
-  maxOrderPctOfOvernightVolume?: number;
+  maxOrderPctOfOvernightVolume?: number | null;
   /**
    * Volatility panic auto-brake: when ON, an extreme reading on any configured tail-risk gauge
    * (VIX / Cboe VVIX / Cboe SKEW) at the top of a run flips an active system to "close_only"
