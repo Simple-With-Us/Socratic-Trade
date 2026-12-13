@@ -271,6 +271,18 @@ export type IntradayBarsResult =
 /**
  * Historical intraday bars — the honest way to answer "what was the price at time T" for a T that has
  * already passed.
+ *
+ * opts.feed overrides the configured feed for THIS call only (the overnight liquidity gauge reads
+ * the BOATS overnight source this way; the app-wide ALPACA_DATA_FEED selection is unchanged for
+ * every other caller).  opts.requireComplete is for a caller that must attest the whole
+ * window was read: a mid-pagination failure, a read cut off by the page limit with a
+ * continuation still outstanding, an envelope carrying no bars list, or a response whose
+ * rows none parse are all `unavailable` instead of partial or empty bars — while an
+ * explicitly empty bars list stays a valid, complete, empty read.  Strict mode also
+ * validates the envelope and every row before accepting a page: a null body, an object
+ * envelope that does not carry this symbol's bar list in the documented shape, or any
+ * row whose timestamp, close, or volume does not parse makes the read `unavailable`
+ * rather than partial, empty, or a throw.
  */
 export async function fetchIntradayBars(
   rawSymbol: string,
@@ -278,7 +290,7 @@ export async function fetchIntradayBars(
   endIso: string,
   timeframe = "1Min",
   userId?: string,
-  opts?: { operatorPeerRead?: boolean }
+  opts?: { operatorPeerRead?: boolean; feed?: AlpacaFeed | "boats"; requireComplete?: boolean }
 ): Promise<IntradayBarsResult> {
   const symbol = normalizeSymbol(rawSymbol);
   if (!symbol) return { kind: "unavailable", reason: "symbol required" };
@@ -309,6 +321,7 @@ export async function fetchIntradayBars(
   const bars: IntradayBar[] = [];
   let pageToken: string | undefined;
   let confirmedEmpty = false;
+  let sawRows = 0;
   for (let page = 0; page < 10; page += 1) {
     const params = new URLSearchParams({
       timeframe: normalizeTimeframe(timeframe),
@@ -316,7 +329,7 @@ export async function fetchIntradayBars(
       end: endIso,
       adjustment: "split",
       limit: "10000",
-      feed: alpacaFeed()
+      feed: opts?.feed ?? alpacaFeed()
     });
     if (pageToken) params.set("page_token", pageToken);
     const url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(toAlpacaSymbol(symbol))}/bars?${params}`;
@@ -327,34 +340,87 @@ export async function fetchIntradayBars(
     });
     switch (json.kind) {
       case "http_error":
-        return bars.length > 0
-          ? { kind: "ok", bars }
-          : { kind: "unavailable", reason: `alpaca bars HTTP ${json.status}` };
+        // A caller that requires a complete read treats a mid-pagination failure as no
+        // read at all — partial bars would silently truncate the window it attests.
+        if (!opts?.requireComplete && bars.length > 0) return { kind: "ok", bars };
+        return { kind: "unavailable", reason: `alpaca bars HTTP ${json.status}` };
       case "network_error":
-        return bars.length > 0
-          ? { kind: "ok", bars }
-          : { kind: "unavailable", reason: "alpaca bars request failed" };
+        if (!opts?.requireComplete && bars.length > 0) return { kind: "ok", bars };
+        return { kind: "unavailable", reason: "alpaca bars request failed" };
       case "ok":
         break;
       default:
         return assertNever(json);
     }
-    const raw = Array.isArray(json.data.bars)
-      ? json.data.bars
-      : json.data.bars && typeof json.data.bars === "object"
-        ? ((json.data.bars as Record<string, unknown[]>)[toAlpacaSymbol(symbol)] ?? (json.data.bars as Record<string, unknown[]>)[symbol] ?? [])
-        : [];
+    if (opts?.requireComplete && (json.data === null || typeof json.data !== "object")) {
+      // A null (or otherwise non-object) body carries no envelope at all: unreadable,
+      // not an empty window — and never a throw for a strict caller.
+      return { kind: "unavailable", reason: "alpaca bars response body unreadable" };
+    }
+    const barsField = json.data.bars;
+    let raw: unknown[] | undefined;
+    if (Array.isArray(barsField)) {
+      raw = barsField;
+    } else if (barsField && typeof barsField === "object") {
+      const bySymbol = barsField as Record<string, unknown>;
+      const inner = bySymbol[toAlpacaSymbol(symbol)] ?? bySymbol[symbol];
+      if (Array.isArray(inner)) {
+        raw = inner;
+      } else if (opts?.requireComplete) {
+        // An object envelope that does not carry this symbol's bar list in the
+        // documented shape is unrecognized, not empty.
+        return { kind: "unavailable", reason: "alpaca bars envelope unrecognized" };
+      } else {
+        raw = (inner ?? []) as unknown[];
+      }
+    }
+    if (raw === undefined) {
+      // The success envelope carried no bars list at all: the window was not read,
+      // which a strict caller must not mistake for a measured empty window.  Other
+      // callers keep the historical treatment (a confirmed empty window).
+      if (opts?.requireComplete) return { kind: "unavailable", reason: "alpaca bars response missing bars" };
+      confirmedEmpty = true;
+      pageToken = json.data.next_page_token ?? undefined;
+      if (!pageToken) break;
+      continue;
+    }
     confirmedEmpty = true;
+    sawRows += raw.length;
     for (const b of raw as Array<Record<string, unknown>>) {
+      if (opts?.requireComplete && (!b || typeof b !== "object")) {
+        return { kind: "unavailable", reason: "alpaca bars rows unreadable" };
+      }
       const c = positive(b.c);
       const t = typeof b.t === "string" ? b.t : undefined;
+      if (opts?.requireComplete) {
+        // Strict mode validates every row before accepting the page: a row whose
+        // timestamp does not parse, whose close is not positive, or whose volume is
+        // not a finite non-negative number makes the whole read unavailable rather
+        // than silently partial — the gauge measures volume, so a bar with an
+        // unreadable volume is not a measurement.
+        const v = b.v;
+        if (c === undefined || !t || Number.isNaN(Date.parse(t)) || typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+          return { kind: "unavailable", reason: "alpaca bars rows unreadable" };
+        }
+      }
       if (c === undefined || !t) continue;
       bars.push({ t, o: positive(b.o), h: positive(b.h), l: positive(b.l), c, v: typeof b.v === "number" ? b.v : undefined });
     }
     pageToken = json.data.next_page_token ?? undefined;
     if (!pageToken) break;
   }
+  if (pageToken) {
+    // The page limit cut the read off with a continuation still outstanding: the
+    // window is truncated, not complete, and a strict caller must not be handed the
+    // partial bars as a finished read.
+    if (opts?.requireComplete) return { kind: "unavailable", reason: "alpaca bars pagination truncated" };
+  }
   if (bars.length > 0) return { kind: "ok", bars };
+  if (opts?.requireComplete && sawRows > 0) {
+    // Rows came back but none of them parsed into a bar: an unreadable response,
+    // not a measured empty window.
+    return { kind: "unavailable", reason: "alpaca bars rows unreadable" };
+  }
   if (confirmedEmpty) return { kind: "ok", bars: [] };
   return { kind: "unavailable", reason: "alpaca bars request failed" };
 }

@@ -11,13 +11,22 @@
 //
 // Gauge definition (methodology, deliberately fixed — the TUNABLE is the cap % in policy):
 // the mean share volume across the trailing OVERNIGHT_LIQUIDITY_LOOKBACK_SESSIONS completed
-// overnight sessions, from Alpaca intraday bars (the app's configured feed, via
-// fetchIntradayBars).  A session belongs to its TRADE DATE (21:00 ET rollover, see
-// market-hours.ts): the evening leg (21:00–24:00 ET) counts toward the next calendar day,
-// the after-midnight leg (00:00–04:00 ET) toward the same day.  Only completed sessions
-// count (a session is complete at its 04:00 ET close), sessions with no observed bars count
-// as zero volume (the name did not trade overnight — that IS the observation), and a fetch
-// that returns no bars at all yields NO gauge (undefined), never a fabricated number.
+// overnight sessions, from Alpaca historical bars on the BOATS overnight source (via
+// fetchIntradayBars with a gauge-scoped feed override — the app-wide feed selection is
+// untouched, and the day-session feeds carry no overnight tape, so a gauge read from them
+// would mistake daytime coverage for overnight coverage).  Alpaca serves delayed
+// historical BOATS bars only to a request whose end is at least 15 minutes old, so the
+// loader reads as of now − OVERNIGHT_BARS_DELAY_MS: the request end is held back by that
+// delay, and a session counts as completed only once its close is that far in the past.
+// A session belongs to its TRADE DATE (21:00 ET rollover, see market-hours.ts): the
+// evening leg (21:00–24:00 ET) counts toward the next calendar day, the after-midnight
+// leg (00:00–04:00 ET) toward the same day.  Only completed sessions count (a session is
+// complete at its 04:00 ET close).  A gauge is produced only from a read that
+// demonstrably covered every counted session on the overnight source: within such a
+// read, a session with no prints counts as zero volume (the name did not trade
+// overnight — that IS the observation), while a read that is partial, from any other
+// source, or devoid of overnight prints yields NO gauge (undefined), never a fabricated
+// number and never a zero inferred from daytime coverage.
 //
 // Missing-data posture (policy gate): the quote-staleness gate's quote_age_unknown precedent —
 // when a gate is ON and its observation is missing, the opening is BLOCKED with a named
@@ -34,9 +43,16 @@ import type { MarketHours } from "./types";
  *  owner sets in Guardrails (maxOrderPctOfOvernightVolume) is the tunable. */
 export const OVERNIGHT_LIQUIDITY_LOOKBACK_SESSIONS = 5;
 
-/** How far back the bars fetch reaches: comfortably past 5 trading sessions across
- *  weekends and holiday clusters. */
-const OVERNIGHT_LIQUIDITY_FETCH_WINDOW_DAYS = 10;
+/** How far back the bars fetch reaches: it must span the whole completed-session walk
+ *  (up to 14 calendar days for 5 trading days across weekends and holiday clusters), so
+ *  a read can cover every session the gauge counts. */
+const OVERNIGHT_LIQUIDITY_FETCH_WINDOW_DAYS = 16;
+
+/** Alpaca's delayed-access rule for historical BOATS bars: the request end must be at
+ *  least 15 minutes old (on the free plan the BOATS tape itself is 15-minute delayed).
+ *  The loader therefore reads as of now − this delay, for both the request end and the
+ *  completed-session determination. */
+export const OVERNIGHT_BARS_DELAY_MS = 15 * 60_000;
 
 const GAUGE_CACHE_TTL_MS = 15 * 60_000;
 const GAUGE_FAILURE_CACHE_TTL_MS = 60_000;
@@ -133,30 +149,60 @@ function completedOvernightSessions(nowMs: number, count: number): EtDateParts[]
   return sessions;
 }
 
+/** The window an overnight-source read actually covered, as attested by the caller that
+ *  made the read (the loader passes its own request window).  The gauge trusts a zero
+ *  only from a read whose window fully contains every counted session. */
+export interface OvernightReadCoverage {
+  startMs: number;
+  endMs: number;
+}
+
+/** The UTC window of one overnight session: 21:00 ET on the prior calendar day through
+ *  the 04:00 ET close on its trade date. */
+function overnightSessionWindowMs(tradeDate: EtDateParts): { startMs: number; closeMs: number } {
+  return {
+    startMs: etWallClockToUtcMs(addEtCalendarDays(tradeDate, -1), 21, 0),
+    closeMs: etWallClockToUtcMs(tradeDate, 4, 0)
+  };
+}
+
 /**
- * Summarize observed overnight liquidity from intraday bars.  Pure and total.
- * Returns undefined when the bars carry no observation at all (empty series) — the caller
- * treats that as missing data.  A name whose bars exist but never print overnight returns a
- * real gauge of zero: observed overnight volume is zero, which is information, not absence.
+ * Summarize observed overnight liquidity from overnight-source bars.  Pure and total.
+ * A gauge exists only when `coverage` attests a read on the overnight source whose
+ * window fully contains every counted session: partial coverage, a read that ends
+ * before the newest counted session closed, and a non-empty result with no print inside
+ * any counted session (daytime-only data — the read was not overnight coverage) all
+ * return undefined, the caller's missing-data case.  Within a complete covered read, a
+ * session with no prints counts as zero volume, and an empty result is a real gauge of
+ * zero: observed overnight volume is zero, which is information, not absence.
  */
 export function summarizeObservedOvernightVolume(
   bars: Array<Pick<IntradayBar, "t" | "v">>,
   now: Date,
-  lookbackSessions: number = OVERNIGHT_LIQUIDITY_LOOKBACK_SESSIONS
+  lookbackSessions: number = OVERNIGHT_LIQUIDITY_LOOKBACK_SESSIONS,
+  coverage?: OvernightReadCoverage
 ): OvernightLiquidityGauge | undefined {
-  if (!Array.isArray(bars) || bars.length === 0) return undefined;
+  if (!Array.isArray(bars)) return undefined;
+  if (!coverage) return undefined;
   const sessions = completedOvernightSessions(now.getTime(), lookbackSessions);
   if (sessions.length === 0) return undefined;
+  for (const session of sessions) {
+    const window = overnightSessionWindowMs(session);
+    if (window.startMs < coverage.startMs || window.closeMs > coverage.endMs) return undefined;
+  }
   const wanted = new Set(sessions.map(etDateKey));
   const perSession = new Map<string, number>();
+  let countedBars = 0;
   for (const bar of bars) {
     if (typeof bar?.v !== "number" || !Number.isFinite(bar.v) || bar.v < 0) continue;
     const t = Date.parse(bar.t);
     if (!Number.isFinite(t)) continue;
     const tradeDate = overnightSessionTradeDate(t);
     if (tradeDate === null || !wanted.has(tradeDate)) continue;
+    countedBars += 1;
     perSession.set(tradeDate, (perSession.get(tradeDate) ?? 0) + bar.v);
   }
+  if (bars.length > 0 && countedBars === 0) return undefined;
   const total = sessions.reduce((sum, s) => sum + (perSession.get(etDateKey(s)) ?? 0), 0);
   return {
     meanSharesPerSession: total / sessions.length,
@@ -255,8 +301,9 @@ export function clearOvernightLiquidityCache(): void {
 }
 
 /**
- * Load the observed overnight liquidity gauge for a symbol from Alpaca intraday bars
- * (hourly bars across the trailing fetch window, the app's configured feed).  Cached for
+ * Load the observed overnight liquidity gauge for a symbol from Alpaca historical bars
+ * on the BOATS overnight source (hourly bars across the trailing fetch window, read as
+ * of now − OVERNIGHT_BARS_DELAY_MS per the delayed-access rule).  Cached for
  * 15 minutes per symbol and user scope so a run evaluating many proposals fetches once; a failed fetch is
  * cached only briefly and yields undefined (missing data — the gate decides what that means;
  * this loader never fabricates a gauge).
@@ -289,13 +336,26 @@ export async function loadOvernightLiquidityGauge(
   const cached = gaugeCache.get(cacheKey);
   if (cached && cached.expiresAt > now.getTime()) return cached.gauge;
 
-  const start = new Date(now.getTime() - OVERNIGHT_LIQUIDITY_FETCH_WINDOW_DAYS * 24 * 60 * 60_000);
-  const result = await fetchIntradayBars(normalized, start.toISOString(), now.toISOString(), "1Hour", userId);
+  // Delayed access: the BOATS read is made as of now − OVERNIGHT_BARS_DELAY_MS.  The
+  // request end is that instant, and the counted sessions are the ones completed by
+  // it — a session whose close is still inside the delay window is not counted yet.
+  // requireComplete makes a mid-pagination failure no read at all, so the request
+  // window passed as coverage below is the window actually read.
+  const endMs = now.getTime() - OVERNIGHT_BARS_DELAY_MS;
+  const end = new Date(endMs);
+  const start = new Date(endMs - OVERNIGHT_LIQUIDITY_FETCH_WINDOW_DAYS * 24 * 60 * 60_000);
+  const result = await fetchIntradayBars(normalized, start.toISOString(), end.toISOString(), "1Hour", userId, {
+    feed: "boats",
+    requireComplete: true
+  });
   if (result.kind !== "ok") {
     gaugeCache.set(cacheKey, { gauge: undefined, expiresAt: now.getTime() + GAUGE_FAILURE_CACHE_TTL_MS });
     return undefined;
   }
-  const gauge = summarizeObservedOvernightVolume(result.bars, now);
+  const gauge = summarizeObservedOvernightVolume(result.bars, end, OVERNIGHT_LIQUIDITY_LOOKBACK_SESSIONS, {
+    startMs: start.getTime(),
+    endMs
+  });
   gaugeCache.set(cacheKey, { gauge, expiresAt: now.getTime() + GAUGE_CACHE_TTL_MS });
   return gauge;
 }
