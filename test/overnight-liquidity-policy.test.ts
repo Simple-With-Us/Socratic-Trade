@@ -21,8 +21,10 @@ const portfolio: Portfolio = {
 
 const positions: EquityPosition[] = [{ symbol: "AAPL", quantity: 5, averageCost: 200, marketValue: 1000, sector: "Technology" }];
 
-// The guardrail ON at 10%: TSLA's gauge below is 2,000 shares/session at the scan price
-// $250 → ~$500,000 of observed overnight dollar volume → a $50,000 overnight cap.
+// The guardrail ON at the shipped default: capPolicy sets no cap value of its own, so the
+// percentage exercised below is DEFAULT_POLICY's owner-approved 10%.  TSLA's gauge below
+// is 2,000 shares/session at the scan price $250 → ~$500,000 of observed overnight dollar
+// volume → a $50,000 overnight cap.
 const capPolicy: TradingPolicy = {
   ...DEFAULT_POLICY,
   systemState: "active",
@@ -35,8 +37,7 @@ const capPolicy: TradingPolicy = {
   maxOrderPctOfAdv: undefined,
   maxOrderNotional: 100_000,
   permitExtendedHours: true,
-  overnightLiquidityCapEnabled: true,
-  maxOrderPctOfOvernightVolume: 10
+  overnightLiquidityCapEnabled: true
 };
 
 const tslaQuote = { symbol: "TSLA", price: 250, volume: 4000, intradayChangePct: 0, positionMarketValue: 0, score: 1 } as MarketQuote;
@@ -160,8 +161,8 @@ describe("overnight liquidity cap at the policy gate", () => {
     expect(decision.approved).toBe(true);
   });
 
-  it("ships off: the default policy carries the toggle off and no cap value", () => {
+  it("ships off at the approved default: toggle off, cap value 10 on file but inert while off", () => {
     expect(DEFAULT_POLICY.overnightLiquidityCapEnabled).toBe(false);
-    expect(DEFAULT_POLICY.maxOrderPctOfOvernightVolume).toBeUndefined();
+    expect(DEFAULT_POLICY.maxOrderPctOfOvernightVolume).toBe(10);
   });
 });

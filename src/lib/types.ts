@@ -1692,9 +1692,10 @@ export interface TradingPolicy {
   /**
    * The overnight liquidity cap value: an opening overnight order may not exceed this
    * percentage of the name's observed overnight $-volume (mean share volume across the
-   * trailing completed overnight sessions x current price).  Deliberately NO shipped
-   * default — the owner sets the value in Guardrails when enabling the guardrail; with the
-   * toggle on and no value set, overnight openings block with a named reason.
+   * trailing completed overnight sessions x current price).  Ships with the owner-approved
+   * default of 10 (2026-12-12) in DEFAULT_POLICY; a stored value wins, and the owner can
+   * retune it in Guardrails.  With the toggle on and the value cleared, overnight openings
+   * block with a named reason.
    */
   maxOrderPctOfOvernightVolume?: number;
   /**

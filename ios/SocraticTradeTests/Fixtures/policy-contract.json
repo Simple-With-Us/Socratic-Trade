@@ -32,6 +32,7 @@
   "maxEntryDriftPct": 3,
   "maxOrderPctOfAdv": 5,
   "overnightLiquidityCapEnabled": false,
+  "maxOrderPctOfOvernightVolume": 10,
   "volPanicBrakeEnabled": true,
   "volPanicVixThreshold": 40,
   "volPanicVvixThreshold": 150,
