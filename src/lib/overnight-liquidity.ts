@@ -170,8 +170,9 @@ export function summarizeObservedOvernightVolume(
 export interface OvernightLiquidityCapInput {
   /** The account's overnightLiquidityCapEnabled policy toggle. */
   enabled: boolean;
-  /** The account's maxOrderPctOfOvernightVolume policy value (% of observed overnight $-volume). */
-  pct?: number;
+  /** The account's maxOrderPctOfOvernightVolume policy value (% of observed overnight $-volume).
+   *  Null/absent = no value in force (never set, or explicitly cleared) — blocks below. */
+  pct?: number | null;
   isOpening: boolean;
   marketHours: MarketHours;
   estimatedNotional: number;
