@@ -183,6 +183,22 @@ export async function PUT(request: Request) {
   const pools = normalizeStrategyModelPools(body, policy, current);
   if (pools.error) return new NextResponse(pools.error, { status: 400 });
   stripNullsDeep(policy as unknown as Record<string, unknown>);
+  // EXCEPTION — maxOrderPctOfOvernightVolume: a clear must NOT strip to absent.  Absent is
+  // "never set", and mergePolicy refills it with the shipped 10% default on every read — so
+  // an enabled account that blanked its 2% cap silently reloaded as enabled at 10% (Jet
+  // seq 585, replaying this route + mergePolicy).  This field's contract is the opposite of
+  // the generic clear-to-default: an explicit clear is a deliberate "no value" state that
+  // BLOCKS overnight openings while the toggle is on (overnight_liquidity_cap_unset), and
+  // reset-to-default is an explicit act (type 10), never a side effect of blanking.  Carry
+  // the clear as an explicit null — the same stored-null device writeAccountModelSettings
+  // uses for redTeamLlmModel — whether this save cleared it (body null) or an earlier save
+  // did and this one leaves the field alone (current already reads null).
+  if (
+    policy.maxOrderPctOfOvernightVolume === undefined &&
+    (body.maxOrderPctOfOvernightVolume === null || current.maxOrderPctOfOvernightVolume === null)
+  ) {
+    (policy as unknown as Record<string, unknown>).maxOrderPctOfOvernightVolume = null;
+  }
   const capFields = ["maxOrderNotional", "maxOrderPctOfNav", "maxDailyNotional", "maxDailyPctOfNav"] as const;
   const capPreference = capFields.some((key) => Object.prototype.hasOwnProperty.call(body, key))
     ? body as Partial<TradingPolicy>
@@ -319,7 +335,7 @@ async function validatePolicy(
   if (policy.maxShortOrderNotional !== undefined && (!Number.isFinite(policy.maxShortOrderNotional) || policy.maxShortOrderNotional <= 0)) return "maxShortOrderNotional must be positive.";
   if (policy.maxOrderPctOfAdv !== undefined && (!Number.isFinite(policy.maxOrderPctOfAdv) || policy.maxOrderPctOfAdv <= 0 || policy.maxOrderPctOfAdv > 100)) return "maxOrderPctOfAdv must be between 0 and 100.";
   if (policy.overnightLiquidityCapEnabled !== undefined && typeof policy.overnightLiquidityCapEnabled !== "boolean") return "overnightLiquidityCapEnabled must be a boolean.";
-  if (policy.maxOrderPctOfOvernightVolume !== undefined && (!Number.isFinite(policy.maxOrderPctOfOvernightVolume) || policy.maxOrderPctOfOvernightVolume <= 0 || policy.maxOrderPctOfOvernightVolume > 100)) return "maxOrderPctOfOvernightVolume must be between 0 and 100.";
+  if (policy.maxOrderPctOfOvernightVolume !== undefined && policy.maxOrderPctOfOvernightVolume !== null && (!Number.isFinite(policy.maxOrderPctOfOvernightVolume) || policy.maxOrderPctOfOvernightVolume <= 0 || policy.maxOrderPctOfOvernightVolume > 100)) return "maxOrderPctOfOvernightVolume must be between 0 and 100.";
   if (policy.maxQuoteAgeSec !== undefined && (!Number.isFinite(policy.maxQuoteAgeSec) || policy.maxQuoteAgeSec < 0)) return "maxQuoteAgeSec must be a non-negative number of seconds (0 or blank disables).";
   if (policy.maxFundamentalsAgeSec !== undefined && (!Number.isFinite(policy.maxFundamentalsAgeSec) || policy.maxFundamentalsAgeSec < 0)) return "maxFundamentalsAgeSec must be a non-negative number of seconds (0 or blank disables).";
   if (policy.volPanicVixThreshold !== undefined && (!Number.isFinite(policy.volPanicVixThreshold) || policy.volPanicVixThreshold < 0)) return "volPanicVixThreshold must be a non-negative number.";
