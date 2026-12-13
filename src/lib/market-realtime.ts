@@ -274,8 +274,11 @@ export type IntradayBarsResult =
  *
  * opts.feed overrides the configured feed for THIS call only (the overnight liquidity gauge reads
  * the BOATS overnight source this way; the app-wide ALPACA_DATA_FEED selection is unchanged for
- * every other caller).  opts.requireComplete makes any mid-pagination failure an `unavailable`
- * result instead of partial bars, for a caller that must attest the whole window was read.
+ * every other caller).  opts.requireComplete is for a caller that must attest the whole
+ * window was read: a mid-pagination failure, a read cut off by the page limit with a
+ * continuation still outstanding, an envelope carrying no bars list, or a response whose
+ * rows none parse are all `unavailable` instead of partial or empty bars — while an
+ * explicitly empty bars list stays a valid, complete, empty read.
  */
 export async function fetchIntradayBars(
   rawSymbol: string,
@@ -314,6 +317,7 @@ export async function fetchIntradayBars(
   const bars: IntradayBar[] = [];
   let pageToken: string | undefined;
   let confirmedEmpty = false;
+  let sawRows = 0;
   for (let page = 0; page < 10; page += 1) {
     const params = new URLSearchParams({
       timeframe: normalizeTimeframe(timeframe),
@@ -344,12 +348,24 @@ export async function fetchIntradayBars(
       default:
         return assertNever(json);
     }
-    const raw = Array.isArray(json.data.bars)
-      ? json.data.bars
-      : json.data.bars && typeof json.data.bars === "object"
-        ? ((json.data.bars as Record<string, unknown[]>)[toAlpacaSymbol(symbol)] ?? (json.data.bars as Record<string, unknown[]>)[symbol] ?? [])
-        : [];
+    const barsField = json.data.bars;
+    const raw = Array.isArray(barsField)
+      ? barsField
+      : barsField && typeof barsField === "object"
+        ? ((barsField as Record<string, unknown[]>)[toAlpacaSymbol(symbol)] ?? (barsField as Record<string, unknown[]>)[symbol] ?? [])
+        : undefined;
+    if (raw === undefined) {
+      // The success envelope carried no bars list at all: the window was not read,
+      // which a strict caller must not mistake for a measured empty window.  Other
+      // callers keep the historical treatment (a confirmed empty window).
+      if (opts?.requireComplete) return { kind: "unavailable", reason: "alpaca bars response missing bars" };
+      confirmedEmpty = true;
+      pageToken = json.data.next_page_token ?? undefined;
+      if (!pageToken) break;
+      continue;
+    }
     confirmedEmpty = true;
+    sawRows += raw.length;
     for (const b of raw as Array<Record<string, unknown>>) {
       const c = positive(b.c);
       const t = typeof b.t === "string" ? b.t : undefined;
@@ -359,7 +375,18 @@ export async function fetchIntradayBars(
     pageToken = json.data.next_page_token ?? undefined;
     if (!pageToken) break;
   }
+  if (pageToken) {
+    // The page limit cut the read off with a continuation still outstanding: the
+    // window is truncated, not complete, and a strict caller must not be handed the
+    // partial bars as a finished read.
+    if (opts?.requireComplete) return { kind: "unavailable", reason: "alpaca bars pagination truncated" };
+  }
   if (bars.length > 0) return { kind: "ok", bars };
+  if (opts?.requireComplete && sawRows > 0) {
+    // Rows came back but none of them parsed into a bar: an unreadable response,
+    // not a measured empty window.
+    return { kind: "unavailable", reason: "alpaca bars rows unreadable" };
+  }
   if (confirmedEmpty) return { kind: "ok", bars: [] };
   return { kind: "unavailable", reason: "alpaca bars request failed" };
 }
