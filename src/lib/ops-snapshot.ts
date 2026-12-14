@@ -623,7 +623,8 @@ function llmAuditHeadline(kind: string, p: Record<string, unknown>): { head: str
     }
     case "strategy_run_crashed": {
       const startedAt = textField(p, "startedAt");
-      return { head: `${textField(p, "reason") || "crashed"}${startedAt ? `, run started ${startedAt}` : ""}`, used: ["reason", "startedAt"] };
+      const lastStep = textField(p, "lastStep");
+      return { head: `${textField(p, "reason") || "crashed"}${lastStep ? `, last step ${lastStep}` : ""}${startedAt ? `, run started ${startedAt}` : ""}`, used: ["reason", "lastStep", "startedAt"] };
     }
     case "llm_step":
       return {
