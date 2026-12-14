@@ -623,8 +623,12 @@ function llmAuditHeadline(kind: string, p: Record<string, unknown>): { head: str
     }
     case "strategy_run_crashed": {
       const startedAt = textField(p, "startedAt");
+      // ST-4713 writes lastStep as a step-name string, rendered here.  An object-shaped
+      // lastStep (the ST-4692 Part W payload) is left to the detail-field loop, which renders
+      // its members with secret-like names filtered: claiming it here would swallow it,
+      // because textField reads scalars only.
       const lastStep = textField(p, "lastStep");
-      return { head: `${textField(p, "reason") || "crashed"}${lastStep ? `, last step ${lastStep}` : ""}${startedAt ? `, run started ${startedAt}` : ""}`, used: ["reason", "lastStep", "startedAt"] };
+      return { head: `${textField(p, "reason") || "crashed"}${lastStep ? `, last step ${lastStep}` : ""}${startedAt ? `, run started ${startedAt}` : ""}`, used: lastStep ? ["reason", "lastStep", "startedAt"] : ["reason", "startedAt"] };
     }
     case "llm_step":
       return {
