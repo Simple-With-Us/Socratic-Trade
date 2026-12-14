@@ -154,7 +154,7 @@ describe("Red Team efficacy — median beside the mean", () => {
     // Mean (14.4 / 4) reads "the Bear let +3.6% through"; median ((-5 + 2) / 2) reads slightly negative.
     expect(efficacy.avgReturnPct).toBe(3.6);
     expect(efficacy.medianReturnPct).toBe(-1.5);
-    const perModel = efficacy.byModel.find((m) => m.model === "gpt-mini-latest");
+    const perModel = efficacy.byModel.find((m) => m.model === "gpt-4.1-mini");
     expect(perModel?.avgReturnPct).toBe(3.6);
     expect(perModel?.medianReturnPct).toBe(-1.5);
     expect(perModel?.duplicateVetoes).toBe(0);
