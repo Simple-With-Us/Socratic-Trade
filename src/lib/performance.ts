@@ -1,6 +1,7 @@
 import { clearStopPlans, deriveExitContractFromOpening, getMaturedSkippedCounterfactualByRunSymbol, getSkippedCounterfactualCoverage, insertFillEvent, insertPortfolioSnapshot, listAudit, listAuditByKind, listFillEvents, listMaturedSkippedCounterfactuals, listPortfolioSnapshots, listDailyPortfolioSnapshots, listRecentMaturedSkippedCounterfactuals, listSkippedCounterfactualsByStatus, peekPolicy, recordStopPlan, recordTakeProfitTrimBand, type SkippedCounterfactualCoverage } from "./db";
 import { applyExecutionCost, estimateExecutionCostBps, executionCostConfig } from "./execution-cost";
 import { canonicalModelId } from "./model-identity";
+import { ownModelId } from "./model-own-id";
 import { normalizeSymbol } from "./money";
 import { marketDateOf } from "./market-calendar";
 import { aggregateSourceValue, type SourceValueObservation } from "./source-value";
@@ -1479,7 +1480,10 @@ export interface RedTeamEfficacy {
    *  losses). Kept for existing consumers, but never read alone — see `medianReturnPct`. */
   avgReturnPct: number;
   /** Per red-team model breakdown (full scanned history; missing model is bucketed as "unattributed").
-   *  Deduped like the top-level scores: `maturedVetoes` is this model's matured UNIQUE scenarios. */
+   *  Deduped like the top-level scores: `maturedVetoes` is this model's matured UNIQUE scenarios.
+   *  ST-4710: keyed by each model's OWN id (ownModelId), the same key the model stats drawer
+   *  uses, so the two screens agree; canonicalModelId folds predecessor ids onto the current
+   *  catalog row and must not key statistics. */
   byModel: Array<{
     model: string;
     maturedVetoes: number;
@@ -1722,7 +1726,7 @@ export function getRedTeamEfficacy(
 
   const byModelMap = new Map<string, RedTeamVetoRecord[]>();
   for (const record of records) {
-    const model = canonicalModelId(record.model) || "unattributed";
+    const model = ownModelId(record.model) || "unattributed";
     const bucket = byModelMap.get(model);
     if (bucket) bucket.push({ ...record, model });
     else byModelMap.set(model, [{ ...record, model }]);
