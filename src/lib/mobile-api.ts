@@ -683,14 +683,18 @@ function normalizePolicyPatch(raw: unknown): Partial<TradingPolicy> {
 
   for (const [field, min, max] of POLICY_PATCH_NUMERIC_FIELDS) {
     if (input[field] !== undefined) {
-      // policy.patch SETS values; it has no clear semantics.  A null for the overnight
-      // liquidity cap would otherwise coerce silently to 0 (Number(null)) — reject it
-      // instead: clearing this cap is a deliberate console act whose stored state BLOCKS
-      // overnight openings while the cap is on, and it never reverts to the 10% default.
+      // The overnight liquidity cap is the one field with tri-state semantics
+      // (TradingPolicy.maxOrderPctOfOvernightVolume): a number sets it, and an explicit
+      // null CLEARS it — the stored null that blocks overnight openings while the cap
+      // is on and never refills the 10% default (the web console's contract since
+      // #5591).  Jay's 2026-12-14 settings-parity directive gives the phone the same
+      // clear the console has, so the null is stored verbatim here instead of being
+      // rejected — and it is never coerced to 0 by finiteNumber (the original defect
+      // #5591 fixed).  Every other numeric field keeps set-only semantics: a null
+      // there still fails finiteNumber.
       if (input[field] === null && field === "maxOrderPctOfOvernightVolume") {
-        throw new MobileCommandValidationError(
-          "maxOrderPctOfOvernightVolume cannot be cleared through policy.patch.  Send a value here, or clear it in the Guardrails console — a cleared cap blocks overnight openings while the overnight liquidity cap is on."
-        );
+        (patch as Record<string, unknown>)[field] = null;
+        continue;
       }
       (patch as Record<string, unknown>)[field] = finiteNumber(input[field], String(field), { min, max });
     }

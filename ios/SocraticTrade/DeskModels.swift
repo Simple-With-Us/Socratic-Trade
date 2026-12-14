@@ -439,6 +439,14 @@ struct FullPolicy: Decodable {
     let redTeamFallbackModels: [String]?
     let sellToFundBuy: String?
     let socraticOverrideMode: String?
+    let overnightLiquidityCapEnabled: Bool?
+    let maxOrderPctOfOvernightVolume: Double?
+    /// True only when the payload carries `maxOrderPctOfOvernightVolume` with an explicit
+    /// null — the tri-state CLEARED state (#5591): while the cap is on, a cleared value
+    /// blocks overnight openings and never refills the shipped 10% default.  Distinct
+    /// from a stored number (the account's cap) and from the key being absent (older
+    /// payloads; the merged policy the server returns fills the 10% default in).
+    let maxOrderPctOfOvernightVolumeCleared: Bool
     let stopLossPct: Double?
     let trailingStopPct: Double?
     let shortStopLossPct: Double?
@@ -466,6 +474,10 @@ struct FullPolicy: Decodable {
         redTeamFallbackModels = (try? values.decodeIfPresent([String].self, forKey: .redTeamFallbackModels)) ?? nil
         sellToFundBuy = try values.decodeIfPresent(String.self, forKey: .sellToFundBuy)
         socraticOverrideMode = try values.decodeIfPresent(String.self, forKey: .socraticOverrideMode)
+        overnightLiquidityCapEnabled = try values.decodeIfPresent(Bool.self, forKey: .overnightLiquidityCapEnabled)
+        maxOrderPctOfOvernightVolume = try values.decodeIfPresent(Double.self, forKey: .maxOrderPctOfOvernightVolume)
+        maxOrderPctOfOvernightVolumeCleared = values.contains(.maxOrderPctOfOvernightVolume)
+            && ((try? values.decodeNil(forKey: .maxOrderPctOfOvernightVolume)) ?? false)
         let riskRules = try? values.nestedContainer(keyedBy: RiskRulesCodingKeys.self, forKey: .riskRules)
         stopLossPct = try riskRules?.decodeIfPresent(Double.self, forKey: .stopLossPct)
         trailingStopPct = try riskRules?.decodeIfPresent(Double.self, forKey: .trailingStopPct)
@@ -484,6 +496,7 @@ struct FullPolicy: Decodable {
         case requireTypedConfirmation, includedIndices, additionalSymbols, blocklist
         case llmModel, redTeamLlmModel, llmFallbackModels, redTeamFallbackModels
         case sellToFundBuy, socraticOverrideMode
+        case overnightLiquidityCapEnabled, maxOrderPctOfOvernightVolume
         case riskRules
         case taxSettings
     }
