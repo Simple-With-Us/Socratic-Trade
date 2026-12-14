@@ -711,6 +711,9 @@ export function auditErrorMessage(kind: string, payload: Record<string, unknown>
   pushDistinct(parts, payload.detail);
   pushDistinct(parts, payload.message);
   if (kind === "strategy_run" || kind === "strategy_run_crashed") pushDistinct(parts, payload.summary);
+  // ST-4713: a crashed run's receipt records the last pipeline step reached; surface it in the
+  // run inspector's error detail instead of leaving the stopping point invisible.
+  if (kind === "strategy_run_crashed") pushDistinct(parts, payload.lastStep, "last step: ");
   pushDistinct(parts, payload.providerDetail);
   // Part W2 and W12: the thrown cause, which timeout fired, the models a review tried, and a
   // failed run's stack head (file names only).  Each passes through cleanOpsText with the rest.
