@@ -291,7 +291,11 @@ describe("markStaleRunningRuns", () => {
     insertStep.run(randomUUID(), userId, new Date(startedMs + 2000).toISOString(), "llm_step", JSON.stringify({ runId, step: "red-team" }));
 
     const future = Date.now() + 2 * STALE_THRESHOLD_MS;
-    expect(db.markStaleRunningRuns(future)).toBe(1);
+    // No raw-count assertion: this file shares one DB across `it` blocks, and earlier tests'
+    // leftover running rows are legitimately swept at this synthetic far-future instant too
+    // (the same note the heartbeat test below records).  The assertions are scoped to this
+    // test's own run and user.
+    db.markStaleRunningRuns(future);
 
     const receipts = crashedReceipts(db, userId);
     expect(receipts).toHaveLength(1);
