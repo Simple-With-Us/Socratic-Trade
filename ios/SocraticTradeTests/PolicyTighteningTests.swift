@@ -271,6 +271,56 @@ final class PolicyTighteningTests: XCTestCase {
         )
     }
 
+    /// The overnight cap pair (Jay's 2026-12-14 parity directive): the phone sends the
+    /// same toggle / set / clear writes as the console, each guarded by the state it was
+    /// based on.  The clear is an explicit JSON null in BOTH the patch and, when the
+    /// current state is itself cleared, the precondition.
+    func testOvernightCapPayloadsCarryPatchAndPreconditions() throws {
+        let numbered = try JSONDecoder().decode(FullPolicy.self, from: Data(#"""
+        {"overnightLiquidityCapEnabled": false, "maxOrderPctOfOvernightVolume": 2}
+        """#.utf8))
+
+        let toggle = OvernightLiquidityCap.togglePayload(to: true, current: numbered)
+        XCTAssertEqual((toggle["patch"] as? [String: Any])?["overnightLiquidityCapEnabled"] as? Bool, true)
+        XCTAssertEqual((toggle["expectedCurrent"] as? [String: Any])?["overnightLiquidityCapEnabled"] as? Bool, false)
+
+        let set = OvernightLiquidityCap.valuePayload(5, current: numbered)
+        XCTAssertEqual((set["patch"] as? [String: Any])?["maxOrderPctOfOvernightVolume"] as? Double, 5)
+        XCTAssertEqual((set["expectedCurrent"] as? [String: Any])?["maxOrderPctOfOvernightVolume"] as? Double, 2)
+
+        let clear = OvernightLiquidityCap.clearPayload(current: numbered)
+        XCTAssertTrue(((clear["patch"] as? [String: Any])?["maxOrderPctOfOvernightVolume"] is NSNull))
+        XCTAssertEqual((clear["expectedCurrent"] as? [String: Any])?["maxOrderPctOfOvernightVolume"] as? Double, 2)
+
+        let cleared = try JSONDecoder().decode(FullPolicy.self, from: Data(#"""
+        {"overnightLiquidityCapEnabled": true, "maxOrderPctOfOvernightVolume": null}
+        """#.utf8))
+        let lift = OvernightLiquidityCap.valuePayload(5, current: cleared)
+        XCTAssertTrue(((lift["expectedCurrent"] as? [String: Any])?["maxOrderPctOfOvernightVolume"] is NSNull))
+    }
+
+    func testOvernightCapLooseningMirrorsTheConsolePairRules() {
+        // Raising the % loosens; lowering tightens; clearing never loosens.
+        XCTAssertTrue(OvernightLiquidityCap.isLooseningValueChange(enabled: true, from: .number(2), to: .number(5)))
+        XCTAssertFalse(OvernightLiquidityCap.isLooseningValueChange(enabled: true, from: .number(5), to: .number(2)))
+        XCTAssertFalse(OvernightLiquidityCap.isLooseningValueChange(enabled: true, from: .number(2), to: .cleared))
+        XCTAssertFalse(OvernightLiquidityCap.isLooseningValueChange(enabled: false, from: .number(2), to: .cleared))
+        // Setting a value over a clear is block → limit: a loosening only while the cap binds.
+        XCTAssertTrue(OvernightLiquidityCap.isLooseningValueChange(enabled: true, from: .cleared, to: .number(5)))
+        XCTAssertFalse(OvernightLiquidityCap.isLooseningValueChange(enabled: false, from: .cleared, to: .number(5)))
+        // While off, the value is inert either way.
+        XCTAssertFalse(OvernightLiquidityCap.isLooseningValueChange(enabled: false, from: .number(2), to: .number(50)))
+    }
+
+    func testOvernightCapParsedPercentHonoursServerBounds() {
+        XCTAssertEqual(OvernightLiquidityCap.parsedPercent("5"), 5)
+        XCTAssertEqual(OvernightLiquidityCap.parsedPercent("2.5%"), 2.5)
+        XCTAssertNil(OvernightLiquidityCap.parsedPercent("0"))
+        XCTAssertNil(OvernightLiquidityCap.parsedPercent("101"))
+        XCTAssertNil(OvernightLiquidityCap.parsedPercent("abc"))
+        XCTAssertNil(OvernightLiquidityCap.parsedPercent(""))
+    }
+
     private let policySnapshotJSON = #"""
     {
       "readiness": {
