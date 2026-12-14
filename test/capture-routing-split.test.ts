@@ -23,7 +23,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const sentry = vi.hoisted(() => {
   const state = { level: undefined as unknown, tags: {} as Record<string, unknown> };
@@ -57,10 +57,28 @@ vi.mock("@sentry/nextjs", () => ({
 const notifyMock = vi.hoisted(() => ({ sendNotification: vi.fn(async () => ({})) }));
 vi.mock("../src/lib/notifications", () => ({ sendNotification: notifyMock.sendNotification }));
 
+const priorDatabaseUrl = process.env.DATABASE_URL;
+const priorEncryptionKey = process.env.ENCRYPTION_KEY;
+const priorSentryDsn = process.env.SENTRY_DSN;
+
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `capture-routing-split-${randomUUID()}.db`)}`;
   process.env.ENCRYPTION_KEY = "a".repeat(64);
   process.env.SENTRY_DSN = "https://example@o0.ingest.sentry.io/0";
+});
+
+afterAll(() => {
+  for (const [key, prior] of [
+    ["DATABASE_URL", priorDatabaseUrl],
+    ["ENCRYPTION_KEY", priorEncryptionKey],
+    ["SENTRY_DSN", priorSentryDsn]
+  ] as const) {
+    if (prior === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = prior;
+    }
+  }
 });
 
 async function lib() {
@@ -92,6 +110,20 @@ describe("alertConnectionFailure text classification (direct callers)", () => {
     expect(sentry.state.level).toBe("warning");
     expect(sentry.state.tags["health.failure_class"]).toBe("expected-limit");
     expect(notifyMock.sendNotification).not.toHaveBeenCalled();
+  });
+
+  it("a transient warning does not suppress a later hard failure on the same lane", async () => {
+    const { alertConnectionFailure } = await lib();
+    const service = `finnhub-${randomUUID().slice(0, 8)}`;
+    await alertConnectionFailure(service, "env", null, "TypeError: fetch failed");
+    expect(sentry.state.level).toBe("warning");
+    expect(notifyMock.sendNotification).not.toHaveBeenCalled();
+    // The record-only capture must land on the `:transient` cooldown key, so the hard
+    // failure below — inside the same 6h window — still captures at error and pages.
+    await alertConnectionFailure(service, "env", null, "HTTP 502 Bad Gateway");
+    expect(sentry.state.level).toBe("error");
+    expect(sentry.state.tags["health.failure_class"]).toBe("hard");
+    expect(notifyMock.sendNotification).toHaveBeenCalled();
   });
 
   it("does not downgrade a caller-classified quota alert that carries cooldownUntil", async () => {
