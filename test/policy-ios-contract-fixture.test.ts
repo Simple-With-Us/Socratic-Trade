@@ -8,14 +8,15 @@
  *
  * This test is the SERVER half of that pin: it drives the real route handlers (not a hand-typed
  * literal) with known riskRules values, asserts the wire shape is what the Swift decoder must
- * match, and regenerates the checked-in fixture that
- * ios/SocraticTradeTests/DeskModelsTests.swift decodes with the REAL FullPolicy type.  Run
- * `npm test -- policy-ios-contract-fixture` after any change to RiskRules/TradingPolicy/the
- * policy route to refresh the fixture, then re-run the iOS test to confirm the Swift decoder
- * still matches.
+ * match, and pins the checked-in fixture that
+ * ios/SocraticTradeTests/DeskModelsTests.swift decodes with the REAL FullPolicy type.  A
+ * normal run asserts the fixture and never rewrites it (ST-3900); refresh it deliberately
+ * with `UPDATE_POLICY_FIXTURE=1 npm test -- policy-ios-contract-fixture` after any change
+ * to RiskRules/TradingPolicy/the policy route, commit the regenerated fixture with that
+ * change, then re-run the iOS test to confirm the Swift decoder still matches.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -80,14 +81,29 @@ describe("GET /api/policy <-> ios FullPolicy contract fixture", () => {
     expect(policy.trailingStopPct).toBeUndefined();
     expect(policy.shortStopLossPct).toBeUndefined();
 
-    // Regenerate the checked-in iOS fixture from the real route output (not a hand-typed
-    // literal) so a future rename fails this assertion before it ever reaches Xcode.
-    // ios/SocraticTradeTests/DeskModelsTests.swift decodes this exact file with FullPolicy
-    // and asserts the same values — a future CI job can additionally `git diff --exit-code`
-    // this path after this test runs to catch route-shape drift the moment it happens.
-    mkdirSync(dirname(FIXTURE_PATH), { recursive: true });
+    // Pin the checked-in iOS fixture to the real route output (not a hand-typed literal)
+    // so a future rename fails this test before it ever reaches Xcode.
+    // ios/SocraticTradeTests/DeskModelsTests.swift decodes this exact file with
+    // FullPolicy and asserts the same values.
+    //
+    // ST-3900: a normal run must NOT rewrite the fixture in place.  The old unconditional
+    // writeFileSync regenerated the file inside whichever worktree happened to run the
+    // test, so a lane whose policy shape had moved ahead of the committed fixture (as
+    // when exitsReleaseAppStops landed on the route before the fixture was committed)
+    // got a dirty fixture written into its own tree, blocking scripts/land.sh in
+    // unrelated worktrees.  Assert equality instead, and regenerate only on an explicit
+    // opt-in: UPDATE_POLICY_FIXTURE=1 npm test -- policy-ios-contract-fixture, then
+    // commit the regenerated fixture with the change that moved the shape.
     const serialized = `${JSON.stringify(policy, null, 2)}\n`;
-    writeFileSync(FIXTURE_PATH, serialized, "utf8");
+    if (process.env.UPDATE_POLICY_FIXTURE === "1") {
+      mkdirSync(dirname(FIXTURE_PATH), { recursive: true });
+      writeFileSync(FIXTURE_PATH, serialized, "utf8");
+    } else {
+      expect(
+        readFileSync(FIXTURE_PATH, "utf8"),
+        "checked-in iOS policy fixture is stale: regenerate it with UPDATE_POLICY_FIXTURE=1 npm test -- policy-ios-contract-fixture and commit the result with your change"
+      ).toBe(serialized);
+    }
   });
 });
 
