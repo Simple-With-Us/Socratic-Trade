@@ -651,3 +651,316 @@ private struct PendingCustomCap: Identifiable {
     let cap: PolicyTightening.Cap
     let mode: PolicyTightening.CapMode
 }
+
+/// Overnight liquidity cap edits — Jay's 2026-12-14 settings-parity directive: the phone
+/// gets the same three controls the Guardrails console has for this pair — toggle the cap,
+/// set the % of observed overnight volume, and CLEAR the value.  Clearing stores an
+/// explicit null (the #5591 tri-state): while the cap is on, a cleared value blocks
+/// overnight openings and never refills the shipped 10% default.  All writes ride the
+/// same `policy.patch` command with `expectedCurrent` guards.  Loosening mirrors the
+/// console's pair classification (#5592): enabling tightens, disabling loosens, raising
+/// the % loosens, clearing tightens (to a block) while on and is inert while off, and
+/// setting a value over a clear loosens (block → limit) only while the cap is on.
+enum OvernightLiquidityCap {
+    static let enabledField = "overnightLiquidityCapEnabled"
+    static let valueField = "maxOrderPctOfOvernightVolume"
+
+    /// Shipped default (src/lib/defaults.ts, owner-approved 2026-12-12).  A never-set
+    /// account reads this value from the merged policy the server returns.
+    static let shippedDefaultPercent: Double = 10
+
+    static let percentPresets: [Double] = [1, 2, 5, 10, 15, 20, 25, 50]
+
+    /// The cap value as the gate sees it: `.number` is the account's cap, `.cleared` is
+    /// the stored null, `.unset` is an older payload with no key at all.
+    enum ValueState: Equatable {
+        case number(Double)
+        case cleared
+        case unset
+
+        /// The `expectedCurrent` assertion for this state, or nil to assert nothing.
+        var expectedCurrent: Any? {
+            switch self {
+            case .number(let value): return value
+            case .cleared: return NSNull()
+            case .unset: return nil
+            }
+        }
+    }
+
+    static func valueState(in policy: FullPolicy) -> ValueState {
+        if let value = policy.maxOrderPctOfOvernightVolume { return .number(value) }
+        return policy.maxOrderPctOfOvernightVolumeCleared ? .cleared : .unset
+    }
+
+    static func isEnabled(in policy: FullPolicy) -> Bool {
+        policy.overnightLiquidityCapEnabled == true
+    }
+
+    static func valueDisplay(in policy: FullPolicy) -> String {
+        switch valueState(in: policy) {
+        case .number(let value): return "\(DeskCopy.percentPoints(value)) of overnight volume"
+        case .cleared: return "cleared — blocks while the cap is on"
+        case .unset: return "not set"
+        }
+    }
+
+    /// Whether moving the value from one state to another loosens the pair.
+    static func isLooseningValueChange(enabled: Bool, from: ValueState, to: ValueState) -> Bool {
+        switch (from, to) {
+        case (_, .cleared):
+            return false
+        case (.cleared, .number(_)):
+            return enabled
+        case (.number(let old), .number(let new)):
+            return new > old
+        case (.unset, .number(let new)):
+            return enabled && new > shippedDefaultPercent
+        default:
+            return false
+        }
+    }
+
+    static func togglePayload(to enabled: Bool, current: FullPolicy) -> [String: Any] {
+        var payload: [String: Any] = ["patch": [enabledField: enabled]]
+        if let currentEnabled = current.overnightLiquidityCapEnabled {
+            payload["expectedCurrent"] = [enabledField: currentEnabled]
+        }
+        return payload
+    }
+
+    static func valuePayload(_ value: Double, current: FullPolicy) -> [String: Any] {
+        var payload: [String: Any] = ["patch": [valueField: value]]
+        if let expected = valueState(in: current).expectedCurrent {
+            payload["expectedCurrent"] = [valueField: expected]
+        }
+        return payload
+    }
+
+    static func clearPayload(current: FullPolicy) -> [String: Any] {
+        var payload: [String: Any] = ["patch": [valueField: NSNull()]]
+        if let expected = valueState(in: current).expectedCurrent {
+            payload["expectedCurrent"] = [valueField: expected]
+        }
+        return payload
+    }
+
+    static func parsedPercent(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "%", with: "")
+        guard let value = Double(trimmed), value.isFinite else { return nil }
+        return value >= 0.01 && value <= 100 ? value : nil
+    }
+}
+
+/// Toggle / set / clear rows for the overnight liquidity cap, shown under its monitor
+/// rows in Guardrails.  Same ritual as `GuardrailEditRows`: a loosening on a live
+/// account with the typed-confirm preference on asks for the CONFIRM phrase first.
+struct OvernightCapEditRows: View {
+    @Environment(MobileStore.self) private var store
+
+    let policy: FullPolicy
+    let onSubmitted: () -> Void
+
+    @State private var pendingConfirm: PendingPolicyConfirm?
+    @State private var typedConfirm = ""
+    @State private var showingCustom = false
+    @State private var customText = ""
+
+    private var isLiveAccount: Bool {
+        let environment = store.snapshot.flatMap { snapshot in
+            snapshot.readiness.activeConnectedAccount?.environment
+                ?? store.displayedActiveAccount(in: snapshot)?.environment
+        }
+        return AccountMetrics.usesLiveMetrics(environment: environment)
+    }
+
+    private var requireTypedConfirmation: Bool? {
+        store.snapshot?.policy.requireTypedConfirmation
+    }
+
+    var body: some View {
+        Group {
+            toggleRow
+            valueRow
+            clearRow
+        }
+        .alert(
+            pendingConfirm?.title ?? "Confirm",
+            isPresented: Binding(
+                get: { pendingConfirm != nil },
+                set: { if !$0 { pendingConfirm = nil; typedConfirm = "" } }
+            ),
+            presenting: pendingConfirm
+        ) { pending in
+            TextField(pending.phrase, text: $typedConfirm)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+            Button("Confirm") {
+                submitConfirmed(pending)
+            }
+            .disabled(
+                typedConfirm.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() != pending.phrase
+            )
+            Button("Cancel", role: .cancel) {
+                pendingConfirm = nil
+                typedConfirm = ""
+            }
+        } message: { pending in
+            Text("Type exactly “\(pending.phrase)”.  \(pending.message)")
+        }
+        .alert("Set Max Overnight Order", isPresented: $showingCustom) {
+            TextField("Percent of overnight volume", text: $customText)
+                .keyboardType(.decimalPad)
+            Button("Set") {
+                submitCustom()
+            }
+            Button("Cancel", role: .cancel) {
+                showingCustom = false
+                customText = ""
+            }
+        } message: {
+            Text("Enter a percent of the name's observed overnight volume, between 0.01 and 100.")
+        }
+    }
+
+    @ViewBuilder
+    private var toggleRow: some View {
+        let operationID = PolicyTightening.operationID(OvernightLiquidityCap.enabledField)
+        let enabled = OvernightLiquidityCap.isEnabled(in: policy)
+        Button {
+            requestToggle(to: !enabled, operationID: operationID)
+        } label: {
+            HStack {
+                Label(
+                    enabled ? "Turn Cap Off" : "Turn Cap On",
+                    systemImage: enabled ? "moon.zzz" : "moon.stars"
+                )
+                Spacer(minLength: 8)
+                if store.isBusy(operationID) {
+                    ProgressView()
+                }
+            }
+        }
+        .disabled(store.isBusy(operationID) || !store.canSubmit(PolicyTightening.commandType))
+    }
+
+    @ViewBuilder
+    private var valueRow: some View {
+        let operationID = PolicyTightening.operationID(OvernightLiquidityCap.valueField)
+        Menu {
+            ForEach(OvernightLiquidityCap.percentPresets, id: \.self) { preset in
+                Button("\(DeskCopy.percentPoints(preset)) of overnight volume") {
+                    requestValue(preset, operationID: operationID)
+                }
+            }
+            Button("Enter Percent…") {
+                customText = ""
+                showingCustom = true
+            }
+        } label: {
+            HStack {
+                Text("Set Max Overnight Order")
+                Spacer(minLength: 8)
+                Text(OvernightLiquidityCap.valueDisplay(in: policy))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .disabled(store.isBusy(operationID) || !store.canSubmit(PolicyTightening.commandType))
+        .accessibilityLabel("Set Max Overnight Order, currently \(OvernightLiquidityCap.valueDisplay(in: policy))")
+    }
+
+    @ViewBuilder
+    private var clearRow: some View {
+        if case .number = OvernightLiquidityCap.valueState(in: policy) {
+            let operationID = PolicyTightening.operationID(OvernightLiquidityCap.valueField)
+            Button(role: .destructive) {
+                submit(OvernightLiquidityCap.clearPayload(current: policy), operationID: operationID)
+            } label: {
+                Label("Clear Max Overnight Order", systemImage: "xmark.circle")
+            }
+            .disabled(store.isBusy(operationID) || !store.canSubmit(PolicyTightening.commandType))
+            .accessibilityHint("Clears the value.  While the cap is on, a cleared value blocks overnight openings and does not revert to the 10% default.")
+        }
+    }
+
+    private func requestToggle(to enabled: Bool, operationID: String) {
+        let payload = OvernightLiquidityCap.togglePayload(to: enabled, current: policy)
+        // Enabling tightens; turning the cap off is the loosening.
+        if PolicyTightening.needsTypedConfirm(
+            isLiveAccount: isLiveAccount,
+            requireTypedConfirmation: requireTypedConfirmation,
+            isLoosening: !enabled
+        ) {
+            pendingConfirm = PendingPolicyConfirm(
+                title: "Turn Cap Off",
+                message: "Type \(PolicyTightening.loosenConfirmPhrase) to turn the overnight liquidity cap off.",
+                phrase: PolicyTightening.loosenConfirmPhrase,
+                payload: payload,
+                operationID: operationID
+            )
+            typedConfirm = ""
+            return
+        }
+        submit(payload, operationID: operationID)
+    }
+
+    private func requestValue(_ value: Double, operationID: String) {
+        let loosening = OvernightLiquidityCap.isLooseningValueChange(
+            enabled: OvernightLiquidityCap.isEnabled(in: policy),
+            from: OvernightLiquidityCap.valueState(in: policy),
+            to: .number(value)
+        )
+        let payload = OvernightLiquidityCap.valuePayload(value, current: policy)
+        if PolicyTightening.needsTypedConfirm(
+            isLiveAccount: isLiveAccount,
+            requireTypedConfirmation: requireTypedConfirmation,
+            isLoosening: loosening
+        ) {
+            pendingConfirm = PendingPolicyConfirm(
+                title: "Set Max Overnight Order",
+                message: "Type \(PolicyTightening.loosenConfirmPhrase) to set this to \(DeskCopy.percentPoints(value)) of overnight volume.",
+                phrase: PolicyTightening.loosenConfirmPhrase,
+                payload: payload,
+                operationID: operationID
+            )
+            typedConfirm = ""
+            return
+        }
+        submit(payload, operationID: operationID)
+    }
+
+    private func submitCustom() {
+        let operationID = PolicyTightening.operationID(OvernightLiquidityCap.valueField)
+        guard let value = OvernightLiquidityCap.parsedPercent(customText) else {
+            store.error = "Enter a percent between 0.01 and 100."
+            showingCustom = false
+            customText = ""
+            return
+        }
+        showingCustom = false
+        customText = ""
+        requestValue(value, operationID: operationID)
+    }
+
+    private func submitConfirmed(_ pending: PendingPolicyConfirm) {
+        let typed = typedConfirm.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        typedConfirm = ""
+        guard typed == pending.phrase else {
+            store.error = "Type \(pending.phrase) to confirm."
+            return
+        }
+        submit(pending.payload, operationID: pending.operationID)
+    }
+
+    private func submit(_ payload: [String: Any], operationID: String) {
+        Task {
+            await store.submit(
+                PolicyTightening.commandType,
+                payload: payload,
+                operationID: operationID
+            )
+            onSubmitted()
+        }
+    }
+}
