@@ -1483,10 +1483,17 @@ export async function alertConnectionFailure(
     // and 401/403 auth/config failures are ours to fix. The streak walk opts out of this
     // downgrade with `escalated` once a transient streak has outlasted the window, so a
     // persistent transport outage still ends at `error`.
+    // A caller that passes `cooldownUntil` has already classified the failure itself
+    // (quota exhaustion with a known reset instant) and owns the alert cadence — the
+    // text downgrade must not silence that deliberate alert.
     const textTransient =
-      !opts?.transientBlip && !opts?.escalated && isTransientHealthFailure(errorText);
+      !opts?.transientBlip && !opts?.escalated && !opts?.cooldownUntil && isTransientHealthFailure(errorText);
     const textExpectedLimit =
-      !opts?.transientBlip && !opts?.escalated && !textTransient && isSoftHealthFailure(errorText);
+      !opts?.transientBlip &&
+      !opts?.escalated &&
+      !opts?.cooldownUntil &&
+      !textTransient &&
+      isSoftHealthFailure(errorText);
     const recordOnly = Boolean(opts?.transientBlip || textTransient || textExpectedLimit);
 
     // Send Sentry event. A record-only failure is warning-level on every lane, global or
