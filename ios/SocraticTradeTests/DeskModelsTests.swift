@@ -428,6 +428,36 @@ final class DeskModelsTests: XCTestCase {
         XCTAssertEqual(policy.shortStopLossPct, 10)
     }
 
+    /// The overnight cap is tri-state on the wire (#5591): a stored number is the cap, an
+    /// explicit null is CLEARED (blocks while on, never the 10% default), and an absent
+    /// key is an older payload.  decodeIfPresent alone cannot tell null from absent —
+    /// the decoder must keep them apart or the phone would render a cleared cap as a
+    /// missing one.
+    func testFullPolicyDecodesOvernightCapTriState() throws {
+        let numbered = try JSONDecoder().decode(FullPolicy.self, from: Data(#"""
+        {"overnightLiquidityCapEnabled": true, "maxOrderPctOfOvernightVolume": 2}
+        """#.utf8))
+        XCTAssertEqual(numbered.overnightLiquidityCapEnabled, true)
+        XCTAssertEqual(numbered.maxOrderPctOfOvernightVolume, 2)
+        XCTAssertFalse(numbered.maxOrderPctOfOvernightVolumeCleared)
+        XCTAssertEqual(OvernightLiquidityCap.valueState(in: numbered), .number(2))
+
+        let cleared = try JSONDecoder().decode(FullPolicy.self, from: Data(#"""
+        {"overnightLiquidityCapEnabled": true, "maxOrderPctOfOvernightVolume": null}
+        """#.utf8))
+        XCTAssertEqual(cleared.overnightLiquidityCapEnabled, true)
+        XCTAssertNil(cleared.maxOrderPctOfOvernightVolume)
+        XCTAssertTrue(cleared.maxOrderPctOfOvernightVolumeCleared)
+        XCTAssertEqual(OvernightLiquidityCap.valueState(in: cleared), .cleared)
+        XCTAssertTrue(OvernightLiquidityCap.valueDisplay(in: cleared).contains("cleared"))
+
+        let absent = try JSONDecoder().decode(FullPolicy.self, from: Data(#"{}"#.utf8))
+        XCTAssertNil(absent.overnightLiquidityCapEnabled)
+        XCTAssertNil(absent.maxOrderPctOfOvernightVolume)
+        XCTAssertFalse(absent.maxOrderPctOfOvernightVolumeCleared)
+        XCTAssertEqual(OvernightLiquidityCap.valueState(in: absent), .unset)
+    }
+
     func testModelSeatValueNeverShowsTheRotateSentinel() {
         XCTAssertEqual(DeskCopy.modelSeatValue("__rotate__"), "rotate models")
         XCTAssertEqual(DeskCopy.modelSeatValue(" __ROTATE__ "), "rotate models")

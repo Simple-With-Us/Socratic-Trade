@@ -9,7 +9,7 @@ import Sentry
 ///
 /// Features enabled under the sponsored tier:
 /// - Native crash reporting (SIGSEGV, uncaught exceptions, OOM)
-/// - UI freeze / App hang detection (>2.0s main thread hang)
+/// - UI freeze / App hang detection (>5.0s main thread hang)
 /// - HTTP 5xx client request failure capture
 /// - Distributed tracing (0.2 sample rate)
 /// - Session Replay with aggressive masking (all text, all images, no screenshots)
@@ -81,7 +81,7 @@ enum SentryTelemetry {
                 $0.lifecycle = .trace
             }
             options.enableAppHangTracking = true
-            options.appHangTimeoutInterval = 2.0
+            options.appHangTimeoutInterval = 5.0
             options.enableCaptureFailedRequests = true
             // 502/503/504 are retried on idempotent reads and reported manually when exhausted.
             options.failedRequestStatusCodes = [

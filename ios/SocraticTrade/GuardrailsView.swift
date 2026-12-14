@@ -14,6 +14,7 @@ struct GuardrailsView: View {
             universeCard(snapshot)
             if let fullPolicy {
                 extraPolicyCard(fullPolicy)
+                overnightCapCard(fullPolicy)
                 taxCard(fullPolicy.taxSettings, snapshot: snapshot)
             }
             if let error = loadError {
@@ -124,6 +125,26 @@ struct GuardrailsView: View {
                 policyRow("Short Stop-Loss", DeskCopy.percentPoints(policy.shortStopLossPct))
                 policyRow("Sell to Fund Buys", DeskCopy.sellToFundValue(policy.sellToFundBuy))
                 policyRow("Override Mode", DeskCopy.socraticOverrideValue(policy.socraticOverrideMode))
+            }
+        }
+    }
+
+    /// The overnight liquidity cap pair, monitored and editable on the phone with the
+    /// same controls the Guardrails console has (Jay's 2026-12-14 parity directive):
+    /// toggle, set the %, and clear the value.  A cleared value is its own state — it
+    /// blocks while the cap is on and never reads as the 10% default or as "off".
+    private func overnightCapCard(_ policy: FullPolicy) -> some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeading("Overnight Liquidity Cap", subtitle: "opening orders in the overnight session only — exits are never capped")
+                policyRow("Cap", DeskCopy.yesNo(policy.overnightLiquidityCapEnabled))
+                policyRow("Max Overnight Order", OvernightLiquidityCap.valueDisplay(in: policy))
+                if store.serverAdvertises(PolicyTightening.commandType) {
+                    Divider()
+                    OvernightCapEditRows(policy: policy) {
+                        Task { await loadFullPolicy() }
+                    }
+                }
             }
         }
     }
