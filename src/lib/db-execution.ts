@@ -799,6 +799,17 @@ export function sweepStaleRunningRuns(
 
     const finishedAt = new Date(now).toISOString();
     const summary = staleRunningRunSweepSummary(row.started_at, processStarted);
+    // ST-4713: the last pipeline step this run reached, read from its own llm_step audits, so
+    // the crash receipt records where the run stopped instead of only why it was swept.  Null
+    // when the run recorded no LLM step; the field is always present on the receipt.
+    const lastStepRow = db
+      .prepare(
+        `SELECT json_extract(payload, '$.step') AS step FROM audit_events
+         WHERE kind = 'llm_step' AND json_extract(payload, '$.runId') = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(row.id) as { step: unknown } | undefined;
+    const lastStep = typeof lastStepRow?.step === "string" && lastStepRow.step ? lastStepRow.step : null;
     const res = db
       .prepare(
         `UPDATE strategy_runs SET status = 'failed', finished_at = ?, summary = ?
@@ -822,6 +833,7 @@ export function sweepStaleRunningRuns(
         // above are the streak classifier's copy of this flag (no audit join on
         // the health path).
         haltExempt: staleSweepFailureExemptsAutoHalt(cause),
+        lastStep,
         processStartedAt: new Date(processStarted).toISOString()
       },
       row.user_id,
