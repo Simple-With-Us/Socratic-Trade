@@ -272,6 +272,36 @@ describe("markStaleRunningRuns", () => {
     expect(crashedReceipts(db, userId)).toHaveLength(0);
   });
 
+  it("records lastStep on the crash receipt from the run's own llm_step audits (ST-4713)", async () => {
+    const db = await import("../src/lib/db");
+    const userId = `stale-user-${randomUUID()}`;
+    const accountId = `acct-${randomUUID()}`;
+    const runId = randomUUID();
+
+    db.insertStrategyRun(runId, userId, accountId);
+    const startedMs = Date.now();
+    const insertStep = db
+      .getDb()
+      .prepare(
+        "INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload) VALUES (?, ?, NULL, ?, ?, ?)"
+      );
+    // Both steps predate the stale cutoff, so the sweep still fires; the later one is the
+    // stopping point the receipt must name.
+    insertStep.run(randomUUID(), userId, new Date(startedMs + 1000).toISOString(), "llm_step", JSON.stringify({ runId, step: "bull" }));
+    insertStep.run(randomUUID(), userId, new Date(startedMs + 2000).toISOString(), "llm_step", JSON.stringify({ runId, step: "red-team" }));
+
+    const future = Date.now() + 2 * STALE_THRESHOLD_MS;
+    // No raw-count assertion: this file shares one DB across `it` blocks, and earlier tests'
+    // leftover running rows are legitimately swept at this synthetic far-future instant too
+    // (the same note the heartbeat test below records).  The assertions are scoped to this
+    // test's own run and user.
+    db.markStaleRunningRuns(future);
+
+    const receipts = crashedReceipts(db, userId);
+    expect(receipts).toHaveLength(1);
+    expect(JSON.parse(receipts[0].payload).lastStep).toBe("red-team");
+  });
+
   // 2026-07-08 incident regression: a live evening run (LLM steps 150s+ each) was marked "crashed"
   // by this sweep at the ~11-minute mark under the old 10-min threshold and completed 5s later,
   // having already placed 4 real trades. Beyond the raised 30-min threshold, a run that's still
