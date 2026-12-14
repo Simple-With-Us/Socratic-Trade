@@ -1,7 +1,7 @@
 import "server-only";
 import { createHash, randomUUID } from "crypto";
 import { getDb } from "./db";
-import { captureHandledException } from "./sentry-metrics";
+import { captureHandledException, logWarn } from "./sentry-metrics";
 import { safeErrorMessage } from "./telemetry-sanitize";
 import {
   HEALTH_FAILURE_CLASS_DEPENDENCY_DB,
@@ -702,6 +702,10 @@ export function flushApiHealthBuffer(): void {
               lane.transientStreak &&
               (!Number.isFinite(streakStartedMs) || Date.now() - streakStartedMs < escalationWindowMs);
             void alertConnectionFailure(p.service, p.keySource, p.userId, p.errorText, {
+              // This caller HAS aged the streak: anything that is not a within-window
+              // transient blip is escalated, so the helper must not re-classify the
+              // latest row's text back down to record-only.
+              escalated: !transientBlip,
               skipSentry: p.isSoft || /429|rate limit/i.test(p.errorText),
               cooldownUntil:
                 p.quotaResetAt ??
@@ -1283,6 +1287,11 @@ async function captureHealthSentryMessage(
       // Lets an alert rule route on the CLASS of failure, not the level alone: "hard" is a real
       // provider/auth outage, "transient-network" is a socket/DNS blip that has not escalated.
       if (context.failureClass) scope.setTag("health.failure_class", String(context.failureClass));
+      // Paging-class captures (liveness halt / escalation) carry an explicit tag so the
+      // Sentry → PagerDuty alert rule can route on the class alone.
+      if (context.paging !== undefined && context.paging !== null) {
+        scope.setTag("health.paging", String(context.paging));
+      }
       // Group by the STABLE lane identifier, not by the rendered message. Sentry's default
       // fingerprint for captureMessage is the message text, and these messages embed a DISPLAY
       // name that drifts ("Voyage" vs "voyage", "OpenRouter" vs "OpenRouter embed") — one lane
@@ -1345,6 +1354,14 @@ export async function alertConnectionFailure(
      * own if the lane keeps failing past the window.
      */
     transientBlip?: boolean;
+    /**
+     * The caller (the health-log streak walk) has already aged this failure past the
+     * transient escalation window, or the streak contains a hard failure: capture at
+     * `error` / `hard` even when the latest row's text alone looks transient. Callers
+     * that know nothing about streaks omit this, and the helper then classifies the
+     * failure text itself (see `textTransient` below).
+     */
+    escalated?: boolean;
   }
 ): Promise<void> {
   try {
@@ -1455,20 +1472,43 @@ export async function alertConnectionFailure(
     // Log audit event
     audit("connection_health_alert", payload, targetUserId);
 
-    // Send Sentry event. A transport blip is warning-level on every lane, global or not — the
-    // level is what PagerDuty routes on, so this is the difference between "recorded" and "paged".
+    // Classify the failure TEXT itself when the caller did not already classify the streak.
+    // Direct callers (e.g. congress-share) never pass `transientBlip`/`escalated`, so before
+    // this a first transport blip or a 429 from such a caller captured at `error` and paged
+    // exactly like a hard outage (the SOCRATIC-TRADE-3D/-4H/-45 class of synthetic issues).
+    // A transient-network text (connection failure, provider timeout) or an expected-limit
+    // text (429 / quota) is therefore record-only here: audit row plus a `warning` capture,
+    // no operator push. Genuine failures stay hard: an HTTP 5xx means the provider answered
+    // and is down (the negative-side invariant in health-transient-network-classification),
+    // and 401/403 auth/config failures are ours to fix. The streak walk opts out of this
+    // downgrade with `escalated` once a transient streak has outlasted the window, so a
+    // persistent transport outage still ends at `error`.
+    const textTransient =
+      !opts?.transientBlip && !opts?.escalated && isTransientHealthFailure(errorText);
+    const textExpectedLimit =
+      !opts?.transientBlip && !opts?.escalated && !textTransient && isSoftHealthFailure(errorText);
+    const recordOnly = Boolean(opts?.transientBlip || textTransient || textExpectedLimit);
+
+    // Send Sentry event. A record-only failure is warning-level on every lane, global or
+    // not — the level is what PagerDuty routes on, so this is the difference between
+    // "recorded" and "paged".
     if (!opts?.skipSentry) {
-      await captureHealthSentryMessage(opts?.transientBlip || !isGlobal ? "warning" : "error", title, {
+      await captureHealthSentryMessage(recordOnly || !isGlobal ? "warning" : "error", title, {
         service,
         keySource: actualKeySource,
         userSpecific: !isGlobal,
-        failureClass: opts?.transientBlip ? "transient-network" : "hard",
+        failureClass:
+          opts?.transientBlip || textTransient
+            ? "transient-network"
+            : textExpectedLimit
+              ? (connectionHealthFailureClass(errorText) ?? "expected-limit")
+              : "hard",
         reason: errorText
       });
     }
 
     // Not yet an outage: the audit row and the warning capture above are the whole response.
-    if (opts?.transientBlip) return;
+    if (recordOnly) return;
 
     if (isGlobal) {
       await deliverSystemAlertToAdmins({
@@ -1884,12 +1924,35 @@ export async function alertLivenessWarning(
     };
 
     const sentryService = livenessWarningSentryService(warningType);
+
+    // Deliberate split (Jay's thorough-fix ruling, 2026-12-14; SOCRATIC-TRADE-3V/-2R/-2T):
+    // a liveness warning is diagnostic by default and paging only for the two conditions
+    // that mean trading is stopped or nobody has acted for the full escalation window —
+    // `run_failure_streak_halted` (the watchdog auto-halted the account) and an episode
+    // that reaches `dueForEscalation`. Diagnostics are captured at `warning` and always
+    // written as a structured warning log below, so the full streak/halt detail stays in
+    // Sentry without minting an error issue. Paging-class captures keep the established
+    // PagerDuty route — Sentry alert rules routing on level plus the `health.failure_class`
+    // tag to Firefighter/PagerDuty, the same route the downtime and scheduler alerts use —
+    // and are tagged `health.failure_class: paging` so the rule routes on the class, not
+    // on liveness errors generally.
+    const paging = warningType === "run_failure_streak_halted" || dueForEscalation;
+    logWarn("liveness.warning", {
+      warningType,
+      service: sentryService,
+      paging,
+      escalated: dueForEscalation,
+      degradedHours: Math.round(degradedHours * 10) / 10,
+      stateSignature: effectiveSignature,
+      ...(escalationSubjectLabel ? { accountLabel: escalationSubjectLabel } : {})
+    });
     if (shouldCaptureSentry) {
       const sentryMessage = dueForEscalation ? `${title} (escalated)` : title;
-      const captured = await captureHealthSentryMessage("error", sentryMessage, {
+      const captured = await captureHealthSentryMessage(paging ? "error" : "warning", sentryMessage, {
         service: sentryService,
-        failureClass: dueForEscalation ? "escalated-persistent" : "persistent-degradation",
+        failureClass: paging ? "paging" : "persistent-degradation",
         warningType,
+        paging,
         degradedHours: Math.round(degradedHours * 10) / 10,
         escalated: dueForEscalation,
         stateSignature: effectiveSignature,
