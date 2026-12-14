@@ -201,7 +201,7 @@ Common patterns:
 | Kind | What it records |
 | --- | --- |
 | `strategy_run` | The run's final record: status, summary, proposals and `llmSteps`.  A failed run may also carry `errorName`, `phase`, `cause` (the error in one line) and `stackHead`. |
-| `strategy_run_crashed` | The restart sweep marked a still-running run failed.  `reason` says why, for example `process_restarted_mid_run`.  The sweep does not record the run's last LLM step yet: find it in the run's `timeline`, or in `run.llm.phaseReached`. |
+| `strategy_run_crashed` | The restart sweep marked a still-running run failed.  `reason` says why, for example `process_restarted_mid_run`.  The receipt's `lastStep` names the run's most recent `llm_step`, and is null when the run recorded no LLM step. |
 | `llm_step` | One Green step state: `started`, `completed`, `skipped`, `fallback` or `failed`, with provider, model, `finishReason`, `truncated`, `completionTokens` and `reason`.  A `completed` step that carries a `reason` (an unparseable reply) counts as an error. |
 | `llm_call_latency` | The outcome of every Green and Red call: `durationMs`, `ok`, `status` (HTTP) and `error`, plus `retryAfter` and `providerRequestId` when the failed response had them. |
 | `llm_late_response` | A reply that arrived after the soft timeout.  `ok`, `status`, `error` and, when recorded, `providerDetail` say how it ended. |
