@@ -385,12 +385,37 @@ export async function reportRestartLoop(
   const message = describeRestartLoop(assessment);
   log(`[boot-ledger] ${message}`);
 
+  // Diagnostic detail always lands as a structured warning log (full assessment
+  // context), so the loop's history is in Sentry without an error-class event.
+  try {
+    const { logWarn } = await import("./sentry-metrics");
+    logWarn("boot.restart_loop", {
+      bootsInWindow: assessment.bootsInWindow,
+      crashPredecessorsInWindow: assessment.crashPredecessorsInWindow,
+      windowMinutes: assessment.windowMinutes,
+      threshold: assessment.threshold,
+      prevUnclean: assessment.prevUnclean,
+      lastExitCode: assessment.lastExit?.code ?? null,
+      lastExitUptimeSec: assessment.lastExit?.uptimeSec ?? null
+    });
+  } catch {
+    // observability must not affect boot
+  }
+
   if (process.env.SENTRY_DSN) {
     try {
       const Sentry = await import("@sentry/nextjs");
       Sentry.withScope((scope) => {
-        scope.setLevel("fatal");
+        // A restart loop is paging-class (Jay's thorough-fix ruling, 2026-12-14;
+        // SOCRATIC-TRADE-2M): it keeps ONE capture on the established PagerDuty route —
+        // Sentry alert rules routing on level plus `health.failure_class` to
+        // Firefighter/PagerDuty, the same route downtime/scheduler alerts use — tagged
+        // `health.failure_class: paging`, down from the old untagged `fatal` so the
+        // rule routes on the class. The diagnostic record is the warning log above.
+        scope.setLevel("error");
         scope.setTag("component", "boot-ledger");
+        scope.setTag("health.paging", "true");
+        scope.setTag("health.failure_class", "paging");
         scope.setFingerprint(["boot-ledger", "restart-loop"]);
         scope.setContext("restart-loop", {
           bootsInWindow: assessment.bootsInWindow,
