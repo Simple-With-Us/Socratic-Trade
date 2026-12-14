@@ -363,7 +363,7 @@ describe("getThesisScorecard", () => {
     expect(efficacy.survivorRiskHitRate).toBe(50); // 1 of 2 matured vetoes missed a winner
     expect(efficacy.avgReturnPct).toBe(0); // (-10 + 10) / 2
 
-    const modelA = efficacy.byModel.find((m) => m.model === "gpt-mini-latest");
+    const modelA = efficacy.byModel.find((m) => m.model === "gpt-4.1-mini");
     expect(modelA?.maturedVetoes).toBe(2);
     expect(modelA?.vetoValueAddRate).toBe(50);
     expect(modelA?.survivorRiskHitRate).toBe(50);
@@ -373,7 +373,7 @@ describe("getThesisScorecard", () => {
     expect(efficacy.records).toHaveLength(2);
   });
 
-  it("getRedTeamEfficacy merges Gemini Flash version slugs onto gemini-4-hydrogen", async () => {
+  it("getRedTeamEfficacy keys Gemini Flash version slugs by their own ids (ST-4710)", async () => {
     const { audit, insertSkippedCounterfactualCandidate, markSkippedCounterfactualMatured } = await import("../src/lib/db");
     const userId = `redteam-eff-flash-${randomUUID()}`;
 
@@ -386,12 +386,20 @@ describe("getThesisScorecard", () => {
     markSkippedCounterfactualMatured({ id: `${userId}:run-flash-2:MSFT:5`, userId, exitDate: "2026-06-06", exitPrice: 180, returnPct: -10 });
 
     const efficacy = getRedTeamEfficacy(userId);
-    expect(efficacy.byModel).toHaveLength(1);
-    expect(efficacy.byModel[0]).toMatchObject({
-      model: "gemini-4-hydrogen",
-      maturedVetoes: 2,
+    // ST-4710: byModel is keyed by each model's OWN id, so the two Flash spellings stay
+    // on separate rows instead of folding onto the current catalog row (gemini-4-hydrogen).
+    expect(efficacy.byModel).toHaveLength(2);
+    expect(efficacy.byModel.find((m) => m.model === "gemini-3.7-flash")).toMatchObject({
+      model: "gemini-3.7-flash",
+      maturedVetoes: 1,
       vetoValueAddRate: 100
     });
+    expect(efficacy.byModel.find((m) => m.model === "gemini-flash-latest")).toMatchObject({
+      model: "gemini-flash-latest",
+      maturedVetoes: 1,
+      vetoValueAddRate: 100
+    });
+    expect(efficacy.byModel.find((m) => m.model === "gemini-4-hydrogen")).toBeUndefined();
   });
 
   it("getRedTeamEfficacy side-adjusts SHORT vetoes (a short's counterfactual close-price-up is a value-add)", async () => {
@@ -471,7 +479,7 @@ describe("getThesisScorecard", () => {
     const efficacy = getRedTeamEfficacy(userId);
     expect(efficacy.totalVetoes).toBe(total);
     expect(efficacy.maturedVetoes).toBe(total);
-    expect(efficacy.byModel.find((m) => m.model === "gpt-mini-latest")?.maturedVetoes).toBe(total);
+    expect(efficacy.byModel.find((m) => m.model === "gpt-4.1-mini")?.maturedVetoes).toBe(total);
   });
 
   it("getRedTeamEfficacy excludes EXIT vetoes from totals (no counterfactual is ever recorded for them)", async () => {
