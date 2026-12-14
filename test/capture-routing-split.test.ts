@@ -94,6 +94,15 @@ describe("alertConnectionFailure text classification (direct callers)", () => {
     expect(notifyMock.sendNotification).not.toHaveBeenCalled();
   });
 
+  it("does not downgrade a caller-classified quota alert that carries cooldownUntil", async () => {
+    const { alertConnectionFailure } = await lib();
+    const cooldownUntil = new Date(Date.now() + 12 * 60 * 60_000).toISOString();
+    await alertConnectionFailure(`alpha-vantage-${randomUUID().slice(0, 8)}`, "env", null, "entire key pool exhausted", {
+      cooldownUntil
+    });
+    expect(notifyMock.sendNotification).toHaveBeenCalled();
+  });
+
   it("keeps an upstream 5xx at error/hard — the provider answered and is down", async () => {
     const { alertConnectionFailure } = await lib();
     await alertConnectionFailure(`alpaca-broker-${randomUUID().slice(0, 8)}`, "env", null, "HTTP 502 Bad Gateway");
