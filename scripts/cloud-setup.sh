@@ -41,16 +41,17 @@ echo "==> Node: $(node --version 2>/dev/null || echo 'not found')  npm: $(npm --
 echo "==> Installing dependencies (npm ci)"
 npm ci
 
-# Resolve the local Infisical machine-identity bootstrap (process env, then the
-# macOS login Keychain, service socratic-trade-bootstrap) without copying or
+# Resolve the local Infisical bootstrap identity (process env / .env.local; the
+# terminal credential is a scoped service token, INFISICAL_TOKEN — ST-4736 retired
+# the macOS login Keychain machine-identity pair) without copying or
 # printing credential values. The runner repeats this resolution at launch.
 # The retired flat key file is never read (owner,
 # 2026-10-18, OPS-818). An inherited legacy GLOBAL_API_KEYS_FILE is ignored.
-# Cloud VMs have no Keychain — missing identities are expected; do not fail
+# Cloud VMs hold no token — missing identities are expected; do not fail
 # setup for a keyless checkout.
 unset GLOBAL_API_KEYS_FILE
 echo "==> Checking Infisical bootstrap identity (values stay private)"
-# Cloud VMs have no Keychain items. Missing identities are expected; do not fail the whole session setup for a keyless checkout.
+# Cloud VMs hold no service token. Missing identities are expected; do not fail the whole session setup for a keyless checkout.
 node scripts/infisical-bootstrap-env.mjs || echo "==> Infisical bootstrap skipped (ok in keyless cloud)"
 
 # Bootstrap the fleet coordination CLIs (simple-board for Linear, simple-chat for Zulip)

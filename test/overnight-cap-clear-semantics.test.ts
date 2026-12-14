@@ -15,8 +15,11 @@
  *   - a clear survives reload AND unrelated saves, on web and phone alike;
  *   - while the toggle is on, a cleared value blocks (fail closed) — it never inherits
  *     the shipped default; reset-to-default is an explicit act (type the value);
- *   - the phone can SET the value (numeric patch, with expectedCurrent preconditions)
- *     but cannot clear it — a null patch is rejected at queue time;
+ *   - the phone can SET and CLEAR the value (numeric patch / explicit null patch,
+ *     both with expectedCurrent preconditions) — the same clear the console has,
+ *     per Jay's 2026-12-14 settings-parity directive (the #5591 phone contract
+ *     rejected the null; parity supersedes that on this surface only — the stored
+ *     tri-state semantics are unchanged);
  *   - an off account stays off through all of it.
  */
 import { randomUUID } from "node:crypto";
@@ -169,17 +172,38 @@ describe("mobile policy.patch — overnight cap clear contract", () => {
     return finished;
   }
 
-  it("rejects a null clear at queue time and leaves the stored value untouched", async () => {
+  it("a null patch CLEARS the stored value — stored null, gate blocks, no silent 0 and no default refill", async () => {
     const { getPolicy } = await import("../src/lib/db");
-    const { queueMobileCommand } = await import("../src/lib/mobile-api");
     const userId = await seedUser({ overnightLiquidityCapEnabled: true, maxOrderPctOfOvernightVolume: 2 });
 
-    expect(() =>
-      queueMobileCommand({ userId, commandType: "policy.patch", payload: { patch: { maxOrderPctOfOvernightVolume: null } } })
-    ).toThrow("maxOrderPctOfOvernightVolume cannot be cleared through policy.patch");
-    // No silent 0, no silent default: the value the owner set still stands.
+    const finished = await runPatch(userId, { patch: { maxOrderPctOfOvernightVolume: null } });
+    expect(finished.status).toBe("succeeded");
+    // The phone now performs the console's clear verbatim: a stored null of its own,
+    // not 0 (the pre-#5591 coercion) and not the shipped 10% default.
+    const reloaded = getPolicy(userId);
+    expect(reloaded.maxOrderPctOfOvernightVolume).toBeNull();
+    expect(reloaded.overnightLiquidityCapEnabled).toBe(true);
+    expect((await gateFor(reloaded)).verdict).toBe("block");
+  });
+
+  it("a clear honours expectedCurrent preconditions: a match clears, a mismatch refuses and changes nothing", async () => {
+    const { getPolicy } = await import("../src/lib/db");
+    const userId = await seedUser({ overnightLiquidityCapEnabled: true, maxOrderPctOfOvernightVolume: 2 });
+
+    const mismatched = await runPatch(userId, {
+      patch: { maxOrderPctOfOvernightVolume: null },
+      expectedCurrent: { maxOrderPctOfOvernightVolume: 9 }
+    });
+    expect(mismatched.status).toBe("failed");
+    expect(mismatched.error).toContain("maxOrderPctOfOvernightVolume changed since this was sent");
     expect(getPolicy(userId).maxOrderPctOfOvernightVolume).toBe(2);
-    expect(getPolicy(userId).overnightLiquidityCapEnabled).toBe(true);
+
+    const matched = await runPatch(userId, {
+      patch: { maxOrderPctOfOvernightVolume: null },
+      expectedCurrent: { maxOrderPctOfOvernightVolume: 2 }
+    });
+    expect(matched.status).toBe("succeeded");
+    expect(getPolicy(userId).maxOrderPctOfOvernightVolume).toBeNull();
   });
 
   it("applies a numeric patch", async () => {
