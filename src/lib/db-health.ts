@@ -1433,7 +1433,22 @@ export async function alertConnectionFailure(
       actualKeySource === "user"
         ? `${HEALTH_ALERT_COOLDOWN_PREFIX}:${service}:${actualKeySource}:${targetUserId}`
         : `${HEALTH_ALERT_COOLDOWN_PREFIX}:${service}:${actualKeySource}`;
-    const key = opts?.transientBlip ? `${baseKey}:transient` : baseKey;
+    // Classify the failure TEXT itself when the caller did not already classify the streak
+    // (computed here, before the cooldown key is chosen, so record-only failures land on the
+    // `:transient` key — see the capture block below for the full rationale). A caller that
+    // passes `cooldownUntil` has already classified the failure itself (quota exhaustion
+    // with a known reset instant) and owns the alert cadence, so the text downgrade must
+    // not silence that deliberate alert.
+    const textTransient =
+      !opts?.transientBlip && !opts?.escalated && !opts?.cooldownUntil && isTransientHealthFailure(errorText);
+    const textExpectedLimit =
+      !opts?.transientBlip &&
+      !opts?.escalated &&
+      !opts?.cooldownUntil &&
+      !textTransient &&
+      isSoftHealthFailure(errorText);
+    const recordOnly = Boolean(opts?.transientBlip || textTransient || textExpectedLimit);
+    const key = recordOnly ? `${baseKey}:transient` : baseKey;
 
     // Cooldown check. The stored setting value is the "suppressed until" instant (not "last sent
     // at"): this lets a quota-exhaustion caller stretch the window arbitrarily far (to the
@@ -1472,29 +1487,18 @@ export async function alertConnectionFailure(
     // Log audit event
     audit("connection_health_alert", payload, targetUserId);
 
-    // Classify the failure TEXT itself when the caller did not already classify the streak.
-    // Direct callers (e.g. congress-share) never pass `transientBlip`/`escalated`, so before
-    // this a first transport blip or a 429 from such a caller captured at `error` and paged
-    // exactly like a hard outage (the SOCRATIC-TRADE-3D/-4H/-45 class of synthetic issues).
-    // A transient-network text (connection failure, provider timeout) or an expected-limit
-    // text (429 / quota) is therefore record-only here: audit row plus a `warning` capture,
-    // no operator push. Genuine failures stay hard: an HTTP 5xx means the provider answered
-    // and is down (the negative-side invariant in health-transient-network-classification),
-    // and 401/403 auth/config failures are ours to fix. The streak walk opts out of this
-    // downgrade with `escalated` once a transient streak has outlasted the window, so a
-    // persistent transport outage still ends at `error`.
-    // A caller that passes `cooldownUntil` has already classified the failure itself
-    // (quota exhaustion with a known reset instant) and owns the alert cadence — the
-    // text downgrade must not silence that deliberate alert.
-    const textTransient =
-      !opts?.transientBlip && !opts?.escalated && !opts?.cooldownUntil && isTransientHealthFailure(errorText);
-    const textExpectedLimit =
-      !opts?.transientBlip &&
-      !opts?.escalated &&
-      !opts?.cooldownUntil &&
-      !textTransient &&
-      isSoftHealthFailure(errorText);
-    const recordOnly = Boolean(opts?.transientBlip || textTransient || textExpectedLimit);
+    // The text classification itself is computed above, before the cooldown key is
+    // chosen. Direct callers (e.g. congress-share) never pass `transientBlip`/`escalated`,
+    // so before this a first transport blip or a 429 from such a caller captured at
+    // `error` and paged exactly like a hard outage (the SOCRATIC-TRADE-3D/-4H/-45 class
+    // of synthetic issues). A transient-network text (connection failure, provider
+    // timeout) or an expected-limit text (429 / quota) is therefore record-only here:
+    // audit row plus a `warning` capture, no operator push. Genuine failures stay hard:
+    // an HTTP 5xx means the provider answered and is down (the negative-side invariant
+    // in health-transient-network-classification), and 401/403 auth/config failures are
+    // ours to fix. The streak walk opts out of this downgrade with `escalated` once a
+    // transient streak has outlasted the window, so a persistent transport outage still
+    // ends at `error`.
 
     // Send Sentry event. A record-only failure is warning-level on every lane, global or
     // not — the level is what PagerDuty routes on, so this is the difference between
