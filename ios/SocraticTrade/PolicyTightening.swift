@@ -713,7 +713,10 @@ enum OvernightLiquidityCap {
         case (.cleared, .number(_)):
             return enabled
         case (.number(let old), .number(let new)):
-            return new > old
+            // While the toggle is off the value binds nothing, so a raise is
+            // inert — the console pair rules (#5592) only call a change a
+            // loosening when the cap is on.
+            return enabled && new > old
         case (.unset, .number(let new)):
             return enabled && new > shippedDefaultPercent
         default:
