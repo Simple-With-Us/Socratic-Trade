@@ -51,8 +51,10 @@ struct ImportAccountSettingsResult: Decodable, Equatable {
     let ok: Bool
 }
 
-/// Masked proxy view — the server never returns the stored password.
-struct ProxySettingsView: Decodable, Equatable {
+/// Masked proxy settings as the API returns them — the server never returns
+/// the stored password.  (Named DTO, not View: ProxySettingsView is the
+/// SwiftUI settings screen.)
+struct ProxySettingsDTO: Decodable, Equatable {
     let enabled: Bool
     let `protocol`: String
     let host: String
@@ -94,7 +96,7 @@ struct ProxyEffective: Decodable, Equatable {
 
 struct ProxySettingsResponse: Decodable, Equatable {
     let ok: Bool?
-    let settings: ProxySettingsView?
+    let settings: ProxySettingsDTO?
     let effective: ProxyEffective?
     let excludedServices: [String]?
 }
