@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CONFIG, readIdentity, observeProduction, reportDeploy, skipReason } from './sentry-report-deploy.mjs';
+import { CONFIG, readIdentity, observeProduction, reportDeploy, skipReason, parseAttribution, deriveAttribution } from './sentry-report-deploy.mjs';
 const old = '1'.repeat(40), expected = '2'.repeat(40), newer = '3'.repeat(40), foreign = '4'.repeat(40);
 const healthy = (revision) => ({ ok: true, status: 'live', environment: 'production', revision, build: { sha: revision }, checks: { release: { sha: revision } } });
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers });
@@ -174,4 +174,29 @@ test('a null JSON release is invalid data, not a retryable 404',async()=>{
  };
  await assert.rejects(report(fetchImpl,{sleep:async()=>pauses++}),/identity\/project conflicts/);
  assert.equal(reads,1);assert.equal(pauses,0);assert.ok(s.calls.every(c=>c.method==='GET'));
+});
+
+test('attribution names the deploy with seat and PR number', async () => {
+  const s = service();
+  const result = await report(s.fetchImpl, { attribution: { seat: 'Muse-Assist', number: 4321 } });
+  assert.equal(result.version, newer);
+  const post = s.calls.find((c) => c.method === 'POST');
+  assert.equal(post.body.name, 'production seat:Muse-Assist pr:#4321');
+});
+test('parseAttribution takes the seat from the head branch prefix', () => {
+  assert.deepEqual(parseAttribution([{ number: 7, head: { ref: 'Muse-Assist/topic' } }]), { seat: 'Muse-Assist', number: 7 });
+  assert.equal(parseAttribution([{ number: 7, head: { ref: 'main' } }]), undefined);
+  assert.equal(parseAttribution([]), undefined);
+  assert.equal(parseAttribution(null), undefined);
+});
+test('deriveAttribution reads the PR for the deployed SHA and never throws', async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => { seen.push({ url, init }); return json([{ number: 9, head: { ref: 'codex/lane' } }]); };
+  const attribution = await deriveAttribution({ repository: CONFIG.repository, sha: newer, token: 'test-only', fetchImpl });
+  assert.deepEqual(attribution, { seat: 'codex', number: 9 });
+  assert.equal(seen[0].url, `https://api.github.com/repos/${CONFIG.repository}/commits/${newer}/pulls`);
+  assert.equal(seen[0].init.headers.Authorization, 'Bearer test-only');
+  assert.equal(await deriveAttribution({ repository: CONFIG.repository, sha: newer, token: '', fetchImpl }), undefined);
+  assert.equal(await deriveAttribution({ repository: CONFIG.repository, sha: newer, token: 'test-only', fetchImpl: async () => { throw new Error('down'); } }), undefined);
+  assert.equal(await deriveAttribution({ repository: CONFIG.repository, sha: newer, token: 'test-only', fetchImpl: async () => json({}, 403) }), undefined);
 });

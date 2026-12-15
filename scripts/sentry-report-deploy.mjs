@@ -144,6 +144,33 @@ export async function reportDeploy(receipt, { token, repositoryId, runId, attrib
   return { version, deployId: deploy.id, alreadyRecorded: false };
 }
 
+export function parseAttribution(pulls) {
+  if (!Array.isArray(pulls)) return undefined;
+  for (const pull of pulls) {
+    const ref = pull?.head?.ref;
+    const number = pull?.number;
+    if (typeof ref !== 'string' || !Number.isInteger(number) || number <= 0) continue;
+    const seat = ref.split('/')[0];
+    if (seat === ref || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(seat)) continue;
+    return { seat, number };
+  }
+  return undefined;
+}
+
+export async function deriveAttribution({ repository, sha, token, fetchImpl = fetch } = {}) {
+  // Best-effort only: attribution decorates the deploy name and must never
+  // block or fail the deployment record, so every failure returns undefined.
+  try {
+    if (!token?.trim() || !SHA.test(sha || '')) return undefined;
+    const response = await fetchImpl(`https://api.github.com/repos/${repository}/commits/${sha}/pulls`, {
+      redirect: 'error', signal: AbortSignal.timeout(30000),
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
+    });
+    if (!response.ok) return undefined;
+    return parseAttribution(await response.json());
+  } catch { return undefined; }
+}
+
 export function skipReason(env = process.env) {
   const reason = env.SENTRY_DEPLOY_SKIP_REASON?.trim();
   return reason || '';
@@ -162,7 +189,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
     if (!process.env.SENTRY_AUTH_TOKEN?.trim()) throw new Error('SENTRY_AUTH_TOKEN is required');
     const receipt = await observeProduction({ expected: process.env.EXPECTED_SHA });
-    const result = await reportDeploy(receipt, { token: process.env.SENTRY_AUTH_TOKEN, repositoryId: process.env.GITHUB_REPOSITORY_ID, runId: process.env.GITHUB_RUN_ID });
+    const attribution = await deriveAttribution({ repository: CONFIG.repository, sha: receipt.revision, token: process.env.GITHUB_TOKEN });
+    const result = await reportDeploy(receipt, { token: process.env.SENTRY_AUTH_TOKEN, repositoryId: process.env.GITHUB_REPOSITORY_ID, runId: process.env.GITHUB_RUN_ID, attribution });
     const summary = `Production health and Sentry deployment reporting confirmed.${result.alreadyRecorded ? '  A matching deployment receipt already exists.' : '  A new deployment receipt was recorded.'}${receipt.superseded ? '  The triggering CI revision was superseded; only the observed live revision was reported.' : ''}\n`;
     console.log(`Verified production source SHA: ${receipt.revision}`);
     console.log(summary.trim());
