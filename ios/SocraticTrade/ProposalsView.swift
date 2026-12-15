@@ -5,6 +5,11 @@ struct ProposalsView: View {
 
     @State private var confirmingProposal: PendingProposal?
     @State private var confirmationText = ""
+    @State private var bulkSelectedIds: Set<String> = []
+    @State private var bulkBusy = false
+    @State private var bulkResult: String?
+    @State private var bulkConfirming = false
+    @State private var bulkConfirmationText = ""
     @State private var presentedSymbol: PresentedSymbol?
     /// Triage choices persist across launches (key convention: appLock.enabled.v1, mobileTabs.v1).
     @AppStorage("proposals.filter.v1") private var proposalFilter: ProposalTriageFilter = .all
@@ -79,6 +84,8 @@ struct ProposalsView: View {
                         systemImage: "line.3.horizontal.decrease.circle"
                     )
                 } else {
+                    bulkApproveCard(visible: visible, snapshot: snapshot)
+                        .cardSpansAllColumns()
                     ForEach(visible) { proposal in
                         let feedback = store.proposalActionFeedback(proposalId: proposal.id)
                         ProposalCard(
@@ -161,6 +168,128 @@ struct ProposalsView: View {
             }
         } message: { proposal in
             Text("Type exactly “\(expectedConfirmation(for: proposal))”.  This places the order through your connected account.")
+        }
+        .alert(
+            "Approve Selected Proposals",
+            isPresented: $bulkConfirming
+        ) {
+            TextField(bulkExpectedText ?? "", text: $bulkConfirmationText)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+            Button("Approve Selected", role: .destructive) {
+                let typed = bulkConfirmationText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                bulkConfirming = false
+                bulkConfirmationText = ""
+                Task { await runBulkApprove(liveConfirmationTypedText: typed) }
+            }
+            .disabled(bulkConfirmationText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() != bulkExpectedText)
+            Button("Cancel", role: .cancel) {
+                bulkConfirmationText = ""
+            }
+        } message: {
+            Text("Type exactly “\(bulkExpectedText ?? "")”.  This places the selected live orders through your connected account.")
+        }
+    }
+
+    // MARK: - Bulk approve
+
+    /// Multi-select + Approve Selected over POST /api/proposals/bulk-approve.
+    /// The live-confirmation requirement mirrors single approve: when any
+    /// selected proposal is live and the policy asks for typed confirmation,
+    /// the batch phrase the route expects ("APPROVE <n> LIVE ORDERS", or
+    /// "APPROVE LIVE <SYMBOL>" for a single live row) must be typed first.
+    @ViewBuilder
+    private func bulkApproveCard(visible: [PendingProposal], snapshot: MobileSnapshot) -> some View {
+        let selected = visible.filter { bulkSelectedIds.contains($0.id) }
+        AppCard {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeading("Bulk Approve", subtitle: "Select pending proposals, then approve them in one batch.")
+                ForEach(visible) { proposal in
+                    Button {
+                        if bulkSelectedIds.contains(proposal.id) {
+                            bulkSelectedIds.remove(proposal.id)
+                        } else {
+                            bulkSelectedIds.insert(proposal.id)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: bulkSelectedIds.contains(proposal.id) ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(bulkSelectedIds.contains(proposal.id) ? AppPalette.accent : .secondary)
+                            Text(proposal.proposal.symbol.uppercased())
+                                .font(.appSubheadline.weight(.semibold))
+                            Text(proposal.proposal.side)
+                                .font(.appCaption)
+                                .foregroundStyle(.secondary)
+                            if proposal.executionMode == "broker/live" {
+                                StatusPill("Live", color: AppPalette.negative, systemImage: "bolt.fill")
+                            }
+                            Spacer()
+                        }
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                HStack(spacing: 12) {
+                    Button("Approve Selected (\(selected.count))") {
+                        startBulkApprove(selected: selected, snapshot: snapshot)
+                    }
+                    .disabled(bulkBusy || selected.isEmpty)
+                    if !bulkSelectedIds.isEmpty {
+                        Button("Clear Selection") { bulkSelectedIds = [] }
+                            .disabled(bulkBusy)
+                    }
+                    if bulkBusy { ProgressView() }
+                }
+                .font(.appSubheadline.weight(.semibold))
+                if let bulkResult {
+                    Text(bulkResult)
+                        .font(.appCaption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var bulkExpectedText: String? {
+        SettingsSurfacePayloads.bulkLiveConfirmationText(
+            liveCount: bulkPendingLiveCount,
+            singleLiveSymbol: bulkPendingLiveSymbol
+        )
+    }
+
+    @State private var bulkPendingLiveCount = 0
+    @State private var bulkPendingLiveSymbol: String?
+
+    private func startBulkApprove(selected: [PendingProposal], snapshot: MobileSnapshot) {
+        let live = selected.filter { requiresLiveConfirmation($0, snapshot: snapshot) }
+        if live.isEmpty {
+            Task { await runBulkApprove(liveConfirmationTypedText: nil) }
+        } else {
+            bulkPendingLiveCount = live.count
+            bulkPendingLiveSymbol = live.first?.proposal.symbol
+            bulkConfirmationText = ""
+            bulkConfirming = true
+        }
+    }
+
+    private func runBulkApprove(liveConfirmationTypedText: String?) async {
+        let ids = Array(bulkSelectedIds)
+        guard !ids.isEmpty else { return }
+        bulkBusy = true
+        defer { bulkBusy = false }
+        do {
+            let response = try await store.client.bulkApproveProposals(
+                ids: ids,
+                liveConfirmationTypedText: liveConfirmationTypedText
+            )
+            let placed = response.results.filter { $0.outcome == "placed" }.count
+            bulkResult = "Approved \(response.results.count) proposal\(response.results.count == 1 ? "" : "s"): \(placed) placed, \(response.results.count - placed) not placed."
+            bulkSelectedIds = []
+            await store.load()
+        } catch {
+            bulkResult = error.localizedDescription
         }
     }
 
