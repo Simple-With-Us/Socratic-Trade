@@ -1055,6 +1055,15 @@ struct AccountSettingsView: View {
                             systemImage: "shield.checkered"
                         )
                     }
+                    NavigationLink {
+                        ProfilesView()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "Profiles",
+                            detail: "Saved strategy profiles you can activate or apply to an account",
+                            systemImage: "person.crop.rectangle.stack"
+                        )
+                    }
                 }
 
                 Section("Alerts & Data") {
@@ -1083,6 +1092,15 @@ struct AccountSettingsView: View {
                             title: "Data Sources",
                             detail: "Which quote, fundamentals, and research feeds are on",
                             systemImage: "antenna.radiowaves.left.and.right"
+                        )
+                    }
+                    NavigationLink {
+                        ProxySettingsView()
+                    } label: {
+                        SettingsIndexRow(
+                            title: "Proxy",
+                            detail: "The proxy data-source traffic exits through, with a connection test",
+                            systemImage: "network"
                         )
                     }
                 }
@@ -1273,6 +1291,11 @@ private struct TradingSettingsPage: View {
                 } label: {
                     Label("Green & Red Team Models", systemImage: "cpu")
                 }
+                NavigationLink {
+                    OverlaysView()
+                } label: {
+                    Label("Strategy Overlays", systemImage: "square.stack.3d.up")
+                }
             }
             GuardrailTighteningSection()
         }
@@ -1396,6 +1419,7 @@ private struct SecuritySettingsPage: View {
                     Text("When on, Face ID, Touch ID, or your device passcode is required after launch and after the app has been in the background for more than one minute.")
                 }
             }
+            SessionsRevokeView()
         }
         .navigationTitle("App Lock")
         .navigationBarTitleDisplayMode(.inline)
@@ -1496,8 +1520,17 @@ private struct ConnectedAccountSettingsRow: View {
 
     let account: ConnectedAccount
 
+    @State private var importSource: ConnectedAccount?
+    @State private var importResult: String?
+    @State private var isImporting = false
+
     private var operationID: String { "account.activate:\(account.id)" }
     private var canActivate: Bool { store.canSubmit("account.activate") }
+
+    /// The other accounts this one can import live strategy settings from.
+    private var importSources: [ConnectedAccount] {
+        (store.snapshot?.connectedAccounts ?? []).filter { $0.id != account.id }
+    }
 
     /// Quiet sentence-case capability summary, e.g. "cash · margin · shorting · options L2".
     private var capabilitiesLine: String? {
@@ -1563,6 +1596,57 @@ private struct ConnectedAccountSettingsRow: View {
                     ? "Switch the active account to \(account.label)"
                     : "Unavailable until the app loads account data")
             }
+            if !importSources.isEmpty {
+                Menu {
+                    ForEach(importSources) { source in
+                        Button(source.label) { importSource = source }
+                    }
+                } label: {
+                    if isImporting {
+                        ProgressView()
+                    } else {
+                        Text("Import")
+                            .font(.appCaption.weight(.semibold))
+                    }
+                }
+                .disabled(isImporting)
+                .accessibilityLabel("Import settings from another account into \(account.label)")
+            }
+        }
+        .confirmationDialog(
+            "Import Settings",
+            isPresented: Binding(get: { importSource != nil }, set: { if !$0 { importSource = nil } }),
+            titleVisibility: .visible,
+            presenting: importSource
+        ) { source in
+            Button("Import From \(source.label)", role: .destructive) {
+                importSource = nil
+                Task { await importSettings(from: source) }
+            }
+            Button("Cancel", role: .cancel) { importSource = nil }
+        } message: { source in
+            Text("Copy \(source.label)'s live strategy settings onto \(account.label)?  This account's run-state is preserved.")
+        }
+        .alert(
+            "Import Settings",
+            isPresented: Binding(get: { importResult != nil }, set: { if !$0 { importResult = nil } })
+        ) {
+            Button("OK", role: .cancel) { importResult = nil }
+        } message: {
+            Text(importResult ?? "")
+        }
+    }
+
+    /// POST /api/connected-accounts/[target]/import-settings with the source in the body.
+    private func importSettings(from source: ConnectedAccount) async {
+        isImporting = true
+        defer { isImporting = false }
+        do {
+            _ = try await store.client.importAccountSettings(targetAccountId: account.id, sourceAccountId: source.id)
+            importResult = "Imported \(source.label)'s settings into \(account.label)."
+            await store.load()
+        } catch {
+            importResult = error.localizedDescription
         }
     }
 
