@@ -26,6 +26,8 @@ struct InsightsView: View {
             InsightsCoachCard { selectedTab = .coach }
             InsightsActionCard(snapshot: snapshot, selectedTab: $selectedTab)
             InsightsAuthorityCard()
+            InsightsReviewActionsCard()
+                .cardSpansAllColumns()
         }
         .navigationTitle("Intelligence")
         .navigationBarTitleDisplayMode(.inline)
@@ -109,6 +111,10 @@ private struct IntelligenceLearningInbox: View {
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var showsAll = false
+    @State private var sharing: LearnedContextSharingPrefs?
+    @State private var pendingLessons: [PendingLearnedContextItem] = []
+    @State private var pendingBusyId: String?
+    @State private var sharingError: String?
     /// One fetch on the wire at a time (Kody 68skhx/68snTn).
     @State private var isFetching = false
     /// A force retry tapped while a fetch is on the wire replays when it lands (Kody 68tZs7).
@@ -184,9 +190,14 @@ private struct IntelligenceLearningInbox: View {
                         .foregroundStyle(AppPalette.accent)
                     }
                 }
+
+                sharingAndPending
             }
         }
-        .task { await load() }
+        .task {
+            await load()
+            await loadSharingAndPending()
+        }
         // Pull-to-refresh reloads the snapshot, not this list: follow it so a new lesson
         // recorded by a run shows up without leaving the screen.  No spinner on reload —
         // the existing rows stay put, and the fetch throttle in `load` keeps the snapshot
@@ -234,6 +245,179 @@ private struct IntelligenceLearningInbox: View {
     }
 
     private static let fetchInterval: TimeInterval = 30
+
+    // MARK: - Sharing + pending lessons
+
+    /// Learned-context sharing (`/api/learned-context/sharing`) and the pending
+    /// lesson queue (`/api/learned-context/pending` + approve/reject) — the
+    /// controls the website had and this inbox was missing.
+    @ViewBuilder
+    private var sharingAndPending: some View {
+        Divider()
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Sharing")
+                .font(.appSubheadline.weight(.semibold))
+            if let sharing {
+                Toggle("Include shared lessons", isOn: Binding(
+                    get: { sharing.includeShared },
+                    set: { Task { await setSharing(includeShared: $0, contributeShared: nil) } }
+                ))
+                .font(.appSubheadline)
+                Toggle("Contribute my lessons", isOn: Binding(
+                    get: { sharing.contributeShared },
+                    set: { Task { await setSharing(includeShared: nil, contributeShared: $0) } }
+                ))
+                .font(.appSubheadline)
+            } else {
+                Text("Sharing settings are unavailable right now.")
+                    .font(.appCaption)
+                    .foregroundStyle(.secondary)
+            }
+            if let sharingError {
+                Text(sharingError)
+                    .font(.appCaption)
+                    .foregroundStyle(AppPalette.negative)
+            }
+        }
+
+        if !pendingLessons.isEmpty {
+            Divider()
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Pending Lessons")
+                    .font(.appSubheadline.weight(.semibold))
+                ForEach(pendingLessons) { lesson in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            if let symbol = lesson.symbol, !symbol.isEmpty {
+                                Text(symbol.uppercased())
+                                    .font(.appCaption.weight(.bold))
+                                    .foregroundStyle(AppPalette.accent)
+                            }
+                            Text(lesson.subject)
+                                .font(.appSubheadline.weight(.semibold))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !lesson.value.isEmpty {
+                            Text(lesson.value)
+                                .font(.appCaption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack(spacing: 12) {
+                            Button("Approve") { Task { await resolve(lesson, approve: true) } }
+                            Button("Reject", role: .destructive) { Task { await resolve(lesson, approve: false) } }
+                            if pendingBusyId == lesson.id { ProgressView() }
+                        }
+                        .font(.appCaption.weight(.semibold))
+                        .disabled(pendingBusyId != nil)
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadSharingAndPending() async {
+        sharing = try? await store.client.learnedContextSharing()
+        pendingLessons = (try? await store.client.pendingLearnedContext()) ?? []
+    }
+
+    private func setSharing(includeShared: Bool?, contributeShared: Bool?) async {
+        do {
+            sharing = try await store.client.setLearnedContextSharing(
+                includeShared: includeShared,
+                contributeShared: contributeShared
+            )
+            sharingError = nil
+        } catch {
+            sharingError = error.localizedDescription
+            sharing = try? await store.client.learnedContextSharing()
+        }
+    }
+
+    private func resolve(_ lesson: PendingLearnedContextItem, approve: Bool) async {
+        pendingBusyId = lesson.id
+        defer { pendingBusyId = nil }
+        do {
+            if approve {
+                _ = try await store.client.approvePendingLesson(id: lesson.id)
+            } else {
+                _ = try await store.client.rejectPendingLesson(id: lesson.id)
+            }
+            pendingLessons.removeAll { $0.id == lesson.id }
+            sharingError = nil
+            await load(force: true)
+        } catch {
+            sharingError = error.localizedDescription
+        }
+    }
+}
+
+/// Framework review + tuning dry-run.  AdminPortalView is a web-view wrapper,
+/// so these native run actions live here with the other intelligence surfaces.
+private struct InsightsReviewActionsCard: View {
+    @Environment(MobileStore.self) private var store
+
+    @State private var isBusy = false
+    @State private var resultText: String?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionHeading("Reviews", subtitle: "Run the advisory reviewers and see what they would do.")
+                Button("Run Framework Review") { Task { await runFrameworkReview() } }
+                    .disabled(isBusy)
+                Button("Run Tuning Dry-Run") { Task { await runTuningDryRun() } }
+                    .disabled(isBusy)
+                if isBusy { ProgressView() }
+                if let resultText {
+                    Text(resultText)
+                        .font(.appSubheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.appCaption)
+                        .foregroundStyle(AppPalette.negative)
+                }
+            }
+        }
+    }
+
+    private func runFrameworkReview() async {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let result = try await store.client.runFrameworkReview()
+            if let skipped = result.skippedReason, result.reviewed == 0 {
+                resultText = "Framework review skipped: \(skipped.replacingOccurrences(of: "_", with: " "))."
+            } else {
+                resultText = "Reviewed \(result.reviewed) pending framework proposal\(result.reviewed == 1 ? "" : "s")\(result.model.map { " with \($0)" } ?? "").  Recommendations are advisory — the proposals still need your decision."
+            }
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func runTuningDryRun() async {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let result = try await store.client.tuningDryRun()
+            if let decision = result.decision {
+                resultText = decision.wouldApply
+                    ? "Dry-run: a real tuning apply would persist the candidate weights.  Nothing was written."
+                    : "Dry-run: a real tuning apply would not persist weights\(decision.reason.map { " (\($0))" } ?? "").  Nothing was written."
+            } else {
+                resultText = "Dry-run finished.  Nothing was written."
+            }
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
 }
 
 private struct LearnedContextRow: View {
