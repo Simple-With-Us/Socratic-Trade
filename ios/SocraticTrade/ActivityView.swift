@@ -183,6 +183,8 @@ private func matchesAlertFilter(_ item: NotificationHistoryItem, filter: AlertCe
 }
 
 private struct AlertsCenterSection: View {
+    @Environment(MobileStore.self) private var store
+
     let snapshot: MobileSnapshot
     let markRead: ([String]) async -> Void
 
