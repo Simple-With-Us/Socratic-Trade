@@ -10,11 +10,18 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const originalDatabaseUrl = process.env.DATABASE_URL;
 
 beforeEach(() => {
   vi.resetModules();
   process.env.DATABASE_URL = `file:${join(tmpdir(), `st-cross-surface-${randomUUID()}.db`)}`;
+});
+
+afterEach(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
 });
 
 function putPolicy(body: Record<string, unknown>) {
