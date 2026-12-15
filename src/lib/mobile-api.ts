@@ -31,6 +31,13 @@ import {
   type MarketReplaceConfirmation
 } from "./order-replacement";
 import { heldPositionFor } from "./order-position-invariant";
+import {
+  MAX_MARKET_SCAN_CANDIDATE_LIMIT,
+  MAX_MARKET_SCAN_OUTLIER_RESERVE,
+  MIN_MARKET_SCAN_CANDIDATE_LIMIT,
+  MIN_MARKET_SCAN_OUTLIER_RESERVE
+} from "./scan-settings";
+import { ALL_LLM_REASONING_EFFORTS } from "./llm-request";
 import { deriveExecutionState } from "./execution-mode";
 import { LANE_WAITS, withAccountMutation } from "./account-mutation";
 import { normalizeExclusivePolicyCaps } from "./policy-normalization";
@@ -554,7 +561,18 @@ const POLICY_PATCH_NUMERIC_FIELDS: Array<[keyof TradingPolicy, number | undefine
   ["maxOrderPctOfOvernightVolume", 0, 100],
   ["volPanicVixThreshold", 0, undefined],
   ["volPanicVvixThreshold", 0, undefined],
-  ["volPanicSkewThreshold", 0, undefined]
+  ["volPanicSkewThreshold", 0, undefined],
+  ["maxAvgCorrelation", 0, 1],
+  ["secondaryBuyPullbackPct", 0, 100],
+  ["maxQuoteAgeSec", 0, undefined],
+  ["maxFundamentalsAgeSec", 0, undefined],
+  ["staleLimitOrderMinutes", 0, undefined],
+  ["socraticOverrideMaxPctOfNav", 0, 100],
+  ["marketScanCandidateLimit", MIN_MARKET_SCAN_CANDIDATE_LIMIT, MAX_MARKET_SCAN_CANDIDATE_LIMIT],
+  ["marketScanOutlierReserve", MIN_MARKET_SCAN_OUTLIER_RESERVE, MAX_MARKET_SCAN_OUTLIER_RESERVE],
+  ["defaultSectorCapPct", 0, 100],
+  ["learningReviewMinNewLessons", 0, undefined],
+  ["learningReviewMaxWaitDays", 0, undefined]
 ];
 
 /** Boolean switches `policy.patch` may set. */
@@ -572,7 +590,17 @@ const POLICY_PATCH_BOOLEAN_FIELDS = [
   "brokerBracketsEnabled",
   "betaScaledStops",
   "marketableLimitEntries",
-  "volPanicBrakeEnabled"
+  "volPanicBrakeEnabled",
+  "requireTypedConfirmation",
+  "atrStops",
+  "brokerTrailingStops",
+  "robinhoodBrokerStops",
+  "autoRemediateStaleExits",
+  "learningReviewEnabled",
+  "fmpRealTimeDataEnabled",
+  "fmpMacroDataEnabled",
+  "fmpEventsDataEnabled",
+  "fmpFundamentalsDataEnabled"
 ] as const;
 
 type PolicyPreconditionKind = "number" | "boolean" | "text";
@@ -590,6 +618,14 @@ type PolicyPreconditionValue = string | number | boolean | null;
 const POLICY_PRECONDITION_FIELDS: Record<string, PolicyPreconditionKind> = {
   strategyAuthority: "text",
   holdingHorizon: "text",
+  socraticOverrideMode: "text",
+  brokerMinimumHandling: "text",
+  sellToFundBuy: "text",
+  learningReviewMode: "text",
+  learningReviewReasoningEffort: "text",
+  outcomeGradingMode: "text",
+  benchmarkMode: "text",
+  learningReviewModel: "text",
   ...Object.fromEntries(POLICY_PATCH_NUMERIC_FIELDS.map(([field]) => [field, "number" as const])),
   ...Object.fromEntries(POLICY_PATCH_BOOLEAN_FIELDS.map((field) => [field, "boolean" as const]))
 };
@@ -661,38 +697,240 @@ function normalizePolicyPatch(raw: unknown): Partial<TradingPolicy> {
     }
   }
 
+  // CLEAR SEMANTICS (settings-parity build, Jay's directive — settings are clearable on
+  // both surfaces, matching the web's end state of "key absent, default refills on
+  // read"): an explicit null for ANY field this patch accepts — top-level scalar, list
+  // or object, and any nested subfield of the object subsets below — is a CLEAR, not an
+  // error.  Nulls are carried through into the patch object verbatim; applyPolicyPatch
+  // deletes the corresponding key from the merged policy (except
+  // maxOrderPctOfOvernightVolume, whose stored null is the #5591 contract and stays
+  // stored verbatim).  The helpers below centralise that carry-through.
   const patch: Partial<TradingPolicy> = {};
-  if (input.strategyAuthority !== undefined) {
-    if (input.strategyAuthority !== "propose" && input.strategyAuthority !== "decide") {
-      throw new MobileCommandValidationError("strategyAuthority must be propose or decide.");
+  const patchRecord = patch as unknown as Record<string, unknown>;
+  const setEnum = (
+    key: string,
+    value: unknown,
+    allowed: readonly string[],
+    message: string
+  ): void => {
+    if (value === null) {
+      patchRecord[key] = null;
+      return;
     }
-    patch.strategyAuthority = input.strategyAuthority as StrategyAuthority;
+    if (!allowed.includes(String(value))) throw new MobileCommandValidationError(message);
+    patchRecord[key] = String(value);
+  };
+  const setNestedNumber = (
+    next: Record<string, unknown>,
+    prefix: string,
+    key: string,
+    value: unknown,
+    opts: { min?: number; max?: number } = {}
+  ): void => {
+    if (value === null) {
+      next[key] = null;
+      return;
+    }
+    next[key] = finiteNumber(value, `${prefix}.${key}`, opts);
+  };
+  const setNestedBoolean = (next: Record<string, unknown>, prefix: string, key: string, value: unknown): void => {
+    if (value === null) {
+      next[key] = null;
+      return;
+    }
+    if (typeof value !== "boolean") throw new MobileCommandValidationError(`${prefix}.${key} must be boolean.`);
+    next[key] = value;
+  };
+  const setNestedEnum = (
+    next: Record<string, unknown>,
+    prefix: string,
+    key: string,
+    value: unknown,
+    allowed: readonly string[]
+  ): void => {
+    if (value === null) {
+      next[key] = null;
+      return;
+    }
+    if (!allowed.includes(String(value))) throw new MobileCommandValidationError(`${prefix}.${key} is invalid.`);
+    next[key] = String(value);
+  };
+
+  if (input.strategyAuthority !== undefined) {
+    if (input.strategyAuthority === null) {
+      patchRecord.strategyAuthority = null;
+    } else {
+      if (input.strategyAuthority !== "propose" && input.strategyAuthority !== "decide") {
+        throw new MobileCommandValidationError("strategyAuthority must be propose or decide.");
+      }
+      patch.strategyAuthority = input.strategyAuthority as StrategyAuthority;
+    }
   }
   if (input.holdingHorizon !== undefined) {
-    if (!["intraday", "swing", "position", "longterm"].includes(String(input.holdingHorizon))) {
-      throw new MobileCommandValidationError("holdingHorizon is invalid.");
+    if (input.holdingHorizon === null) {
+      patchRecord.holdingHorizon = null;
+    } else {
+      if (!["intraday", "swing", "position", "longterm"].includes(String(input.holdingHorizon))) {
+        throw new MobileCommandValidationError("holdingHorizon is invalid.");
+      }
+      patch.holdingHorizon = input.holdingHorizon as HoldingHorizon;
     }
-    patch.holdingHorizon = input.holdingHorizon as HoldingHorizon;
   }
   if (input.includedIndices !== undefined) {
-    if (!Array.isArray(input.includedIndices)) throw new MobileCommandValidationError("includedIndices must be an array.");
-    patch.includedIndices = Array.from(new Set(input.includedIndices.map(String).filter(isIndexUniverse))) as IndexUniverse[];
+    if (input.includedIndices === null) {
+      patchRecord.includedIndices = null;
+    } else {
+      if (!Array.isArray(input.includedIndices)) throw new MobileCommandValidationError("includedIndices must be an array.");
+      patch.includedIndices = Array.from(new Set(input.includedIndices.map(String).filter(isIndexUniverse))) as IndexUniverse[];
+    }
   }
-  if (input.additionalSymbols !== undefined) patch.additionalSymbols = normalizeSymbols(input.additionalSymbols, "additionalSymbols");
-  if (input.blocklist !== undefined) patch.blocklist = normalizeSymbols(input.blocklist, "blocklist");
+  if (input.additionalSymbols !== undefined) {
+    if (input.additionalSymbols === null) patchRecord.additionalSymbols = null;
+    else patch.additionalSymbols = normalizeSymbols(input.additionalSymbols, "additionalSymbols");
+  }
+  if (input.blocklist !== undefined) {
+    if (input.blocklist === null) patchRecord.blocklist = null;
+    else patch.blocklist = normalizeSymbols(input.blocklist, "blocklist");
+  }
+
+  // Enum scalars (web-mirroring value sets).  A null for any of them is a clear.
+  if (input.socraticOverrideMode !== undefined) {
+    setEnum("socraticOverrideMode", input.socraticOverrideMode, ["off", "propose", "execute"], "socraticOverrideMode must be off, propose, or execute.");
+  }
+  if (input.brokerMinimumHandling !== undefined) {
+    setEnum("brokerMinimumHandling", input.brokerMinimumHandling, ["bump", "skip"], "brokerMinimumHandling must be bump or skip.");
+  }
+  if (input.sellToFundBuy !== undefined) {
+    setEnum("sellToFundBuy", input.sellToFundBuy, ["off", "suggest", "propose", "automated"], "sellToFundBuy must be off, suggest, propose, or automated.");
+  }
+  if (input.learningReviewMode !== undefined) {
+    setEnum("learningReviewMode", input.learningReviewMode, ["annotate", "decide"], "learningReviewMode must be annotate or decide.");
+  }
+  if (input.learningReviewReasoningEffort !== undefined) {
+    setEnum(
+      "learningReviewReasoningEffort",
+      input.learningReviewReasoningEffort,
+      ALL_LLM_REASONING_EFFORTS,
+      `learningReviewReasoningEffort must be one of ${ALL_LLM_REASONING_EFFORTS.join(", ")}.`
+    );
+  }
+  if (input.outcomeGradingMode !== undefined) {
+    setEnum("outcomeGradingMode", input.outcomeGradingMode, ["raw", "alpha"], "outcomeGradingMode must be raw or alpha.");
+  }
+  if (input.benchmarkMode !== undefined) {
+    setEnum("benchmarkMode", input.benchmarkMode, ["market", "sector"], "benchmarkMode must be market or sector.");
+  }
+  if (input.learningReviewModel !== undefined) {
+    if (input.learningReviewModel === null) {
+      patchRecord.learningReviewModel = null;
+    } else {
+      const model = asOptionalString(input.learningReviewModel, 128);
+      if (!model || String(input.learningReviewModel).length > 128) {
+        throw new MobileCommandValidationError("learningReviewModel must be a non-empty string of at most 128 characters.");
+      }
+      patch.learningReviewModel = model;
+    }
+  }
+
+  if (input.permittedOrderTypes !== undefined) {
+    if (input.permittedOrderTypes === null) {
+      patchRecord.permittedOrderTypes = null;
+    } else {
+      if (!Array.isArray(input.permittedOrderTypes)) throw new MobileCommandValidationError("permittedOrderTypes must be an array.");
+      const allowedOrderTypes = ["market", "limit", "stop_market", "stop_limit"];
+      const values = input.permittedOrderTypes.map(String);
+      for (const value of values) {
+        if (!allowedOrderTypes.includes(value)) throw new MobileCommandValidationError(`permittedOrderTypes contains an unsupported order type: ${value}.`);
+      }
+      patchRecord.permittedOrderTypes = Array.from(new Set(values));
+    }
+  }
+
+  if (input.scoringWeights !== undefined) {
+    if (input.scoringWeights === null) {
+      patchRecord.scoringWeights = null;
+    } else {
+      const weights = asRecord(input.scoringWeights);
+      if (Object.keys(weights).length === 0 && (typeof input.scoringWeights !== "object" || Array.isArray(input.scoringWeights))) {
+        throw new MobileCommandValidationError("scoringWeights must be an object.");
+      }
+      for (const [key, value] of Object.entries(weights)) {
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+          throw new MobileCommandValidationError(`scoringWeights.${key} must be a finite number at least 0.`);
+        }
+      }
+      patchRecord.scoringWeights = weights;
+    }
+  }
+
+  if (input.sectorCaps !== undefined) {
+    if (input.sectorCaps === null) {
+      patchRecord.sectorCaps = null;
+    } else {
+      const caps = asRecord(input.sectorCaps);
+      if (Object.keys(caps).length === 0 && (typeof input.sectorCaps !== "object" || Array.isArray(input.sectorCaps))) {
+        throw new MobileCommandValidationError("sectorCaps must be an object.");
+      }
+      for (const [key, value] of Object.entries(caps)) {
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 100) {
+          throw new MobileCommandValidationError(`sectorCaps.${key} must be a finite number between 0 and 100.`);
+        }
+      }
+      patchRecord.sectorCaps = caps;
+    }
+  }
+
+  if (input.rotationPin !== undefined) {
+    if (input.rotationPin === null) {
+      // Null clears the pin (stored verbatim as the field's cleared state, like the
+      // overnight cap — TradingPolicy types rotationPin as ModelRotationPin | null).
+      patchRecord.rotationPin = null;
+    } else {
+      const pin = asRecord(input.rotationPin);
+      if (Object.keys(pin).length === 0) throw new MobileCommandValidationError("rotationPin must be an object.");
+      const next: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(pin)) {
+        if (["green", "red", "label", "expiresAt"].includes(key)) {
+          if (value === null) {
+            next[key] = null;
+          } else {
+            const text = asOptionalString(value, 128);
+            if (!text || String(value).length > 128) {
+              throw new MobileCommandValidationError(`rotationPin.${key} must be a string of at most 128 characters or null.`);
+            }
+            next[key] = text;
+          }
+        } else if (key === "weights") {
+          if (value === null) {
+            next[key] = null;
+          } else {
+            const weights = asRecord(value);
+            if (Object.keys(weights).length === 0 && (typeof value !== "object" || Array.isArray(value))) {
+              throw new MobileCommandValidationError("rotationPin.weights must be an object.");
+            }
+            for (const [model, weight] of Object.entries(weights)) {
+              if (typeof weight !== "number" || !Number.isFinite(weight) || weight < 0 || weight > 100) {
+                throw new MobileCommandValidationError(`rotationPin.weights.${model} must be a finite number between 0 and 100.`);
+              }
+            }
+            next[key] = weights;
+          }
+        } else {
+          throw new MobileCommandValidationError(`rotationPin.${key} is not a supported rotation pin field.`);
+        }
+      }
+      patchRecord.rotationPin = next;
+    }
+  }
 
   for (const [field, min, max] of POLICY_PATCH_NUMERIC_FIELDS) {
     if (input[field] !== undefined) {
-      // The overnight liquidity cap is the one field with tri-state semantics
-      // (TradingPolicy.maxOrderPctOfOvernightVolume): a number sets it, and an explicit
-      // null CLEARS it — the stored null that blocks overnight openings while the cap
-      // is on and never refills the 10% default (the web console's contract since
-      // #5591).  Jay's 2026-12-14 settings-parity directive gives the phone the same
-      // clear the console has, so the null is stored verbatim here instead of being
-      // rejected — and it is never coerced to 0 by finiteNumber (the original defect
-      // #5591 fixed).  Every other numeric field keeps set-only semantics: a null
-      // there still fails finiteNumber.
-      if (input[field] === null && field === "maxOrderPctOfOvernightVolume") {
+      // A null is a CLEAR (see the clear-semantics note above) — carried through into
+      // the patch as null, never coerced to 0 by finiteNumber.  For
+      // maxOrderPctOfOvernightVolume the stored null IS the cleared state (#5591);
+      // for every other field applyPolicyPatch deletes the key so the shipped
+      // default refills on read.
+      if (input[field] === null) {
         (patch as Record<string, unknown>)[field] = null;
         continue;
       }
@@ -702,62 +940,171 @@ function normalizePolicyPatch(raw: unknown): Partial<TradingPolicy> {
 
   for (const field of POLICY_PATCH_BOOLEAN_FIELDS) {
     if (input[field] !== undefined) {
+      if (input[field] === null) {
+        (patch as Record<string, unknown>)[field] = null;
+        continue;
+      }
       if (typeof input[field] !== "boolean") throw new MobileCommandValidationError(`${field} must be boolean.`);
       patch[field] = input[field] as never;
     }
   }
 
   if (input.riskRules !== undefined) {
-    const risk = asRecord(input.riskRules);
-    const next: Partial<RiskRules> = {};
-    for (const [key, value] of Object.entries(risk)) {
-      if (!["stopLossPct", "stopLossNotional", "takeProfitPct", "takeProfitNotional", "trailingStopPct", "shortStopLossPct", "maxDrawdownPct", "maxDailyLossNotional"].includes(key)) continue;
-      (next as Record<string, number>)[key] = finiteNumber(value, `riskRules.${key}`, { min: 0 });
+    if (input.riskRules === null) {
+      patchRecord.riskRules = null;
+    } else {
+      const risk = asRecord(input.riskRules);
+      const next: Record<string, unknown> = {};
+      const numericKeys = [
+        "stopLossPct",
+        "stopLossNotional",
+        "takeProfitPct",
+        "takeProfitNotional",
+        "trailingStopPct",
+        "shortStopLossPct",
+        "maxDrawdownPct",
+        "maxDailyLossNotional",
+        "accuracyBreakerConsecutiveLosses",
+        "accuracyBreakerWindow",
+        "accuracyBreakerRecoveryWins",
+        "symbolCooldownMinutes",
+        "symbolLosingStreakLimit",
+        "atrStopPeriod",
+        "atrStopMultiple"
+      ];
+      for (const [key, value] of Object.entries(risk)) {
+        if (numericKeys.includes(key)) {
+          setNestedNumber(next, "riskRules", key, value, { min: 0 });
+        } else if (key === "accuracyBreakerMinHitRatePct" || key === "takeProfitTrimPct") {
+          setNestedNumber(next, "riskRules", key, value, { min: 0, max: 100 });
+        } else if (key === "symbolLockAction") {
+          setNestedEnum(next, "riskRules", key, value, ["advisory", "close_only"]);
+        } else if (key === "protectWhileHalted") {
+          setNestedBoolean(next, "riskRules", key, value);
+        }
+        // Unknown riskRules keys keep the legacy behaviour: silently skipped.
+      }
+      patch.riskRules = next as Partial<RiskRules>;
     }
-    patch.riskRules = next;
   }
 
   if (input.notificationSettings !== undefined) {
-    const settings = asRecord(input.notificationSettings);
-    const next: Partial<TradingPolicy["notificationSettings"]> = {};
-    if (settings.webhookUrl !== undefined) {
-      const webhookUrl = asOptionalString(settings.webhookUrl, 2048) ?? "";
-      if (webhookUrl) new URL(webhookUrl);
-      next.webhookUrl = webhookUrl;
+    if (input.notificationSettings === null) {
+      patchRecord.notificationSettings = null;
+    } else {
+      const settings = asRecord(input.notificationSettings);
+      const next: Record<string, unknown> = {};
+      if (settings.webhookUrl !== undefined) {
+        if (settings.webhookUrl === null) {
+          next.webhookUrl = null;
+        } else {
+          const webhookUrl = asOptionalString(settings.webhookUrl, 2048) ?? "";
+          if (webhookUrl) new URL(webhookUrl);
+          next.webhookUrl = webhookUrl;
+        }
+      }
+      if (settings.enabledEvents === null) {
+        // An explicit null clears the subscriptions: the clear application in
+        // applyPolicyPatch deletes the key from the merged settings and the
+        // default event set refills on read (the web's end state).
+        next.enabledEvents = null;
+      } else {
+        const enabledEvents = normalizeNotificationEvents(settings.enabledEvents);
+        if (enabledEvents) next.enabledEvents = enabledEvents;
+      }
+      patch.notificationSettings = next as unknown as TradingPolicy["notificationSettings"];
     }
-    const enabledEvents = normalizeNotificationEvents(settings.enabledEvents);
-    if (enabledEvents) next.enabledEvents = enabledEvents;
-    patch.notificationSettings = next as TradingPolicy["notificationSettings"];
   }
 
   if (input.taxSettings !== undefined) {
-    const tax = asRecord(input.taxSettings);
-    const next: Partial<TaxSettings> = {};
-    if (tax.taxationType !== undefined) {
-      if (!["taxable", "roth_ira", "traditional_ira"].includes(String(tax.taxationType))) {
-        throw new MobileCommandValidationError("taxSettings.taxationType is invalid.");
+    if (input.taxSettings === null) {
+      patchRecord.taxSettings = null;
+    } else {
+      const tax = asRecord(input.taxSettings);
+      const next: Record<string, unknown> = {};
+      if (tax.taxationType !== undefined) {
+        setNestedEnum(next, "taxSettings", "taxationType", tax.taxationType, ["taxable", "roth_ira", "traditional_ira"]);
       }
-      next.taxationType = tax.taxationType as TaxSettings["taxationType"];
+      if (tax.washSaleGuard !== undefined) {
+        setNestedBoolean(next, "taxSettings", "washSaleGuard", tax.washSaleGuard);
+      }
+      if (tax.shortTermRatePct !== undefined) {
+        setNestedNumber(next, "taxSettings", "shortTermRatePct", tax.shortTermRatePct, { min: 0, max: 100 });
+      }
+      if (tax.longTermRatePct !== undefined) {
+        setNestedNumber(next, "taxSettings", "longTermRatePct", tax.longTermRatePct, { min: 0, max: 100 });
+      }
+      if (tax.subtractFromResults !== undefined) {
+        setNestedBoolean(next, "taxSettings", "subtractFromResults", tax.subtractFromResults);
+      }
+      if (tax.washSaleHandling !== undefined) {
+        setNestedEnum(next, "taxSettings", "washSaleHandling", tax.washSaleHandling, ["block", "ask", "auto"]);
+      }
+      if (tax.iraWashSaleHandling !== undefined) {
+        setNestedEnum(next, "taxSettings", "iraWashSaleHandling", tax.iraWashSaleHandling, ["block", "auto", "disregard"]);
+      }
+      if (tax.washSaleMinLossUsd !== undefined) {
+        setNestedNumber(next, "taxSettings", "washSaleMinLossUsd", tax.washSaleMinLossUsd, { min: 0 });
+      }
+      patch.taxSettings = next as unknown as TaxSettings;
     }
-    if (tax.washSaleGuard !== undefined) {
-      if (typeof tax.washSaleGuard !== "boolean") throw new MobileCommandValidationError("taxSettings.washSaleGuard must be boolean.");
-      next.washSaleGuard = tax.washSaleGuard;
+  }
+
+  if (input.universeFloor !== undefined) {
+    if (input.universeFloor === null) {
+      patchRecord.universeFloor = null;
+    } else {
+      const floor = asRecord(input.universeFloor);
+      const next: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(floor)) {
+        if (!["minPrice", "minMarketCapUsd", "minDollarVolume"].includes(key)) continue;
+        setNestedNumber(next, "universeFloor", key, value, { min: 0 });
+      }
+      patchRecord.universeFloor = next;
     }
-    const shortTermRatePct = optionalFiniteNumber(tax.shortTermRatePct, "taxSettings.shortTermRatePct", { min: 0, max: 100 });
-    const longTermRatePct = optionalFiniteNumber(tax.longTermRatePct, "taxSettings.longTermRatePct", { min: 0, max: 100 });
-    if (shortTermRatePct !== undefined) next.shortTermRatePct = shortTermRatePct;
-    if (longTermRatePct !== undefined) next.longTermRatePct = longTermRatePct;
-    if (tax.subtractFromResults !== undefined) {
-      if (typeof tax.subtractFromResults !== "boolean") throw new MobileCommandValidationError("taxSettings.subtractFromResults must be boolean.");
-      next.subtractFromResults = tax.subtractFromResults;
+  }
+
+  if (input.tuning !== undefined) {
+    if (input.tuning === null) {
+      patchRecord.tuning = null;
+    } else {
+      const tuning = asRecord(input.tuning);
+      const next: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(tuning)) {
+        if (key === "volTargeting" || key === "riskReceipts") {
+          setNestedBoolean(next, "tuning", key, value);
+        } else if (key === "targetPortfolioVolPct" || key === "portfolioHeatBudgetPct") {
+          setNestedNumber(next, "tuning", key, value, { min: 0 });
+        }
+      }
+      patchRecord.tuning = next;
     }
-    patch.taxSettings = next as TaxSettings;
+  }
+
+  if (input.triggerSettings !== undefined) {
+    if (input.triggerSettings === null) {
+      patchRecord.triggerSettings = null;
+    } else {
+      const triggers = asRecord(input.triggerSettings);
+      const next: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(triggers)) {
+        if (key === "enabled") {
+          setNestedBoolean(next, "triggerSettings", key, value);
+        } else if (key === "mode") {
+          setNestedEnum(next, "triggerSettings", key, value, ["interval", "event", "both"]);
+        } else if (key === "fallbackIntervalMinutes") {
+          setNestedNumber(next, "triggerSettings", key, value, { min: 0 });
+        } else if (key === "eventRunMode") {
+          setNestedEnum(next, "triggerSettings", key, value, ["full", "close_only"]);
+        }
+      }
+      patchRecord.triggerSettings = next;
+    }
   }
 
   if (Object.keys(patch).length === 0) throw new MobileCommandValidationError("policy.patch has no allowed fields.");
   return patch;
 }
-
 /**
  * Validate a position.close / position.trim payload. The EXIT SIZE is deliberately re-checked
  * against the FRESH broker position at execution time (an oversize at queue time would just be a
@@ -1210,15 +1557,40 @@ function applyPolicyPatch(
       enabledEvents: patch.notificationSettings?.enabledEvents ?? current.notificationSettings.enabledEvents
     },
     taxSettings: { ...DEFAULT_TAX_SETTINGS, ...(current.taxSettings ?? {}), ...(patch.taxSettings ?? {}) },
-    tuning: { ...(current.tuning ?? {}), ...(patch.tuning ?? {}) }
+    tuning: { ...(current.tuning ?? {}), ...(patch.tuning ?? {}) },
+    universeFloor: { ...(current.universeFloor ?? {}), ...(patch.universeFloor ?? {}) },
+    triggerSettings: { ...(current.triggerSettings ?? {}), ...(patch.triggerSettings ?? {}) }
   };
+  // CLEAR application (see the clear-semantics note in normalizePolicyPatch): a
+  // top-level patch entry whose value is null deletes the key from the merged
+  // policy, so mergePolicy refills the shipped default on read — the web's
+  // stripNullsDeep end state.  A nested object patch entry deletes any subkey
+  // whose patch value is null from the merged sub-object.  The single exemption
+  // is maxOrderPctOfOvernightVolume: its null stays stored verbatim (the #5591
+  // contract — cleared + cap on = overnight openings block).
+  const nextRecord = next as unknown as Record<string, unknown>;
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) {
+      if (key !== "maxOrderPctOfOvernightVolume") delete nextRecord[key];
+      continue;
+    }
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const merged = nextRecord[key];
+      if (merged && typeof merged === "object" && !Array.isArray(merged)) {
+        const mergedRecord = merged as Record<string, unknown>;
+        for (const [subKey, subValue] of Object.entries(value)) {
+          if (subValue === null) delete mergedRecord[subKey];
+        }
+      }
+    }
+  }
   if (next.systemState === "active") {
     if (!next.accountNumber) throw new Error("Select an account before enabling autonomy.");
-    if (next.includedIndices.length === 0 && next.additionalSymbols.length === 0) {
+    if ((next.includedIndices?.length ?? 0) === 0 && (next.additionalSymbols?.length ?? 0) === 0) {
       throw new Error("Select at least one base index or additional watchlist symbol before enabling autonomy.");
     }
   }
-  normalizeExclusivePolicyCaps(next, patch);
+  if (next.riskRules) normalizeExclusivePolicyCaps(next, patch);
   setPolicy(next, userId);
   audit(
     "mobile_policy_patch",
