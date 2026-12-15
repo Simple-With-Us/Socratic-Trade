@@ -5,6 +5,7 @@ struct GuardrailsView: View {
     @Environment(MobileStore.self) private var store
 
     @State private var fullPolicy: FullPolicy?
+    @State private var settingsDefinitions: SettingsDefinitions?
     @State private var loadError: String?
 
     var body: some View {
@@ -16,6 +17,13 @@ struct GuardrailsView: View {
                 extraPolicyCard(fullPolicy)
                 overnightCapCard(fullPolicy)
                 taxCard(fullPolicy.taxSettings, snapshot: snapshot)
+                if let settingsDefinitions {
+                    GenericSettingsGroups(
+                        definitions: settingsDefinitions,
+                        policy: fullPolicy,
+                        onReload: { Task { await loadFullPolicy() } }
+                    )
+                }
             }
             if let error = loadError {
                 InlineErrorBanner(
@@ -28,7 +36,10 @@ struct GuardrailsView: View {
         }
         .navigationTitle("Guardrails")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await loadFullPolicy() }
+        .task {
+            await loadFullPolicy()
+            await loadSettingsDefinitions()
+        }
     }
 
     @ViewBuilder
@@ -226,6 +237,13 @@ struct GuardrailsView: View {
         } catch {
             loadError = error.localizedDescription
         }
+    }
+
+    /// Definitions drive only the generic groups below the bespoke cards, so a
+    /// failure here must never break those cards — it swallows into nil and the
+    /// generic groups simply do not render.
+    private func loadSettingsDefinitions() async {
+        settingsDefinitions = try? await store.fetchSettingsDefinitions()
     }
 }
 

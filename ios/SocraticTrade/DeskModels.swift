@@ -451,6 +451,10 @@ struct FullPolicy: Decodable {
     let trailingStopPct: Double?
     let shortStopLossPct: Double?
     let taxSettings: PolicyTaxSettings?
+    /// The same payload as a generic document, for the settings-parity surface:
+    /// every field the definitions name, read by dot path with the set / cleared /
+    /// absent tri-state intact.  The typed fields above are unchanged.
+    let document: PolicyDocument
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -483,6 +487,10 @@ struct FullPolicy: Decodable {
         trailingStopPct = try riskRules?.decodeIfPresent(Double.self, forKey: .trailingStopPct)
         shortStopLossPct = try riskRules?.decodeIfPresent(Double.self, forKey: .shortStopLossPct)
         taxSettings = try values.decodeIfPresent(PolicyTaxSettings.self, forKey: .taxSettings)
+        // Re-decode the whole payload as a generic document.  Best-effort: a
+        // payload the typed fields accepted must never fail over the document,
+        // so an unreadable value leaves an empty document instead of throwing.
+        document = PolicyDocument(values: (try? [String: JSONValue](from: decoder)) ?? [:])
     }
 
     private enum RiskRulesCodingKeys: String, CodingKey {

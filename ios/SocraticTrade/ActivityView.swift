@@ -183,11 +183,15 @@ private func matchesAlertFilter(_ item: NotificationHistoryItem, filter: AlertCe
 }
 
 private struct AlertsCenterSection: View {
+    @Environment(MobileStore.self) private var store
+
     let snapshot: MobileSnapshot
     let markRead: ([String]) async -> Void
 
     @State private var filter: AlertCenterFilter = .attention
     @State private var ackingIds: Set<String> = []
+    @State private var mutes: [String: String] = [:]
+    @State private var mutingKeys: Set<String> = []
 
     private var activeAccountId: String? {
         snapshot.readiness.activeConnectedAccount?.id ?? snapshot.policy.connectedAccountId
@@ -224,8 +228,53 @@ private struct AlertsCenterSection: View {
                         acking: ackingIds.contains(item.id),
                         markRead: { await markOne(item) }
                     )
+                    muteRow(for: item)
                 }
             }
+        }
+        .task { await loadMutes() }
+    }
+
+    // MARK: - Condition mutes (/api/notifications/mute)
+
+    /// A mute silences one alert condition (type + account + title, the
+    /// server's condition key) in the Alert Center for 24 hours.  It changes
+    /// rendering only — detection, recording, and delivery are untouched.
+    @ViewBuilder
+    private func muteRow(for item: NotificationHistoryItem) -> some View {
+        let key = SettingsSurfacePayloads.alertConditionKey(
+            type: item.type,
+            connectedAccountId: item.connectedAccountId,
+            title: item.title
+        )
+        HStack(spacing: 8) {
+            if let until = mutes[key] {
+                Text("Muted until \(AppFormat.dateTime(until))")
+                    .font(.appCaption)
+                    .foregroundStyle(.secondary)
+                Button("Unmute") { Task { await setMute(key: key, mute: false) } }
+            } else {
+                Button("Mute for 24 Hours") { Task { await setMute(key: key, mute: true) } }
+            }
+            if mutingKeys.contains(key) { ProgressView() }
+        }
+        .font(.appCaption.weight(.semibold))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 4)
+        .disabled(mutingKeys.contains(key))
+    }
+
+    private func loadMutes() async {
+        if let response = try? await store.client.notificationMutes() {
+            mutes = response.mutes
+        }
+    }
+
+    private func setMute(key: String, mute: Bool) async {
+        mutingKeys.insert(key)
+        defer { mutingKeys.remove(key) }
+        if let response = try? await store.client.setNotificationMute(key: key, mute: mute) {
+            mutes = response.mutes
         }
     }
 

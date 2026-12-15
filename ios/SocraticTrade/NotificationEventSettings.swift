@@ -32,6 +32,11 @@ struct NotificationEventSettingsPage: View {
     @State private var errorMessage: String?
     @State private var confirmReload = false
     @State private var saved = false
+    @State private var webhookText = ""
+    @State private var webhookLoaded = false
+    @State private var webhookBusy = false
+    @State private var webhookSaved = false
+    @State private var webhookError: String?
 
     private var changes: [NotificationEventSettings.Change] {
         settings?.changes(for: selection) ?? []
@@ -70,10 +75,14 @@ struct NotificationEventSettingsPage: View {
             }
             if busy { ProgressView() }
             if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+            webhookSection
         }
         .navigationTitle("Event Notifications")
         .navigationBarTitleDisplayMode(.inline)
-        .task { if settings == nil { await load() } }
+        .task {
+            if settings == nil { await load() }
+            if !webhookLoaded { await loadWebhook() }
+        }
         .confirmationDialog("Discard unsaved changes?", isPresented: $confirmReload, titleVisibility: .visible) {
             Button("Discard and Reload", role: .destructive) { Task { await load() } }
             Button("Cancel", role: .cancel) {}
@@ -123,5 +132,68 @@ struct NotificationEventSettingsPage: View {
     private func apply(_ value: NotificationEventSettings) {
         settings = value
         selection = Set(value.events.filter(\.enabled).map(\.id))
+    }
+
+    // MARK: - Webhook URL
+
+    /// The delivery webhook lives in the policy's `notificationSettings`, not in
+    /// the event-selection payload above: it is read from the full policy and
+    /// written through the same `policy.patch` command the guardrail editors
+    /// use (the server accepts `webhookUrl` inside a `notificationSettings`
+    /// subset; an empty string clears it).
+    @ViewBuilder
+    private var webhookSection: some View {
+        Section {
+            TextField("https://example.com/hook", text: $webhookText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .disabled(webhookBusy)
+                .onChange(of: webhookText) { _, _ in webhookSaved = false }
+            Button("Set Webhook URL") { Task { await saveWebhook(webhookText) } }
+                .disabled(webhookBusy || webhookText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Clear Webhook URL", role: .destructive) { Task { await saveWebhook("") } }
+                .disabled(webhookBusy)
+            if webhookBusy { ProgressView() }
+            if webhookSaved { Label("Saved", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
+            if let webhookError { Text(webhookError).foregroundStyle(.red) }
+        } header: {
+            Text("Webhook URL")
+        } footer: {
+            Text("Alerts are also posted to this URL when one is set.  Leave it unset to deliver through the app channels only.")
+        }
+    }
+
+    @MainActor
+    private func loadWebhook() async {
+        do {
+            let policy = try await client.notificationWebhookPolicy()
+            webhookText = policy.notificationSettings?.webhookUrl ?? ""
+            webhookLoaded = true
+        } catch {
+            // The event toggles are the primary surface here; a failed webhook
+            // read leaves the field empty rather than blocking the page.
+            webhookError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func saveWebhook(_ rawValue: String) async {
+        guard !webhookBusy else { return }
+        let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        webhookBusy = true
+        webhookError = nil
+        defer { webhookBusy = false }
+        let ok = await store.submit(
+            PolicyTightening.commandType,
+            payload: ["patch": ["notificationSettings": ["webhookUrl": value]]],
+            operationID: PolicyTightening.operationID("webhookUrl")
+        )
+        if ok {
+            webhookText = value
+            webhookSaved = true
+        } else {
+            webhookError = store.error ?? "The webhook change was not accepted."
+        }
     }
 }
