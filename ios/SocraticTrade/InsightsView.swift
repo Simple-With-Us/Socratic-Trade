@@ -260,12 +260,12 @@ private struct IntelligenceLearningInbox: View {
             if let sharing {
                 Toggle("Include shared lessons", isOn: Binding(
                     get: { sharing.includeShared },
-                    set: { Task { await setSharing(includeShared: $0, contributeShared: nil) } }
+                    set: { newValue in Task { await setSharing(includeShared: newValue, contributeShared: nil) } }
                 ))
                 .font(.appSubheadline)
                 Toggle("Contribute my lessons", isOn: Binding(
                     get: { sharing.contributeShared },
-                    set: { Task { await setSharing(includeShared: nil, contributeShared: $0) } }
+                    set: { newValue in Task { await setSharing(includeShared: nil, contributeShared: newValue) } }
                 ))
                 .font(.appSubheadline)
             } else {
