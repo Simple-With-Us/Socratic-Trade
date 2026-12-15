@@ -1003,8 +1003,15 @@ function normalizePolicyPatch(raw: unknown): Partial<TradingPolicy> {
           next.webhookUrl = webhookUrl;
         }
       }
-      const enabledEvents = normalizeNotificationEvents(settings.enabledEvents);
-      if (enabledEvents) next.enabledEvents = enabledEvents;
+      if (settings.enabledEvents === null) {
+        // An explicit null clears the subscriptions: the clear application in
+        // applyPolicyPatch deletes the key from the merged settings and the
+        // default event set refills on read (the web's end state).
+        next.enabledEvents = null;
+      } else {
+        const enabledEvents = normalizeNotificationEvents(settings.enabledEvents);
+        if (enabledEvents) next.enabledEvents = enabledEvents;
+      }
       patch.notificationSettings = next as unknown as TradingPolicy["notificationSettings"];
     }
   }
