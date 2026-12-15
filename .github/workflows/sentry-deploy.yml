@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 # Serialize every reporter for this environment, including runs for newer SHAs.
 concurrency:
@@ -79,6 +80,7 @@ jobs:
       - name: Verify live revision and record Sentry deployment
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
           SENTRY_DEPLOY_SKIP_REASON: ${{ steps.latch.outputs.skip }}
         run: node scripts/sentry-report-deploy.mjs
