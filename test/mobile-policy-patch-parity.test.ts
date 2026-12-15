@@ -141,10 +141,10 @@ describe("policy.patch settings parity", () => {
     const { DEFAULT_POLICY } = await import("../src/lib/defaults");
     const userId = await seedUser({});
     const seeded = await runPatch(userId, {
-      patch: { notificationSettings: { enabledEvents: ["order_filled"] } }
+      patch: { notificationSettings: { enabledEvents: ["fill"] } }
     });
     expect(seeded.status).toBe("succeeded");
-    expect(getPolicy(userId).notificationSettings.enabledEvents).toEqual(["order_filled"]);
+    expect(getPolicy(userId).notificationSettings.enabledEvents).toEqual(["fill"]);
 
     const cleared = await runPatch(userId, {
       patch: { notificationSettings: { enabledEvents: null } }
