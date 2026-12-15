@@ -772,7 +772,10 @@ struct MobileAPIClient {
         return request
     }
 
-    private func get<T: Decodable>(_ path: String, retries: Int = 2, timeout: TimeInterval = 30) async throws -> T {
+    // Internal (not private) so the settings-parity extensions in
+    // SettingsDefinitions.swift can read through the same retrying helper
+    // fullPolicy() uses.
+    func get<T: Decodable>(_ path: String, retries: Int = 2, timeout: TimeInterval = 30) async throws -> T {
         var req = request(path: path)
         req.timeoutInterval = timeout
         do {
