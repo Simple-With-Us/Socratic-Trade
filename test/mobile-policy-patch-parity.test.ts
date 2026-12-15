@@ -9,10 +9,17 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+const originalDatabaseUrl = process.env.DATABASE_URL;
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-mobile-policy-parity-${randomUUID()}.db`)}`;
+});
+
+afterAll(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
 });
 
 async function seedUser(policy: Record<string, unknown>) {
@@ -127,6 +134,25 @@ describe("policy.patch settings parity", () => {
     const cleared = await runPatch(userId, { patch: { riskRules: { takeProfitTrimPct: null } } });
     expect(cleared.status).toBe("succeeded");
     expect(getPolicy(userId).riskRules.takeProfitTrimPct).toBe(DEFAULT_POLICY.riskRules.takeProfitTrimPct);
+  });
+
+  it("an explicit null clears notificationSettings.enabledEvents back to the default set", async () => {
+    const { getPolicy } = await import("../src/lib/db");
+    const { DEFAULT_POLICY } = await import("../src/lib/defaults");
+    const userId = await seedUser({});
+    const seeded = await runPatch(userId, {
+      patch: { notificationSettings: { enabledEvents: ["order_filled"] } }
+    });
+    expect(seeded.status).toBe("succeeded");
+    expect(getPolicy(userId).notificationSettings.enabledEvents).toEqual(["order_filled"]);
+
+    const cleared = await runPatch(userId, {
+      patch: { notificationSettings: { enabledEvents: null } }
+    });
+    expect(cleared.status).toBe("succeeded");
+    expect(getPolicy(userId).notificationSettings.enabledEvents).toEqual(
+      DEFAULT_POLICY.notificationSettings.enabledEvents
+    );
   });
 
   it("guards socraticOverrideMode with an expectedCurrent precondition: match applies, mismatch refuses", async () => {
