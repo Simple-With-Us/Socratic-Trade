@@ -2434,7 +2434,7 @@ export async function runStrategyOnce(
         const headlineItems: Array<{ symbol: string; text: string }> = [];
         for (const candidate of marketScan.topCandidates) {
           const sym = normalizeSymbol(candidate.symbol);
-          for (const headline of compactHeadlinesForPrompt(candidate.headlines)) {
+          for (const headline of compactHeadlinesForPrompt(candidate.headlines, HEADLINES_PER_CANDIDATE, HEADLINES_MAX_TOTAL_CHARS)) {
             headlineItems.push({ symbol: sym, text: headline });
           }
         }
