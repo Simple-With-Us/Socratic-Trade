@@ -17,6 +17,34 @@ const W = 640;
 const H = 140;
 const PAD = 6;
 
+type EquityDatum = { t: number; v: number };
+
+/** The chart's shared scale: data extent with the near-flat floor applied, plus
+ *  the two coordinate mappers. One definition so the memoized path strings and
+ *  the hover overlay can never drift apart. */
+function scaleFor(data: EquityDatum[]) {
+  const tMin = data[0].t;
+  const tMax = data[data.length - 1].t;
+  let vMin = data.reduce((min, d) => (d.v < min ? d.v : min), Infinity);
+  let vMax = data.reduce((max, d) => (d.v > max ? d.v : max), -Infinity);
+  // A near-flat curve (e.g. equity barely moved) would otherwise fill the whole
+  // vertical range with noise, making a trivial wiggle look like a big swing.
+  // Enforce a floor of ±1% around the data's own midpoint — real values are
+  // never altered, only how much vertical room the axis gives them.
+  const mean = data.reduce((sum, d) => sum + d.v, 0) / data.length;
+  const minSpan = (Math.abs(mean) || Math.abs(data[data.length - 1].v) || 1) * 0.01;
+  if (vMax - vMin < minSpan) {
+    const center = (vMax + vMin) / 2;
+    vMin = center - minSpan / 2;
+    vMax = center + minSpan / 2;
+  }
+  const vSpan = vMax - vMin || 1;
+  const tSpan = tMax - tMin || 1;
+  const x = (t: number) => PAD + ((t - tMin) / tSpan) * (W - PAD * 2);
+  const y = (v: number) => H - PAD - ((v - vMin) / vSpan) * (H - PAD * 2);
+  return { tMin, tMax, tSpan, vMin, vMax, vSpan, x, y };
+}
+
 export const EquityChart = memo(function EquityChart({ points, label }: { points: EquityCurvePoint[]; label: string }) {
   const data = useMemo(
     () =>
@@ -57,6 +85,29 @@ export const EquityChart = memo(function EquityChart({ points, label }: { points
     [data]
   );
 
+  // The path strings (curve, running-peak, and the drawdown shade between
+  // them) depend only on the DATA — rebuilding them on every mousemove made
+  // hover an O(n) string construction per pointer event (report 2026-12-16
+  // §5). Memoized on data + drawdown; hover state below never touches this.
+  const paths = useMemo(() => {
+    if (data.length < 2) return { path: "", peakPath: "", shadePath: "" };
+    const s = scaleFor(data);
+    const path = data.map((d, i) => `${i === 0 ? "M" : "L"}${s.x(d.t).toFixed(1)},${s.y(d.v).toFixed(1)}`).join(" ");
+    // W30 shading: the closed region between the running-peak polyline and the
+    // curve itself — exactly where the account sat below its visible-window
+    // high. Omitted entirely when the window never draws down.
+    const hasDrawdown = worstDrawdown !== null && worstDrawdown < -1e-9;
+    if (!hasDrawdown) return { path, peakPath: "", shadePath: "" };
+    const peakPath = drawdown
+      .map((p, i) => `${i === 0 ? "M" : "L"}${s.x(data[i].t).toFixed(1)},${s.y(p.peak).toFixed(1)}`)
+      .join(" ");
+    const shadePath = `${peakPath} ${data
+      .map((dt) => `L${s.x(dt.t).toFixed(1)},${s.y(dt.v).toFixed(1)}`)
+      .reverse()
+      .join(" ")} Z`;
+    return { path, peakPath, shadePath };
+  }, [data, drawdown, worstDrawdown]);
+
   if (data.length < 2) {
     return (
       <p className="py-4 text-[length:var(--con-fs-sm)] text-[color:var(--con-faint)]">
@@ -65,27 +116,7 @@ export const EquityChart = memo(function EquityChart({ points, label }: { points
     );
   }
 
-  const tMin = data[0].t;
-  const tMax = data[data.length - 1].t;
-  let vMin = data.reduce((min, d) => (d.v < min ? d.v : min), Infinity);
-  let vMax = data.reduce((max, d) => (d.v > max ? d.v : max), -Infinity);
-  // A near-flat curve (e.g. equity barely moved) would otherwise fill the whole
-  // vertical range with noise, making a trivial wiggle look like a big swing.
-  // Enforce a floor of ±0.5% around the data's own midpoint — real values are
-  // never altered, only how much vertical room the axis gives them.
-  const mean = data.reduce((sum, d) => sum + d.v, 0) / data.length;
-  const minSpan = (Math.abs(mean) || Math.abs(data[data.length - 1].v) || 1) * 0.01;
-  if (vMax - vMin < minSpan) {
-    const center = (vMax + vMin) / 2;
-    vMin = center - minSpan / 2;
-    vMax = center + minSpan / 2;
-  }
-  const vSpan = vMax - vMin || 1;
-  const tSpan = tMax - tMin || 1;
-
-  const x = (t: number) => PAD + ((t - tMin) / tSpan) * (W - PAD * 2);
-  const y = (v: number) => H - PAD - ((v - vMin) / vSpan) * (H - PAD * 2);
-  const path = data.map((d, i) => `${i === 0 ? "M" : "L"}${x(d.t).toFixed(1)},${y(d.v).toFixed(1)}`).join(" ");
+  const { x, y, tMin, tMax } = scaleFor(data);
   const rising = data[data.length - 1].v >= data[0].v;
   const stroke = rising ? "var(--con-pos)" : "var(--con-neg)";
   const sameDay = dayKey(new Date(tMin).toISOString()) === dayKey(new Date(tMax).toISOString());
@@ -95,17 +126,6 @@ export const EquityChart = memo(function EquityChart({ points, label }: { points
     sameDay
       ? new Date(timestamp).toLocaleTimeString([], { timeZone: "America/Chicago", hour: "numeric", minute: "2-digit" })
       : new Date(timestamp).toLocaleDateString(undefined, { timeZone: "America/Chicago" });
-
-  // W30 shading: the closed region between the running-peak polyline and the
-  // curve itself — exactly where the account sat below its visible-window
-  // high. Omitted entirely when the window never draws down.
-  const hasDrawdown = worstDrawdown !== null && worstDrawdown < -1e-9;
-  const peakPath = hasDrawdown
-    ? drawdown.map((p, i) => `${i === 0 ? "M" : "L"}${x(data[i].t).toFixed(1)},${y(p.peak).toFixed(1)}`).join(" ")
-    : "";
-  const shadePath = hasDrawdown
-    ? `${peakPath} ${data.map((dt) => `L${x(dt.t).toFixed(1)},${y(dt.v).toFixed(1)}`).reverse().join(" ")} Z`
-    : "";
 
   const safeHover = hover !== null && hover < data.length && hover < drawdown.length ? hover : null;
   const hoverPoint = safeHover === null ? null : data[safeHover];
@@ -125,10 +145,10 @@ export const EquityChart = memo(function EquityChart({ points, label }: { points
           onMouseMove={(e) => setHover(nearestIndex(e.clientX, e.currentTarget.getBoundingClientRect()))}
           onMouseLeave={() => setHover(null)}
         >
-          {hasDrawdown && (
-            <path d={shadePath} fill="var(--con-warn)" opacity="0.16" aria-hidden="true" />
+          {paths.shadePath && (
+            <path d={paths.shadePath} fill="var(--con-warn)" opacity="0.16" aria-hidden="true" />
           )}
-          <path d={path} fill="none" stroke={stroke} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
+          <path d={paths.path} fill="none" stroke={stroke} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
           {hoverPoint && (
             <>
               <line

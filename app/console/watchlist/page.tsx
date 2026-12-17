@@ -29,6 +29,11 @@ interface WatchlistData {
 }
 
 const POLL_MS = 30_000;
+/** A response slower than this backs the poll off (the dashboard-request
+ *  pattern): skip ticks for about as long as the slow response took, so a
+ *  wedged endpoint cannot stack overlapping requests. */
+const SLOW_REFRESH_MS = 8_000;
+const MAX_BACKOFF_MS = 30_000;
 
 async function readError(res: Response, fallback: string): Promise<string> {
   const body = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -63,35 +68,63 @@ function WatchlistPageInner() {
   const [alertNote, setAlertNote] = useState("");
   const alertFormRef = useRef<HTMLDivElement | null>(null);
 
-  const refresh = useCallback(async () => {
-    try {
-      const [wlRes, alRes] = await Promise.all([
-        fetch("/api/watchlist", { cache: "no-store" }),
-        fetch("/api/alerts", { cache: "no-store" })
-      ]);
-      if (!wlRes.ok) {
-        if (wlRes.status === 401) redirectToLogin();
-        throw new Error(await readError(wlRes, `Watchlist failed (${wlRes.status}).`));
-      }
-      if (!alRes.ok) {
-        if (alRes.status === 401) redirectToLogin();
-        throw new Error(await readError(alRes, `Alerts failed (${alRes.status}).`));
-      }
-      const wl = (await wlRes.json()) as WatchlistData;
-      const al = (await alRes.json()) as { alerts: PriceAlert[] };
-      setData({ items: wl.items ?? [], quotes: wl.quotes ?? {}, priceDelay: wl.priceDelay });
-      setAlerts(al.alerts ?? []);
-      setLoadError(null);
-    } catch (error) {
-      // Keep the last good data on screen; surface the staleness.
-      setLoadError(error instanceof Error ? error.message : "Could not refresh.");
+  // One refresh at a time (the dashboard-request pattern, report 2026-12-16
+  // §5): poll ticks skip while a request is in flight, and again for about as
+  // long as the previous response took when that response was slow. Mutation
+  // handlers pass { force: true } so a post-mutation refresh always runs its
+  // own request (waiting out any in-flight one first) instead of silently
+  // skipping.
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const skipPollsUntilRef = useRef(0);
+
+  const refresh = useCallback(async (opts?: { force?: boolean }) => {
+    const inFlightAtEntry: Promise<void> | null = inFlightRef.current;
+    if (inFlightAtEntry !== null) {
+      if (!opts?.force) return;
+      await inFlightAtEntry.catch(() => {});
+      // Another request may have started while waiting; let it finish instead of racing it.
+      if (inFlightRef.current !== null) return;
     }
+    const startedAt = Date.now();
+    const run = (async () => {
+      try {
+        const [wlRes, alRes] = await Promise.all([
+          fetch("/api/watchlist", { cache: "no-store" }),
+          fetch("/api/alerts", { cache: "no-store" })
+        ]);
+        if (!wlRes.ok) {
+          if (wlRes.status === 401) redirectToLogin();
+          throw new Error(await readError(wlRes, `Watchlist failed (${wlRes.status}).`));
+        }
+        if (!alRes.ok) {
+          if (alRes.status === 401) redirectToLogin();
+          throw new Error(await readError(alRes, `Alerts failed (${alRes.status}).`));
+        }
+        const wl = (await wlRes.json()) as WatchlistData;
+        const al = (await alRes.json()) as { alerts: PriceAlert[] };
+        setData({ items: wl.items ?? [], quotes: wl.quotes ?? {}, priceDelay: wl.priceDelay });
+        setAlerts(al.alerts ?? []);
+        setLoadError(null);
+      } catch (error) {
+        // Keep the last good data on screen; surface the staleness.
+        setLoadError(error instanceof Error ? error.message : "Could not refresh.");
+      } finally {
+        const elapsed = Date.now() - startedAt;
+        if (elapsed >= SLOW_REFRESH_MS) {
+          skipPollsUntilRef.current = Date.now() + Math.min(elapsed, MAX_BACKOFF_MS);
+        }
+        inFlightRef.current = null;
+      }
+    })();
+    inFlightRef.current = run;
+    return run;
   }, []);
 
   useEffect(() => {
     void refresh();
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (Date.now() < skipPollsUntilRef.current) return;
       void refresh();
     }, POLL_MS);
     const onVisible = () => {
@@ -120,7 +153,7 @@ function WatchlistPageInner() {
       }
       const item = (await res.json()) as WatchlistItem & { deduped?: boolean };
       setNewSymbol("");
-      await refresh();
+      await refresh({ force: true });
       sonnerToast("pos", item.deduped ? `${symbol} was already on the watchlist` : `${symbol} added`);
     } catch (error) {
       sonnerToast("neg", "Not added", error instanceof Error ? error.message : undefined);
@@ -137,7 +170,7 @@ function WatchlistPageInner() {
         if (res.status === 401) redirectToLogin();
         throw new Error(await readError(res, "Could not remove the symbol."));
       }
-      await refresh();
+      await refresh({ force: true });
       sonnerToast("info", `${symbol} removed`, "Its price alerts stay armed until you delete them below.");
     } catch (error) {
       sonnerToast("neg", "Not removed", error instanceof Error ? error.message : undefined);
@@ -166,7 +199,7 @@ function WatchlistPageInner() {
       }
       setAlertPrice("");
       setAlertNote("");
-      await refresh();
+      await refresh({ force: true });
       sonnerToast("pos", `Alert armed: ${symbol} ${alertOp === ">" ? "above" : "below"} ${fmtMoney(price)}`);
     } catch (error) {
       sonnerToast("neg", "Alert not created", error instanceof Error ? error.message : undefined);
@@ -183,7 +216,7 @@ function WatchlistPageInner() {
         if (res.status === 401) redirectToLogin();
         throw new Error(await readError(res, "Could not delete the alert."));
       }
-      await refresh();
+      await refresh({ force: true });
       sonnerToast("info", `Alert deleted for ${alert.symbol}`);
     } catch (error) {
       sonnerToast("neg", "Not deleted", error instanceof Error ? error.message : undefined);
@@ -221,7 +254,9 @@ function WatchlistPageInner() {
   const renderFirstLoadError = () => (
     <Empty>
       Could not load this page. {loadError}{" "}
-      <Btn size="sm" variant="primary" onClick={() => void refresh()}>
+      {/* An explicit Retry (like the post-mutation refreshes) must run its own
+          request, not silently skip while a poll is in flight. */}
+      <Btn size="sm" variant="primary" onClick={() => void refresh({ force: true })}>
         Retry
       </Btn>
     </Empty>

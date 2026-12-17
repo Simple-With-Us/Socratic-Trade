@@ -4,15 +4,16 @@
  *  from the snapshot (resting broker stop order, app-managed stop rule, or
  *  "—" when nothing protects). Money in tabular numerals; missing = "—". */
 
-import { memo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import Link from "next/link";
 import type { DashboardSnapshot, SymbolMeta } from "../../dashboard-types";
 import type { EquityPosition, OptionPosition } from "@/lib/types";
 import { deriveProtection, deriveUnmanagedShorts, grossExposure, grossExposureWeightPct, unmanagedShortNotice } from "../lib/derive";
-import { cx, fmtMoney, fmtPct, fmtQty, paperDelayNote, EM_DASH } from "../lib/format";
+import { cx, fmtMoney, fmtPct, fmtQty, paperDelayNote, EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { useIsDesktopConsole } from "../lib/use-media-query";
 import { Card, Dash, Empty, SignedText } from "../ui/primitives";
 import { SymbolButton } from "../ui/symbol-drilldown";
+import { sortRows, SortableTh, useTableSort, type TableSort } from "./table-sort";
 
 /** W31 / OD-11 filter chips: All / Long / Short over the open positions. */
 type PositionsSideFilter = "all" | "long" | "short";
@@ -49,6 +50,18 @@ interface PositionRowView {
   meta: SymbolMeta | undefined;
   exposure: ExposureCue;
 }
+
+/** Sort keys over the shared per-position view — one accessor set drives BOTH
+ *  layouts so the table and the phone cards can never disagree on order. */
+const POSITION_SORT_ACCESSORS: Record<string, (row: PositionRowView) => unknown> = {
+  symbol: (row) => row.p.symbol,
+  qty: (row) => row.p.quantity,
+  avgCost: (row) => row.p.averageCost,
+  value: (row) => row.p.marketValue,
+  weight: (row) => row.weightPct,
+  unrealized: (row) => row.unrealized,
+  protection: (row) => row.protection.label ?? undefined
+};
 
 /** One open-position row, rendered as the ≥lg table row or the <lg card (W20 /
  *  ST-4689).  Both call sites share this component, so the two layouts cannot drift
@@ -287,7 +300,19 @@ export const PositionsCard = memo(function PositionsCard({ snapshot }: { snapsho
   const isDesktop = useIsDesktopConsole();
   // W31 / OD-11: side filter over BOTH tables (stocks and option contracts).
   const [sideFilter, setSideFilter] = useState<PositionsSideFilter>("all");
-  const shownRows = rows.filter((r) => sideFilter === "all" || (sideFilter === "long" ? !r.short : r.short));
+  // Client-side column sort (the scan table's pattern, no column picker).
+  // Starts null — the snapshot's own order — and both layouts share the
+  // result, so table and phone cards stay in the same order.
+  const { sort, toggle } = useTableSort();
+  const shownRows = useMemo(
+    () =>
+      sortRows(
+        rows.filter((r) => sideFilter === "all" || (sideFilter === "long" ? !r.short : r.short)),
+        sort as TableSort,
+        POSITION_SORT_ACCESSORS
+      ),
+    [rows, sideFilter, sort]
+  );
   const shownOptions = (snapshot.options ?? []).filter((opt) => sideFilter === "all" || (sideFilter === "long" ? opt.quantity >= 0 : opt.quantity < 0));
 
   return (
@@ -339,13 +364,27 @@ export const PositionsCard = memo(function PositionsCard({ snapshot }: { snapsho
             <table className="con-table">
               <thead>
                 <tr>
-                  <th title="Ticker — click a symbol to open its price history and details.">Symbol</th>
-                  <th className="num" title="Shares held; negative means a short position.">Qty</th>
-                  <th className="num" title="Average price paid per share.">Avg cost</th>
-                  <th className="num" title="Current market value of the position.">Value</th>
-                  <th className="num" title="Share of gross exposure (absolute): this position's |market value| as a percent of the sum of |market value| across all open positions.  Direction is carried by the SHORT tag, so shorts never show a negative weight.">Weight</th>
-                  <th className="num" title="Market value minus cost basis — the gain or loss if you closed now.">Unrealized</th>
-                  <th title="What protects this position: a resting broker stop order, an app-managed stop rule, or nothing (—).">Protection</th>
+                  <SortableTh id="symbol" sort={sort} onToggle={toggle} title="Ticker — click a symbol to open its price history and details.">
+                    Symbol
+                  </SortableTh>
+                  <SortableTh id="qty" sort={sort} onToggle={toggle} className="num" title="Shares held; negative means a short position.">
+                    Qty
+                  </SortableTh>
+                  <SortableTh id="avgCost" sort={sort} onToggle={toggle} className="num" title="Average price paid per share.">
+                    Avg cost
+                  </SortableTh>
+                  <SortableTh id="value" sort={sort} onToggle={toggle} className="num" title="Current market value of the position.">
+                    Value
+                  </SortableTh>
+                  <SortableTh id="weight" sort={sort} onToggle={toggle} className="num" title={"Share of gross exposure (absolute): this position's |market value| as a percent of the sum of |market value| across all open positions." + SENTENCE_GAP + "Direction is carried by the SHORT tag, so shorts never show a negative weight."}>
+                    Weight
+                  </SortableTh>
+                  <SortableTh id="unrealized" sort={sort} onToggle={toggle} className="num" title="Market value minus cost basis — the gain or loss if you closed now.">
+                    Unrealized
+                  </SortableTh>
+                  <SortableTh id="protection" sort={sort} onToggle={toggle} title="What protects this position: a resting broker stop order, an app-managed stop rule, or nothing (—).">
+                    Protection
+                  </SortableTh>
                 </tr>
               </thead>
               <tbody>

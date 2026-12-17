@@ -28,7 +28,6 @@ import { cx, EM_DASH, fmtDay, fmtExact, fmtMoney, fmtMoneyWhole, fmtPct, fmtSign
 import { describeLastRun } from "./lib/last-run";
 import {
   decisionStatusLabel,
-  evidenceKindLabel,
   frameworkPriorityLabel,
   frameworkStatusLabel,
   frameworkSubsystemLabel,
@@ -44,8 +43,7 @@ import {
   deriveEvidenceRows,
   type EvidenceRow,
   type ProposalRowActionState,
-  safeTopCandidates,
-  toneFromSocratic
+  safeTopCandidates
 } from "./lib/evidence-rows";
 import { destinationLabel } from "./components/nav";
 import { Ago, Btn, Card, Chip, Dash, Meter, SignedText, Stat, Until } from "./ui/primitives";
@@ -676,20 +674,6 @@ function MarketAnalysisCard({ snapshot }: { snapshot: DashboardSnapshot }) {
   );
 }
 
-function deriveThesisHeadline(latest: StrategyDecision | undefined, proposal: TradeProposal | undefined, decision?: SocraticDecisionCase): string {
-  if (decision?.thesis) {
-    return `Market thesis: ${formatMarketThesis(decision.thesis, decision.symbol)}`;
-  }
-  if (proposal?.tradeThesisTag) {
-    return `Market thesis: ${formatMarketThesis(proposal.tradeThesisTag, proposal.symbol)}`;
-  }
-  if (latest?.status && /skipped/.test(latest.status)) {
-    return "Latest run was skipped before a decision — not a successful evaluation.";
-  }
-  if (latest?.summary) return "Latest run completed; Socratic Trade is holding its current posture.";
-  return "Waiting for the next market thesis.";
-}
-
 function ThesisNarrative({
   latest,
   proposal,
@@ -811,16 +795,6 @@ function ThesisNarrative({
   );
 }
 
-function formatMarketThesis(raw: string, symbol?: string | null): string {
-  const trimmed = raw.trim();
-  const symbolPrefix = symbol ? new RegExp(`^${symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[:\\-]\\s*`, "i") : null;
-  const withoutSymbol = symbolPrefix ? trimmed.replace(symbolPrefix, "") : trimmed;
-  return withoutSymbol
-    .replace(/[_-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .replace(/\b[a-z]/g, (char) => char.toUpperCase());
-}
-
 function decisionFromSocratic(decision: SocraticDecisionCase): DecisionRowData {
   const reasons = decision.policyDecision?.reasons ?? [];
   const rationale = decision.policyDecision?.socraticOverride?.applied
@@ -874,39 +848,6 @@ function decisionFromPending(pending: PendingProposal): DecisionRowData {
 }
 
 
-
-function deriveDissentRows(proposal: TradeProposal | undefined, latest: StrategyDecision | undefined, decision?: SocraticDecisionCase): EvidenceRow[] {
-  const rows: EvidenceRow[] = [];
-  if (decision?.dissent?.length) {
-    return decision.dissent.slice(0, 4).map((item) => ({
-      title: item.title,
-      meta: [evidenceKindLabel(item.kind), item.source].filter(Boolean).join(" · "),
-      body: item.summary,
-      tone: toneFromSocratic(item.tone)
-    }));
-  }
-  if (proposal?.redTeamVerdict?.available) {
-    rows.push({
-      title: "Red Team review",
-      meta: redTeamVerdictLabel(proposal.redTeamVerdict),
-      body: proposal.redTeamVerdict.reason,
-      tone: proposal.redTeamVerdict.rejected ? "neg" : "warn"
-    });
-  }
-  const reasons = latest?.proposals?.[0]?.reasons ?? [];
-  for (const reason of reasons.slice(0, 2)) {
-    rows.push({ title: "Policy note", meta: "gate output", body: reason, tone: "warn" });
-  }
-  if (rows.length === 0) {
-    rows.push({
-      title: "No dissent recorded",
-      meta: "current decision",
-      body: "No red-team, policy, or invalidation counterargument has been attached to the latest decision yet.",
-      tone: "accent"
-    });
-  }
-  return rows.slice(0, 3);
-}
 
 function deriveFrameworkRows(snapshot: DashboardSnapshot): EvidenceRow[] {
   const proposals = snapshot.socratic?.frameworkProposals ?? [];
@@ -1211,7 +1152,7 @@ function CoachNoteForm({ decision, refresh }: { decision?: SocraticDecisionCase;
           await refresh();
         } catch (error) {
           // The raw body can be a proxy error page; it is truncated to one line, and the
-          // whole thing stays on the title.%%The typed note survives, so Retry is a press away.
+          // whole thing stays on the title. The typed note survives, so Retry is a press away.
           setNoteFailed(true);
           setMessage(error instanceof Error ? error.message : "Could not save note.");
         } finally {
@@ -1246,5 +1187,3 @@ function CoachNoteForm({ decision, refresh }: { decision?: SocraticDecisionCase;
     </form>
   );
 }
-
-// PR trigger

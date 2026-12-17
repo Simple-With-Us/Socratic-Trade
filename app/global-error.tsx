@@ -79,7 +79,7 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
                   cursor: "pointer"
                 }}
               >
-                Try again
+                Try Again
               </button>
               <a
                 href="/console"
@@ -94,7 +94,7 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
                   textDecoration: "none"
                 }}
               >
-                Back to console
+                Back to Console
               </a>
             </div>
           </div>
