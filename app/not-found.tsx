@@ -7,9 +7,9 @@
 import { buttonClass } from "./ui/primitives";
 
 export default function NotFound() {
-  // A server component cannot call buttonClass, so the links are drawn with
-  // its class strings directly — the same contract access-denied-body.tsx
-  // documents.
+  // primitives.tsx is a shared module (no "use client"): its pure class
+  // builders are callable from this server component — same contract
+  // access-denied-body.tsx documents from the client side.
   return (
     <main className="grid min-h-screen place-items-center bg-bg px-6 text-center">
       <div className="max-w-md space-y-3">
