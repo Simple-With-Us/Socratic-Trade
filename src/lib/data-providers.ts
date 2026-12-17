@@ -14,6 +14,7 @@
 // rapidapi-quota.ts for the persisted daily-budget mechanism that keeps it safe.
 
 import { dataSourceFetch, resolveDataSourceProxy } from "./data-source-fetch";
+import { z } from "zod";
 import { enrichmentPlanForDeadline } from "./gather-budget";
 import { fromAlpacaSymbol, normalizeSymbol, toAlpacaSymbol } from "./money";
 import { providerObservationIso, selectObservedQuotePrice } from "./quote-observation";
@@ -3631,6 +3632,23 @@ function isCompletedEarningsRow(row: EarningsCalendarRow, now: number): boolean 
   return row.reportDateMs === todayMidnightUtc && typeof row.epsActual === "number";
 }
 
+/**
+ * Trust-boundary schema for one Finnhub `/calendar/earnings` row: every untrusted input is
+ * validated with a Zod schema at the trust boundary.  The numeric fields are nullish — a
+ * not-yet-reported row legitimately carries null actuals — and are read back through
+ * calendarNumber, so a null stays undefined exactly as before.
+ */
+const finnhubEarningsCalendarRowSchema = z.object({
+  symbol: z.string(),
+  date: z.string(),
+  epsEstimate: z.number().finite().nullish(),
+  epsActual: z.number().finite().nullish(),
+  revenueEstimate: z.number().finite().nullish(),
+  revenueActual: z.number().finite().nullish(),
+  quarter: z.number().finite().nullish(),
+  year: z.number().finite().nullish()
+});
+
 /** Extracts a finite number from an unknown wire value; anything else stays undefined. */
 function calendarNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -3720,10 +3738,11 @@ export function parseFinnhubEarningsCalendar(json: unknown, now: number = Date.n
   const bySymbol = new Map<string, EarningsCalendarEntry>();
   if (!looksLikeFinnhubEarningsCalendar(json)) return bySymbol;
   for (const row of json.earningsCalendar) {
-    if (!row || typeof row !== "object") continue;
-    const r = row as Record<string, unknown>;
-    const symbol = typeof r.symbol === "string" ? normalizeSymbol(r.symbol) : "";
-    const dateStr = typeof r.date === "string" ? r.date : "";
+    const rowParse = finnhubEarningsCalendarRowSchema.safeParse(row);
+    if (!rowParse.success) continue;
+    const r = rowParse.data;
+    const symbol = normalizeSymbol(r.symbol);
+    const dateStr = r.date;
     if (!symbol || !dateStr) continue;
     const ts = Date.parse(`${dateStr}T00:00:00Z`);
     if (!Number.isFinite(ts)) continue;
