@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   NasdaqQuoteEnrichmentProvider,
   clearEnrichmentCache,
@@ -9,6 +9,19 @@ import {
   parseRoicProfile,
   parseRoicRatios
 } from "../src/lib/data-providers";
+
+const ORIGINAL_TEST_ENV = {
+  DATABASE_URL: process.env.DATABASE_URL,
+  PROVIDER_RATE_LIMIT_DISABLED: process.env.PROVIDER_RATE_LIMIT_DISABLED,
+  API_CIRCUIT_BREAKER_DISABLED: process.env.API_CIRCUIT_BREAKER_DISABLED
+};
+
+afterAll(() => {
+  for (const [key, value] of Object.entries(ORIGINAL_TEST_ENV)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-nasdaq-quote-${randomUUID()}.db`)}`;
