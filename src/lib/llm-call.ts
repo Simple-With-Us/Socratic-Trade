@@ -18,6 +18,16 @@ import { openrouterRequestEnrichment } from "@jaywedgeworth22/congress-trading-s
 
 const CLASSIFIER_SOURCE_APP = "socratic-trade";
 
+/** A single OpenRouter identity across chat, strategy, embeddings and reranking. */
+export function openRouterAttributionHeaders(): Record<string, string> {
+  return {
+    "HTTP-Referer": "https://socratictrade.com",
+    "X-OpenRouter-Title": "Socratic-Trade",
+    "X-Title": "Socratic-Trade",
+    "X-OpenRouter-App-Visibility": "hidden"
+  };
+}
+
 /** Deploy environment tag for the OpenRouter `trace` object — same resolution as
  *  `usage-monitor-push.ts`'s `usageMonitorEnv()`, duplicated here (not imported) to keep this
  *  request-shaping module decoupled from the telemetry-push module. */
@@ -127,7 +137,10 @@ export function applyOpenRouterClassifierEnrichment(base: Record<string, unknown
     });
     if (enrichment.user !== undefined) base.user = enrichment.user;
     if (enrichment.session_id !== undefined) base.session_id = enrichment.session_id;
-    base.trace = enrichment.trace;
+    base.trace = {
+      ...enrichment.trace,
+      generation_name: taxonomy.feature ?? taxonomy.service
+    };
   } catch (err) {
     console.warn(
       "[llm-call] OpenRouter classifier enrichment failed; sending the request un-enriched:",
@@ -248,8 +261,7 @@ export function llmAuthHeaders(endpoint: Pick<LlmEndpoint, "provider" | "key">):
     return {
       "content-type": "application/json",
       authorization: `Bearer ${endpoint.key ?? ""}`,
-      "HTTP-Referer": "https://socratictrade.com",
-      "X-Title": "Socratic-Trade"
+      ...openRouterAttributionHeaders()
     };
   }
   return {

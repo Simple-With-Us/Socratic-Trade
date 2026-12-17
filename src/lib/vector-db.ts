@@ -37,7 +37,7 @@ import {
   pineconeWuExhaustedUntil,
   tripPineconeWuBreaker
 } from "./pinecone-wu-breaker";
-import { applyOpenRouterClassifierEnrichment } from "./llm-call";
+import { applyOpenRouterClassifierEnrichment, openRouterAttributionHeaders } from "./llm-call";
 import { logError, logWarn, recordEmbedFailure, recordRagRejection } from "./sentry-metrics";
 import { withGenAiSpan, withSentrySpan } from "./sentry-gen-ai";
 import { timeSync as timeSyncGuard, yieldEventLoop } from "./slow-sync-guard";
@@ -3286,8 +3286,7 @@ async function embedWithRetry(
             // OpenRouter attribution headers + classifier enrichment, matching the search-fusion.ts
             // OpenRouter embed path. Enrichment never breaks the call — see
             // applyOpenRouterClassifierEnrichment.
-            headers["HTTP-Referer"] = "https://socratictrade.com";
-            headers["X-Title"] = "Socratic-Trade";
+            Object.assign(headers, openRouterAttributionHeaders());
             applyOpenRouterClassifierEnrichment(body, { userId, service: "rag", feature: "embed" });
           }
           // Per-attempt abort from main (#4606).  The caller signal still wins, the timer is
@@ -3645,8 +3644,7 @@ export async function rerankMatches(
           // OpenRouter attribution headers + classifier enrichment for rerank, matching the
           // embed path above. Enrichment never breaks the call — see
           // applyOpenRouterClassifierEnrichment.
-          rerankHeaders["HTTP-Referer"] = "https://socratictrade.com";
-          rerankHeaders["X-Title"] = "Socratic-Trade";
+          Object.assign(rerankHeaders, openRouterAttributionHeaders());
           applyOpenRouterClassifierEnrichment(rerankBody, { userId, service: "rag", feature: "rerank" });
         }
         const maxAttempts = 3;
