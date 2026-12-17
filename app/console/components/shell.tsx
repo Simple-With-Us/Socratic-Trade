@@ -214,7 +214,11 @@ function ShellFrame({ children }: { children: ReactNode }) {
             aria-live="polite"
             className="pointer-events-none fixed inset-x-0 bottom-10 px-6 text-center text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]"
           >
-            Still loading — gathering dashboard state.  Hang tight.
+            {/* Owner two-space sentence gap, kept visible through the same
+                replace the run-state chip title uses — JSX would collapse the
+                ASCII spaces to one. */}
+            {"Still loading — gathering dashboard state.".replace(/ {2}/g, SENTENCE_GAP)}
+            {SENTENCE_GAP}Hang tight.
           </p>
         ) : null}
       </div>

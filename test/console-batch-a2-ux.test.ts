@@ -41,7 +41,10 @@ describe("Watchlist first-load failure (ST-4650 A2.4)", () => {
   it("shows the error with a Retry wired to refresh() instead of endless Loading", () => {
     expect(WATCHLIST).toMatch(/loadError\s*!==\s*null\s*&&\s*data\s*===\s*null\s*&&\s*alerts\s*===\s*null/);
     expect(WATCHLIST).toContain("Retry");
-    expect(WATCHLIST).toMatch(/onClick=\{\(\) => void refresh\(\)\}/);
+    // An explicit Retry must run its own request — the polling guard (report
+    // 2026-12-16) makes plain refresh() skip while a poll is in flight, so the
+    // retry passes { force: true } like every other caller-initiated refresh.
+    expect(WATCHLIST).toMatch(/onClick=\{\(\) => void refresh\(\{ force: true \}\)\}/);
     expect(WATCHLIST).toContain("refresh failing");
     expect(WATCHLIST).toContain("!firstLoadFailed");
   });
@@ -71,9 +74,10 @@ describe("Root error screens (ST-4650 A2.6)", () => {
     expect(GLOBAL_ERROR).not.toContain("error.message");
     expect(GLOBAL_ERROR).toContain("error.digest");
     expect(GLOBAL_ERROR).toContain("Something Went Wrong");
-    expect(GLOBAL_ERROR).toContain("Back to console");
+    // Button casing aligned with app/error.tsx (Title Case buttons).
+    expect(GLOBAL_ERROR).toContain("Back to Console");
     expect(GLOBAL_ERROR).toContain('href="/console"');
-    expect(GLOBAL_ERROR).toContain("Try again");
+    expect(GLOBAL_ERROR).toContain("Try Again");
   });
 });
 describe("Admin error boundary (ST-4724)", () => {

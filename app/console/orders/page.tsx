@@ -17,6 +17,7 @@ import { cx, fmtExact, fmtMoney, fmtPct, fmtQty, fmtSignedMoney, paperDelayNote,
 import { CONSOLE_PAGE_WIDTH } from "../lib/page-width";
 import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { Ago, Btn, Card, Chip, Dash, Empty, SignedText, type ChipTone } from "../ui/primitives";
+import { SortableTh, sortRows, useTableSort } from "../components/table-sort";
 import { OrderRowActions } from "./order-row-actions";
 import { SymbolButton } from "../ui/symbol-drilldown";
 import { CancelOrderSheet } from "./cancel-sheet";
@@ -31,6 +32,7 @@ import {
   fmtAge,
   fmtMinutes,
   isReplaceableType,
+  isWorkingOrderState,
   lastScanPrice,
   matchPosition,
   orderTypeLabel,
@@ -43,6 +45,26 @@ import {
 } from "./lib";
 
 const SIDE_LABEL: Record<string, string> = { buy: "BUY", sell: "SELL", short: "SHORT", cover: "COVER" };
+
+// Client-side column sort keys (the scan table's pattern, no column picker).
+// Deliberately derived from the row's own data only: the derived per-row
+// columns (last price, est. P/L) recompute inside the row component, so they
+// are not sortable here yet rather than duplicated.
+const OPEN_ORDER_SORT_ACCESSORS: Record<string, (row: OpenOrderRow) => unknown> = {
+  symbol: (row) => row.order.symbol,
+  limitStop: (row) => row.order.limitPrice ?? row.order.stopPrice ?? undefined,
+  age: (row) => row.ageMinutes
+};
+
+const HISTORY_SORT_ACCESSORS: Record<string, (order: EquityOrder) => unknown> = {
+  symbol: (order) => order.symbol,
+  size: (order) => order.quantity ?? undefined,
+  avgFill: (order) => order.averagePrice ?? undefined,
+  updated: (order) => {
+    const t = Date.parse(order.updatedAt ?? order.createdAt);
+    return Number.isFinite(t) ? t : undefined;
+  }
+};
 
 const SIDE_TITLE: Record<string, string> = {
   buy: "Buy — opens or adds to a long position.",
@@ -280,6 +302,19 @@ function OrdersPageInner() {
     [snapshot, nowMs]
   );
   const history = useMemo(() => (snapshot ? terminalOrders(snapshot.orders ?? [], 20) : []), [snapshot]);
+  // The history list caps at 20; the honest footer line names the full count
+  // when more finished orders exist (report 2026-12-16 §5).
+  const finishedTotal = useMemo(
+    () => (snapshot ? (snapshot.orders ?? []).filter((order) => !isWorkingOrderState(order.state)).length : 0),
+    [snapshot]
+  );
+  // Client-side column sort per table (starts null: the server's own order —
+  // stale-first open orders, newest-first history). Both layouts share the
+  // sorted arrays, and the deep-link lookups below run over the same members.
+  const { sort: openSort, toggle: toggleOpenSort } = useTableSort();
+  const { sort: historySort, toggle: toggleHistorySort } = useTableSort();
+  const sortedRows = useMemo(() => sortRows(rows, openSort, OPEN_ORDER_SORT_ACCESSORS), [rows, openSort]);
+  const sortedHistory = useMemo(() => sortRows(history, historySort, HISTORY_SORT_ACCESSORS), [history, historySort]);
   const focusedSymbol = readSymbolQuery(searchParams.get("symbol"));
   const firstFocusedOpenId = useMemo(() => {
     if (!focusedSymbol) return undefined;
@@ -381,32 +416,37 @@ function OrdersPageInner() {
               <table className="con-table">
                 <thead>
                   <tr>
-                    <th title="Ticker — click a symbol to open its price history and details.">Symbol</th>
+                    <SortableTh id="symbol" sort={openSort} onToggle={toggleOpenSort} title="Ticker — click a symbol to open its price history and details.">
+                      Symbol
+                    </SortableTh>
                     <th title="Order direction: buy, sell, short, or cover.">Side</th>
-                    <th title="Order type.  Limit and stop-limit orders can sit unfilled and go stale; market orders execute immediately.">
+                    <th title="Order type.  Limit and stop-limit orders can sit unfilled and go stale; market orders execute immediately.">
                       Type
                     </th>
-                    <th className="num" title="Order size as the broker holds it: share quantity, or an approximate dollar amount for notional orders.  Partial fills show how much already executed.">
+                    <th className="num" title="Order size as the broker holds it: share quantity, or an approximate dollar amount for notional orders.  Partial fills show how much already executed.">
                       Size
                     </th>
-                    <th className="num" title="Resting limit price and/or stop trigger price the broker holds for this order.  '—' when the broker reported neither (e.g. a market order).">
+                    <SortableTh id="limitStop" sort={openSort} onToggle={toggleOpenSort} className="num" title="Resting limit price and/or stop trigger price the broker holds for this order.  '—' when the broker reported neither (e.g. a market order).">
                       Limit / Stop
-                    </th>
-                    <th className="num" title="Latest price this app has for the symbol: this account's OWN held mark (from the same snapshot as the order) when the symbol is currently held, else the most recent market scan (can be minutes old), else the durable per-symbol store's last-known price (age-tagged; can be hours or days old).  '—' only when none is available.  Where the order has a limit price, the gap between this price and the limit is shown underneath.">
+                    </SortableTh>
+                    <th className="num" title="Latest price this app has for the symbol: this account's OWN held mark (from the same snapshot as the order) when the symbol is currently held, else the most recent market scan (can be minutes old), else the durable per-symbol store's last-known price (age-tagged; can be hours or days old).  '—' only when none is available.  Where the order has a limit price, the gap between this price and the limit is shown underneath.">
                       Last price
                     </th>
-                    <th title="Time-in-force: how long the order stays working.  DAY/GFD expires at market close; GTC rests until cancelled.">
+                    <th title="Time-in-force: how long the order stays working.  DAY/GFD expires at market close; GTC rests until cancelled.">
                       TIF
                     </th>
-                    <th
+                    <SortableTh
+                      id="age"
+                      sort={openSort}
+                      onToggle={toggleOpenSort}
                       title={
                         thresholdMinutes > 0
-                          ? `How long the order has been working.  Limit/stop-limit orders older than your ${thresholdMinutes}-minute policy threshold with an unfilled remainder are flagged stale.`
-                          : "How long the order has been working.  Stale-limit detection is disabled (policy stale threshold is 0)."
+                          ? `How long the order has been working.  Limit/stop-limit orders older than your ${thresholdMinutes}-minute policy threshold with an unfilled remainder are flagged stale.`
+                          : "How long the order has been working.  Stale-limit detection is disabled (policy stale threshold is 0)."
                       }
                     >
                       Age
-                    </th>
+                    </SortableTh>
                     <th title="The order's state as last reported by the broker.">Status</th>
                     <th className="num" title="Estimated realized P/L if this order's unfilled remainder closed right now at the last known price: only shown for orders that would REDUCE or CLOSE a held position (sell-of-long, cover-of-short, a bracket exit leg) — never for an order that opens or adds to a position.">
                       Est. P/L
@@ -417,7 +457,7 @@ function OrdersPageInner() {
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((row) => (
+                  {sortedRows.map((row) => (
                     <OpenOrderRow
                       layout="table"
                       key={row.order.id}
@@ -440,7 +480,7 @@ function OrdersPageInner() {
             )}
             {!isDesktop && (
             <div className="flex flex-col gap-2 px-2 pb-3 pt-2">
-              {rows.map((row) => (
+              {sortedRows.map((row) => (
                 <OpenOrderRow
                   layout="card"
                   key={row.order.id}
@@ -477,20 +517,26 @@ function OrdersPageInner() {
               <table className="con-table">
                 <thead>
                   <tr>
-                    <th title="Ticker — click a symbol to open its price history and details.">Symbol</th>
+                    <SortableTh id="symbol" sort={historySort} onToggle={toggleHistorySort} title="Ticker — click a symbol to open its price history and details.">
+                      Symbol
+                    </SortableTh>
                     <th title="Order direction: buy, sell, short, or cover.">Side</th>
                     <th title="Order type as placed.">Type</th>
-                    <th title="Time-in-force as placed.  DAY/GFD expires at market close; GTC rests until cancelled.">TIF</th>
-                    <th className="num" title="Order size: share quantity or approximate dollar amount.">Size</th>
-                    <th className="num" title="Average price the broker reports for the executed part; '—' when nothing executed.">
+                    <th title="Time-in-force as placed.  DAY/GFD expires at market close; GTC rests until cancelled.">TIF</th>
+                    <SortableTh id="size" sort={historySort} onToggle={toggleHistorySort} className="num" title="Order size: share quantity or approximate dollar amount.">
+                      Size
+                    </SortableTh>
+                    <SortableTh id="avgFill" sort={historySort} onToggle={toggleHistorySort} className="num" title="Average price the broker reports for the executed part; '—' when nothing executed.">
                       Avg fill
-                    </th>
+                    </SortableTh>
                     <th title="Final state the broker reported.">Status</th>
-                    <th title="When the broker last updated the order.">Updated</th>
+                    <SortableTh id="updated" sort={historySort} onToggle={toggleHistorySort} title="When the broker last updated the order.">
+                      Updated
+                    </SortableTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {history.map((order) => (
+                  {sortedHistory.map((order) => (
               <FinishedOrderRow
                 key={order.id}
                 order={order}
@@ -504,7 +550,7 @@ function OrdersPageInner() {
             )}
             {!isDesktop && (
             <div className="flex flex-col gap-2 px-2 pb-3 pt-2">
-              {history.map((order) => (
+              {sortedHistory.map((order) => (
                 <FinishedOrderRow
                   key={order.id}
                   order={order}
@@ -515,8 +561,12 @@ function OrdersPageInner() {
             </div>
             )}
             <p className="px-4 py-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
-              Latest {history.length} finished orders, straight from the broker&apos;s order list. The full story —
-              fills, runs, and alerts — lives on the Activity screen.
+              {/* One composed string so the sentence gap survives as one exact NBSP+space. */}
+              {(finishedTotal > history.length
+                ? `Showing the newest ${history.length} of ${finishedTotal} finished orders from the broker's order list.`
+                : "Straight from the broker's order list.") +
+                SENTENCE_GAP +
+                "The full story — fills, runs, and alerts — lives on the Activity screen."}
             </p>
           </>
         )}

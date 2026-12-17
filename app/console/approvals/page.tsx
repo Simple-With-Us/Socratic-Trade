@@ -251,13 +251,18 @@ function ApprovalsPageInner() {
     setBulkBusy("reject");
     let rejected = 0;
     let failed = 0;
+    // Per-symbol results, the same detail the bulk-approve batch reports: a
+    // bare failure count hides WHICH idea refused and why.
+    const failureDetails: string[] = [];
     try {
       for (const proposal of selected) {
         try {
           await rejectProposal(proposal.id);
           rejected += 1;
-        } catch {
+        } catch (error) {
           failed += 1;
+          const reason = error instanceof Error && error.message.trim() ? error.message.trim() : "rejection did not record";
+          failureDetails.push(`${proposal.proposal.symbol}: ${reason}`);
         }
       }
       await refresh();
@@ -265,7 +270,7 @@ function ApprovalsPageInner() {
       sonnerToast(
         failed > 0 ? "warn" : "info",
         `Rejected ${rejected} proposal${rejected === 1 ? "" : "s"}`,
-        failed > 0 ? `${failed} failed` : "The ideas keep being scored after you pass."
+        failed > 0 ? failureDetails.slice(0, 3).join(" · ") : "The ideas keep being scored after you pass."
       );
     } finally {
       setBulkBusy(null);
@@ -375,7 +380,7 @@ function ApprovalsPageInner() {
                   onChange={toggleVisible}
                   className="h-4 w-4 rounded border-[color:var(--con-line-strong)] bg-[color:var(--con-surface)]"
                 />
-                select visible
+                Select Visible
               </label>
               <Chip tone="muted">{selection.selectedCount} selected</Chip>
               {selection.liveCount > 0 && (
@@ -400,7 +405,7 @@ function ApprovalsPageInner() {
                         : "Approves selected proposals one by one through the existing server path."
                   }
                 >
-                  {bulkBusy === "approve" ? "Approving..." : `Approve Selected (${selection.approveCount})`}
+                  {bulkBusy === "approve" ? "Approving…" : `Approve Selected (${selection.approveCount})`}
                 </Btn>
                 <Btn
                   variant="dangerOutline"
@@ -415,7 +420,7 @@ function ApprovalsPageInner() {
                         : "Rejects each selected proposal through the existing server path.  Click once to arm, then again to confirm."
                   }
                 >
-                  {bulkBusy === "reject" ? "Rejecting..." : rejectArmedEffective ? `Reject ${selection.rejectCount}?${SENTENCE_GAP}Confirm` : `Reject Selected (${selection.rejectCount})`}
+                  {bulkBusy === "reject" ? "Rejecting…" : rejectArmedEffective ? `Reject ${selection.rejectCount}?${SENTENCE_GAP}Confirm` : `Reject Selected (${selection.rejectCount})`}
                 </Btn>
               </div>
             </div>
@@ -643,7 +648,7 @@ function BulkLiveApproveSheet({
           Cancel
         </Btn>
         <Btn variant="primary" disabled={!matches || busy || (live.length === 0 && !serverExpected)} onClick={submit}>
-          {busy ? "Approving..." : "Approve live batch"}
+          {busy ? "Approving…" : "Approve live batch"}
         </Btn>
       </div>
     </Sheet>
