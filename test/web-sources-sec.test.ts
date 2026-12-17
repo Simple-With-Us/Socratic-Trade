@@ -34,6 +34,10 @@ beforeEach(async () => {
   deleteInternalSetting("webSource:insider:dataset");
   deleteInternalSetting("webSource:insider:lastAttempt");
   deleteInternalSetting("webSource:congress:dataset");
+  // Quarterly bulk-ZIP markers (2026-12-17 cadence gate) must not leak between tests.
+  for (const quarter of ["2025q4", "2026q1", "2026q2", "2026q3", "2026q4"]) {
+    deleteInternalSetting(`webSource:insider:bulkLoaded:${quarter}`);
+  }
   delete process.env.WEB_SOURCE_INSIDER;
 });
 

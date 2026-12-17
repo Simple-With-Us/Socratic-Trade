@@ -301,21 +301,37 @@ export interface InsiderBulkLoad {
   filings: BulkInsiderFiling[];
   /** True only when the quarter that contains `now` downloaded.  A prior quarter is not coverage. */
   currentQuarterLoaded: boolean;
+  /** Quarter keys that actually downloaded during THIS call (for per-quarter markers). */
+  loadedQuarters: string[];
 }
 
-/** Download the quarters that cover the score window.  A missing ZIP leaves that quarter unloaded. */
-export async function fetchInsiderBulkFilings(now: number = Date.now(), windowDays = 90): Promise<InsiderBulkLoad> {
+/**
+ * Download the quarters that cover the score window.  A missing ZIP leaves that
+ * quarter unloaded.  `skipQuarterKeys` lets the caller enforce the natural
+ * quarterly cadence (a quarter ZIP re-downloaded on every daily insider refresh
+ * was the biggest avoidable request in the free-data budget); a skipped quarter
+ * contributes no filings in this call and is reported neither loaded nor failed.
+ */
+export async function fetchInsiderBulkFilings(
+  now: number = Date.now(),
+  windowDays = 90,
+  options?: { skipQuarterKeys?: readonly string[] }
+): Promise<InsiderBulkLoad> {
   const merged = new Map<string, BulkInsiderFiling>();
   const keys = insiderBulkQuarterKeys(now);
   const currentKey = keys[0];
+  const skip = new Set(options?.skipQuarterKeys ?? []);
   let currentQuarterLoaded = false;
+  const loadedQuarters: string[] = [];
   for (const key of keys) {
+    if (skip.has(key)) continue;
     const files = await downloadQuarter(key);
     if (!files) continue;
     if (key === currentKey) currentQuarterLoaded = true;
+    loadedQuarters.push(key);
     for (const filing of parseInsiderBulkTables(files, now, windowDays)) {
       merged.set(filing.accession, filing);
     }
   }
-  return { filings: [...merged.values()], currentQuarterLoaded };
+  return { filings: [...merged.values()], currentQuarterLoaded, loadedQuarters };
 }

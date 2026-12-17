@@ -247,6 +247,22 @@ export const SOURCE_SETTINGS_CATALOG: readonly SourceSettingSpec[] = [
     defaultValue: true
   },
   {
+    id: "WEB_SOURCE_FINRA_SHORT_INTEREST",
+    group: "web_sources",
+    label: "FINRA short interest",
+    description: "Bi-monthly consolidated short-interest file (market-wide).",
+    type: "boolean",
+    defaultValue: true
+  },
+  {
+    id: "WEB_SOURCE_NASDAQ_MEMBERSHIP",
+    group: "web_sources",
+    label: "Nasdaq membership",
+    description: "Daily NasdaqTrader listing-file membership and delisting markers.",
+    type: "boolean",
+    defaultValue: true
+  },
+  {
     id: "WEB_SOURCE_TECHNICAL",
     group: "web_sources",
     label: "Computed technicals",

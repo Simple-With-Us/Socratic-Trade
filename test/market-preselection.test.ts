@@ -26,7 +26,8 @@ vi.mock("../src/lib/data-providers", () => ({
 
 vi.mock("../src/lib/web-sources", () => ({
   getSymbolWebSignals: () => mocks.signals,
-  setTechnicalWatchlist: vi.fn()
+  setTechnicalWatchlist: vi.fn(),
+  planFinraShortInterestOverlay: () => ({ contributed: false })
 }));
 
 vi.mock("../src/lib/congress-share", () => ({ shareScanRefs: vi.fn() }));

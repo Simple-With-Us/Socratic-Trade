@@ -1,8 +1,8 @@
 import { shareScanRefs } from "./congress-share";
 import { congressLongScore, scoreCongressSignal } from "./congress-score";
-import { getEnrichmentProvider, type SymbolEnrichment } from "./data-providers";
+import { getEnrichmentProvider, shortInterestDisagreementThresholdPct, type SymbolEnrichment } from "./data-providers";
 import type { GroupedDailyBar } from "./market-signals/massive";
-import { getSymbolWebSignals, setTechnicalWatchlist } from "./web-sources";
+import { getSymbolWebSignals, planFinraShortInterestOverlay, setTechnicalWatchlist } from "./web-sources";
 import type { SymbolWebSignal } from "./web-sources";
 import { clearFundHoldingsCache, fetchBlackRockHoldingSymbols, isBlackRockHoldingUniverse } from "./fund-holdings";
 import { DEFAULT_SCORING_WEIGHTS } from "./defaults";
@@ -755,6 +755,28 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
         overlaySources.add("sec-edgar");
       }
       if (typeof sig.shortVolumeRatio === "number" && sig.shortVolumeRatio >= 55) overlaySources.add("finra");
+      // FINRA bi-monthly short interest (data-cascade item 6): free origin for
+      // shortPercentOfFloat gaps + an advisory disagreement read vs the primary. The
+      // decision (gap fill vs bulletin, settlement freshness, approximation labeling)
+      // lives in planFinraShortInterestOverlay; Massive stays the cascade's registered
+      // tie-breaker and the primary value is never overwritten by the approximation.
+      let shortPercentOfFloat = quote.shortPercentOfFloat;
+      const finraSiDecision = sig.shortInterest
+        ? planFinraShortInterestOverlay({
+            primaryShortPercentOfFloat: quote.shortPercentOfFloat,
+            primarySource: sources.shortPercentOfFloat,
+            sharesOutstanding: quote.sharesOutstanding,
+            signal: sig.shortInterest,
+            now: signalNow,
+            disagreementThresholdPp: shortInterestDisagreementThresholdPct()
+          })
+        : { contributed: false as const, fillPercent: undefined, bulletin: undefined };
+      if (finraSiDecision.fillPercent !== undefined) {
+        shortPercentOfFloat = finraSiDecision.fillPercent;
+        sources.shortPercentOfFloat = "finra-short-interest";
+      }
+      const finraSiBulletin = finraSiDecision.bulletin;
+      if (finraSiDecision.contributed) overlaySources.add("finra-short-interest");
       // Bar-based technical read (TradingView push or in-house computed). Feeds momentumScore.
       if (sig.technical) overlaySources.add(sig.technical.source);
       const rawCongressComposite = scoreCongressSignal(
@@ -773,6 +795,7 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
         preCongressScore: quote.preCongressScore ?? quote.score,
         senateTrades,
         insiderSentiment,
+        ...(finraSiDecision.fillPercent !== undefined ? { shortPercentOfFloat } : {}),
         technicalScore: sig.technical?.score ?? quote.technicalScore,
         technicalDirection: sig.technical?.direction ?? quote.technicalDirection,
         technicalSignals: sig.technical?.signals ?? quote.technicalSignals,
@@ -804,10 +827,11 @@ export const nasdaqDelayedProvider: MarketDataProvider = {
             }
           : {}),
         // MERGE (deduped) rather than replace — otherwise a disagreement bulletin already on the quote
-        // (e.g. the Yahoo-vs-FMP short-interest warning added in applyEnrichment) is silently dropped
+        // (e.g. the Yahoo-vs-Massive short-interest warning added in the cascade) is silently dropped
         // for any symbol that also has web-source (congress/insider/FINRA) bulletins.
-        evidenceBulletins: sig.bulletins.length > 0
-          ? Array.from(new Set([...(quote.evidenceBulletins ?? []), ...sig.bulletins]))
+        // finraSiBulletin carries the FINRA gap-fill / disagreement advisory (item 6).
+        evidenceBulletins: sig.bulletins.length > 0 || finraSiBulletin
+          ? Array.from(new Set([...(quote.evidenceBulletins ?? []), ...sig.bulletins, ...(finraSiBulletin ? [finraSiBulletin] : [])]))
           : quote.evidenceBulletins,
         sources
       };

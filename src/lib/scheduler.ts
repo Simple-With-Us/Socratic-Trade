@@ -13,6 +13,7 @@ import {
 } from "./congress-share";
 import { secXbrlEnrichmentEnabled } from "./data-providers";
 import { runSecCompanyFactsSweepIfDue } from "./web-sources/sec-companyfacts-sweep";
+import { fundamentalsBackfillEnabled, runFundamentalsBackfillIfDue } from "./fundamentals-backfill";
 import { runMarketScanFreshnessIfDue } from "./market-scan-freshness";
 import { runWeeklyMarketDigestRefreshIfDue } from "./weekly-market-digest";
 import { runHealthLaneReprobeIfDue } from "./health-lane-reprobe";
@@ -1278,6 +1279,18 @@ async function tickInner(signal?: AbortSignal): Promise<void> {
   if (secXbrlEnrichmentEnabled()) {
     void journalLane("sec-companyfacts-sweep", {}, () => runSecCompanyFactsSweepIfDue(Date.now())).catch((err) =>
       console.error("[scheduler] sec-companyfacts sweep error:", err)
+    );
+  }
+
+  // Nightly rolling fundamentals backfill (2026-12-17 data-cascade item 1): walks the
+  // demand-first universe inside the America/Chicago off-peak window, refetching Yahoo
+  // quoteSummary through the EXISTING shared Yahoo pacer and writing the durable
+  // symbol_field_latest store the scans already seed from. Nightly cap + resume cursor +
+  // freshness skip bound it (see src/lib/fundamentals-backfill.ts). Skipped while a
+  // strategy run is in flight — the trading path has priority over the backfill.
+  if (fundamentalsBackfillEnabled() && !hasInFlightStrategyWork()) {
+    void journalLane("fundamentals-backfill", {}, () => runFundamentalsBackfillIfDue(Date.now())).catch((err) =>
+      console.error("[scheduler] fundamentals backfill error:", err)
     );
   }
 

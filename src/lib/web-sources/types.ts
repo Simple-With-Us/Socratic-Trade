@@ -112,6 +112,12 @@ export interface SymbolWebSignal {
   insiderSentiment?: number;
   /** Latest daily short volume as % of total volume (FINRA). */
   shortVolumeRatio?: number;
+  /**
+   * Bi-monthly FINRA consolidated short-interest row (raw shares, no float math).
+   * The scan overlay derives an APPROXIMATE % of float (shares-outstanding
+   * denominator) only when the quote lacks a primary value, and labels it.
+   */
+  shortInterest?: import("./finra-short-interest").FinraShortInterestSignal;
   /** Bar-based technical read (TradingView push or in-house computed). */
   technical?: {
     score: number; // 0–100, 50 = neutral

@@ -66,10 +66,14 @@ describe("fetchCboeVolStats body-read budget (BD-06)", () => {
   });
 
   /** A 200 whose body stream never emits and errors only when the caller's signal aborts —
-   *  the fetch-level shape of a server that answers and then stalls. */
+   *  the fetch-level shape of a server that answers and then stalls. History CSV lanes
+   *  (added 2026-12-17) fail fast so this test stays about the QUOTE lane budget. */
   function stalledBodyFetch() {
-    return vi.fn((_url: string | URL | Request, init?: RequestInit) =>
-      new Promise<Response>((resolve) => {
+    return vi.fn((url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).includes("us_indices")) {
+        return Promise.resolve(new Response("csv down", { status: 503 }));
+      }
+      return new Promise<Response>((resolve) => {
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             init?.signal?.addEventListener(
@@ -80,8 +84,8 @@ describe("fetchCboeVolStats body-read budget (BD-06)", () => {
           }
         });
         resolve(new Response(body));
-      })
-    );
+      });
+    });
   }
 
   it("gives up on a stalled quote body at the lane budget instead of reading forever", async () => {
@@ -98,10 +102,12 @@ describe("fetchCboeVolStats body-read budget (BD-06)", () => {
     expect(settled).toBe(false); // still inside the 6s budget
     await vi.advanceTimersByTimeAsync(3_000);
     const stats = await pending;
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    // 3 quote lanes stall (budgeted) + 3 history CSV lanes fail fast (503).
+    expect(fetchMock).toHaveBeenCalledTimes(6);
     expect(stats.skew).toBeUndefined();
     expect(stats.vvix).toBeUndefined();
     expect(stats.vix9d).toBeUndefined();
     expect(stats.asOf).toBeUndefined();
+    expect(stats.history).toBeUndefined();
   });
 });

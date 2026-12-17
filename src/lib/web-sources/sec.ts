@@ -12,12 +12,12 @@
 // captures the latest filings and merges them into a rolling window, so over time
 // the dataset covers whichever symbols insiders actually traded — never fabricated.
 
-import { audit, getInternalSetting, listUsers, listWatchlistSymbols, setInternalSetting } from "../db";
+import { audit, deleteInternalSetting, getInternalSetting, listUsers, listWatchlistSymbols, setInternalSetting } from "../db";
 import { normalizeSymbol } from "../money";
 import { resolveSourceBool, resolveSourceNumber } from "../source-settings";
 import type { WebSourceRefreshResult } from "./types";
 import { retryBackoffMs } from "./congress";
-import { fetchInsiderBulkFilings, type BulkInsiderFiling } from "./insider-bulk";
+import { fetchInsiderBulkFilings, insiderBulkQuarterKeys, type BulkInsiderFiling } from "./insider-bulk";
 import { politeFetchText, runRateLimited, secUserAgent } from "./http";
 import { parseAndSaveForm4 } from "./sec-facts";
 import { loadTickerCikMap } from "./sec8k";
@@ -403,6 +403,53 @@ function bulkToFiling(row: BulkInsiderFiling): InsiderFiling {
   };
 }
 
+// ── Quarterly bulk-ZIP cadence (data-cascade item 11a) ───────────────────────
+// Each quarter ZIP is a fixed quarterly dataset. Before this gate, EVERY daily
+// insider refresh re-downloaded both quarterly ZIPs (tens of MB) for at most a
+// handful of changed rows — the XML delta below covers those. The PRIOR quarter
+// ZIP is complete/static: one load per quarter is final. The CURRENT quarter ZIP
+// is refreshed at most once per interval (default weekly; the quarterly rhythm
+// with a bounded refresh so mid-quarter submissions still land).
+
+const DEFAULT_BULK_REFRESH_MS = 7 * 24 * 60 * 60_000;
+
+export function insiderBulkRefreshMs(): number {
+  const v = Number(process.env.WEB_SOURCE_INSIDER_BULK_REFRESH_MS ?? DEFAULT_BULK_REFRESH_MS);
+  return Number.isFinite(v) && v > 0 ? v : DEFAULT_BULK_REFRESH_MS;
+}
+
+function bulkMarkerKey(quarterKey: string): string {
+  return `webSource:insider:bulkLoaded:${quarterKey}`;
+}
+
+/** Quarter keys whose ZIPs are fresh enough to skip re-downloading this refresh. */
+export function insiderBulkSkipQuarterKeys(now: number = Date.now()): string[] {
+  const [current, prior] = insiderBulkQuarterKeys(now);
+  const skip: string[] = [];
+  if (prior && getInternalSetting<string>(bulkMarkerKey(prior))) skip.push(prior);
+  if (current) {
+    const loadedAt = Date.parse(getInternalSetting<string>(bulkMarkerKey(current)) ?? "");
+    if (Number.isFinite(loadedAt) && now - loadedAt < insiderBulkRefreshMs()) skip.push(current);
+  }
+  return skip;
+}
+
+function stampBulkLoadedQuarters(quarters: readonly string[], now: number): void {
+  for (const key of quarters) setInternalSetting(bulkMarkerKey(key), new Date(now).toISOString());
+}
+
+/** Test helper: drop every per-quarter bulk marker. */
+export function resetInsiderBulkMarkersForTests(): void {
+  for (const key of insiderBulkQuarterKeys(Date.now())) {
+    deleteInternalSetting(bulkMarkerKey(key));
+  }
+  // Also the neighbor quarters (a test clock near a quarter boundary).
+  const now = Date.now();
+  for (const ms of [now + 100 * 24 * 60 * 60_000, now - 100 * 24 * 60 * 60_000]) {
+    for (const key of insiderBulkQuarterKeys(ms)) deleteInternalSetting(bulkMarkerKey(key));
+  }
+}
+
 async function scrapeForm4XmlDelta(now: number, bulkCovered: boolean): Promise<InsiderFiling[]> {
   const ua = secUserAgent();
   const cap = insiderXmlFilingCap();
@@ -484,9 +531,17 @@ async function scrapeRecentForm4s(now: number): Promise<InsiderFiling[]> {
   let bulk: InsiderFiling[] = [];
   let currentQuarterLoaded = false;
   try {
-    const loaded = await fetchInsiderBulkFilings(now, window);
+    // Natural quarterly cadence (data-cascade item 8/11): a quarter ZIP is a fixed
+    // quarterly dataset — the prior quarter is complete and static (load it once per
+    // quarter), the current quarter is re-downloaded at most once per refresh interval
+    // (default weekly) instead of on EVERY daily refresh. The daily XML delta below
+    // still covers the tail, and the rolling dataset keeps previously merged rows.
+    const skipKeys = insiderBulkSkipQuarterKeys(now);
+    const loaded = await fetchInsiderBulkFilings(now, window, { skipQuarterKeys: skipKeys });
+    stampBulkLoadedQuarters(loaded.loadedQuarters, now);
     bulk = loaded.filings.map(bulkToFiling);
-    currentQuarterLoaded = loaded.currentQuarterLoaded;
+    const currentKey = insiderBulkQuarterKeys(now)[0];
+    currentQuarterLoaded = loaded.currentQuarterLoaded || skipKeys.includes(currentKey);
   } catch {
     bulk = [];
   }

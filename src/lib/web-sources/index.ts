@@ -30,6 +30,19 @@ import {
   refreshFinra
 } from "./finra";
 import {
+  finraShortInterestTtlMs,
+  getFinraShortInterestDataset,
+  getFinraShortInterestSignals,
+  isFinraShortInterestRefreshDue,
+  refreshFinraShortInterest
+} from "./finra-short-interest";
+import {
+  getNasdaqMembershipDataset,
+  isNasdaqMembershipRefreshDue,
+  nasdaqMembershipTtlMs,
+  refreshNasdaqMembership
+} from "./nasdaq-membership";
+import {
   eightKTtlMs,
   getEightKDataset,
   getEightKSignals,
@@ -72,6 +85,21 @@ import {
 import type { SymbolWebSignal, WebSourceRefreshResult } from "./types";
 
 export type { CongressAnalytics, CongressSignal, CongressTrade, SymbolWebSignal, WebSourceRefreshResult } from "./types";
+export {
+  finraShortInterestTtlMs,
+  getFinraShortInterestDataset,
+  getFinraShortInterestSignals,
+  planFinraShortInterestOverlay,
+  refreshFinraShortInterest,
+  type FinraShortInterestSignal
+} from "./finra-short-interest";
+export {
+  getNasdaqMembershipDataset,
+  getRecentlyDelistedSymbols,
+  refreshNasdaqMembership,
+  type NasdaqDelistingMarker,
+  type NasdaqMembershipDataset
+} from "./nasdaq-membership";
 export { getCongressAnalyticsOverlay, refreshCongressAnalytics } from "./congress-analytics";
 export { getCongressDataset, getCongressSignals, refreshCongress } from "./congress";
 export { getInsiderDataset, getInsiderSignals, refreshInsider } from "./sec";
@@ -133,6 +161,16 @@ function arkEnabled(): boolean {
 /** Whether the FINRA short-volume connector is enabled (default on; Settings / WEB_SOURCE_FINRA=off). */
 function finraEnabled(): boolean {
   return resolveSourceBool("WEB_SOURCE_FINRA");
+}
+
+/** Bi-monthly FINRA consolidated short-interest connector (default on). */
+function finraShortInterestEnabled(): boolean {
+  return resolveSourceBool("WEB_SOURCE_FINRA_SHORT_INTEREST");
+}
+
+/** Daily NasdaqTrader membership/delisting connector (default on). */
+function nasdaqMembershipEnabled(): boolean {
+  return resolveSourceBool("WEB_SOURCE_NASDAQ_MEMBERSHIP");
 }
 
 /** Whether the SEC 8-K connector is enabled (default on; Settings / WEB_SOURCE_SEC8K=off). */
@@ -204,6 +242,23 @@ async function runDueRefreshes(now: number): Promise<WebSourceRefreshResult[]> {
       results.push(await refreshFinra(now));
     } catch (error) {
       results.push({ id: "finra", ok: false, recordCount: 0, sources: [], fetchedAt: "", warning: error instanceof Error ? error.message : "refresh threw" });
+    }
+  }
+  // Bi-monthly FINRA consolidated short-interest (item 6): the free origin for
+  // shortPercentOfFloat gaps; Massive stays the cascade's registered tie-breaker.
+  if (finraShortInterestEnabled() && isFinraShortInterestRefreshDue(now)) {
+    try {
+      results.push(await refreshFinraShortInterest(now));
+    } catch (error) {
+      results.push({ id: "finra-short-interest", ok: false, recordCount: 0, sources: [], fetchedAt: "", warning: error instanceof Error ? error.message : "refresh threw" });
+    }
+  }
+  // Daily NasdaqTrader listing-file membership + delisting markers (item 9/11).
+  if (nasdaqMembershipEnabled() && isNasdaqMembershipRefreshDue(now)) {
+    try {
+      results.push(await refreshNasdaqMembership(now));
+    } catch (error) {
+      results.push({ id: "nasdaq-membership", ok: false, recordCount: 0, sources: [], fetchedAt: "", warning: error instanceof Error ? error.message : "refresh threw" });
     }
   }
   if (eightKEnabled() && isEightKRefreshDue(now)) {
@@ -323,6 +378,14 @@ export function getSymbolWebSignals(symbols: string[], now: number = Date.now())
     entry.shortVolumeRatio = signal.shortVolumeRatio;
     if (signal.bulletin) entry.bulletins.push(signal.bulletin);
   }
+  // Bi-monthly FINRA short interest: raw rows only here; the market.ts overlay does the
+  // % of-float approximation + gap fill + disagreement bulletins where the quote lives.
+  const shortInterest = finraShortInterestEnabled() ? getFinraShortInterestSignals(symbols, now) : {};
+  for (const [symbol, signal] of Object.entries(shortInterest)) {
+    const entry = (out[symbol] ??= { bulletins: [] });
+    entry.shortInterest = signal;
+    if (signal.bulletin) entry.bulletins.push(signal.bulletin);
+  }
   const eightK = eightKEnabled() ? getEightKSignals(symbols, now) : {};
   for (const [symbol, signal] of Object.entries(eightK)) {
     const entry = (out[symbol] ??= { bulletins: [] });
@@ -359,6 +422,8 @@ export function getWebSourcesStatus(): {
   congress: { enabled: boolean; fetchedAt?: string; recordCount: number; sources: string[]; due: boolean; ttlMs: number };
   insider: { enabled: boolean; fetchedAt?: string; recordCount: number; sources: string[]; due: boolean; ttlMs: number };
   finra: { enabled: boolean; fetchedAt?: string; recordCount: number; sources: string[]; due: boolean; ttlMs: number; asOf?: string };
+  finraShortInterest: { enabled: boolean; fetchedAt?: string; recordCount: number; sources: string[]; due: boolean; ttlMs: number; settlementDate?: string };
+  nasdaqMembership: { enabled: boolean; fetchedAt?: string; recordCount: number; sources: string[]; due: boolean; ttlMs: number; delistedMarkers: number };
   sec8k: { enabled: boolean; fetchedAt?: string; recordCount: number; sources: string[]; due: boolean; ttlMs: number };
   earningsTranscripts: FmpTranscriptStatus;
   technical: { enabled: boolean; source: "tradingview" | "computed"; fetchedAt?: string; recordCount: number; due: boolean; ttlMs: number; secretConfigured: boolean };
@@ -368,6 +433,8 @@ export function getWebSourcesStatus(): {
   const congress = getCongressDataset();
   const insider = getInsiderDataset();
   const finra = getFinraDataset();
+  const finraShortInterestDs = getFinraShortInterestDataset();
+  const nasdaqMembershipDs = getNasdaqMembershipDataset();
   const sec8k = getEightKDataset();
   const thirteenF = getThirteenFDataset();
   const ark = getArkDataset();
@@ -396,6 +463,24 @@ export function getWebSourcesStatus(): {
       due: isFinraRefreshDue(),
       ttlMs: finraTtlMs(),
       asOf: finra?.asOf
+    },
+    finraShortInterest: {
+      enabled: finraShortInterestEnabled(),
+      fetchedAt: finraShortInterestDs?.fetchedAt,
+      recordCount: finraShortInterestDs?.recordCount ?? 0,
+      sources: finraShortInterestDs ? ["finra-short-interest"] : [],
+      due: isFinraShortInterestRefreshDue(),
+      ttlMs: finraShortInterestTtlMs(),
+      settlementDate: finraShortInterestDs?.settlementDate
+    },
+    nasdaqMembership: {
+      enabled: nasdaqMembershipEnabled(),
+      fetchedAt: nasdaqMembershipDs?.fetchedAt,
+      recordCount: nasdaqMembershipDs?.recordCount ?? 0,
+      sources: nasdaqMembershipDs ? ["nasdaqtrader"] : [],
+      due: isNasdaqMembershipRefreshDue(),
+      ttlMs: nasdaqMembershipTtlMs(),
+      delistedMarkers: nasdaqMembershipDs?.delisted?.length ?? 0
     },
     sec8k: {
       enabled: eightKEnabled(),
