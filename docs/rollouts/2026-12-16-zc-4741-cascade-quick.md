@@ -2,7 +2,7 @@
 
 ## 1. Context & Objective
 
-The ST-4741 campaign implements section 3 of the December 2026 app-wide improvement report (`/mnt/fleet-extra/apps/lanes/Socratic-Trade/zc-improvement-report/docs/reports/2026-12-16-app-improvement-report.md`).  This lane takes the "cascade quick items" — the week-1 S items, report items 2, 3, 4, 5, 9 and 12 — under the campaign constraints: one key per provider, no new keys, no new spend, free/keyless growth only, embed and Qdrant budgets untouched, pacer/quota machinery intact.  A previous worker was interrupted mid-task and left item 2 uncommitted in this lane (data-providers.ts, market.ts, types.ts); this lane verified that direction, finished it, and completed the remaining items.  Everything here is free-data recovery or request reduction; no provider gains a second call path and no quota/pacer wiring changes shape.
+The ST-4741 campaign implements section 3 of the December 2026 app-wide improvement report (`<report-path>`).  This lane takes the "cascade quick items" — the week-1 S items, report items 2, 3, 4, 5, 9 and 12 — under the campaign constraints: one key per provider, no new keys, no new spend, free/keyless growth only, embed and Qdrant budgets untouched, pacer/quota machinery intact.  A previous worker was interrupted mid-task and left item 2 uncommitted in this lane (data-providers.ts, market.ts, types.ts); this lane verified that direction, finished it, and completed the remaining items.  Everything here is free-data recovery or request reduction; no provider gains a second call path and no quota/pacer wiring changes shape.
 
 ## 2. Changes Made
 
