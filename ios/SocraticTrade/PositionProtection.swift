@@ -129,7 +129,6 @@ enum PositionProtection {
         guard let plan = stopPlan, let style = plan.style, !style.isEmpty, style != "default" else {
             return baseInfo
         }
-        let isShort = position.quantity < 0
         let planLabel = planLabels[style] ?? style
         // Only a REAL, independently-verified resting broker stop survives a "none" plan: every
         // enforcement layer deliberately suppresses its own stop for this symbol once "none" is
