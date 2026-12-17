@@ -194,6 +194,10 @@ export function insertNotificationEvent(input: {
   webhookUrl?: string;
   payload: unknown;
   error?: string;
+  /** ST-4741 (migration 117): the repeat-dedup fingerprint, persisted at insert so the dedup
+   *  lookup is an indexed seek instead of JSON.parsing up to 200 delivered payloads per send.
+   *  NULL (callers that don't compute one) simply never matches the fingerprint lookup. */
+  fingerprint?: string;
 }): NotificationEvent {
   const userId = input.userId ?? "local";
   const event: NotificationEvent = {
@@ -208,8 +212,8 @@ export function insertNotificationEvent(input: {
     connectedAccountId: input.connectedAccountId
   };
   getDb()
-    .prepare("INSERT INTO notification_events (id, user_id, connected_account_id, created_at, type, title, status, webhook_url, payload, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .run(event.id, userId, input.connectedAccountId ?? null, event.createdAt, event.type, event.title, event.status, event.webhookUrl ?? null, JSON.stringify(event.payload), event.error ?? null);
+    .prepare("INSERT INTO notification_events (id, user_id, connected_account_id, created_at, type, title, status, webhook_url, payload, error, fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(event.id, userId, input.connectedAccountId ?? null, event.createdAt, event.type, event.title, event.status, event.webhookUrl ?? null, JSON.stringify(event.payload), event.error ?? null, input.fingerprint ?? null);
 
   // Repeat-dedup for run_failed: a recurring, still-unresolved condition (e.g. a broken model config
   // that fails every run cycle) would otherwise write a fresh Attention row forever. When this new

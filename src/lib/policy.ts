@@ -1212,13 +1212,20 @@ function projectedSectorExposurePct(
   notional: number
 ): { sector: string; projectedPct: number; cap: number } | undefined {
   const symbol = normalizeSymbol(proposal.symbol);
-  const sector = sectorForSymbol(symbol, context.positions, context.marketScan);
+  // ST-4741 (report 2.9): the filter below used to resolve EVERY position's sector with its own
+  // imported_securities_ref query once position.sector and the market scan missed — one query per
+  // held position per proposal evaluation on the money-path pre-trade gate. One IN(...) prefetch
+  // covers the proposal symbol plus every held symbol up front; sectorForSymbol consults the map
+  // instead of re-querying, keeping the identical resolution order (position.sector, market scan,
+  // then this table).
+  const sectorPrefetch = sectorPrefetchForSymbols([symbol, ...context.positions.map((position) => normalizeSymbol(position.symbol))]);
+  const sector = sectorForSymbol(symbol, context.positions, context.marketScan, sectorPrefetch);
   if (!sector) return undefined;
   const cap = sectorCapFor(context.policy, sector);
   if (cap === undefined) return undefined;
 
   const currentValue = context.positions
-    .filter((position) => sectorForSymbol(normalizeSymbol(position.symbol), context.positions, context.marketScan) === sector)
+    .filter((position) => sectorForSymbol(normalizeSymbol(position.symbol), context.positions, context.marketScan, sectorPrefetch) === sector)
     .reduce((sum, position) => sum + Math.abs(position.marketValue), 0);
   
   const isOpening = proposal.side === "buy" || proposal.side === "short";
@@ -1300,7 +1307,29 @@ function riskRuleReason(proposal: TradeProposal, context: PolicyContext): string
   return undefined;
 }
 
-function sectorForSymbol(symbol: string, positions: EquityPosition[], marketScan?: MarketScan): string | undefined {
+/** ST-4741 (report 2.9): batched sector lookup for projectedSectorExposurePct — one
+ *  imported_securities_ref query for every symbol the sector-cap gate will resolve, instead of one
+ *  per-position query. Same table and predicate as sectorForSymbol's per-symbol fallback, so the
+ *  map holds exactly the rows that lookup would have returned. Empty on any DB error (tests,
+ *  uninitialized DB) — sectorForSymbol then degrades to its old per-symbol path. */
+function sectorPrefetchForSymbols(symbols: string[]): Map<string, string> {
+  const unique = [...new Set(symbols.filter((s) => typeof s === "string" && s.length > 0))];
+  if (unique.length === 0) return new Map();
+  try {
+    // Stay under SQLite's legacy host-parameter ceiling; real portfolios are far below this.
+    const batch = unique.slice(0, 900);
+    const placeholders = batch.map(() => "?").join(", ");
+    const rows = getDb()
+      .prepare(`SELECT ticker, sector FROM imported_securities_ref WHERE ticker IN (${placeholders}) AND sector IS NOT NULL`)
+      .all(...batch) as Array<{ ticker: string; sector: string }>;
+    return new Map(rows.map((row) => [row.ticker, row.sector]));
+  } catch {
+    // DB query error or database not initialized (e.g. during tests)
+    return new Map();
+  }
+}
+
+function sectorForSymbol(symbol: string, positions: EquityPosition[], marketScan?: MarketScan, sectorPrefetch?: Map<string, string>): string | undefined {
   const positionSector = positions.find((position) => normalizeSymbol(position.symbol) === symbol)?.sector;
   if (positionSector) return positionSector;
 
@@ -1309,7 +1338,11 @@ function sectorForSymbol(symbol: string, positions: EquityPosition[], marketScan
     if (scanSector) return scanSector;
   }
 
-  // Fallback: query the local SQLite imported_securities_ref table
+  // Fallback: the local SQLite imported_securities_ref table. With a prefetch map (the
+  // sector-cap gate), the map WAS loaded from this same table for this exact symbol list, so a
+  // map miss is a table miss and the per-symbol query is skipped entirely.
+  if (sectorPrefetch) return sectorPrefetch.get(symbol);
+
   try {
     const row = getDb()
       .prepare("SELECT sector FROM imported_securities_ref WHERE ticker = ?")

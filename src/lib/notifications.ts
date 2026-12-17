@@ -1,6 +1,7 @@
 import { audit, getNotifyPrefs, getPolicy, insertNotificationEvent, getDb, reserveOptionAlert, releaseOptionAlertReservation } from "./db";
 import { notify, type NotifyDispatchDeps } from "./notify";
 import { validateWebhookUrl, type HostResolver } from "./egress-guard";
+import { logError } from "./sentry-metrics";
 import type { NotificationEvent, NotificationEventType, NotifyChannelId, NotifyChannelResult, TradingPolicy, OptionPosition } from "./types";
 
 type Fetcher = typeof fetch;
@@ -216,7 +217,13 @@ export function repeatNotificationFingerprint(input: {
 
 /** True when an IDENTICAL situation already produced a DELIVERED notification within the window.
  *  Only status='sent' rows dedupe — a skipped/failed delivery must not suppress the next attempt
- *  (same rule as the option-alert dedupe). Read-only, never throws. */
+ *  (same rule as the option-alert dedupe). Read-only, never throws.
+ *
+ *  ST-4741 (migration 117): rows written since the fingerprint column carry the fingerprint at
+ *  insert, so their dedupe is ONE indexed seek (idx_notification_events_user_fingerprint). Rows
+ *  predating the column keep fingerprint NULL; they fall back to the old bounded re-derivation
+ *  scan (same LIMIT 200), whose created_at cutoff shrinks the legacy set to zero as the cooldown
+ *  windows pass — no backfill needed, and the fallback disappears on its own. */
 function recentRepeatNotificationSent(
   userId: string,
   connectedAccountId: string,
@@ -225,11 +232,22 @@ function recentRepeatNotificationSent(
 ): boolean {
   try {
     const cutoff = new Date(Date.now() - cooldownMs).toISOString();
-    const rows = getDb()
+    const db = getDb();
+    const fingerprintHit = db
+      .prepare(
+        `SELECT 1 FROM notification_events
+         WHERE user_id = ? AND COALESCE(connected_account_id, '') = ?
+           AND fingerprint = ? AND created_at > ? AND status = 'sent'
+         LIMIT 1`
+      )
+      .get(userId, connectedAccountId, fingerprint, cutoff);
+    if (fingerprintHit) return true;
+
+    const rows = db
       .prepare(
         `SELECT type, title, payload FROM notification_events
          WHERE user_id = ? AND COALESCE(connected_account_id, '') = ?
-           AND created_at > ? AND status = 'sent'
+           AND fingerprint IS NULL AND created_at > ? AND status = 'sent'
          ORDER BY rowid DESC LIMIT 200`
       )
       .all(userId, connectedAccountId, cutoff) as Array<{
@@ -412,6 +430,29 @@ export async function sendNotification(
     connectedAccountId
   );
   return event;
+}
+
+/** ST-4741 (report 2.2): fire-and-forget delivery for callers whose durable state is already
+ *  committed and whose control flow does not read the delivery result — the executeProposal /
+ *  autonomous-lane mutation-lease callbacks. sendNotification awaits APNs plus a legacy webhook
+ *  POST with a 5s timeout; awaiting it inside the account-mutation lease serialized every
+ *  protective lane for that account for seconds on one slow webhook. The returned promise is
+ *  still tracked (never an unhandled rejection): a delivery failure is logged to Sentry with the
+ *  caller's context and does not touch the already-committed durable state. */
+export function sendNotificationFireAndForget(
+  input: { type: NotificationEventType; title: string; payload: unknown },
+  options: SendNotificationOptions = {},
+  context?: Record<string, unknown>
+): void {
+  void sendNotification(input, options).catch((error) => {
+    logError("notification.send", {
+      event: "notification_delivery_failed",
+      type: input.type,
+      title: input.title,
+      ...(context ?? {}),
+      error: error instanceof Error ? error.message : String(error)
+    });
+  });
 }
 
 /** Exercise policy.notificationSettings.webhookUrl (Discord embeds / legacy JSON). Used by Send test. */
@@ -894,6 +935,12 @@ function record(
   connectedAccountId?: string
 ): NotificationEvent {
   const isSkippedInApp = DIRECT_NOTIFY_SKIP_SET.has(input.type);
+  // ST-4741 (migration 117): persist the repeat-dedup fingerprint at insert so the next send's
+  // dedupe is an indexed seek. Only dedup-eligible types carry one; other rows keep NULL and are
+  // simply never matched by the fingerprint lookup.
+  const fingerprint = REPEAT_NOTIFICATION_DEDUP_TYPES.has(input.type)
+    ? repeatNotificationFingerprint(input) ?? undefined
+    : undefined;
   const event: NotificationEvent = isSkippedInApp
     ? {
         id: crypto.randomUUID(),
@@ -914,7 +961,8 @@ function record(
         status,
         webhookUrl: webhookUrl ? maskWebhookUrl(webhookUrl) : undefined,
         payload: input.payload,
-        error
+        error,
+        fingerprint
       });
 
   audit("notification", event, userId, connectedAccountId);

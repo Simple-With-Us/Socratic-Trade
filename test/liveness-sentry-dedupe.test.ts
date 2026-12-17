@@ -23,7 +23,10 @@ vi.mock("@sentry/nextjs", () => ({
 }));
 
 const notifyMock = vi.hoisted(() => ({ sendNotification: vi.fn(async () => {}) }));
-vi.mock("../src/lib/notifications", () => ({ sendNotification: notifyMock.sendNotification }));
+vi.mock("../src/lib/notifications", () => ({
+  sendNotification: notifyMock.sendNotification,
+  sendNotificationFireAndForget: (...args: Parameters<typeof notifyMock.sendNotification>) => { void Promise.resolve(notifyMock.sendNotification(...args)).catch(() => {}); }
+}));
 
 const priorDatabaseUrl = process.env.DATABASE_URL;
 const priorSentryDsn = process.env.SENTRY_DSN;

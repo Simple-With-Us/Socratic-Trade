@@ -111,7 +111,7 @@ describe("runMigrations — versioned schema migrations", () => {
     // One concrete head expectation: a merge that drops or renumbers a migration must fail here.
     // 113 = main's 109 (audit_events_user_index) followed by ST-4692's 110-113; 114-116 are
     // ST-4728's fill-events and proposal provenance indexes.
-    expect(latestMigrationVersion()).toBe(116);
+    expect(latestMigrationVersion()).toBe(120);
     expect(getSchemaVersion(db)).toBe(latestMigrationVersion());
 
     upsertConnectedAccount({

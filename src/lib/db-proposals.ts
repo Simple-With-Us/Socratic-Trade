@@ -94,6 +94,37 @@ function deriveProposalSymbol(parsedProposal: unknown): string | undefined {
   return raw ? normalizeSymbol(raw) : undefined;
 }
 
+/** ST-4741 (migration 118): the side column the daily-cap SQL aggregates read. Same derivation
+ *  shape as the dedicated symbol column — extracted off the pre-JSON.stringify proposal object at
+ *  insert. Only the four OrderSide values stamp; anything else keeps the column NULL so the
+ *  reader's JSON fallback still owns the row. */
+function deriveProposalSide(parsedProposal: unknown): string | undefined {
+  const side = (parsedProposal as { side?: unknown } | null | undefined)?.side;
+  return side === "buy" || side === "sell" || side === "short" || side === "cover" ? side : undefined;
+}
+
+/** ST-4741 (migration 119): red-team verdict columns the dashboard aggregates read in SQL.
+ *  `available` stamps only JSON booleans (0/1) — the exact values the JS reader accepted under
+ *  `typeof verdict.available === "boolean"`. failureKind/model are stored verbatim; the reader
+ *  keeps the empty->'unavailable' fallback and canonicalModelId normalization. */
+function deriveRedTeamVerdictColumns(parsedProposal: unknown): {
+  redTeamAvailable?: 0 | 1;
+  redTeamFailureKind?: string;
+  redTeamModel?: string;
+} {
+  const verdict = (parsedProposal as { redTeamVerdict?: unknown } | null | undefined)?.redTeamVerdict;
+  if (!verdict || typeof verdict !== "object") return {};
+  const available = (verdict as { available?: unknown }).available;
+  if (typeof available !== "boolean") return {};
+  const failureKind = (verdict as { failureKind?: unknown }).failureKind;
+  const model = (verdict as { model?: unknown }).model;
+  return {
+    redTeamAvailable: available ? 1 : 0,
+    redTeamFailureKind: nonEmptyString(failureKind),
+    redTeamModel: nonEmptyString(model)
+  };
+}
+
 function parseJson<T>(value: string | null | undefined, fallback: T): T {
   if (!value) return fallback;
   try {
@@ -596,9 +627,15 @@ export function claimProposalForExecution(
         if (createdFallbackCase) throw rollbackLostFallbackClaim;
         return { claimed: false, decisionId: undefined };
       }
+      // ST-4741 (migrations 118/119): when the claim persists an execution-time proposal blob
+      // (broker-minimum bump, approval-time reprice), the derived cap/red-team columns follow
+      // the same COALESCE-keep contract as the blob itself — NULL params leave the prior stamp
+      // in place, matching how this statement treats every other derived column.
+      const claimedSide = opts.proposal ? deriveProposalSide(opts.proposal) ?? null : null;
+      const claimedRedTeam = opts.proposal ? deriveRedTeamVerdictColumns(opts.proposal) : {};
       const info = database
         .prepare(
-          "UPDATE trade_proposals SET status = ?, review = COALESCE(?, review), estimated_notional = COALESCE(?, estimated_notional), ref_id = COALESCE(?, ref_id), execution_mode = COALESCE(?, execution_mode), proposal = COALESCE(?, proposal), decision = COALESCE(?, decision), placed_at = CASE WHEN ? IN ('placed', 'filled', 'paper', 'placing') THEN COALESCE(placed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ELSE placed_at END WHERE id = ? AND user_id = ? AND status = 'proposed' AND EXISTS (SELECT 1 FROM socratic_decisions sd WHERE sd.user_id = trade_proposals.user_id AND (sd.id = trade_proposals.id OR sd.proposal_id = trade_proposals.id) AND sd.status = 'proposed')"
+          "UPDATE trade_proposals SET status = ?, review = COALESCE(?, review), estimated_notional = COALESCE(?, estimated_notional), ref_id = COALESCE(?, ref_id), execution_mode = COALESCE(?, execution_mode), proposal = COALESCE(?, proposal), decision = COALESCE(?, decision), side = COALESCE(?, side), red_team_available = COALESCE(?, red_team_available), red_team_failure_kind = COALESCE(?, red_team_failure_kind), red_team_model = COALESCE(?, red_team_model), placed_at = CASE WHEN ? IN ('placed', 'filled', 'paper', 'placing') THEN COALESCE(placed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ELSE placed_at END WHERE id = ? AND user_id = ? AND status = 'proposed' AND EXISTS (SELECT 1 FROM socratic_decisions sd WHERE sd.user_id = trade_proposals.user_id AND (sd.id = trade_proposals.id OR sd.proposal_id = trade_proposals.id) AND sd.status = 'proposed')"
         )
         .run(
           toStatus,
@@ -608,6 +645,10 @@ export function claimProposalForExecution(
           opts.executionMode ?? null,
           opts.proposal ? JSON.stringify(opts.proposal) : null,
           opts.decision ? JSON.stringify(opts.decision) : null,
+          claimedSide,
+          claimedRedTeam.redTeamAvailable ?? null,
+          claimedRedTeam.redTeamFailureKind ?? null,
+          claimedRedTeam.redTeamModel ?? null,
           toStatus,
           id,
           userId
@@ -685,15 +726,26 @@ export function updatePendingProposalReprice(
 ): boolean {
   const database = getDb();
   const result = database.transaction(() => {
+    // ST-4741 (migrations 118/119): the blob is fully replaced here, so the derived cap/red-team
+    // columns re-stamp from the NEW blob (retryProposalRedTeam attaches a fresh redTeamVerdict
+    // through exactly this path — insert-time stamping alone would leave the dashboard's SQL
+    // red-team aggregate stale). Unconditional, not COALESCE: a verdict/side absent from the new
+    // blob must not survive from the old one.
+    const side = deriveProposalSide(input.proposal);
+    const redTeam = deriveRedTeamVerdictColumns(input.proposal);
     const info = database
       .prepare(
-        "UPDATE trade_proposals SET proposal = ?, estimated_notional = COALESCE(?, estimated_notional), review = COALESCE(?, review), decision = COALESCE(?, decision) WHERE id = ? AND user_id = ? AND status = 'proposed'"
+        "UPDATE trade_proposals SET proposal = ?, estimated_notional = COALESCE(?, estimated_notional), review = COALESCE(?, review), decision = COALESCE(?, decision), side = ?, red_team_available = ?, red_team_failure_kind = ?, red_team_model = ? WHERE id = ? AND user_id = ? AND status = 'proposed'"
       )
       .run(
         JSON.stringify(input.proposal),
         input.estimatedNotional ?? null,
         input.review ? JSON.stringify(input.review) : null,
         input.decision ? JSON.stringify(input.decision) : null,
+        side ?? null,
+        redTeam.redTeamAvailable ?? null,
+        redTeam.redTeamFailureKind ?? null,
+        redTeam.redTeamModel ?? null,
         id,
         userId
       );
@@ -752,30 +804,37 @@ export interface RedTeamCriticFailureStats {
 
 export function getRedTeamCriticFailureStats(userId: string = "local", windowDays = 30): RedTeamCriticFailureStats {
   const sinceIso = new Date(Date.now() - windowDays * 24 * 3600_000).toISOString();
+  // ST-4741 (migration 119): the verdict fields are persisted columns (red_team_available 0/1,
+  // red_team_failure_kind, red_team_model), so the 30-day window aggregates in one grouped SQL
+  // scan instead of JSON.parsing every proposal payload inside the dashboard snapshot compute.
+  // The GROUP BY kind expression applies the same empty->'unavailable' fallback the JS reader
+  // used. Only the failure rows (small, bounded by the window) reach the JS canonicalModelId
+  // normalization, keeping the byAttribution/topFailure derivation identical to before.
   const rows = getDb()
-    .prepare("SELECT proposal FROM trade_proposals WHERE user_id = ? AND created_at >= ?")
-    .all(userId, sinceIso) as Array<{ proposal: string }>;
+    .prepare(
+      `SELECT red_team_available AS available,
+              COALESCE(NULLIF(red_team_failure_kind, ''), 'unavailable') AS kind,
+              red_team_model AS model,
+              COUNT(*) AS n
+       FROM trade_proposals
+       WHERE user_id = ? AND created_at >= ? AND red_team_available IN (0, 1)
+       GROUP BY red_team_available, COALESCE(NULLIF(red_team_failure_kind, ''), 'unavailable'), red_team_model`
+    )
+    .all(userId, sinceIso) as Array<{ available: 0 | 1; kind: string; model: string | null; n: number }>;
   let reviews = 0;
   let failures = 0;
   const byKind: Record<string, number> = {};
   const byAttribution = new Map<string, { model?: string; kind: string; count: number }>();
   for (const row of rows) {
-    let verdict: { available?: boolean; failureKind?: string; model?: string } | undefined;
-    try {
-      verdict = (JSON.parse(row.proposal) as { redTeamVerdict?: typeof verdict }).redTeamVerdict;
-    } catch {
-      continue;
-    }
-    if (!verdict || typeof verdict !== "object" || typeof verdict.available !== "boolean") continue;
-    reviews += 1;
-    if (verdict.available) continue;
-    failures += 1;
-    const kind = typeof verdict.failureKind === "string" && verdict.failureKind ? verdict.failureKind : "unavailable";
-    byKind[kind] = (byKind[kind] ?? 0) + 1;
-    const model = typeof verdict.model === "string" && verdict.model.trim() ? canonicalModelId(verdict.model) || undefined : undefined;
-    const attributionKey = `${model ?? ""}|${kind}`;
-    const entry = byAttribution.get(attributionKey) ?? { model, kind, count: 0 };
-    entry.count += 1;
+    const n = Number(row.n) || 0;
+    reviews += n;
+    if (row.available !== 0) continue;
+    failures += n;
+    byKind[row.kind] = (byKind[row.kind] ?? 0) + n;
+    const model = typeof row.model === "string" && row.model.trim() ? canonicalModelId(row.model) || undefined : undefined;
+    const attributionKey = `${model ?? ""}|${row.kind}`;
+    const entry = byAttribution.get(attributionKey) ?? { model, kind: row.kind, count: 0 };
+    entry.count += n;
     byAttribution.set(attributionKey, entry);
   }
   let topFailure: RedTeamCriticFailureStats["topFailure"];
@@ -850,11 +909,13 @@ export function insertProposal(input: {
   // NULL forever while the same data sits unread inside the `proposal` blob.
   const { tradeThesisTag: derivedThesisTag, entryMarketRegime: derivedRegime } = proposalTagFallbacks(input.proposal);
   const symbol = deriveProposalSymbol(input.proposal);
+  const side = deriveProposalSide(input.proposal);
+  const redTeam = deriveRedTeamVerdictColumns(input.proposal);
   auditMalformedDecisionChain(input.id, input.proposal, input.userId ?? "local");
 
   getDb()
     .prepare(
-      "INSERT INTO trade_proposals (id, user_id, run_id, account_number, created_at, proposal, decision, review, estimated_notional, ref_id, order_id, status, trade_thesis_tag, entry_market_regime, execution_mode, prompt_version, symbol) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      "INSERT INTO trade_proposals (id, user_id, run_id, account_number, created_at, proposal, decision, review, estimated_notional, ref_id, order_id, status, trade_thesis_tag, entry_market_regime, execution_mode, prompt_version, symbol, side, red_team_available, red_team_failure_kind, red_team_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .run(
       input.id,
@@ -873,7 +934,11 @@ export function insertProposal(input: {
       input.entryMarketRegime ?? derivedRegime ?? null,
       input.executionMode ?? null,
       input.promptVersion ?? null,
-      symbol ?? null
+      symbol ?? null,
+      side ?? null,
+      redTeam.redTeamAvailable ?? null,
+      redTeam.redTeamFailureKind ?? null,
+      redTeam.redTeamModel ?? null
     );
 }
 

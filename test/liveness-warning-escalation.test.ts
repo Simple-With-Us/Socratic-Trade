@@ -12,7 +12,10 @@ import { mkdtempSync } from "node:fs";
 import { beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 
 const notifyMock = vi.hoisted(() => ({ sendNotification: vi.fn(async () => {}) }));
-vi.mock("../src/lib/notifications", () => ({ sendNotification: notifyMock.sendNotification }));
+vi.mock("../src/lib/notifications", () => ({
+  sendNotification: notifyMock.sendNotification,
+  sendNotificationFireAndForget: (...args: Parameters<typeof notifyMock.sendNotification>) => { void Promise.resolve(notifyMock.sendNotification(...args)).catch(() => {}); }
+}));
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(mkdtempSync(join(tmpdir(), "liveness-escalation-")), "app.db")}`;

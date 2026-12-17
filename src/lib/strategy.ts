@@ -119,7 +119,7 @@ import { dynamicIndexUniversesForPolicy } from "./index-universes";
 import { normalizeSymbol } from "./money";
 import { freshPlacementBlockReason } from "./system-state-placement-guard";
 import { OrderValidationError } from "./types";
-import { sendNotification } from "./notifications";
+import { sendNotification, sendNotificationFireAndForget } from "./notifications";
 import { notify } from "./notify";
 import { planFundingSells } from "./sell-to-fund";
 import { hasBrokerReportedFill, hasBrokerReportedPricedFill, isRejectedOrCanceledState, isBracketOrderClass, isLiveExitOrder } from "./broker-side";
@@ -5198,9 +5198,10 @@ export async function runStrategyOnce(
               );
               results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [accountQuestionnaireReason] });
               if (shouldAlertAccountActionRequired(userId, policy.accountNumber)) {
-                await sendNotification(
+                sendNotificationFireAndForget(
                   { type: "run_failed", title: `${policy.accountNumber} needs your action on Robinhood`, payload: { runId, proposalId, refId, reason: accountQuestionnaireReason, error: message, reconcile: "account_action_required" } },
-                  { policy, userId }
+                  { policy, userId },
+                  { proposalId, runId, path: "autonomous" }
                 );
               }
               lockGuard.assertOwned();
@@ -5225,13 +5226,14 @@ export async function runStrategyOnce(
               );
               results.push({ id: proposalId, proposal: normalizedProposal, status: "blocked", reasons: [belowMinimumReason] });
               if (shouldAlertBrokerMinimumOrderBlock(userId, policy.accountNumber, sym)) {
-                await sendNotification(
+                sendNotificationFireAndForget(
                   {
                     type: "block",
                     title: `${normalizedProposal.side.charAt(0).toUpperCase() + normalizedProposal.side.slice(1)} ${sym} skipped (below broker minimum)`,
                     payload: { runId, proposalId, decision: blockedDecision, review, proposal: normalizedProposal }
                   },
-                  { policy, userId }
+                  { policy, userId },
+                  { proposalId, runId, path: "autonomous" }
                 );
               }
               lockGuard.assertOwned();
@@ -5270,9 +5272,10 @@ export async function runStrategyOnce(
               updateProposalStatus(proposalId, "not_placed", undefined, review, review.estimatedNotional, userId, undefined, message);
               audit("order_not_placed_position_unverified", { runId, proposalId, refId, symbol: sym, side: normalizedProposal.side, error: message }, userId, connectedAccountId);
               results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [message] });
-              await sendNotification(
+              sendNotificationFireAndForget(
                 { type: "run_failed", title: `${sym} order not placed — position unverified (safe to retry)`, payload: { runId, proposalId, refId, error: message, reconcile: "not_placed" } },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, runId, path: "autonomous" }
               );
               lockGuard.assertOwned();
               return { done: "continue" } as const;
@@ -5289,13 +5292,14 @@ export async function runStrategyOnce(
                 connectedAccountId
               );
               results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [message] });
-              await sendNotification(
+              sendNotificationFireAndForget(
                 {
                   type: "run_failed",
                   title: retryableExitStopReleaseTitle(sym, placeError.code),
                   payload: { runId, proposalId, refId, error: message, code: placeError.code, reconcile: "not_placed" }
                 },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, runId, path: "autonomous" }
               );
               lockGuard.assertOwned();
               return { done: "continue" } as const;
@@ -5315,9 +5319,10 @@ export async function runStrategyOnce(
                 connectedAccountId
               );
               results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [note] });
-              await sendNotification(
+              sendNotificationFireAndForget(
                 { type: "run_failed", title: `${sym} order not placed — safe to retry`, payload: { runId, proposalId, refId, error: message, reconcile: "not_placed" } },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, runId, path: "autonomous" }
               );
               lockGuard.assertOwned();
               return { done: "continue" } as const;
@@ -5333,9 +5338,10 @@ export async function runStrategyOnce(
                 audit("order_blocked_live_preflight", { runId, proposalId, symbol: sym, side: normalizedProposal.side, reason: message }, userId, connectedAccountId);
               }
               results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [message] });
-              await sendNotification(
+              sendNotificationFireAndForget(
                 { type: "run_failed", title: `${sym} order ${status.replace(/_/g, " ")}`, payload: { runId, proposalId, refId, reason: message, reconcile: status } },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, runId, path: "autonomous" }
               );
               lockGuard.assertOwned();
               return { done: "continue" } as const;
@@ -5357,9 +5363,10 @@ export async function runStrategyOnce(
               updateProposalStatus(proposalId, "not_placed", undefined, review, review.estimatedNotional, userId, undefined, note);
               audit("order_not_placed_lease_lost", { runId, proposalId, refId, symbol: sym, side: normalizedProposal.side, error: message }, userId, connectedAccountId);
               results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [note] });
-              await sendNotification(
+              sendNotificationFireAndForget(
                 { type: "run_failed", title: `${sym} order not placed — mutation lease lost (safe to retry)`, payload: { runId, proposalId, refId, error: message, reconcile: "lease_lost" } },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, runId, path: "autonomous" }
               );
               return { done: "continue" } as const;
             }
@@ -5395,9 +5402,10 @@ export async function runStrategyOnce(
               audit("order_placement_recovered_inline", { runId, proposalId, refId, orderId: outcome.orderId, state: outcome.state, alreadyBooked: outcome.alreadyBooked, symbol: sym, side: normalizedProposal.side }, userId, connectedAccountId);
               resolveBrokerVerificationNotifications(userId, { proposalId, refId, resolution: "recovered" });
               results.push({ id: proposalId, proposal: normalizedProposal, status: recoveredStatus, reasons: [], orderId: outcome.orderId });
-              await sendNotification(
+              sendNotificationFireAndForget(
                 { type: "fill", title: `${sym} live order ${outcome.state} (recovered after placement error)`, payload: { runId, proposalId, refId, fill: outcome.fill, reconcile: "recovered" } },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, runId, path: "autonomous" }
               );
               emitDashboardEvent({ type: "order", userId, at: new Date().toISOString(), detail: { runId, proposalId, symbol: sym, orderId: outcome.orderId } });
               lockGuard.assertOwned();
@@ -5408,9 +5416,10 @@ export async function runStrategyOnce(
               updateProposalStatus(proposalId, "rejected_by_broker", outcome.orderId, review, review.estimatedNotional, userId, undefined, declinedMsg);
               audit("order_rejected_by_broker", { runId, proposalId, refId, symbol: sym, side: normalizedProposal.side, orderId: outcome.orderId, brokerState: outcome.state, via: "inline_reconcile" }, userId, connectedAccountId);
               results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [declinedMsg] });
-              await sendNotification(
+              sendNotificationFireAndForget(
                 { type: "run_failed", title: `${sym} order declined by broker (${outcome.state})`, payload: { runId, proposalId, refId, orderId: outcome.orderId, state: outcome.state, reconcile: "declined" } },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, runId, path: "autonomous" }
               );
               lockGuard.assertOwned();
               return { done: "continue" } as const;
@@ -5420,9 +5429,10 @@ export async function runStrategyOnce(
               updateProposalStatus(proposalId, "not_placed", undefined, review, review.estimatedNotional, userId, undefined, note);
               audit("order_confirmed_not_placed", { runId, proposalId, refId, symbol: sym, side: normalizedProposal.side, error: message }, userId, connectedAccountId);
               results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [`Order not placed (safe to retry): ${message}`] });
-              await sendNotification(
+              sendNotificationFireAndForget(
                 { type: "run_failed", title: `${sym} order was NOT placed — safe to retry`, payload: { runId, proposalId, refId, error: message, reconcile: "not_placed" } },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, runId, path: "autonomous" }
               );
               lockGuard.assertOwned();
               return { done: "continue" } as const;
@@ -5433,9 +5443,10 @@ export async function runStrategyOnce(
             updateProposalStatus(proposalId, "placing", undefined, review, review.estimatedNotional, userId, undefined, outcome.error);
             audit("order_placement_uncertain", { runId, proposalId, refId, symbol: sym, side: normalizedProposal.side, estimatedNotional: review.estimatedNotional, error: outcome.error, brokerUnreachable: true }, userId, connectedAccountId);
             results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [`Order placement failed/uncertain: ${outcome.error}`] });
-            await sendNotification(
+            sendNotificationFireAndForget(
               { type: "run_failed", title: `${sym} order placement uncertain — verify with broker`, payload: { runId, proposalId, refId, error: outcome.error, reconcile: "uncertain" } },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, runId, path: "autonomous" }
             );
             lockGuard.assertOwned();
             return { done: "continue" } as const;
@@ -5452,9 +5463,10 @@ export async function runStrategyOnce(
             updateProposalStatus(proposalId, "rejected_by_broker", execution.orderId, review, review.estimatedNotional, userId, undefined, message);
             audit("order_rejected_by_broker", { runId, proposalId, refId, symbol: normalizedProposal.symbol, side: normalizedProposal.side, orderId: execution.orderId, brokerState: execution.state }, userId, connectedAccountId);
             results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [message] });
-            await sendNotification(
+            sendNotificationFireAndForget(
               { type: "run_failed", title: `${normalizedProposal.symbol} order declined by broker (${execution.state})`, payload: { runId, proposalId, refId, orderId: execution.orderId, state: execution.state } },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, runId, path: "autonomous" }
             );
             lockGuard.assertOwned();
             return { done: "continue" } as const;
@@ -5473,9 +5485,10 @@ export async function runStrategyOnce(
             updateProposalStatus(proposalId, "placing", undefined, review, review.estimatedNotional, userId, undefined, message);
             audit("order_placement_uncertain", { runId, proposalId, refId, symbol: normalizedProposal.symbol, side: normalizedProposal.side, brokerState: execution.state, missingOrderId: true }, userId, connectedAccountId);
             results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [message] });
-            await sendNotification(
+            sendNotificationFireAndForget(
               { type: "run_failed", title: `${normalizedProposal.symbol} order accepted without broker id — recovery pending`, payload: { runId, proposalId, refId, state: execution.state, reconcile: "uncertain" } },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, runId, path: "autonomous" }
             );
             lockGuard.assertOwned();
             return { done: "continue" } as const;
@@ -5520,9 +5533,10 @@ export async function runStrategyOnce(
             updateProposalStatus(proposalId, "placing", execution.orderId, review, review.estimatedNotional, userId, undefined, message);
             audit("order_placement_uncertain", { runId, proposalId, refId, orderId: execution.orderId, symbol: normalizedProposal.symbol, side: normalizedProposal.side, brokerState: execution.state, receiptPersistenceFailed: true, error: detail }, userId, connectedAccountId);
             results.push({ id: proposalId, proposal: normalizedProposal, status: "error", reasons: [message], orderId: execution.orderId });
-            await sendNotification(
+            sendNotificationFireAndForget(
               { type: "run_failed", title: `${normalizedProposal.symbol} broker order confirmed — local receipt recovery pending`, payload: { runId, proposalId, refId, orderId: execution.orderId, state: execution.state, error: detail, reconcile: "uncertain" } },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, runId, path: "autonomous" }
             );
             lockGuard.assertOwned();
             return { done: "continue" } as const;
@@ -5534,7 +5548,7 @@ export async function runStrategyOnce(
             clearAccountActionRequired(userId, policy.accountNumber);
           }
           results.push({ id: proposalId, proposal: normalizedProposal, status: proposalStatus, reasons: [], orderId: execution.orderId });
-          await sendNotification(
+          sendNotificationFireAndForget(
             {
               type: "fill",
               title: terminalAfterPartialFill
@@ -5542,7 +5556,8 @@ export async function runStrategyOnce(
                 : `${normalizedProposal.symbol} live order ${execution.state}`,
               payload: { runId, proposalId, fill }
             },
-            { policy, userId }
+            { policy, userId },
+            { proposalId, runId, path: "autonomous" }
           );
           // Push so open dashboards refresh on an autonomously-placed order (the approval path
           // already emits this; the run-loop placement previously did not).

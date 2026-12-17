@@ -37,7 +37,10 @@ vi.mock("voyageai", () => ({
   })
 }));
 
-vi.mock("../src/lib/notifications", () => ({ sendNotification: mocks.sendNotification }));
+vi.mock("../src/lib/notifications", () => ({
+  sendNotification: mocks.sendNotification,
+  sendNotificationFireAndForget: (...args: Parameters<typeof mocks.sendNotification>) => { void Promise.resolve(mocks.sendNotification(...args)).catch(() => {}); }
+}));
 vi.mock("../src/lib/usage-limit-alerts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/lib/usage-limit-alerts")>();
   return {

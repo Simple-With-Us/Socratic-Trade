@@ -14,7 +14,8 @@ vi.mock("../src/lib/quotes-cascade", async (importOriginal) => {
 
 const mockSendNotification = vi.fn();
 vi.mock("../src/lib/notifications", () => ({
-  sendNotification: (...args: unknown[]) => mockSendNotification(...args)
+  sendNotification: (...args: unknown[]) => mockSendNotification(...args),
+  sendNotificationFireAndForget: (...args: Parameters<typeof mockSendNotification>) => { void Promise.resolve(mockSendNotification(...args)).catch(() => {}); }
 }));
 
 describe("checkPriceAlerts evaluation", () => {

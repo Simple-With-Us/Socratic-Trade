@@ -255,8 +255,8 @@ describe("restart-killed strategy run: one-time retry", () => {
     const { sweepStaleRunsAndRetry } = await import("../src/lib/strategy-run-retry");
     const { db, userId, accountId, runId } = await setup();
     db.getDb()
-      .prepare("INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload) VALUES (?, ?, ?, ?, 'run_state_override', ?)")
-      .run(randomUUID(), userId, accountId, new Date(Date.now() - 19 * 60_000).toISOString(), JSON.stringify({ runId, override: "close_only" }));
+      .prepare("INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload, run_id) VALUES (?, ?, ?, ?, 'run_state_override', ?, ?)")
+      .run(randomUUID(), userId, accountId, new Date(Date.now() - 19 * 60_000).toISOString(), JSON.stringify({ runId, override: "close_only" }), runId);
     sweepStaleRunsAndRetry(Date.now(), OPEN);
     expect(requestsFor(db, userId)).toHaveLength(0);
     expect(auditKinds(db, userId).find((a) => a.kind === "strategy_run_retry_skipped")?.payload.reason).toBe("run_scoped_override");
@@ -266,8 +266,8 @@ describe("restart-killed strategy run: one-time retry", () => {
     const { db, userId, runId } = await setup();
     // Written by the killed process 5 minutes ago (i.e. before this worker booted).
     db.getDb()
-      .prepare("INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload) VALUES (?, ?, NULL, ?, 'usage_budget_status', ?)")
-      .run(randomUUID(), userId, new Date(Date.now() - 5 * 60_000).toISOString(), JSON.stringify({ runId }));
+      .prepare("INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload, run_id) VALUES (?, ?, NULL, ?, 'usage_budget_status', ?, ?)")
+      .run(randomUUID(), userId, new Date(Date.now() - 5 * 60_000).toISOString(), JSON.stringify({ runId }), runId);
     db.markStaleRunningRuns(Date.now());
     expect((db.getDb().prepare("SELECT status FROM strategy_runs WHERE id = ?").get(runId) as { status: string }).status).toBe("failed");
   });
@@ -275,8 +275,8 @@ describe("restart-killed strategy run: one-time retry", () => {
   it("still leaves a pre-boot run alone when something wrote activity for it after this process booted", async () => {
     const { db, userId, runId } = await setup();
     db.getDb()
-      .prepare("INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload) VALUES (?, ?, NULL, ?, 'llm_step', ?)")
-      .run(randomUUID(), userId, new Date().toISOString(), JSON.stringify({ runId }));
+      .prepare("INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload, run_id) VALUES (?, ?, NULL, ?, 'llm_step', ?, ?)")
+      .run(randomUUID(), userId, new Date().toISOString(), JSON.stringify({ runId }), runId);
     db.markStaleRunningRuns(Date.now());
     expect((db.getDb().prepare("SELECT status FROM strategy_runs WHERE id = ?").get(runId) as { status: string }).status).toBe("running");
   });

@@ -1684,7 +1684,12 @@ async function tickInner(signal?: AbortSignal): Promise<void> {
             guard: pendingFillReconcileInFlight,
             lane: "pending-fill-reconcile",
             timeoutMessage: "pending-fill-reconcile broker timeout",
-            onError: (err) => console.error("[scheduler] pending-fill reconcile error:", err),
+            // ST-4741 (report 2.6): escalate like the sibling protective lanes — recordLaneFailure
+            // keeps the failure streak and fires the lane_degraded alarm at the threshold, so a
+            // days-long silent reconciliation outage is no longer possible. recordLaneRecovery
+            // clears the streak on the first healthy pass, same contract as stale-limit/stop-monitor.
+            onOk: () => recordLaneRecovery("pending-fill reconcile", key),
+            onError: (err) => recordLaneFailure("pending-fill reconcile", key, err),
             work: (scope) => {
               // Reconcile books fills.  Hold the guard until that work settles so a second
               // pass cannot double-book the same fill.  Stops and exits release on a hung read.

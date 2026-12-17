@@ -71,18 +71,61 @@ export function dailyExecutionStats(
   // idx_trade_proposals_user_account_status_created); the time test is a per-row
   // filter over that account's matching-status rows.
   // An EMPTY (not NULL) placed_at gives datetime('') = NULL and is excluded, as it always was.
+  //
+  // ST-4741 (migration 118): side is a persisted column (backfilled from the JSON), so the
+  // opening/closing split and the notional SUM are computed in SQL instead of JSON.parsing every
+  // matching proposal blob per call (this ran on planning, execution and per-proposal bump
+  // planning). Rows whose side column is still NULL (predating the backfill, e.g. a DB that
+  // migrated before 118 without re-running it — impossible for the versioned list, but the
+  // fixture-level safety net costs nothing) fall back to the old per-row JSON derivation below.
   const dayStartIso = dayStart.toISOString();
+  return capWindowStats(
+    dayStartIso,
+    scopeAccount(accountNumber),
+    userId
+  );
+}
+
+/** Shared SQL aggregate behind dailyExecutionStats / notionalInLastMinutes (ST-4741, report 2.3).
+ *  One grouped scan: orderCount + openingOrderCount + SUM(notional) computed by SQLite over the
+ *  `side` column; only rows predating the side backfill (side IS NULL) still reach the
+ *  JSON.parse fallback, and that set shrinks to zero once migration 118's backfill has run.
+ *  Opening rows whose estimated_notional is still NULL keep the pre-column reader's JSON fallback
+ *  (dollarAmount, else quantity*limitPrice — e.g. the mobile staging path persists the column only
+ *  when a fresh review returned a positive estimate). CASE and COALESCE short-circuit, so rows
+ *  with a persisted estimated_notional never touch the JSON. */
+function capWindowStats(
+  cutoffIso: string,
+  scopedAccount: string,
+  userId: string
+): { orderCount: number; openingOrderCount: number; notional: number } {
+  const aggregate = getDb()
+    .prepare(
+      `SELECT COUNT(*) AS orderCount,
+              COALESCE(SUM(CASE WHEN side IN ('buy', 'short') THEN 1 ELSE 0 END), 0) AS openingOrderCount,
+              COALESCE(SUM(CASE WHEN side IN ('buy', 'short') THEN COALESCE(
+                  estimated_notional,
+                  json_extract(proposal, '$.dollarAmount'),
+                  COALESCE(json_extract(proposal, '$.quantity'), 0) * COALESCE(json_extract(proposal, '$.limitPrice'), 0),
+                  0)
+                ELSE 0 END), 0) AS notional
+       FROM trade_proposals
+       WHERE datetime(coalesce(placed_at, created_at)) >= datetime(?)
+         AND account_number = ? AND user_id = ? AND status IN ('placed', 'filled', 'paper', 'placing')
+         AND side IS NOT NULL`
+    )
+    .get(cutoffIso, scopedAccount, userId) as { orderCount: number; openingOrderCount: number; notional: number };
+
+  // Legacy rows (side IS NULL): same JSON derivation the pre-column reader used, so their
+  // contribution is byte-identical to the old behavior.
   const rows = getDb()
     .prepare(
       `SELECT proposal, estimated_notional FROM trade_proposals
        WHERE datetime(coalesce(placed_at, created_at)) >= datetime(?)
-         AND account_number = ? AND user_id = ? AND status IN ('placed', 'filled', 'paper', 'placing')`
+         AND account_number = ? AND user_id = ? AND status IN ('placed', 'filled', 'paper', 'placing')
+         AND side IS NULL`
     )
-    .all(
-      dayStartIso,
-      scopeAccount(accountNumber),
-      userId
-  ) as Array<{ proposal: string; estimated_notional: number | null }>;
+    .all(cutoffIso, scopedAccount, userId) as Array<{ proposal: string; estimated_notional: number | null }>;
 
   return rows.reduce(
     (acc, row) => {
@@ -102,7 +145,7 @@ export function dailyExecutionStats(
         notional: acc.notional + notional
       };
     },
-    { orderCount: 0, openingOrderCount: 0, notional: 0 }
+    { orderCount: Number(aggregate.orderCount) || 0, openingOrderCount: Number(aggregate.openingOrderCount) || 0, notional: Number(aggregate.notional) || 0 }
   );
 }
 
@@ -118,28 +161,11 @@ export function dailyExecutionStats(
  */
 export function notionalInLastMinutes(accountNumber: string, minutes: number, now = new Date(), userId: string = "local"): { orderCount: number; openingOrderCount: number; notional: number } {
   const cutoff = new Date(now.getTime() - minutes * 60_000);
-  const rows = getDb()
-    .prepare(
-      "SELECT proposal, estimated_notional FROM trade_proposals WHERE datetime(coalesce(placed_at, created_at)) >= datetime(?) AND account_number = ? AND user_id = ? AND status IN ('placed', 'filled', 'paper', 'placing')"
-    )
-    .all(cutoff.toISOString(), scopeAccount(accountNumber), userId) as Array<{ proposal: string; estimated_notional: number | null }>;
-
-  return rows.reduce(
-    (acc, row) => {
-      const proposal = JSON.parse(row.proposal) as { side?: string; dollarAmount?: number; quantity?: number; limitPrice?: number };
-      // NB: "opening" = buy OR short. (Named isBuy historically; it always included short.)
-      const isOpening = proposal.side === "buy" || proposal.side === "short";
-      // Notional caps intentionally count only OPENING trades (buy/short); closing trades (sell/cover) are risk-reducing and exempt (notional = 0).
-      const notional = isOpening
-        ? (row.estimated_notional != null ? row.estimated_notional : (proposal.dollarAmount ?? (proposal.quantity ?? 0) * (proposal.limitPrice ?? 0)))
-        : 0;
-      return {
-        orderCount: acc.orderCount + 1,
-        openingOrderCount: acc.openingOrderCount + (isOpening ? 1 : 0),
-        notional: acc.notional + notional
-      };
-    },
-    { orderCount: 0, openingOrderCount: 0, notional: 0 }
+  // ST-4741 (migration 118): same SQL aggregate as the daily cap — see capWindowStats.
+  return capWindowStats(
+    cutoff.toISOString(),
+    scopeAccount(accountNumber),
+    userId
   );
 }
 
@@ -791,9 +817,14 @@ export function sweepStaleRunningRuns(
     const cause = staleRunningRunSweepCause(row.started_at, processStarted);
     // Unconditional audit activity grace: check if the run is still emitting audit rows recently.
     // For a pre-boot (restart) row only activity since this boot counts — see preBootActivityFloor.
+    // ST-4741 (migration 120): run_id is a real indexed column stamped by audit(), so the liveness
+    // check is an index seek (idx_audit_events_run_created) instead of a per-row json_extract
+    // scan. Rows written before migration 120 carry run_id NULL — they are excluded from this
+    // recency check by created_at anyway, and a run that started pre-migration but is still
+    // emitting writes fresh post-migration rows the column does match.
     const activityFloor = cause === "process_restarted_mid_run" ? preBootActivityFloor : cutoff;
     const recentActivity = db
-      .prepare(`SELECT 1 FROM audit_events WHERE json_extract(payload, '$.runId') = ? AND created_at >= ? LIMIT 1`)
+      .prepare(`SELECT 1 FROM audit_events WHERE run_id = ? AND created_at >= ? LIMIT 1`)
       .get(row.id, activityFloor);
     if (recentActivity) continue;
 
@@ -802,10 +833,13 @@ export function sweepStaleRunningRuns(
     // ST-4713: the last pipeline step this run reached, read from its own llm_step audits, so
     // the crash receipt records where the run stopped instead of only why it was swept.  Null
     // when the run recorded no LLM step; the field is always present on the receipt.
+    // ST-4741: run_id column lookup (migration 120) — same index seek as the liveness check.
+    // Degenerates to null for a run whose llm_step rows all predate migration 120 (at most one
+    // run across the deploying restart); noted in the rollout doc.
     const lastStepRow = db
       .prepare(
         `SELECT json_extract(payload, '$.step') AS step FROM audit_events
-         WHERE kind = 'llm_step' AND json_extract(payload, '$.runId') = ?
+         WHERE kind = 'llm_step' AND run_id = ?
          ORDER BY created_at DESC LIMIT 1`
       )
       .get(row.id) as { step: unknown } | undefined;

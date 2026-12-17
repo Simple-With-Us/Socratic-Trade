@@ -283,12 +283,12 @@ describe("markStaleRunningRuns", () => {
     const insertStep = db
       .getDb()
       .prepare(
-        "INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload) VALUES (?, ?, NULL, ?, ?, ?)"
+        "INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload, run_id) VALUES (?, ?, NULL, ?, ?, ?, ?)"
       );
     // Both steps predate the stale cutoff, so the sweep still fires; the later one is the
     // stopping point the receipt must name.
-    insertStep.run(randomUUID(), userId, new Date(startedMs + 1000).toISOString(), "llm_step", JSON.stringify({ runId, step: "bull" }));
-    insertStep.run(randomUUID(), userId, new Date(startedMs + 2000).toISOString(), "llm_step", JSON.stringify({ runId, step: "red-team" }));
+    insertStep.run(randomUUID(), userId, new Date(startedMs + 1000).toISOString(), "llm_step", JSON.stringify({ runId, step: "bull" }), runId);
+    insertStep.run(randomUUID(), userId, new Date(startedMs + 2000).toISOString(), "llm_step", JSON.stringify({ runId, step: "red-team" }), runId);
 
     const future = Date.now() + 2 * STALE_THRESHOLD_MS;
     // No raw-count assertion: this file shares one DB across `it` blocks, and earlier tests'
@@ -320,9 +320,9 @@ describe("markStaleRunningRuns", () => {
     // the sweep's evaluation instant — well inside the [future - threshold, future] lookback window.
     db.getDb()
       .prepare(
-        "INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload) VALUES (?, ?, NULL, ?, ?, ?)"
+        "INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload, run_id) VALUES (?, ?, NULL, ?, ?, ?, ?)"
       )
-      .run(randomUUID(), userId, new Date(future - 1000).toISOString(), "llm_step", JSON.stringify({ runId, step: "bull" }));
+      .run(randomUUID(), userId, new Date(future - 1000).toISOString(), "llm_step", JSON.stringify({ runId, step: "bull" }), runId);
 
     // NOTE: don't assert on markStaleRunningRuns' raw return value here — this file shares one DB
     // across `it` blocks, and an earlier test's leftover `running` row (e.g. the "fresh" test above,
@@ -351,9 +351,9 @@ describe("markStaleRunningRuns", () => {
     // history from long before the crash) — it must not grant grace.
     db.getDb()
       .prepare(
-        "INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload) VALUES (?, ?, NULL, ?, ?, ?)"
+        "INSERT INTO audit_events (id, user_id, connected_account_id, created_at, kind, payload, run_id) VALUES (?, ?, NULL, ?, ?, ?, ?)"
       )
-      .run(randomUUID(), userId, new Date(0).toISOString(), "llm_step", JSON.stringify({ runId, step: "bull" }));
+      .run(randomUUID(), userId, new Date(0).toISOString(), "llm_step", JSON.stringify({ runId, step: "bull" }), runId);
 
     // See the note in the previous test — scope to this run/user rather than the global count.
     db.markStaleRunningRuns(future);
