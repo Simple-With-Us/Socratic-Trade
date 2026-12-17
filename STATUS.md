@@ -1,3 +1,9 @@
+## 2026-12-16 [ZC] ST-4741: cascade quick items — request savings + fetched-but-dropped data recovery
+
+**What.**  The improvement report's week-1 cascade items landed on `zc/4741-cascade-quick`: the Finnhub/Alpha Vantage market-wide earnings calendars and Yahoo's quoteSummary now hand forward EPS estimates, revenue estimates, EPS surprise, PEG, EV/EBITDA and insider-ownership % to the cascade at zero marginal requests (report item 2); nasdaq-quote makes ONE keyless call per symbol (item 3); Tiingo stops paying for the news endpoint that 403s on the free key (item 4; `TIINGO_DROP_NEWS=off` restores it); Alpha Vantage stays registered beside Alpaca news in calendar-only mode instead of forfeiting its whole 25/day (item 5); Finnhub skips its per-symbol /quote when the Alpaca snapshot filled price this run (item 9); `compactCandidateForPrompt` caps smartMoney entries and headlines (item 12).  Rollout: `docs/rollouts/2026-12-16-zc-4741-cascade-quick.md`.
+
+**Next.**  Coordinator opens the PR for `zc/4741-cascade-quick`; the repo `verify` gate + Kody review are the merge gates.  Follow-ups recorded in the rollout note (vote-gated FINNHUB_DROP_RECOMMENDATION default; capability-matrix/coverage/catalog rows for the six recovered fields).
+
 ## 2026-12-08 [CLAUDE] Ops runs: a Red Team rejection is counted once
 
 **What.**  The ops run report counted every Red Team rejection twice: the veto is stored as a `rejected_by_red_team` proposal row and also audited, and `src/lib/ops-runs.ts` added the audit on top of the row (production run `dba79d13`, Dec 4: total 2, other 1, Red reviews 2 for one proposal and one review).  Only audits that no stored row pairs with (by symbol and side) are now added, and a stored rejection counts as `rejectedByRed`.  Rollout: `docs/rollouts/2026-12-08-ops-runs-red-rejection-count.md`.

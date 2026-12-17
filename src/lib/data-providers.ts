@@ -270,6 +270,28 @@ export interface SymbolEnrichment {
   daysToEarnings?: number;
   // % of shares held by institutions (Yahoo institutionOwnership / majorHoldersBreakdown), 0–100.
   institutionOwnershipPct?: number;
+  // % of shares held by insiders (Yahoo majorHoldersBreakdown.heldPercentInsiders), 0–100. The
+  // module rides the SAME quoteSummary call (zero additional API cost); recovered fetched-but-
+  // dropped data (Dec 2026 cascade pass).
+  insiderOwnershipPct?: number;
+  // PEG ratio (Yahoo defaultKeyStatistics.pegRatio — trailing P/E over annual EPS growth).
+  // Positive-only, mirroring peRatio/pbRatio: a zero/negative PEG is a "no usable value" sentinel.
+  pegRatio?: number;
+  // EV / EBITDA multiple (Yahoo defaultKeyStatistics.enterpriseToEbitda). Positive-only: a
+  // negative EBITDA makes the multiple meaningless rather than "cheap".
+  enterpriseToEbitda?: number;
+  // Consensus EPS estimate for the symbol's NEXT scheduled report (Finnhub /calendar/earnings
+  // `epsEstimate`; Alpha Vantage EARNINGS_CALENDAR `estimate` column). Both arrive on the
+  // market-wide calendar pulls the cascade already makes daily for daysToEarnings — recovered
+  // fetched-but-dropped data, zero additional requests.
+  epsEstimateThisQ?: number;
+  // Consensus revenue estimate for the same upcoming report (Finnhub /calendar/earnings
+  // `revenueEstimate`; Alpha Vantage's calendar CSV carries no revenue column).
+  revenueEstimateThisQ?: number;
+  // EPS surprise for the most recently COMPLETED report inside the fetched calendar window:
+  // (epsActual − epsEstimate) / |epsEstimate| × 100, rounded to 1dp. Undefined unless the row
+  // carries BOTH values and a non-zero estimate — never fabricated from a partial row.
+  epsSurpriseLastQ?: number;
   // Near-the-money implied volatility (%) from the opt-in Robinhood option-chain tier.
   nearTheMoneyIv?: number;
   // Put/call open-interest ratio around the money (opt-in Robinhood option-chain tier).
@@ -343,6 +365,12 @@ export type EnrichmentSourcedField =
   | "senateTrades"
   | "daysToEarnings"
   | "institutionOwnershipPct"
+  | "insiderOwnershipPct"
+  | "pegRatio"
+  | "enterpriseToEbitda"
+  | "epsEstimateThisQ"
+  | "revenueEstimateThisQ"
+  | "epsSurpriseLastQ"
   | "nearTheMoneyIv"
   | "putCallRatio"
   | "targetMean"
@@ -444,6 +472,20 @@ export interface MarketEnrichmentProvider {
 function flagEnabled(value: string | undefined): boolean {
   const v = (value ?? "").trim().toLowerCase();
   return v === "1" || v === "true" || v === "yes" || v === "on";
+}
+/**
+ * Tiingo news-drop mode — DEFAULT ON (Dec 2026 cascade pass, improvement report item 4): the
+ * /tiingo/news endpoint 403s on the free key, so every news call burns a third of the 50/hr free
+ * budget (up to ~150 req/hr of pure failures on a 30-symbol scan) for zero usable rows. There is
+ * no tier detection on Tiingo — the deployment's one key per provider IS the free 50/hr key that
+ * RATE_QUOTAS budgets for — so a genuinely-paid Tiingo key must opt back in explicitly with
+ * TIINGO_DROP_NEWS=off (the flag keeps its original opt-out semantics). History-cascade Tiingo
+ * usage (src/lib/history.ts) is a different endpoint family and is untouched by this mode.
+ */
+function tiingoDropNewsEnabled(): boolean {
+  const raw = process.env.TIINGO_DROP_NEWS;
+  if (raw === undefined || raw.trim() === "") return true; // default: drop news (free-key reality)
+  return flagEnabled(raw);
 }
 /** Opt-in: skip a *paid* fundamentals provider's fetch for a symbol that App A
  *  (congress.trade) already FULLY covered (the complete fundamentals + analyst
@@ -698,14 +740,17 @@ function providerNegativeTtlMs(): number {
 
 // How many outbound requests one enriched symbol costs a quota'd provider — passed to the request
 // quota (which budgets in REQUESTS, not symbols). Only providers in RATE_QUOTAS need this: tiingo
-// fires up to 3 sub-calls/symbol (iex, daily, [news]); twelvedata costs 1 credit/symbol.
-// Non-quota'd providers (finnhub, yahoo, alpha-vantage) are paced instead and never consult this.
+// fires iex + daily per symbol plus [news] — the news call is DROPPED BY DEFAULT since the Dec
+// 2026 cascade pass (report item 4: /tiingo/news 403s on the free key), so the default cost is 2
+// req/symbol and only TIINGO_DROP_NEWS=off raises it back to 3. twelvedata costs 1 credit/symbol.
+// Non-quota'd providers (finnhub, yahoo, alpha-vantage, nasdaq-quote) are paced instead and never
+// consult this (nasdaq-quote's Dec 2026 pruning also made it a flat 1 HTTP call/symbol).
 export function callsPerSymbol(
   provider: string,
   opts?: { dropExtra?: boolean }
 ): number {
   switch (provider) {
-    case "tiingo": return opts?.dropExtra ? 2 : 3;  // iex, daily, [news]
+    case "tiingo": return opts?.dropExtra ? 2 : 3;  // iex, daily, [news — dropped by default]
     default: return 1;                               // twelvedata (1 credit/symbol)
   }
 }
@@ -1393,9 +1438,10 @@ export function getEnrichmentProvider(
   // ROBINHOOD_ENRICHMENT_ENABLED=off to disable.  Delayed/averaged fields only
   // (PE, 52w, avg volume), so this stays behind the Alpaca snapshot tier.
   if (robinhoodEnrichmentEnabled()) providers.push(new RobinhoodEnrichmentProvider(userId));
-  // Keyless Nasdaq quote/summary/holdings — free-wave redundancy beside Yahoo (no crumb handshake).
+  // Keyless Nasdaq quote info — free-wave redundancy beside Yahoo (no crumb handshake).
   // Seated just before Yahoo so both participate in wave A; first-wins still prefers earlier paid
-  // tiers when they filled a field.
+  // tiers when they filled a field. ONE HTTP call per symbol since the Dec 2026 pruning (report
+  // item 3): /summary + institutional-holdings duplicated Yahoo modules in the same wave.
   providers.push(new NasdaqQuoteEnrichmentProvider());
   providers.push(new YahooFinanceEnrichmentProvider(userId));
   // Alpaca's free Benzinga news (one batched call covers all scan symbols) — placed ahead of
@@ -1409,23 +1455,19 @@ export function getEnrichmentProvider(
   if (fintech.key) providers.push(withHealthLane(new FintechStudiosEnrichmentProvider(fintech.key, fintech.source, userId), fintech.source));
   if (finnhub.key) providers.push(withHealthLane(new FinnhubEnrichmentProvider(finnhub.key, finnhub.source, userId), finnhub.source));
   if (twelvedata.key) providers.push(withHealthLane(new TwelveDataEnrichmentProvider(twelvedata.key, twelvedata.source, userId), twelvedata.source));
-  // AV supplies NEWS_SENTIMENT (sentiment/headlines) plus, as of 2026-08-02, a market-wide
-  // EARNINGS_CALENDAR fallback for daysToEarnings (see AlphaVantageEnrichmentProvider.enrich).
-  // When Alpaca news is already configured (the availability check above — apiKey presence), it
-  // fully covers sentiment/headlines but NOT daysToEarnings — so this dedup, unchanged from
-  // before that addition, still means a scan with Alpaca news configured never gets AV's
-  // daysToEarnings fallback either. Left AS-IS for this pass: whether that trade is still correct
-  // is a registration-order/dedup call for the integration pass to make with full cross-provider
-  // context (e.g. whether a free calendar source, such as the Nasdaq calendar provider from the
-  // same round, already covers daysToEarnings for free) — see the round-2 rollout note.
-  //
-  // Skip registering AV in the current condition so it stops appearing in `source` attribution
-  // (which is derived from providers that actually ran) and stops producing a daily quota alert
-  // for fields nothing consumes.
-  if (alphaVantage.keys.length > 0 && !alpacaData.apiKey) {
+  // AV supplies NEWS_SENTIMENT (sentiment/headlines) plus a market-wide EARNINGS_CALENDAR
+  // fallback for daysToEarnings (see AlphaVantageEnrichmentProvider.enrich), and — since the Dec
+  // 2026 cascade pass (report item 5) — its enrich() skips the per-symbol NEWS_SENTIMENT call for
+  // any symbol the coveredFields hint shows sentiment+headlines-covered (Alpaca news, the usual
+  // Wave A news tier). That makes unconditional registration (whenever a key exists) safe AND
+  // useful in the default deployment: with Alpaca news configured, AV becomes CALENDAR-ONLY —
+  // one market-wide call/day for daysToEarnings + forward EPS estimates (its CSV `estimate`
+  // column feeds epsEstimateThisQ) — instead of the old gate that forfeited the ENTIRE 25/day
+  // budget (including the calendar) whenever Alpaca news was configured. Wave B's
+  // paidProviderHasUsefulWaveBGap only sends AV symbols still missing a WAVE_B_GAP_FIELD
+  // (daysToEarnings for AV), so registration alone costs zero requests when nothing is missing.
+  if (alphaVantage.keys.length > 0) {
     providers.push(withHealthLane(new AlphaVantageEnrichmentProvider(alphaVantage.keys, alphaVantage.source, userId), alphaVantage.source));
-  } else if (alphaVantage.keys.length > 0) {
-    console.log("[data-providers] Alpha Vantage deregistered: Alpaca news already covers NEWS_SENTIMENT");
   }
   // Marketaux: a genuine per-article sentiment model (not a keyword-scored proxy), so it's seated
   // right after AV's own model-based NEWS_SENTIMENT rather than down with the keyword-proxy tiers.
@@ -2052,6 +2094,12 @@ export class CascadingEnrichmentProvider implements MarketEnrichmentProvider {
         takeScalar("senateTrades", name, r.senateTrades);
         takeScalar("daysToEarnings", name, r.daysToEarnings);
         takeScalar("institutionOwnershipPct", name, r.institutionOwnershipPct);
+        takeScalar("insiderOwnershipPct", name, r.insiderOwnershipPct);
+        takeScalar("pegRatio", name, r.pegRatio);
+        takeScalar("enterpriseToEbitda", name, r.enterpriseToEbitda);
+        takeScalar("epsEstimateThisQ", name, r.epsEstimateThisQ);
+        takeScalar("revenueEstimateThisQ", name, r.revenueEstimateThisQ);
+        takeScalar("epsSurpriseLastQ", name, r.epsSurpriseLastQ);
         takeScalar("nearTheMoneyIv", name, r.nearTheMoneyIv);
         takeScalar("putCallRatio", name, r.putCallRatio);
         takeScalar("targetMean", name, r.targetMean);
@@ -2368,6 +2416,12 @@ const EMPTY_SOURCED: Record<EnrichmentSourcedField, true> = {
   senateTrades: true,
   daysToEarnings: true,
   institutionOwnershipPct: true,
+  insiderOwnershipPct: true,
+  pegRatio: true,
+  enterpriseToEbitda: true,
+  epsEstimateThisQ: true,
+  revenueEstimateThisQ: true,
+  epsSurpriseLastQ: true,
   nearTheMoneyIv: true,
   putCallRatio: true,
   targetMean: true,
@@ -3095,9 +3149,16 @@ export function parseAlpacaSnapshot(
   };
 }
 
-// ── Nasdaq.com public quote/summary (no API key) ─────────────────────────────
-// Keyless JSON endpoints used by nasdaq.com (same family as the delayed screener in
+// ── Nasdaq.com public quote info (no API key) ────────────────────────────────
+// Keyless JSON endpoint used by nasdaq.com (same family as the delayed screener in
 // market.ts). Complements Yahoo when the crumb handshake fails or Yahoo rate-limits.
+//
+// ONE HTTP call per symbol since the Dec 2026 cascade pass (improvement report item 3): the
+// /summary and institutional-holdings sub-calls duplicated Yahoo quoteSummary modules sitting in
+// the SAME wave (sector/industry/yield/target/52w, institutionOwnershipPct), tripling this
+// provider's request volume (~1,500 keyless calls per full scan, 3+ minutes of pacer latency)
+// for fields a free upstream already fills. If a real gap ever justifies restoring them, restore
+// the parsers WITH tests and a gap-gate — never as unconditional fanout.
 //
 // UA must look like a real browser: live-verified 2026-08-05 that the prior contactable
 // "compatible; SocraticTrade/1.0" bot UA hangs/times out against api.nasdaq.com while a
@@ -3105,7 +3166,7 @@ export function parseAlpacaSnapshot(
 // and the web-sources scrapers for the same reason.
 const NASDAQ_QUOTE_UA = BROWSER_UA;
 
-/** Parse `/api/quote/{sym}/info` + `/api/quote/{sym}/summary` (+ optional holdings). */
+/** Parse `/api/quote/{sym}/info` — nasdaq-quote's only sub-call since the Dec 2026 pruning. */
 export function parseNasdaqQuoteInfo(payload: unknown): SymbolEnrichment {
   const data = (payload as { data?: Record<string, unknown> } | undefined)?.data;
   if (!data) return {};
@@ -3134,41 +3195,6 @@ export function parseNasdaqQuoteInfo(payload: unknown): SymbolEnrichment {
     ...(fiftyTwoWeekHigh !== undefined && { fiftyTwoWeekHigh }),
     ...(fiftyTwoWeekLow !== undefined && { fiftyTwoWeekLow })
   };
-}
-
-export function parseNasdaqQuoteSummary(payload: unknown): SymbolEnrichment {
-  const summaryData = (payload as { data?: { summaryData?: Record<string, { value?: string }> } } | undefined)
-    ?.data?.summaryData;
-  if (!summaryData) return {};
-  const sector = summaryData.Sector?.value?.trim() || undefined;
-  const industry = summaryData.Industry?.value?.trim() || undefined;
-  const yieldRaw = parseRapidApiNumberString(summaryData.Yield?.value);
-  const targetMean = parseRapidApiNumberString(summaryData.OneYrTarget?.value);
-  let fiftyTwoWeekHigh: number | undefined;
-  let fiftyTwoWeekLow: number | undefined;
-  const range = summaryData.FiftTwoWeekHighLow?.value; // Nasdaq's typo in the wire key
-  if (typeof range === "string" && range.includes("/")) {
-    const parts = range.split("/").map((part) => parseRapidApiNumberString(part.replace(/[$,]/g, "").trim()));
-    // Wire format is High/Low
-    if (typeof parts[0] === "number") fiftyTwoWeekHigh = parts[0];
-    if (typeof parts[1] === "number") fiftyTwoWeekLow = parts[1];
-  }
-  return {
-    ...(sector !== undefined && { sector }),
-    ...(industry !== undefined && { industry }),
-    ...(yieldRaw !== undefined && yieldRaw >= 0 && { dividendYield: yieldRaw }),
-    ...(targetMean !== undefined && targetMean > 0 && { targetMean }),
-    ...(fiftyTwoWeekHigh !== undefined && { fiftyTwoWeekHigh }),
-    ...(fiftyTwoWeekLow !== undefined && { fiftyTwoWeekLow })
-  };
-}
-
-export function parseNasdaqInstitutionalHoldings(payload: unknown): SymbolEnrichment {
-  const ownership = (payload as {
-    data?: { ownershipSummary?: { SharesOutstandingPCT?: { value?: string } } };
-  } | undefined)?.data?.ownershipSummary;
-  const pct = parseRapidApiNumberString(ownership?.SharesOutstandingPCT?.value);
-  return pct !== undefined && pct >= 0 ? { institutionOwnershipPct: pct } : {};
 }
 
 export class NasdaqQuoteEnrichmentProvider implements MarketEnrichmentProvider {
@@ -3238,18 +3264,12 @@ export class NasdaqQuoteEnrichmentProvider implements MarketEnrichmentProvider {
   }
 
   private async fetchSymbol(symbol: string): Promise<SymbolEnrichment> {
+    // ONE HTTP call per symbol (improvement report item 3): /info only. The /summary and
+    // institutional-holdings sub-calls duplicated Yahoo modules in the same wave and were
+    // removed with their parsers — see the provider header comment for the receipts.
     // BRK.B works on Nasdaq's API; BRK-B does not — keep dots.
     const enc = encodeURIComponent(symbol);
-    const [infoRes, summaryRes, holdingsRes] = await Promise.allSettled([
-      this.getJson(`/api/quote/${enc}/info?assetclass=stocks`),
-      this.getJson(`/api/quote/${enc}/summary?assetclass=stocks`),
-      this.getJson(`/api/company/${enc}/institutional-holdings`)
-    ]);
-    const merged: SymbolEnrichment = {};
-    if (infoRes.status === "fulfilled") Object.assign(merged, parseNasdaqQuoteInfo(infoRes.value));
-    if (summaryRes.status === "fulfilled") Object.assign(merged, parseNasdaqQuoteSummary(summaryRes.value));
-    if (holdingsRes.status === "fulfilled") Object.assign(merged, parseNasdaqInstitutionalHoldings(holdingsRes.value));
-    return merged;
+    return parseNasdaqQuoteInfo(await this.getJson(`/api/quote/${enc}/info?assetclass=stocks`));
   }
 }
 
@@ -3367,6 +3387,12 @@ class YahooFinanceEnrichmentProvider implements MarketEnrichmentProvider {
     const rawEarningsGrowth = (fd.earningsGrowth as { raw?: number })?.raw;
     const rawFcf = (fd.freeCashflow as { raw?: number })?.raw;
     const rawMarketCap = (sd.marketCap as { raw?: number })?.raw;
+    // Fetched-but-dropped recovery (Dec 2026 cascade pass): these three ride the SAME
+    // quoteSummary call's already-listed modules (zero additional requests) — previously
+    // fetched by Yahoo and discarded by this mapper.
+    const rawPeg = (ks.pegRatio as { raw?: number })?.raw;
+    const rawEvEbitda = (ks.enterpriseToEbitda as { raw?: number })?.raw;
+    const rawInsiderPct = (mh.heldPercentInsiders as { raw?: number })?.raw;
     // FREE tier gap-fills (owner directive 2026-08-01): the financialData module is already
     // fetched — map the analyst price-target block and revenue growth so these fields
     // populate without FMP/congress.trade (both were the only prior sources; FMP's key is
@@ -3403,6 +3429,15 @@ class YahooFinanceEnrichmentProvider implements MarketEnrichmentProvider {
     const revenueGrowth = typeof rawRevenueGrowth === "number" ? normalizePercent(rawRevenueGrowth) : undefined;
     const sector = typeof ap.sector === "string" && ap.sector ? ap.sector : undefined;
     const industry = typeof ap.industry === "string" && ap.industry ? ap.industry : undefined;
+    // PEG / EV-EBITDA positive-only, mirroring peRatio/pbRatio (a zero/negative is a "no usable
+    // value" sentinel, never a real multiple). Insider % is a 0–1 fraction → 0–100 percentage,
+    // clamped exactly like parseInstitutionOwnershipPct.
+    const pegRatio = typeof rawPeg === "number" && Number.isFinite(rawPeg) && rawPeg > 0 ? rawPeg : undefined;
+    const enterpriseToEbitda = typeof rawEvEbitda === "number" && Number.isFinite(rawEvEbitda) && rawEvEbitda > 0 ? rawEvEbitda : undefined;
+    const insiderOwnershipPct =
+      typeof rawInsiderPct === "number" && Number.isFinite(rawInsiderPct) && rawInsiderPct >= 0
+        ? Math.round(Math.min(rawInsiderPct, 1) * 10000) / 100
+        : undefined;
 
     // Next-earnings signal: calendarEvents.earnings.earningsDate is an array of {raw:<unix seconds>}
     // ranges (sometimes a single point, sometimes a lo/hi window). Take the EARLIEST future date
@@ -3446,6 +3481,9 @@ class YahooFinanceEnrichmentProvider implements MarketEnrichmentProvider {
       ...(revenueGrowth !== undefined && { revenueGrowth }),
       ...(daysToEarnings !== undefined && { daysToEarnings }),
       ...(institutionOwnershipPct !== undefined && { institutionOwnershipPct }),
+      ...(insiderOwnershipPct !== undefined && { insiderOwnershipPct }),
+      ...(pegRatio !== undefined && { pegRatio }),
+      ...(enterpriseToEbitda !== undefined && { enterpriseToEbitda }),
       ...(analystBySource !== undefined && { analystBySource })
     };
   }
@@ -3557,9 +3595,102 @@ export function parseInstitutionOwnershipPct(
 // "revenueEstimate": ... }, ... ] }`.
 const FINNHUB_EARNINGS_CALENDAR_TTL_MS = 24 * 60 * 60_000; // one authoritative market-wide pull/day is plenty
 const FINNHUB_EARNINGS_CALENDAR_WINDOW_DAYS = 30; // matches Finnhub's documented free-tier window
+
+// One normalized earnings-calendar row, shared by the Finnhub (JSON) and Alpha Vantage (CSV)
+// parsers. Beyond the report date (which feeds daysToEarnings exactly as before), the row keeps
+// the estimate/actual values BOTH endpoints already ship — previously dropped on the floor by the
+// parsers (Dec 2026 cascade pass: forward EPS estimates are the one free source for that field).
+interface EarningsCalendarRow {
+  /** Report date, epoch ms at UTC midnight (same convention as the old Map<string, number>). */
+  reportDateMs: number;
+  epsEstimate?: number;
+  epsActual?: number;
+  revenueEstimate?: number;
+  revenueActual?: number;
+  /** Finnhub's fiscal quarter/year when present (AV's calendar CSV has no quarter column). */
+  quarter?: number;
+  year?: number;
+}
+
+/** Per-symbol calendar entry: the earliest (next) report — the date daysToEarnings has always
+ *  used — plus the earliest row still in the FUTURE (estimates come only from an upcoming row; a
+ *  completed row's estimate belongs to the finished quarter, not "this Q"), and the most recent
+ *  row inside the fetched window whose report date has PASSED and which carries actuals — the
+ *  only rows that can yield a real last-quarter EPS surprise. */
+interface EarningsCalendarEntry {
+  next: EarningsCalendarRow;
+  upcoming?: EarningsCalendarRow;
+  lastCompleted?: EarningsCalendarRow;
+}
+
+/** True when the row's report date has passed (or it is dated today and already carries an
+ *  actual), using the same UTC-midnight day convention as alphaVantageDaysToEarnings. */
+function isCompletedEarningsRow(row: EarningsCalendarRow, now: number): boolean {
+  const todayMidnightUtc = Math.floor(now / 86_400_000) * 86_400_000;
+  if (row.reportDateMs < todayMidnightUtc) return true;
+  return row.reportDateMs === todayMidnightUtc && typeof row.epsActual === "number";
+}
+
+/** Extracts a finite number from an unknown wire value; anything else stays undefined. */
+function calendarNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Builds the per-symbol entry for the FIRST row seen for a symbol (merge paths update the
+ *  three slots in place — see the parsers). */
+function entryFromEarningsRow(row: EarningsCalendarRow, now: number): EarningsCalendarEntry {
+  const completed = isCompletedEarningsRow(row, now);
+  return {
+    next: row,
+    ...(completed ? {} : { upcoming: row }),
+    ...(completed && row.epsActual !== undefined ? { lastCompleted: row } : {})
+  };
+}
+
+/**
+ * Fills `epsEstimateThisQ` / `revenueEstimateThisQ` / `epsSurpriseLastQ` from a shared market-wide
+ * calendar cache for every symbol in `symbols` still missing them, without disturbing any other
+ * field already present on `result[symbol]`. Shared by the Finnhub and Alpha Vantage providers —
+ * both already fetch these rows daily for daysToEarnings, so the values surface at zero marginal
+ * requests. Estimates come only from the UPCOMING row (`entry.upcoming` — a completed row's
+ * estimate belongs to the finished quarter, not "this Q"); the surprise comes from `lastCompleted`
+ * and needs BOTH values with a non-zero estimate — never fabricated from a partial row.
+ */
+function applyEarningsEstimates(
+  symbols: string[],
+  bySymbol: Map<string, EarningsCalendarEntry> | undefined,
+  result: Record<string, SymbolEnrichment>
+): void {
+  if (!bySymbol || bySymbol.size === 0) return;
+  for (const symbol of symbols) {
+    const entry = bySymbol.get(symbol);
+    if (!entry) continue;
+    const cur = result[symbol] ?? {};
+    const patch: SymbolEnrichment = {};
+    const upcoming = entry.upcoming;
+    if (upcoming && cur.epsEstimateThisQ === undefined && typeof upcoming.epsEstimate === "number") {
+      patch.epsEstimateThisQ = upcoming.epsEstimate;
+    }
+    if (upcoming && cur.revenueEstimateThisQ === undefined && typeof upcoming.revenueEstimate === "number") {
+      patch.revenueEstimateThisQ = upcoming.revenueEstimate;
+    }
+    const done = entry.lastCompleted;
+    if (
+      cur.epsSurpriseLastQ === undefined &&
+      done &&
+      typeof done.epsActual === "number" &&
+      typeof done.epsEstimate === "number" &&
+      done.epsEstimate !== 0
+    ) {
+      patch.epsSurpriseLastQ = Math.round(((done.epsActual - done.epsEstimate) / Math.abs(done.epsEstimate)) * 1000) / 10;
+    }
+    if (Object.keys(patch).length > 0) result[symbol] = { ...cur, ...patch };
+  }
+}
+
 interface FinnhubEarningsCalendarCache {
   expiresAt: number;
-  bySymbol: Map<string, number>; // symbol -> earliest report date (epoch ms, UTC midnight)
+  bySymbol: Map<string, EarningsCalendarEntry>;
 }
 let finnhubEarningsCalendarCache: FinnhubEarningsCalendarCache | null = null;
 
@@ -3572,13 +3703,21 @@ export function looksLikeFinnhubEarningsCalendar(json: unknown): json is { earni
 }
 
 /**
- * Parses Finnhub's `/calendar/earnings` response into symbol -> earliest report date (epoch ms,
- * UTC midnight). Returns an EMPTY map (never throws, never fabricates) for anything that doesn't
- * match the documented shape. Keeps the EARLIEST date when a symbol appears more than once (e.g.
- * the window spans two reports for the same company, or a duplicate row).
+ * Parses Finnhub's `/calendar/earnings` response into symbol -> calendar entry. The entry's
+ * `next` row keeps the EARLIEST report date (epoch ms, UTC midnight) when a symbol appears more
+ * than once (e.g. the window spans two reports for the same company, or a duplicate row) — the
+ * same date the parser has always returned — and additionally keeps that row's
+ * epsEstimate/epsActual/revenueEstimate/revenueActual/quarter/year, which previous versions of
+ * this parser threw away. `upcoming` holds the EARLIEST row still in the future relative to
+ * `now` (the common case where the 30-day window spans a just-completed report AND the next
+ * scheduled one: `next` alone would be the completed row, whose estimate is last quarter's, not
+ * "this Q"); `lastCompleted` holds the LATEST row whose report date has passed that carries an
+ * epsActual, so a completed report inside the window can surface a real last-quarter surprise.
+ * Returns an EMPTY map (never throws, never fabricates) for anything that doesn't match the
+ * documented shape.
  */
-export function parseFinnhubEarningsCalendar(json: unknown): Map<string, number> {
-  const bySymbol = new Map<string, number>();
+export function parseFinnhubEarningsCalendar(json: unknown, now: number = Date.now()): Map<string, EarningsCalendarEntry> {
+  const bySymbol = new Map<string, EarningsCalendarEntry>();
   if (!looksLikeFinnhubEarningsCalendar(json)) return bySymbol;
   for (const row of json.earningsCalendar) {
     if (!row || typeof row !== "object") continue;
@@ -3588,8 +3727,34 @@ export function parseFinnhubEarningsCalendar(json: unknown): Map<string, number>
     if (!symbol || !dateStr) continue;
     const ts = Date.parse(`${dateStr}T00:00:00Z`);
     if (!Number.isFinite(ts)) continue;
+    const parsed: EarningsCalendarRow = {
+      reportDateMs: ts,
+      ...(calendarNumber(r.epsEstimate) !== undefined && { epsEstimate: calendarNumber(r.epsEstimate) }),
+      ...(calendarNumber(r.epsActual) !== undefined && { epsActual: calendarNumber(r.epsActual) }),
+      ...(calendarNumber(r.revenueEstimate) !== undefined && { revenueEstimate: calendarNumber(r.revenueEstimate) }),
+      ...(calendarNumber(r.revenueActual) !== undefined && { revenueActual: calendarNumber(r.revenueActual) }),
+      ...(calendarNumber(r.quarter) !== undefined && { quarter: calendarNumber(r.quarter) }),
+      ...(calendarNumber(r.year) !== undefined && { year: calendarNumber(r.year) })
+    };
     const existing = bySymbol.get(symbol);
-    if (existing === undefined || ts < existing) bySymbol.set(symbol, ts);
+    if (!existing) {
+      bySymbol.set(symbol, entryFromEarningsRow(parsed, now));
+      continue;
+    }
+    if (ts < existing.next.reportDateMs) existing.next = parsed;
+    if (
+      !isCompletedEarningsRow(parsed, now) &&
+      (!existing.upcoming || ts < existing.upcoming.reportDateMs)
+    ) {
+      existing.upcoming = parsed;
+    }
+    if (
+      parsed.epsActual !== undefined &&
+      isCompletedEarningsRow(parsed, now) &&
+      (!existing.lastCompleted || parsed.reportDateMs > existing.lastCompleted.reportDateMs)
+    ) {
+      existing.lastCompleted = parsed;
+    }
   }
   return bySymbol;
 }
@@ -3606,7 +3771,7 @@ export class FinnhubEnrichmentProvider implements MarketEnrichmentProvider {
   readonly name = "finnhub";
   readonly costTier = "paid" as const;
   readonly configured = true;
-  readonly suppliesFields = ["sentiment", "headlines", "peRatio", "analystBySource", "sector", "industry", "companyName", "volume", "dividendYield", "eps"] as const;
+  readonly suppliesFields = ["sentiment", "headlines", "peRatio", "analystBySource", "sector", "industry", "companyName", "volume", "dividendYield", "eps", "epsEstimateThisQ", "revenueEstimateThisQ", "epsSurpriseLastQ"] as const;
   private readonly base = "https://finnhub.io/api/v1";
   private readonly scope: CacheScope;
   private readonly keySource: ApiKeySource;
@@ -3627,6 +3792,18 @@ export class FinnhubEnrichmentProvider implements MarketEnrichmentProvider {
     const now = Date.now();
     const consented = hasDataPoolConsent(this.userId ?? "local");
     const dropRecommendation = finnhubDropRecommendationEnabled();
+    // Dec 2026 cascade pass (improvement report item 9): the Alpaca snapshot tier (wave A) fills
+    // price/volume/bid/ask fresh EVERY scan. When coveredFields shows price already filled THIS
+    // RUN, the per-symbol /quote sub-call is pure redundancy — skip it (4 sub-calls instead of 5;
+    // the report puts Finnhub's per-symbol fanout near 40% of its free volume). coveredFields
+    // reflects only what earlier waves actually filled this run, so the skip self-disables when
+    // the snapshot tier is absent or failed — then Finnhub's own quote fills the gap exactly as
+    // before. No cache-key change: quote-family fields live in the SPLIT quote cache and a
+    // skipped quote simply writes no quote row (see the write below), so a later run without that
+    // coverage still fetches its own quote; the fundamentals row's content is unaffected
+    // (stripQuoteFamily). The legacy (non-free-first) path passes no coverage hint and never skips.
+    const priceCoveredByUpstream = (symbol: string): boolean =>
+      context?.coveredFields?.[symbol]?.has("price") ?? false;
     // Key the cache by the flag: a row fetched with the recommendation DROPPED is missing Finnhub's
     // analyst vote, so if the operator later turns the flag off we must not keep serving that partial
     // row until TTL. A distinct namespace makes flipping the flag a natural cache miss (→ refetch),
@@ -3683,9 +3860,16 @@ export class FinnhubEnrichmentProvider implements MarketEnrichmentProvider {
               const recCall = dropRecommendation
                 ? Promise.resolve(null)
                 : this.getJson(`${this.base}/stock/recommendation?symbol=${symbol}&token=${this.apiKey}`, context?.signal);
+              // Same shape for /quote: when an upstream (Alpaca snapshot) already supplied fresh
+              // price data THIS RUN, quoteRaw resolves to null and no /quote HTTP call is issued
+              // (improvement report item 9 — see priceCoveredByUpstream above).
+              const quoteSkipped = priceCoveredByUpstream(symbol);
+              const quoteCall = quoteSkipped
+                ? Promise.resolve(null)
+                : this.getJson(`${this.base}/quote?symbol=${symbol}&token=${this.apiKey}`, context?.signal);
               const [newsRaw, quoteRaw, recRaw, profileRaw, metricRaw] = await Promise.allSettled([
                 this.getJson(`${this.base}/company-news?symbol=${symbol}&from=${fromDate}&to=${toDate}&token=${this.apiKey}`, context?.signal),
-                this.getJson(`${this.base}/quote?symbol=${symbol}&token=${this.apiKey}`, context?.signal),
+                quoteCall,
                 recCall,
                 this.getJson(`${this.base}/stock/profile2?symbol=${symbol}&token=${this.apiKey}`, context?.signal),
                 this.getJson(`${this.base}/stock/metric?symbol=${symbol}&metric=all&token=${this.apiKey}`, context?.signal)
@@ -3732,8 +3916,9 @@ export class FinnhubEnrichmentProvider implements MarketEnrichmentProvider {
                 if (headlines.length > 0) sentiment = scoreHeadlines(headlines);
               }
 
-              // Quote → volume and intraday price metrics
-              const liveQuote = quoteRaw.status === "fulfilled" ? parseFinnhubQuote(quoteRaw.value) : {};
+              // Quote → volume and intraday price metrics. quoteRaw.value is null when the call
+              // was coverage-skipped — parse nothing rather than feeding null to the parser.
+              const liveQuote = quoteRaw.status === "fulfilled" && quoteRaw.value ? parseFinnhubQuote(quoteRaw.value) : {};
               const volume = liveQuote.volume;
               const quotePrice = liveQuote.price;
               const prevClose = liveQuote.prevClose;
@@ -3828,9 +4013,14 @@ export class FinnhubEnrichmentProvider implements MarketEnrichmentProvider {
                 }
                 // Cache even an empty quote parse as the short-lived quote marker:
                 // the quote was just fetched live, so a fundamentals hit inside
-                // the quote TTL owes no second /quote call.
-                const quoteData = quoteFamilyOnly(data);
-                writeEnrichmentCache(quoteCacheKey, symbol, this.scope, this.userId, quoteData, Date.now() + finnhubQuoteTtlMs());
+                // the quote TTL owes no second /quote call. When /quote was
+                // coverage-skipped (an upstream owns price this run), write NO
+                // quote row — a later run without that coverage must still be
+                // able to fetch the quote on its own cadence.
+                if (!quoteSkipped) {
+                  const quoteData = quoteFamilyOnly(data);
+                  writeEnrichmentCache(quoteCacheKey, symbol, this.scope, this.userId, quoteData, Date.now() + finnhubQuoteTtlMs());
+                }
               }
               result[symbol] = data;
             } catch {
@@ -3852,6 +4042,10 @@ export class FinnhubEnrichmentProvider implements MarketEnrichmentProvider {
         await Promise.all(
           chunk.map(async (symbol) => {
             throwIfEnrichmentAborted(context?.signal);
+            // Coverage skip (improvement report item 9): same rule as the main loop — an upstream
+            // quote THIS RUN makes Finnhub's /quote-only refetch redundant. No quote row is
+            // written, so a later run without that coverage still fetches normally.
+            if (priceCoveredByUpstream(symbol)) return;
             try {
               const quote = parseFinnhubQuote(
                 await this.getJson(`${this.base}/quote?symbol=${symbol}&token=${this.apiKey}`, context?.signal)
@@ -3886,6 +4080,11 @@ export class FinnhubEnrichmentProvider implements MarketEnrichmentProvider {
       await this.ensureEarningsCalendar(now, context?.signal);
       this.applyEarningsCalendar(normalized, context, now, result);
     }
+    // Fetched-but-dropped recovery (Dec 2026 cascade pass): the calendar rows this provider (or a
+    // sibling call within the TTL) already pulled carry epsEstimate/revenueEstimate/actuals.
+    // Surface them at zero marginal requests — including for symbols whose daysToEarnings need is
+    // already satisfied (e.g. by Yahoo), which is why this sits OUTSIDE the needsEarningsCalendar gate.
+    applyEarningsEstimates(normalized, finnhubEarningsCalendarCache?.bySymbol, result);
 
     return result;
   }
@@ -3924,13 +4123,13 @@ export class FinnhubEnrichmentProvider implements MarketEnrichmentProvider {
     if (!bySymbol || bySymbol.size === 0) return;
     for (const symbol of symbols) {
       if (!this.symbolNeedsDaysToEarnings(symbol, context, result)) continue;
-      const reportDateMs = bySymbol.get(symbol);
-      if (reportDateMs === undefined) continue;
+      const entry = bySymbol.get(symbol);
+      if (!entry) continue;
       // Reuses alphaVantageDaysToEarnings's day-math (whole UTC calendar days, clamped, never
       // fabricated for a past date) rather than re-implementing an equivalent — three sources now
       // feed this SAME field (Yahoo/AV/Finnhub) and a subtly different rounding rule between them
       // would make the countdown disagree depending on which one wins first-wins on a given day.
-      const daysToEarnings = alphaVantageDaysToEarnings(reportDateMs, now);
+      const daysToEarnings = alphaVantageDaysToEarnings(entry.next.reportDateMs, now);
       if (daysToEarnings === undefined) continue; // stale/past calendar entry — never fabricated
       result[symbol] = { ...(result[symbol] ?? {}), daysToEarnings };
     }
@@ -3958,7 +4157,7 @@ export class FinnhubEnrichmentProvider implements MarketEnrichmentProvider {
       if (looksLikeFinnhubEarningsCalendar(json)) {
         finnhubEarningsCalendarCache = {
           expiresAt: now + FINNHUB_EARNINGS_CALENDAR_TTL_MS,
-          bySymbol: parseFinnhubEarningsCalendar(json)
+          bySymbol: parseFinnhubEarningsCalendar(json, now)
         };
       } else {
         // Not the documented shape — an error page/HTML/unrecognized format change. Never
@@ -4339,7 +4538,7 @@ export class RoicAiEnrichmentProvider implements MarketEnrichmentProvider {
 const EARNINGS_CALENDAR_TTL_MS = 24 * 60 * 60_000; // one authoritative market-wide pull/day is plenty
 interface AlphaVantageEarningsCalendarCache {
   expiresAt: number;
-  bySymbol: Map<string, number>; // symbol -> earliest reportDate (epoch ms, UTC midnight)
+  bySymbol: Map<string, EarningsCalendarEntry>;
 }
 let avEarningsCalendarCache: AlphaVantageEarningsCalendarCache | null = null;
 
@@ -4384,19 +4583,26 @@ function splitAlphaVantageCsvLine(line: string): string[] {
 }
 
 /**
- * Parses AV's market-wide EARNINGS_CALENDAR CSV into symbol -> earliest reportDate (epoch ms).
- * Returns an EMPTY map (never throws, never fabricates) for anything that doesn't match the
- * documented header shape. When a symbol appears more than once (e.g. the horizon window spans
- * two upcoming quarters), keeps the EARLIEST reportDate.
+ * Parses AV's market-wide EARNINGS_CALENDAR CSV into symbol -> calendar entry. The entry's
+ * `next` row keeps the EARLIEST reportDate (epoch ms, UTC midnight) — the same date this parser
+ * has always returned — plus the documented `estimate` column as `epsEstimate`, which previous
+ * versions threw away (the forward EPS estimate is the one field the in-repo research notes call
+ * unobtainable free elsewhere). `upcoming` tracks the earliest row still in the future relative
+ * to `now` (same rationale as the Finnhub parser: the 3-month horizon routinely spans a
+ * just-completed report AND the next scheduled one). AV's calendar CSV carries no actuals, no
+ * revenue and no quarter column, so `lastCompleted` is never set and the revenue/quarter fields
+ * stay undefined. Returns an EMPTY map (never throws, never fabricates) for anything that doesn't
+ * match the documented header shape.
  */
-export function parseAlphaVantageEarningsCalendar(csvText: string): Map<string, number> {
-  const bySymbol = new Map<string, number>();
+export function parseAlphaVantageEarningsCalendar(csvText: string, now: number = Date.now()): Map<string, EarningsCalendarEntry> {
+  const bySymbol = new Map<string, EarningsCalendarEntry>();
   if (!csvText || !looksLikeAlphaVantageEarningsCalendarCsv(csvText)) return bySymbol;
   const lines = csvText.split(/\r?\n/).filter((l) => l.length > 0);
   if (lines.length < 2) return bySymbol; // header only / empty
   const header = splitAlphaVantageCsvLine(lines[0]).map((h) => h.trim().toLowerCase());
   const symbolIdx = header.indexOf("symbol");
   const dateIdx = header.indexOf("reportdate");
+  const estimateIdx = header.indexOf("estimate");
   if (symbolIdx === -1 || dateIdx === -1) return bySymbol; // unexpected shape — never guess
   for (let i = 1; i < lines.length; i++) {
     const cols = splitAlphaVantageCsvLine(lines[i]);
@@ -4405,8 +4611,25 @@ export function parseAlphaVantageEarningsCalendar(csvText: string): Map<string, 
     if (!symbol || !dateStr) continue;
     const ts = Date.parse(`${dateStr}T00:00:00Z`);
     if (!Number.isFinite(ts)) continue;
+    // An EMPTY estimate cell is a missing value, not a zero — Number("") would fabricate 0.00 and
+    // a non-numeric cell has no estimate either. Never fabricate (caught by the ABTC fixture).
+    const estimateCell = estimateIdx >= 0 ? (cols[estimateIdx] ?? "").trim() : "";
+    const estimateRaw = estimateCell !== "" && Number.isFinite(Number(estimateCell)) ? Number(estimateCell) : NaN;
+    const parsed: EarningsCalendarRow = {
+      reportDateMs: ts,
+      ...(Number.isFinite(estimateRaw) ? { epsEstimate: estimateRaw } : {})
+    };
     const existing = bySymbol.get(symbol);
-    if (existing === undefined || ts < existing) bySymbol.set(symbol, ts);
+    if (!existing) {
+      bySymbol.set(symbol, entryFromEarningsRow(parsed, now));
+      continue;
+    }
+    // Keep the EARLIEST reportDate (AV never sets lastCompleted — its CSV has no actuals), and
+    // the earliest still-upcoming row for the estimate pass.
+    if (ts < existing.next.reportDateMs) existing.next = parsed;
+    if (!isCompletedEarningsRow(parsed, now) && (!existing.upcoming || ts < existing.upcoming.reportDateMs)) {
+      existing.upcoming = parsed;
+    }
   }
   return bySymbol;
 }
@@ -4473,7 +4696,7 @@ export class AlphaVantageEnrichmentProvider implements MarketEnrichmentProvider 
   // enrich's paidIndexes.map — see EnrichmentContext's doc comment) — the same mechanism the
   // RapidAPI failover tier (AlphaVantageRapidApiEnrichmentProvider below) already relies on,
   // reused here rather than inventing a second gating path.
-  readonly suppliesFields = ["sentiment", "headlines", "daysToEarnings"] as const;
+  readonly suppliesFields = ["sentiment", "headlines", "daysToEarnings", "epsEstimateThisQ"] as const;
   private readonly base = "https://www.alphavantage.co/query";
   private readonly scope: CacheScope;
   private readonly keySource: ApiKeySource;
@@ -4571,10 +4794,29 @@ export class AlphaVantageEnrichmentProvider implements MarketEnrichmentProvider 
     const consented = hasDataPoolConsent(this.userId ?? "local");
     const result: Record<string, SymbolEnrichment> = {};
     const misses: string[] = [];
+    // Dec 2026 cascade pass (improvement report item 5): when a free upstream already filled
+    // sentiment AND headlines for a symbol THIS RUN (Alpaca news — the usual Wave A news tier),
+    // AV's per-symbol NEWS_SENTIMENT call is pure waste against the 25/day budget. Skip it and
+    // leave the symbol to the shared EARNINGS_CALENDAR fallback + estimate pass below, which run
+    // for the whole batch regardless. The gate reads only THIS RUN's actual fills, so it
+    // self-disables when the news tier is absent or returned nothing usable — then AV's own
+    // sentiment fills the gap exactly as before. Skipped symbols write no cache row (nothing was
+    // fetched), so every scan re-evaluates the hint at zero request cost.
+    const sentimentCoveredUpstream = (symbol: string): boolean => {
+      const covered = context?.coveredFields?.[symbol];
+      return !!covered?.has("sentiment") && !!covered?.has("headlines");
+    };
     for (const symbol of normalized) {
       const cached = readEnrichmentCache("alphavantage", symbol, this.userId, consented, now);
-      if (cached) result[symbol] = cached.data;
-      else misses.push(symbol);
+      if (cached) {
+        result[symbol] = cached.data;
+        continue;
+      }
+      if (sentimentCoveredUpstream(symbol)) {
+        result[symbol] = {}; // NEWS_SENTIMENT skipped — calendar/estimates still apply below
+        continue;
+      }
+      misses.push(symbol);
     }
 
     this.allExhaustedLogged = false;
@@ -4825,6 +5067,13 @@ export class AlphaVantageEnrichmentProvider implements MarketEnrichmentProvider 
       await this.ensureEarningsCalendar(now);
       this.applyEarningsCalendar(normalized, context, now, result);
     }
+    // Fetched-but-dropped recovery (Dec 2026 cascade pass): the calendar CSV this provider (or a
+    // sibling call within the TTL) already pulled carries the documented `estimate` column — the
+    // forward EPS estimate. Surface it at zero marginal requests — including for symbols whose
+    // daysToEarnings need is already satisfied (e.g. by Yahoo), which is why this sits OUTSIDE
+    // the needsEarningsCalendar gate. AV's CSV has no actuals/revenue, so only
+    // epsEstimateThisQ can ever be filled here.
+    applyEarningsEstimates(normalized, avEarningsCalendarCache?.bySymbol, result);
 
     return result;
   }
@@ -4863,9 +5112,9 @@ export class AlphaVantageEnrichmentProvider implements MarketEnrichmentProvider 
     if (!bySymbol || bySymbol.size === 0) return;
     for (const symbol of symbols) {
       if (!this.symbolNeedsDaysToEarnings(symbol, context, result)) continue;
-      const reportDateMs = bySymbol.get(symbol);
-      if (reportDateMs === undefined) continue;
-      const daysToEarnings = alphaVantageDaysToEarnings(reportDateMs, now);
+      const entry = bySymbol.get(symbol);
+      if (!entry) continue;
+      const daysToEarnings = alphaVantageDaysToEarnings(entry.next.reportDateMs, now);
       if (daysToEarnings === undefined) continue; // stale/past calendar entry — never fabricated
       result[symbol] = { ...(result[symbol] ?? {}), daysToEarnings };
     }
@@ -4940,7 +5189,7 @@ export class AlphaVantageEnrichmentProvider implements MarketEnrichmentProvider 
       });
 
       if (looksLikeAlphaVantageEarningsCalendarCsv(body)) {
-        avEarningsCalendarCache = { expiresAt: now + EARNINGS_CALENDAR_TTL_MS, bySymbol: parseAlphaVantageEarningsCalendar(body) };
+        avEarningsCalendarCache = { expiresAt: now + EARNINGS_CALENDAR_TTL_MS, bySymbol: parseAlphaVantageEarningsCalendar(body, now) };
         logApiHealth({ service: this.name, ok: true, errorText: "EARNINGS_CALENDAR refresh", keySource: this.keySource, userId: this.userId });
       } else {
         // Not the documented CSV shape — a quota/warning message or an unrecognized format
@@ -5798,9 +6047,11 @@ export class TiingoEnrichmentProvider implements MarketEnrichmentProvider {
     const result: Record<string, SymbolEnrichment> = {};
     const misses: string[] = [];
 
-    // Namespace the cache by news-drop mode: a TIINGO_DROP_NEWS row has no headlines/sentiment, so it
-    // must NOT be served once the flag is turned back off (mirrors finnhub's "finnhub-norec" keying).
-    const dropNews = flagEnabled(process.env.TIINGO_DROP_NEWS);
+    // Namespace the cache by news-drop mode: a news-dropped row has no headlines/sentiment, so it
+    // must NOT be served once the mode is turned back off (mirrors finnhub's "finnhub-norec"
+    // keying). Default ON since the Dec 2026 cascade pass (report item 4): /tiingo/news 403s on
+    // the free key and burns a third of the 50/hr budget — see tiingoDropNewsEnabled().
+    const dropNews = tiingoDropNewsEnabled();
     const cacheKey = dropNews ? "tiingo-nonews" : "tiingo";
 
     for (const symbol of normalized) {

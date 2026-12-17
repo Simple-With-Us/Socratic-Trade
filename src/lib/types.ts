@@ -2380,7 +2380,7 @@ export interface SocraticDecisionTrace {
 // single-source tooltips in the market scan table.
 export type EnrichmentSources = Partial<
   Record<
-    "price" | "bid" | "ask" | "prevClose" | "intradayChangePct" | "asOf" | "sentiment" | "peRatio" | "analystRating" | "sector" | "industry" | "volume" | "marketCap" | "dividendYield" | "eps" | "companyName" | "pbRatio" | "shortPercentOfFloat" | "beta" | "fiftyTwoWeekHigh" | "fiftyTwoWeekLow" | "insiderSentiment" | "fcfYield" | "debtToEquity" | "epsGrowth" | "senateTrades" | "daysToEarnings" | "institutionOwnershipPct" | "nearTheMoneyIv" | "putCallRatio" | "vwap" | "bidSize" | "askSize" | "open" | "high" | "low" | "netChange" | "targetMean" | "targetHigh" | "targetLow" | "targetMedian" | "returnOnEquity" | "returnOnAssets" | "revenueGrowth" | "freeCashFlowYield" | "grossProfitMargin" | "congressTradesQuiver" | "insiderTradesQuiver" | "govContractsQuiver" | "lobbyingQuiver" | "patentsQuiver" | "sharesOutstanding" | "headlines",
+    "price" | "bid" | "ask" | "prevClose" | "intradayChangePct" | "asOf" | "sentiment" | "peRatio" | "analystRating" | "sector" | "industry" | "volume" | "marketCap" | "dividendYield" | "eps" | "companyName" | "pbRatio" | "shortPercentOfFloat" | "beta" | "fiftyTwoWeekHigh" | "fiftyTwoWeekLow" | "insiderSentiment" | "fcfYield" | "debtToEquity" | "epsGrowth" | "senateTrades" | "daysToEarnings" | "institutionOwnershipPct" | "insiderOwnershipPct" | "pegRatio" | "enterpriseToEbitda" | "epsEstimateThisQ" | "revenueEstimateThisQ" | "epsSurpriseLastQ" | "nearTheMoneyIv" | "putCallRatio" | "vwap" | "bidSize" | "askSize" | "open" | "high" | "low" | "netChange" | "targetMean" | "targetHigh" | "targetLow" | "targetMedian" | "returnOnEquity" | "returnOnAssets" | "revenueGrowth" | "freeCashFlowYield" | "grossProfitMargin" | "congressTradesQuiver" | "insiderTradesQuiver" | "govContractsQuiver" | "lobbyingQuiver" | "patentsQuiver" | "sharesOutstanding" | "headlines",
     string
   >
 >;
@@ -2463,6 +2463,21 @@ export interface MarketQuote {
   daysToEarnings?: number;
   /** Percentage of shares held by institutions (Yahoo institutionOwnership / majorHoldersBreakdown). */
   institutionOwnershipPct?: number;
+  /** Percentage of shares held by insiders (Yahoo majorHoldersBreakdown.heldPercentInsiders), 0–100.
+   *  Rides the same quoteSummary call — recovered fetched-but-dropped data (Dec 2026 cascade pass). */
+  insiderOwnershipPct?: number;
+  /** PEG ratio (Yahoo defaultKeyStatistics.pegRatio). Positive-only; absent when unusable. */
+  pegRatio?: number;
+  /** EV / EBITDA multiple (Yahoo defaultKeyStatistics.enterpriseToEbitda). Positive-only. */
+  enterpriseToEbitda?: number;
+  /** Consensus EPS estimate for the next scheduled report (Finnhub / Alpha Vantage market-wide
+   *  earnings calendars — data the cascade already fetched daily and previously dropped). */
+  epsEstimateThisQ?: number;
+  /** Consensus revenue estimate for the next scheduled report (Finnhub earnings calendar). */
+  revenueEstimateThisQ?: number;
+  /** EPS surprise for the most recently completed report in the calendar window:
+   *  (actual − estimate) / |estimate| × 100, 1dp. Undefined without both values. */
+  epsSurpriseLastQ?: number;
   /** Near-the-money implied volatility (%) derived from the Robinhood option chain (opt-in tier). */
   nearTheMoneyIv?: number;
   /** Put/call open-interest ratio around the money (Robinhood option chain; opt-in tier). */
@@ -2772,6 +2787,18 @@ export interface MarketQuoteSummary {
   senateTrades?: number;
   daysToEarnings?: number;
   institutionOwnershipPct?: number;
+  /** Percentage of shares held by insiders (Yahoo), 0–100 — see MarketQuote's doc comment. */
+  insiderOwnershipPct?: number;
+  /** PEG ratio (Yahoo) — see MarketQuote's doc comment. */
+  pegRatio?: number;
+  /** EV / EBITDA multiple (Yahoo) — see MarketQuote's doc comment. */
+  enterpriseToEbitda?: number;
+  /** Consensus EPS estimate for the next scheduled report (market-wide earnings calendars). */
+  epsEstimateThisQ?: number;
+  /** Consensus revenue estimate for the next scheduled report (Finnhub earnings calendar). */
+  revenueEstimateThisQ?: number;
+  /** EPS surprise for the last completed report in the calendar window, percent, 1dp. */
+  epsSurpriseLastQ?: number;
   nearTheMoneyIv?: number;
   putCallRatio?: number;
   targetMean?: number;

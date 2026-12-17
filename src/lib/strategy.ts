@@ -261,7 +261,7 @@ import {
 import { describeRedTeamFailureKind, finalSizeRedUnavailableReason, routeOnAdversaryUnavailable } from "./red-team-routing";
 import { isEscalationRegime } from "./regime-watch";
 import { getUpcomingEconomicEventsForPrompt } from "./economic-calendar";
-import { compactHeadlinesForPrompt } from "./prompt-headlines";
+import { compactHeadlinesForPrompt, HEADLINES_MAX_TOTAL_CHARS, HEADLINES_PER_CANDIDATE } from "./prompt-headlines";
 import {
   attachThemesToSymbols,
   fetchPolymarketContextForSymbols,
@@ -6662,12 +6662,17 @@ async function proposeTrades(input: {
           return {
             ...candidate,
             // Handoff 3.6: the prompt clone carries the COMPACTED headline sample (markup-stripped,
-            // near-duplicate-deduped, capped at HEADLINES_PER_CANDIDATE, each headline kept whole —
-            // never truncated mid-claim), with EVERY injected headline containment-sanitized.
-            // compactCandidateForPrompt applies the same compaction, so clone == injection.
+            // near-duplicate-deduped, capped at HEADLINES_PER_CANDIDATE plus the report-item-12
+            // HEADLINES_MAX_TOTAL_CHARS whole-item budget, each headline kept whole — never
+            // truncated mid-claim), with EVERY injected headline containment-sanitized.
+            // compactCandidateForPrompt applies the same compaction (same helper + budget), so
+            // clone == injection for headlines. Bulletins: the clone keeps the full sanitized text
+            // of the first 3 for audit; compactCandidateForPrompt additionally applies the
+            // SMART_MONEY_MAX_CHARS_PER_ENTRY prompt-budget cap at injection (a prefix of
+            // already-sanitized text), so the injected copy can only be SHORTER than the clone.
             ...(candidate.headlines
               ? {
-                  headlines: compactHeadlinesForPrompt(candidate.headlines).map((headline) =>
+                  headlines: compactHeadlinesForPrompt(candidate.headlines, HEADLINES_PER_CANDIDATE, HEADLINES_MAX_TOTAL_CHARS).map((headline) =>
                     containData("news", `headlines:${sym}`, headline)
                   )
                 }
@@ -7260,10 +7265,12 @@ async function proposeTrades(input: {
 
   // ── Advisory prompt-injection scan (CR-H prompt-safety lane) ─────────────
   // Deterministic receipts over the UNTRUSTED text blocks entering the Bull/Bear prompts. The
-  // per-candidate fields mirror EXACTLY what compactCandidateForPrompt injects (news = the
-  // compacted headline sample, max HEADLINES_PER_CANDIDATE; smartMoney = first 3 bulletins;
-  // polymarket = the same bounded market lines formatted at the promptMarketScan seam above).
-  // Raw source text is scanned for reviewability; instruction-like spans in untrusted fields
+  // per-candidate fields mirror what compactCandidateForPrompt injects (news = the compacted
+  // headline sample, max HEADLINES_PER_CANDIDATE — the scan keeps the UN-budgeted sample so raw
+  // text stays fully reviewable, a superset of the prompt's HEADLINES_MAX_TOTAL_CHARS slice;
+  // smartMoney = first 3 bulletins, the prompt copy additionally per-entry-capped per report
+  // item 12; polymarket = the same bounded market lines formatted at the promptMarketScan seam
+  // above). Raw source text is scanned for reviewability; instruction-like spans in untrusted fields
   // were already quarantined in the prompt-only copy.
   const untrustedPromptFields: UntrustedPromptField[] = [
     { name: "owner_strategy_prompt", text: input.prompt },
@@ -8679,6 +8686,34 @@ function targetUpsidePct(quote: { price?: number; targetMean?: number }): number
   return Math.round(((targetMean - price) / price) * 1000) / 10;
 }
 
+// ── Hard prompt-budget caps for the free-text evidence fields (Dec 2026 cascade pass, report
+// item 12). smartMoney bulletins are backend "1-line" strings with NO length contract — a single
+// pathological bulletin could dominate the candidate's LLM evidence window — so each entry is
+// truncated at SMART_MONEY_MAX_CHARS_PER_ENTRY with an explicit ellipsis marker. This is the ONLY
+// place prompt text is cut mid-item: bulletins are diagnostic provenance lines, not
+// claim-carrying headlines (headlines keep their whole-item invariant and are instead bounded by
+// HEADLINES_MAX_TOTAL_CHARS in prompt-headlines.ts, dropping whole items). Count caps (first 3
+// bulletins, HEADLINES_PER_CANDIDATE headlines) are unchanged.
+const SMART_MONEY_MAX_ENTRIES = 3;
+const SMART_MONEY_MAX_CHARS_PER_ENTRY = 240;
+
+/** Count-capped, per-entry length-capped smart-money bulletin sample for the prompt. Returns
+ *  undefined (dropped by compactPromptObject) when nothing usable survives — never a scaffold. */
+function compactSmartMoneyForPrompt(bulletins: readonly string[] | undefined): string[] | undefined {
+  if (!bulletins || bulletins.length === 0) return undefined;
+  const capped = bulletins
+    .slice(0, SMART_MONEY_MAX_ENTRIES)
+    .map((bulletin) => {
+      const text = typeof bulletin === "string" ? bulletin.trim() : "";
+      if (!text) return "";
+      return text.length <= SMART_MONEY_MAX_CHARS_PER_ENTRY
+        ? text
+        : `${text.slice(0, SMART_MONEY_MAX_CHARS_PER_ENTRY - 1).trimEnd()}…`;
+    })
+    .filter(Boolean);
+  return capped.length > 0 ? capped : undefined;
+}
+
 // Exported for tests (prompt-field wiring assertions); only compactMarketScanForPrompt calls it in production.
 export function compactCandidateForPrompt(
   quote: MarketScan["topCandidates"][number],
@@ -8733,13 +8768,14 @@ export function compactCandidateForPrompt(
     congressScore: quote.congressCompositeScore,
     congressDir: quote.congressCompositeDirection,
     congressConf: quote.congressCompositeConfidence,
-    smartMoney: quote.evidenceBulletins?.slice(0, 3),
+    smartMoney: compactSmartMoneyForPrompt(quote.evidenceBulletins),
     rating: quote.analystRating,
     ratingScore: quote.analystScore,
     // Handoff 3.6: bounded RAW headline sample — markup-stripped, near-duplicate-deduped, capped
-    // at HEADLINES_PER_CANDIDATE, each headline whole (never truncated mid-claim). The upstream
+    // at HEADLINES_PER_CANDIDATE plus the HEADLINES_MAX_TOTAL_CHARS whole-item budget (report
+    // item 12), each headline whole (never truncated mid-claim). The upstream
     // pipeline stores bare titles (no per-headline source/timestamp), so none is fabricated here.
-    news: compactHeadlinesForPrompt(quote.headlines),
+    news: compactHeadlinesForPrompt(quote.headlines, HEADLINES_PER_CANDIDATE, HEADLINES_MAX_TOTAL_CHARS),
     // Keyless Polymarket prediction-market context (real-money crowd odds), already bounded to
     // MAX_MARKETS_PER_SYMBOL lines and containment-sanitized by promptMarketScan above — see
     // polymarket-provider.ts.

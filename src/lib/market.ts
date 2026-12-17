@@ -1145,14 +1145,21 @@ export function rankMarketQuotes(
  * fresh scan/broker path, never from the persisted strategy snapshot.
  * fieldObservations are carried so each cell keeps its own as_of / fetched_at. */
 export function persistedSlowEnrichment(quote: MarketQuoteSummary): SymbolEnrichment {
-  // True slow fundamentals only — do NOT pull sentiment/headlines/insider/earnings from a
-  // prior scan or durable store on the interactive path (those are volatile / context-specific).
-  // fieldObservations are still carried for the fields we do reuse so each cell keeps as_of.
+  // True slow fundamentals only — do NOT pull sentiment/headlines/insider-sentiment/earnings-date
+  // from a prior scan or durable store on the interactive path (those are volatile /
+  // context-specific). fieldObservations are still carried for the fields we do reuse so each
+  // cell keeps as_of. The Dec 2026 cascade pass (report item 2) recovered six more slow
+  // fundamentals from data the cascade already fetched (PEG/EV-EBITDA/insider-% from Yahoo's
+  // quoteSummary; EPS/revenue estimates + EPS surprise from the market-wide earnings calendars) —
+  // they persist exactly like institutionOwnershipPct, or an interactive refresh would drop the
+  // recovered values until the next full scan.
   const slowSourceFields = new Set([
     "companyName", "peRatio", "analystRating", "sector", "industry",
     "dividendYield", "eps", "pbRatio", "shortPercentOfFloat", "beta",
     "fiftyTwoWeekHigh", "fiftyTwoWeekLow", "fcfYield", "debtToEquity",
-    "epsGrowth", "institutionOwnershipPct", "targetMean", "targetHigh",
+    "epsGrowth", "institutionOwnershipPct", "insiderOwnershipPct",
+    "pegRatio", "enterpriseToEbitda", "epsEstimateThisQ",
+    "revenueEstimateThisQ", "epsSurpriseLastQ", "targetMean", "targetHigh",
     "targetLow", "targetMedian", "returnOnEquity", "returnOnAssets",
     "revenueGrowth", "freeCashFlowYield", "grossProfitMargin", "sharesOutstanding"
   ]);
@@ -1183,6 +1190,12 @@ export function persistedSlowEnrichment(quote: MarketQuoteSummary): SymbolEnrich
     debtToEquity: quote.debtToEquity,
     epsGrowth: quote.epsGrowth,
     institutionOwnershipPct: quote.institutionOwnershipPct,
+    insiderOwnershipPct: quote.insiderOwnershipPct,
+    pegRatio: quote.pegRatio,
+    enterpriseToEbitda: quote.enterpriseToEbitda,
+    epsEstimateThisQ: quote.epsEstimateThisQ,
+    revenueEstimateThisQ: quote.revenueEstimateThisQ,
+    epsSurpriseLastQ: quote.epsSurpriseLastQ,
     targetMean: quote.targetMean,
     targetHigh: quote.targetHigh,
     targetLow: quote.targetLow,
@@ -2396,6 +2409,12 @@ export function applyEnrichment(
     senateTrades: extra.senateTrades ?? quote.senateTrades,
     daysToEarnings: extra.daysToEarnings ?? quote.daysToEarnings,
     institutionOwnershipPct: extra.institutionOwnershipPct ?? quote.institutionOwnershipPct,
+    insiderOwnershipPct: extra.insiderOwnershipPct ?? quote.insiderOwnershipPct,
+    pegRatio: extra.pegRatio ?? quote.pegRatio,
+    enterpriseToEbitda: extra.enterpriseToEbitda ?? quote.enterpriseToEbitda,
+    epsEstimateThisQ: extra.epsEstimateThisQ ?? quote.epsEstimateThisQ,
+    revenueEstimateThisQ: extra.revenueEstimateThisQ ?? quote.revenueEstimateThisQ,
+    epsSurpriseLastQ: extra.epsSurpriseLastQ ?? quote.epsSurpriseLastQ,
     nearTheMoneyIv: extra.nearTheMoneyIv ?? quote.nearTheMoneyIv,
     putCallRatio: extra.putCallRatio ?? quote.putCallRatio,
     targetMean: extra.targetMean ?? quote.targetMean,
@@ -3003,6 +3022,12 @@ export function quotesBySymbol(quotes: MarketQuote[]): Record<string, MarketQuot
         syntheticAsk: quote.syntheticAsk,
         daysToEarnings: quote.daysToEarnings,
         institutionOwnershipPct: quote.institutionOwnershipPct,
+        insiderOwnershipPct: quote.insiderOwnershipPct,
+        pegRatio: quote.pegRatio,
+        enterpriseToEbitda: quote.enterpriseToEbitda,
+        epsEstimateThisQ: quote.epsEstimateThisQ,
+        revenueEstimateThisQ: quote.revenueEstimateThisQ,
+        epsSurpriseLastQ: quote.epsSurpriseLastQ,
         nearTheMoneyIv: quote.nearTheMoneyIv,
         putCallRatio: quote.putCallRatio,
         targetMean: quote.targetMean,
