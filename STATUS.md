@@ -1,3 +1,9 @@
+## 2026-12-16 [WISE] OpenRouter app attribution and feature tags
+
+**What.** The strategy, chat, embeddings, and rerank paths now share one OpenRouter app identity. The existing normalized request feature also labels the exported OpenRouter generation. No request, routing, or classifier settings change.
+
+**Next.** After review and deploy, verify app attribution and trace metadata on ordinary traffic. Activity rollups by Custom Classifier tag require a separately configured workspace classifier.
+
 ## 2026-12-08 [CLAUDE] Ops runs: a Red Team rejection is counted once
 
 **What.**  The ops run report counted every Red Team rejection twice: the veto is stored as a `rejected_by_red_team` proposal row and also audited, and `src/lib/ops-runs.ts` added the audit on top of the row (production run `dba79d13`, Dec 4: total 2, other 1, Red reviews 2 for one proposal and one review).  Only audits that no stored row pairs with (by symbol and side) are now added, and a stored rejection counts as `rejectedByRed`.  Rollout: `docs/rollouts/2026-12-08-ops-runs-red-rejection-count.md`.
