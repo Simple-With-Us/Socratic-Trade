@@ -13,7 +13,7 @@ import { canonicalTicker } from "../rag/chunk";
 import { resolveLlmCredential } from "../db";
 import { recordLlmUsage, extractLlmUsage, providerRequestIdFromPayload } from "../llm-usage";
 import { isAbortOrTimeoutError } from "../network-errors";
-import { applyOpenRouterClassifierEnrichment, applyOpenRouterProviderRouting } from "../llm-call";
+import { applyOpenRouterClassifierEnrichment, applyOpenRouterProviderRouting, openRouterAttributionHeaders } from "../llm-call";
 import { llmFetch, LLM_TIMEOUT_MS, normalizeReasoningEffortForModel, reasoningCapabilityForModel, withLlmRequestBounds } from "../llm-request";
 import { isCodeCliOnlyModel } from "../llm-model-catalog";
 // Reuse the SAME model-family + OpenRouter-wire-id helpers the strategy engine's
@@ -839,8 +839,7 @@ function openAiCompatChatUrl(provider: OpenAiCompatProvider): string {  if (prov
 function makeOpenAITransport(url: string, provider: OpenAiCompatProvider): OpenAITransport {  return async (body: any, apiKey: string, signal?: AbortSignal) => {
     const headers: Record<string, string> = { "content-type": "application/json", authorization: `Bearer ${apiKey}` };
     if (provider === "openrouter") {
-      headers["HTTP-Referer"] = "https://socratictrade.com";
-      headers["X-Title"] = "Socratic-Trade";
+      Object.assign(headers, openRouterAttributionHeaders());
     }
     const res = await llmFetch(url, {
       method: "POST",
