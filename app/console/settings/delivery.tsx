@@ -23,6 +23,13 @@ import { SaveStatus } from "../ui/save-status";
 import { Btn, Card, Field, TextInput, Toggle } from "../ui/primitives";
 import { SENTENCE_GAP } from "../lib/format";
 import {
+  browserNotificationsSupported,
+  readBrowserNotificationPref,
+  requestBrowserNotificationPermission,
+  storeBrowserNotificationPref,
+  subscribeBrowserNotifications
+} from "../lib/browser-notifications";
+import {
   fetchDeliverySettings,
   saveDeliveryPrefs,
   EMPTY_DELIVERY_PREFS,
@@ -82,6 +89,91 @@ interface TestResult {
   ok: boolean;
   skipped?: string;
   error?: string;
+}
+
+/** Browser Notifications — the only IN-TAB surface in the Delivery card, and
+ *  the odd one out: every other channel here is a SERVER-side delivery with a
+ *  shared saved target, while this one is device-local (localStorage, like the
+ *  Appearance preferences) and works only while a console tab is open. It is
+ *  still a delivery destination, so it lives here where "where do alerts
+ *  reach me" is configured, with its device-local scope said out loud.
+ *
+ *  Exported (only) for direct unit testing — see test/console-browser-notifications.test.ts. */
+export function BrowserNotificationsRow() {
+  const supported = browserNotificationsSupported();
+  const [enabled, setEnabled] = useState(false);
+  const [permission, setPermission] = useState<NotificationPermission | null>(null);
+  const [requesting, setRequesting] = useState(false);
+
+  useEffect(() => {
+    const sync = () => {
+      setEnabled(readBrowserNotificationPref() === "on");
+      setPermission(browserNotificationsSupported() ? Notification.permission : null);
+    };
+    sync();
+    return subscribeBrowserNotifications(sync);
+  }, []);
+
+  const onToggle = async (next: boolean) => {
+    if (!next) {
+      storeBrowserNotificationPref("off");
+      return;
+    }
+    if (!supported) return;
+    setRequesting(true);
+    try {
+      const result = await requestBrowserNotificationPermission();
+      if (result === "granted") {
+        storeBrowserNotificationPref("on");
+        sonnerToast("pos", "Browser notifications on", "Attention-worthy console alerts will pop here while this tab is open.");
+      } else if (result === "denied") {
+        // Keep the stored preference OFF: a toggle that reads on while the
+        // browser refuses to notify would lie about the delivery path.
+        storeBrowserNotificationPref("off");
+        sonnerToast("warn", "Permission denied", "Notifications are blocked for this site — allow them in site settings, then try again.");
+      }
+      // "unsupported" cannot happen here (the toggle is disabled), and
+      // "default" means the prompt was dismissed — leave the pref off.
+    } finally {
+      setRequesting(false);
+    }
+  };
+
+  const detail = !supported ? (
+    <>This browser does not support notifications.{SENTENCE_GAP}Alerts stay in the console and in your configured delivery channels.</>
+  ) : enabled && permission === "granted" ? (
+    <>
+      On — while this tab is open, new approvals, kill-switch trips, price alerts, failed runs, and budget alerts pop a
+      notification here.{SENTENCE_GAP}Saved on this device only, like the other display preferences.
+    </>
+  ) : enabled && permission === "denied" ? (
+    <>Notifications are blocked for this site.{SENTENCE_GAP}Allow them in your browser&apos;s site settings, then turn this back on.</>
+  ) : enabled ? (
+    // The preference survived a browser reset (permission back to "default"),
+    // so it is inert until a fresh request is granted.
+    <>The browser has not granted permission yet.{SENTENCE_GAP}Toggle this off and on to ask again.</>
+  ) : (
+    <>Off — alerts stay in the console and in your delivery channels.{SENTENCE_GAP}Turning it on asks the browser for permission.</>
+  );
+
+  return (
+    <div
+      className="mb-3 flex items-center justify-between gap-4 rounded-control border border-[color:var(--con-line)] px-3 py-2.5"
+      title="Pops a browser notification for attention-worthy console events while this tab is open.  Device-local and off by default — it never changes server-side delivery channels."
+    >
+      <div>
+        <div className="text-[length:var(--con-fs-sm)] font-semibold">Browser Notifications</div>
+        <p className="mt-0.5 max-w-xl text-[length:var(--con-fs-xs)] leading-relaxed text-[color:var(--con-muted)]">{detail}</p>
+      </div>
+      <Toggle
+        checked={enabled && permission === "granted"}
+        busy={requesting}
+        disabled={!supported}
+        label="Browser Notifications"
+        onChange={(next) => void onToggle(next)}
+      />
+    </div>
+  );
 }
 
 /** The OLDER, separate webhook mechanism: policy.notificationSettings.webhookUrl
@@ -301,6 +393,11 @@ export function DeliveryChannelsCard() {
           onChange={(next) => toggleDigest(next)}
         />
       </div>
+
+      {/* In-tab delivery: device-local (THIS BROWSER), off by default, and the
+          only channel here that works while a tab is open rather than away
+          from the app. See BrowserNotificationsRow above for the states. */}
+      <BrowserNotificationsRow />
 
       {loadError && (
         <p className="mb-3 rounded-control border border-[color:var(--con-warn-border)] bg-[color:var(--con-warn-soft)] p-2.5 text-[length:var(--con-fs-xs)]">

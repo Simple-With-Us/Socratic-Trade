@@ -18,6 +18,8 @@ import { ConsoleDataProvider, useConsoleData } from "../lib/useConsoleData";
 import { SENTENCE_GAP } from "../lib/format";
 import { useConsoleFont } from "../lib/useConsoleFont";
 import { useConsoleTextBoxFont } from "../lib/useConsoleTextBoxFont";
+import { useConsoleDisplayTimeZone } from "../lib/useConsoleDisplayTimeZone";
+import { useBrowserNotifications } from "../lib/browser-notifications";
 import { useConsoleTheme, type ConsoleTheme } from "../lib/useConsoleTheme";
 import { DirtyGuardProvider } from "../lib/useDirtyGuard";
 import { SymbolDrawerProvider } from "../ui/symbol-drawer";
@@ -98,6 +100,12 @@ function ShellFrame({ children }: { children: ReactNode }) {
   const { theme, dataTheme, set: setTheme } = useConsoleTheme();
   const { dataTextBoxFont } = useConsoleTextBoxFont();
   const { dataConsoleFont } = useConsoleFont();
+  const { displayTimeZone } = useConsoleDisplayTimeZone();
+  // Opt-in browser notifications (device-local, off by default): watches the
+  // console's own polled notification rows while the tab is visible and pops a
+  // Notification for the attention-worthy kinds. Registered here in the shell
+  // so it runs on every console route, not just where a bell renders.
+  useBrowserNotifications(snapshot);
   const pathname = usePathname();
 
   // W16 / OD-11: the routed page subtree is keyed by the ACTIVE ACCOUNT. The
@@ -144,6 +152,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
         data-theme={dataTheme}
         data-textbox-font={dataTextBoxFont}
         data-console-font={dataConsoleFont}
+        data-display-tz={displayTimeZone}
         suppressHydrationWarning
       >
         <div className="con-card max-w-md p-6 text-center" role="alert">
@@ -187,6 +196,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
         data-theme={dataTheme}
         data-textbox-font={dataTextBoxFont}
         data-console-font={dataConsoleFont}
+        data-display-tz={displayTimeZone}
         suppressHydrationWarning
       >
         {/* The candlestick intro is the entire load screen — no text label, so
@@ -228,6 +238,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
         data-theme={dataTheme}
         data-textbox-font={dataTextBoxFont}
         data-console-font={dataConsoleFont}
+        data-display-tz={displayTimeZone}
         suppressHydrationWarning
       >
         {/* role="alert" so the failure is announced, not just drawn. */}
@@ -258,6 +269,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
       data-theme={dataTheme}
       data-textbox-font={dataTextBoxFont}
       data-console-font={dataConsoleFont}
+      data-display-tz={displayTimeZone}
       suppressHydrationWarning
     >
       <a href="#console-main" className="con-skip-link">

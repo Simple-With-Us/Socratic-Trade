@@ -8,13 +8,48 @@ export const EM_DASH = "—";
 /** Owner ruling (2026-08-11): every timestamp shown to the user displays in
  *  Central Time, regardless of what timezone the underlying data (DB, market
  *  feeds, broker APIs) uses. Display-layer conversion only via Intl, which
- *  handles CST/CDT transitions automatically. */
-const CENTRAL_TIME_ZONE = "America/Chicago";
+ *  handles CST/CDT transitions automatically.
+ *
+ *  2026-12-17: the zone is a DEVICE-LOCAL display preference now — the owner
+ *  can pin a different zone in Settings → Appearance (useConsoleDisplayTimeZone
+ *  wires it here at boot), but the DEFAULT stays exactly America/Chicago so
+ *  the standing ruling is unchanged for anyone who never touches the select. */
+export const DEFAULT_DISPLAY_TIME_ZONE = "America/Chicago";
 
-/** YYYY-MM-DD for a Date in Central Time — DST-safe calendar-day key. */
-function centralDateKey(d: Date): string {
+/** The zone every display helper below formats in. Module-scoped so the
+ *  plain (non-hook) helpers keep their call sites unchanged; the hook applies
+ *  the stored preference here on boot and on change. */
+let activeDisplayTimeZone = DEFAULT_DISPLAY_TIME_ZONE;
+
+/** True when Intl can actually format in `zone` — guards a corrupted or
+ *  renamed stored value (an unsupported zone would make every helper throw). */
+function isSupportedTimeZone(zone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Set the console-wide display zone. `null`/`undefined`/invalid resets to
+ *  the default Central Time (the owner's standing ruling). Returns the zone
+ *  actually in force afterwards. Pure module state — tests reset it via
+ *  `setDisplayTimeZone(null)`. */
+export function setDisplayTimeZone(zone: string | null | undefined): string {
+  activeDisplayTimeZone = typeof zone === "string" && isSupportedTimeZone(zone) ? zone : DEFAULT_DISPLAY_TIME_ZONE;
+  return activeDisplayTimeZone;
+}
+
+/** The zone display helpers currently format in (defaults to Central). */
+export function getDisplayTimeZone(): string {
+  return activeDisplayTimeZone;
+}
+
+/** YYYY-MM-DD for a Date in the display timezone — DST-safe calendar-day key. */
+function displayDateKey(d: Date): string {
   return new Intl.DateTimeFormat("en-CA", {
-    timeZone: CENTRAL_TIME_ZONE,
+    timeZone: activeDisplayTimeZone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
@@ -24,13 +59,17 @@ function centralDateKey(d: Date): string {
 /** Start of the Central-Time calendar day containing `now`, as an absolute
  *  instant — DST-safe (mirrors src/lib/db-execution.ts's startOfDayInTimeZone,
  *  duplicated here rather than imported since that module pulls in
- *  better-sqlite3 and isn't safe to bundle client-side). Used to keep "Today"
- *  day-boundary comparisons (e.g. Day P&L baseline) consistent with the
- *  Central-Time "Today" label shown by fmtDay. */
+ *  better-sqlite3 and isn't safe to bundle client-side).
+ *
+ *  Deliberately NOT display-zone aware (2026-12-17): this is the TRADING-day
+ *  boundary the server uses for baseline selection (trading-day.ts /
+ *  db-execution.ts are Central regardless of where the user sits), so Day P&L
+ *  staleness checks must not follow the device display preference. Feed day
+ *  GROUPING (labels like "Today") uses the display zone via dayKey/fmtDay. */
 export function startOfCentralDay(now: Date): Date {
   const parts = Object.fromEntries(
     new Intl.DateTimeFormat("en-CA", {
-      timeZone: CENTRAL_TIME_ZONE,
+      timeZone: DEFAULT_DISPLAY_TIME_ZONE,
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
@@ -120,7 +159,7 @@ export function timeAgo(iso: string | null | undefined, now = Date.now()): strin
   if (h < 24) return `${h}h ago`;
   const d = Math.floor(h / 24);
   if (d < 30) return `${d}d ago`;
-  return new Date(t).toLocaleDateString(undefined, { timeZone: CENTRAL_TIME_ZONE });
+  return new Date(t).toLocaleDateString(undefined, { timeZone: activeDisplayTimeZone });
 }
 
 export function timeUntil(iso: string | null | undefined, now = Date.now()): string {
@@ -142,7 +181,7 @@ export function fmtExact(iso: string | null | undefined): string {
   const t = new Date(iso);
   if (!Number.isFinite(t.getTime())) return EM_DASH;
   return t.toLocaleString(undefined, {
-    timeZone: CENTRAL_TIME_ZONE,
+    timeZone: activeDisplayTimeZone,
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -154,20 +193,20 @@ export function fmtExact(iso: string | null | undefined): string {
 
 export function fmtClock(date: Date | null | undefined): string {
   if (!date) return EM_DASH;
-  return date.toLocaleTimeString(undefined, { timeZone: CENTRAL_TIME_ZONE, hour: "numeric", minute: "2-digit", second: "2-digit" });
+  return date.toLocaleTimeString(undefined, { timeZone: activeDisplayTimeZone, hour: "numeric", minute: "2-digit", second: "2-digit" });
 }
 
 export function fmtDay(iso: string | null | undefined): string {
   if (!iso) return EM_DASH;
   const t = new Date(iso);
   if (!Number.isFinite(t.getTime())) return EM_DASH;
-  const tKey = centralDateKey(t);
-  if (tKey === centralDateKey(new Date())) return "Today";
-  if (tKey === centralDateKey(new Date(Date.now() - 86_400_000))) return "Yesterday";
-  return t.toLocaleDateString(undefined, { timeZone: CENTRAL_TIME_ZONE, weekday: "short", month: "short", day: "numeric" });
+  const tKey = displayDateKey(t);
+  if (tKey === displayDateKey(new Date())) return "Today";
+  if (tKey === displayDateKey(new Date(Date.now() - 86_400_000))) return "Yesterday";
+  return t.toLocaleDateString(undefined, { timeZone: activeDisplayTimeZone, weekday: "short", month: "short", day: "numeric" });
 }
 
-/** Central-Time calendar-day key (for grouping feeds by day). */
+/** Display-timezone calendar-day key (for grouping feeds by day). */
 export function dayKey(iso: string): string {
-  return centralDateKey(new Date(iso));
+  return displayDateKey(new Date(iso));
 }
