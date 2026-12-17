@@ -97,3 +97,5 @@ The 2026-12-16 improvement report identified hot paths that JSON.parse whole blo
 
 - `dashboard.ts:1914` (brief item 6's second citation) is only a consumer of `getRedTeamCriticFailureStats`; the aggregation lived solely in `db-proposals.ts` and is fully converted.
 - `ops-runs.ts:1361` reads `json_extract(proposal, '$.redTeamVerdict')` for the ops-run report - a separate bounded reader outside this batch's scope, left untouched.
+
+CI trigger note: the original push to this branch rode a workflow-token credential that suppresses Actions triggers (the ST-4551/ST-4568 pattern), so this line is the triggering push that lets verify-hosted run on the head.
