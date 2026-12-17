@@ -9,9 +9,16 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compactHeadlinesForPrompt, HEADLINES_MAX_TOTAL_CHARS, HEADLINES_PER_CANDIDATE } from "../src/lib/prompt-headlines";
 import type { MarketScan } from "../src/lib/types";
+
+const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
+
+afterAll(() => {
+  if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
+});
 
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `agentic-prompt-caps-${randomUUID()}.db`)}`;
