@@ -22,7 +22,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mapAlpacaOrder } from "../src/lib/alpaca";
 import { mapTradierOrder } from "../src/lib/tradier";
 import { enrichSnapshotFillRow } from "../src/lib/fill-session-fields";
@@ -30,7 +30,7 @@ import { overnightFillTradeDateEt } from "../src/lib/market-hours";
 import type { FillEvent, TradeProposal } from "../src/lib/types";
 
 const ORIGINAL_DATABASE_URL = process.env.DATABASE_URL;
-afterAll(() => {
+afterEach(() => {
   if (ORIGINAL_DATABASE_URL === undefined) delete process.env.DATABASE_URL;
   else process.env.DATABASE_URL = ORIGINAL_DATABASE_URL;
 });
