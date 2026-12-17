@@ -66,7 +66,7 @@ export function OrderFillsList({ fills }: { fills: FillEvent[] }) {
             {tradeDateWeekdayLabel(f.tradeDateEt) && (
               <span
                 className="text-[length:var(--con-fs-xs)] font-medium text-[color:var(--con-faint)]"
-                title={`Broker trade date ${f.tradeDateEt} (ET).  Fills executed in the overnight session book to the session's trade date, not the calendar day they printed.`}
+                title={`Broker trade date ${f.tradeDateEt} (ET).  Fills executed in the overnight session book to the session's trade date, not the calendar day they printed.`}
               >
                 Trade date {tradeDateWeekdayLabel(f.tradeDateEt)}
               </span>

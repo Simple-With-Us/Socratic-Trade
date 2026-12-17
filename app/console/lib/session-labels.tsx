@@ -56,7 +56,7 @@ export function marketSessionWords(session: string | undefined | null): string {
 
 /** Title explaining what the freshness strip's session word is derived from. */
 export function marketSessionTitle(): string {
-  return "The market session as of the snapshot this page was built from.  Under the 23/5 schedule the trading week runs Sunday 9:00 PM ET to Friday 8:00 PM ET, with a 8:00-9:00 PM ET settlement pause.";
+  return "The market session as of the snapshot this page was built from.  Under the 23/5 schedule the trading week runs Sunday 9:00 PM ET to Friday 8:00 PM ET, with a 8:00-9:00 PM ET settlement pause.";
 }
 
 /** src/lib/types.ts `MarketHours` (placement-time session of an order or fill) →
@@ -80,11 +80,11 @@ export function marketHoursWords(marketHours: string | undefined | null): string
 export function marketHoursTitle(marketHours: string | undefined | null): string {
   switch (String(marketHours ?? "").trim().toLowerCase()) {
     case "extended_hours":
-      return "The broker accepted this order for the overnight session (extended hours), so it can fill outside regular hours too.  Reported by the broker on the order row.";
+      return "The broker accepted this order for the overnight session (extended hours), so it can fill outside regular hours too.  Reported by the broker on the order row.";
     case "all_day_hours":
-      return "This order may execute in any live session — regular and overnight alike.  Reported with the order.";
+      return "This order may execute in any live session — regular and overnight alike.  Reported with the order.";
     case "regular_hours":
-      return "Regular-hours only: the broker holds this order for the 9:30 AM - 4:00 PM ET session and will not fill it overnight.  Reported by the broker on the order row.";
+      return "Regular-hours only: the broker holds this order for the 9:30 AM - 4:00 PM ET session and will not fill it overnight.  Reported by the broker on the order row.";
     default:
       return "The broker did not report a session for this order, so no session is shown.";
   }
@@ -95,7 +95,7 @@ export function fillMarketHoursTitle(marketHours: string | undefined | null): st
   switch (String(marketHours ?? "").trim().toLowerCase()) {
     case "extended_hours":
     case "all_day_hours":
-      return "The order this fill came from was placed for the overnight session (extended hours).  The fill itself may have executed in any live session the price reached.";
+      return "The order this fill came from was placed for the overnight session (extended hours).  The fill itself may have executed in any live session the price reached.";
     case "regular_hours":
       return "The order this fill came from was placed for the regular session.";
     default:
