@@ -270,7 +270,9 @@ function ApprovalsPageInner() {
       sonnerToast(
         failed > 0 ? "warn" : "info",
         `Rejected ${rejected} proposal${rejected === 1 ? "" : "s"}`,
-        failed > 0 ? failureDetails.slice(0, 3).join(" · ") : "The ideas keep being scored after you pass."
+        failed > 0
+          ? `${failed} failed — ${failureDetails.slice(0, 3).join(" · ")}${failureDetails.length > 3 ? ` · +${failureDetails.length - 3} more` : ""}`
+          : "The ideas keep being scored after you pass."
       );
     } finally {
       setBulkBusy(null);

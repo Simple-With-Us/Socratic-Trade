@@ -58,7 +58,15 @@ const OPEN_ORDER_SORT_ACCESSORS: Record<string, (row: OpenOrderRow) => unknown> 
 
 const HISTORY_SORT_ACCESSORS: Record<string, (order: EquityOrder) => unknown> = {
   symbol: (order) => order.symbol,
-  size: (order) => order.quantity ?? undefined,
+  // Mirror sizeText: a notional order carries no quantity, so sort it by the
+  // dollar amount the column actually displays instead of pinning it last in
+  // both directions on an undefined key.
+  size: (order) =>
+    typeof order.quantity === "number" && Number.isFinite(order.quantity)
+      ? order.quantity
+      : typeof order.dollarAmount === "number" && Number.isFinite(order.dollarAmount)
+        ? order.dollarAmount
+        : undefined,
   avgFill: (order) => order.averagePrice ?? undefined,
   updated: (order) => {
     const t = Date.parse(order.updatedAt ?? order.createdAt);

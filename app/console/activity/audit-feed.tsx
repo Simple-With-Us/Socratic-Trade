@@ -77,7 +77,9 @@ export function AuditFeed({ groups }: { groups: UnifiedActivityGroup[] }) {
       )}
       {hiddenOlderCount > 0 && (
         <p className="text-[length:var(--con-fs-xs)] leading-relaxed text-[color:var(--con-faint)]">
-          Showing the newest 60 decision and 40 system events{SENTENCE_GAP}
+          Showing the newest {visible.length} decision event{visible.length === 1 ? "" : "s"} and {system.length}{" "}
+          system event{system.length === 1 ? "" : "s"}
+          {SENTENCE_GAP}
           {hiddenOlderCount} older event{hiddenOlderCount === 1 ? "" : "s"} stay
           {hiddenOlderCount === 1 ? "s" : ""} in Raw Events.
         </p>
