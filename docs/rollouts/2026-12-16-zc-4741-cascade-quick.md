@@ -75,3 +75,5 @@ The ST-4741 campaign implements section 3 of the December 2026 app-wide improvem
 - The inherited uncommitted diff contained a stray closing brace in `FinnhubEnrichmentProvider.enrich` (a syntax error from the interruption) — fixed and covered by the suite run.
 - The inherited AV parser fabricated `epsEstimate: 0` from empty CSV cells (`Number("")` is 0) — caught by the ABTC fixture and fixed in the parser.
 - The inherited calendar entry kept only the earliest row, which in the common "completed report + next scheduled in-window" case could never surface a forward estimate — fixed with the `upcoming` slot and pinned by tests.
+
+CI trigger note: the original push to this branch rode a workflow-token credential that suppresses Actions triggers (the ST-4551/ST-4568 pattern), so this line is the triggering push that lets verify-hosted run on the head.
