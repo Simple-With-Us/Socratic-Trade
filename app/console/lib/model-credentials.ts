@@ -16,7 +16,7 @@
 
 import { useEffect, useState } from "react";
 import { isRecord } from "@/lib/is-record";
-import { catalogEntryFor } from "@/lib/llm-model-catalog";
+import { catalogEntryFor, type ModelCapability } from "@/lib/llm-model-catalog";
 import { setMemberModelId } from "@/lib/model-rotation-selection";
 import { knownProviderForModel } from "./models";
 
@@ -24,6 +24,23 @@ import { knownProviderForModel } from "./models";
 export type LlmProviderKeyStatus = Partial<Record<string, boolean>>;
 
 export type StrategyModelKeyState = "has-key" | "no-key" | "unknown";
+
+/** The shared per-model capability state, indexed by display slug (ST-4723).  The SAME values the
+ *  mobile strategy-models payload serves; both surfaces render them identically: "available"
+ *  normal, "unverified" explicit-but-flagged and still selectable, "unknown" shown as unknown and
+ *  never as verified. */
+export type ModelCapabilityIndex = Readonly<Record<string, ModelCapability>>;
+
+/** Narrow /api/chat/providers' `capabilities` block; null when it is not that shape (an older
+ *  server sends none, and the pickers then show no capability mark — exactly today's render). */
+export function parseModelCapabilities(body: unknown): ModelCapabilityIndex | null {
+  if (!isRecord(body) || !isRecord(body.capabilities)) return null;
+  const out: Record<string, ModelCapability> = {};
+  for (const [model, value] of Object.entries(body.capabilities)) {
+    if (value === "available" || value === "unverified" || value === "unknown") out[model] = value;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
 
 /** Whether a model (a plain id, or a list entry with the hand-typed marker) has a key that can
  *  serve it for this account.  "unknown" whenever the page cannot decide. */
@@ -46,6 +63,15 @@ export function modelHasNoKey(model: string, providers: LlmProviderKeyStatus | n
   return strategyModelKeyState(model, providers) === "no-key";
 }
 
+/** The short parenthetical mark for a capability state — the SAME words the iPhone shows next to
+ *  the same model (ST-4723: render it identically on web and phone).  Undefined for "available"
+ *  and for a server that sent no capability (an older server keeps today's render exactly). */
+export function capabilityMark(capability: ModelCapability | undefined): string | undefined {
+  if (capability === "unverified") return "(unverified)";
+  if (capability === "unknown") return "(capability unknown)";
+  return undefined;
+}
+
 /** Narrow an unknown /api/chat/providers body to its booleans; null when it is not that shape. */
 export function parseProviderKeyStatus(body: unknown): LlmProviderKeyStatus | null {
   // A response body: runtime guards, never a cast.
@@ -58,11 +84,13 @@ export function parseProviderKeyStatus(body: unknown): LlmProviderKeyStatus | nu
   return Object.keys(out).length > 0 ? out : null;
 }
 
-/** Load the provider key booleans once per page.  `failed` is true when they could not be read,
- *  so the page can say it could not tell (never silently treat it as "every model has a key"). */
-export function useLlmProviderKeyStatus(): { providers: LlmProviderKeyStatus | null; loading: boolean; failed: boolean } {
-  const [state, setState] = useState<{ providers: LlmProviderKeyStatus | null; loading: boolean; failed: boolean }>({
+/** Load the provider key booleans (and the shared per-model capability map) once per page.
+ *  `failed` is true when they could not be read, so the page can say it could not tell (never
+ *  silently treat it as "every model has a key"). */
+export function useLlmProviderKeyStatus(): { providers: LlmProviderKeyStatus | null; capabilities: ModelCapabilityIndex | null; loading: boolean; failed: boolean } {
+  const [state, setState] = useState<{ providers: LlmProviderKeyStatus | null; capabilities: ModelCapabilityIndex | null; loading: boolean; failed: boolean }>({
     providers: null,
+    capabilities: null,
     loading: true,
     failed: false
   });
@@ -72,10 +100,11 @@ export function useLlmProviderKeyStatus(): { providers: LlmProviderKeyStatus | n
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((raw: unknown) => {
         const providers = parseProviderKeyStatus(raw);
-        setState({ providers, loading: false, failed: providers === null });
+        const capabilities = parseModelCapabilities(raw);
+        setState({ providers, capabilities, loading: false, failed: providers === null });
       })
       .catch(() => {
-        if (!ac.signal.aborted) setState({ providers: null, loading: false, failed: true });
+        if (!ac.signal.aborted) setState({ providers: null, capabilities: null, loading: false, failed: true });
       });
     return () => ac.abort();
   }, []);

@@ -50,7 +50,7 @@ describe("mobile model settings round trip", () => {
     expect(start.accountId).toBe(a);
     expect(start.settings.redTeamLlmModel).toBe("__rotate__");
     expect(start.catalog.length).toBeGreaterThan(0);
-    expect(Object.keys(start.catalog[0]).sort()).toEqual(["available", "id", "label", "provider"]);
+    expect(Object.keys(start.catalog[0]).sort()).toEqual(["available", "capability", "id", "label", "provider"]);
     db.setActiveConnectedAccount(b, userId);
     const reply = await route.PUT(request(email, undefined, {
       accountId: a, expectedRevision: start.revision,

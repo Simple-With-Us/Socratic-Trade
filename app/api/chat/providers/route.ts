@@ -1,5 +1,7 @@
 import { resolveRequestUserIdOrResponse } from "@/lib/request-user";
 import { resolveLlmCredential } from "@/lib/db";
+import { LLM_MODEL_CATALOG } from "@/lib/llm-model-catalog";
+import { strategyModelCapability } from "@/lib/llm-provider";
 import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -29,5 +31,13 @@ export async function GET(request: Request) {
     // Glimmer is OpenRouter-only (and Muse is OpenRouter by default), so an OpenRouter key also makes "meta" available.
     if (service === "meta" && !providers[service]) providers[service] = Boolean(resolveLlmCredential("openrouter", userId).key);
   }
-  return NextResponse.json({ providers });
+  // ST-4723: the shared per-model capability map (display slug -> "available" | "unverified" |
+  // "unknown") from the ONE read-only registry the mobile strategy-models payload serves, so the
+  // web Strategy picker and the phone render the same state.  Additive: existing consumers parse
+  // only the `providers` booleans and ignore this key.
+  const capabilities: Record<string, string> = {};
+  for (const row of LLM_MODEL_CATALOG) {
+    capabilities[row.displaySlug] = strategyModelCapability(row.displaySlug, userId);
+  }
+  return NextResponse.json({ providers, capabilities });
 }

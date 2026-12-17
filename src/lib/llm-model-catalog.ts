@@ -611,6 +611,114 @@ export const RETIRED_LLM_MODEL_CATALOG: readonly LlmCatalogEntry[] = [
 
 export const CATALOG_DISPLAY_SLUGS: readonly string[] = LLM_MODEL_CATALOG.map((row) => row.displaySlug);
 
+// ---------------------------------------------------------------------------
+// Per-model capability (ST-4723 M4 picker gap; owner rulings, December 2026).
+//
+// ONE shared read-only source for "can this broker accept a turn for this exact
+// model?", used by the web Strategy picker, the iPhone strategy-models payload
+// and the run-time refusal — never a second implementation.  It is read-only:
+// ST never probes a broker live to fill it.  A model id merged into this repo
+// (a catalog row, or the broker's own source tree under server/code-cli-broker)
+// is SOURCE EVIDENCE, not proof the deployed broker or installed CLI accepts a
+// turn — so a Code CLI admission lands here only when the deployed broker is
+// confirmed, and stays "unverified" until then.
+// ---------------------------------------------------------------------------
+
+/** The three per-model capability states.
+ *  - "available": the model id is explicitly admitted by the serving broker's reported set.
+ *  - "unverified": an explicit model whose acceptance is not broker-confirmed (the explicit
+ *    opt-in stays visible and selectable, flagged).
+ *  - "unknown": the broker cannot report capabilities (shown as unknown, NEVER as verified,
+ *    and never a reason to hide an explicit opt-in such as MiniMax M4's).
+ *  Broker readiness (a key, a ready Code CLI route) alone must never produce "available". */
+export type ModelCapability = "available" | "unverified" | "unknown";
+
+/** What one broker records about per-model acceptance.  `reportsCapabilities: false` is the
+ *  "cannot report" state: every model on that route is then "unknown". */
+export interface BrokerCapabilityRecord {
+  reportsCapabilities: boolean;
+  /** Exact wire ids (native/OpenRouter slugs, compared case-insensitively) the broker's
+   *  reported set admits. */
+  admittedModels: readonly string[];
+}
+
+function admittedFromCatalog(wireIds: readonly string[]): BrokerCapabilityRecord {
+  return { reportsCapabilities: true, admittedModels: wireIds };
+}
+
+function sameWireId(a: string, b: string | undefined): boolean {
+  return !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/** The capability state machine.  An undefined record or wire id means the broker cannot
+ *  report for this model ("unknown"); an exact match in the reported set is "available";
+ *  a reporting broker without the id leaves the model "unverified" (explicit opt-in). */
+export function modelCapabilityFromBrokerRecord(
+  record: BrokerCapabilityRecord | undefined,
+  wireModelId: string | undefined
+): ModelCapability {
+  if (!record || !record.reportsCapabilities || !wireModelId) return "unknown";
+  return record.admittedModels.some((admitted) => sameWireId(admitted, wireModelId)) ? "available" : "unverified";
+}
+
+/** OpenRouter: the offered catalog rows' `openRouterSlug` column IS the recorded reported set —
+ *  every id there was verified against OpenRouter's public model list when its row was added. */
+export const OPENROUTER_BROKER_RECORD: BrokerCapabilityRecord = admittedFromCatalog(
+  LLM_MODEL_CATALOG.map((row) => row.openRouterSlug).filter((slug) => slug !== "")
+);
+
+/** Meta's native Model API (api.meta.ai): the same set `resolveMetaNative` serves (Muse Spark /
+ *  Wonder rows that are not Code CLI-only). */
+export const META_NATIVE_BROKER_RECORD: BrokerCapabilityRecord = admittedFromCatalog(
+  LLM_MODEL_CATALOG
+    .filter((row) => row.provider === "meta" && !row.codeCliOnly && /^muse-(?:spark|wonder)-/i.test(row.nativeSlug))
+    .map((row) => row.nativeSlug)
+);
+
+/** MiniMax's native API (api.minimax.io): the documented model ids, recorded as the offered
+ *  MiniMax rows' native slugs (MiniMax-M3.1-Flash, MiniMax-M4). */
+export const MINIMAX_NATIVE_BROKER_RECORD: BrokerCapabilityRecord = admittedFromCatalog(
+  LLM_MODEL_CATALOG.filter((row) => row.provider === "minimax" && !row.codeCliOnly).map((row) => row.nativeSlug)
+);
+
+/** The Code CLI muse adapter: every Muse Spark/Wonder id `metaCodeCliModelSlug` admits — the
+ *  offered contributor rows plus the retired spark/wonder rows a stored policy may still name
+ *  (they resolve on this route exactly as before; a stored id must never change meaning). */
+export const META_CODE_CLI_BROKER_RECORD: BrokerCapabilityRecord = admittedFromCatalog(
+  [...LLM_MODEL_CATALOG, ...RETIRED_LLM_MODEL_CATALOG]
+    .filter((row) => row.provider === "meta" && /^muse-(?:spark|wonder)-/i.test(row.nativeSlug))
+    .map((row) => row.nativeSlug)
+);
+
+/** The Code CLI minimax adapter: FLASH-ONLY (owner ruling, December 2026).  MiniMax-M3.1-Flash
+ *  is the model the deployed broker's adapter was built and reviewed for.  PR #5569 also added
+ *  MiniMax-M4 to the broker's SOURCE (server/code-cli-broker MINIMAX_MODELS), but merging that
+ *  is source evidence, not proof the deployed broker or installed CLI accepts an M4 turn — so
+ *  MiniMax-M4 stays OUT of this set and is "unverified" on this route until the deployed
+ *  broker is confirmed.  Confirming it is ONE edit here (add "MiniMax-M4"), and fixture class
+ *  (b) in test/strategy-model-capability-fixture.test.ts already pins the machine for the
+ *  exact-M4-admitted state. */
+export const MINIMAX_CODE_CLI_BROKER_RECORD: BrokerCapabilityRecord = admittedFromCatalog(["MiniMax-M3.1-Flash"]);
+
+/** A provider's own native API: the offered rows' native slugs are the recorded admission.
+ *  Code CLI-only rows are never served by a native broker, so they are never admitted here. */
+export function familyNativeBrokerRecord(family: CatalogProviderId): BrokerCapabilityRecord {
+  return admittedFromCatalog(
+    LLM_MODEL_CATALOG.filter((row) => row.provider === family && !row.codeCliOnly).map((row) => row.nativeSlug)
+  );
+}
+
+/** The broker record for a serving route (the route STRING only; resolving a user's route is
+ *  the caller's job — this module stays client-safe). */
+export function brokerCapabilityRecordFor(
+  family: CatalogProviderId,
+  route: "openrouter" | "native" | "code-cli"
+): BrokerCapabilityRecord {
+  if (route === "code-cli") return family === "minimax" ? MINIMAX_CODE_CLI_BROKER_RECORD : META_CODE_CLI_BROKER_RECORD;
+  if (route === "native") return family === "minimax" ? MINIMAX_NATIVE_BROKER_RECORD : family === "meta" ? META_NATIVE_BROKER_RECORD : familyNativeBrokerRecord(family);
+  return OPENROUTER_BROKER_RECORD;
+}
+
 const LOOKUP = new Map<string, LlmCatalogEntry>();
 
 function indexKey(raw: string): string {

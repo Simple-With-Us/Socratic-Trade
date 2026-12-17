@@ -1,6 +1,14 @@
 import { codeCliReady, codeCliUrl } from "./code-cli";
 import { resolveLlmCredential } from "./db";
-import { catalogEntryFor, isCodeCliOnlyModel, nativeSlugFor, openRouterSlugFor } from "./llm-model-catalog";
+import {
+  brokerCapabilityRecordFor,
+  catalogEntryFor,
+  isCodeCliOnlyModel,
+  modelCapabilityFromBrokerRecord,
+  nativeSlugFor,
+  openRouterSlugFor,
+  type ModelCapability
+} from "./llm-model-catalog";
 import { resolveOpenAiModel, type LlmTransport } from "./llm-request";
 import { llmRouteFor } from "./llm-route";
 
@@ -102,8 +110,9 @@ export function codeCliOnlyModelServable(model: string | undefined, userId: stri
 
 /**
  * False when this user's chosen route cannot serve the model at all: a Code CLI-only model off a
- * ready Code CLI route, or a Meta model the Code CLI broker has no adapter for (Glimmer) while the
- * user's Meta route IS Code CLI.  Rotation uses it so a pick or implicit failover never lands on a
+ * ready Code CLI route, or a Meta/MiniMax model the Code CLI broker's reported set does not admit
+ * (Glimmer for muse; MiniMax-M4 for the Flash-only minimax adapter) while the user's route for
+ * that family IS Code CLI.  Rotation uses it so a pick or implicit failover never lands on a
  * model resolveLlmEndpoint would refuse.  (Code CLI selected but not ready is already caught by the
  * credential check: resolveLlmCredential returns no key.)
  */
@@ -111,7 +120,48 @@ export function modelServableOnUserRoute(model: string | undefined, userId: stri
   if (!codeCliOnlyModelServable(model, userId)) return false;
   const family = llmModelFamily(model);
   if (family === "meta" && llmRouteFor("meta", userId) === "code-cli") return Boolean(metaCodeCliModelSlug(model));
+  if (family === "minimax" && llmRouteFor("minimax", userId) === "code-cli") return codeCliModelAdmitted("minimax", nativeSlugFor(model));
   return true;
+}
+
+/**
+ * Whether the Code CLI broker's reported set admits this exact wire model id — the ONE read-only
+ * admission check shared by endpoint resolution, rotation and the chat path (ST-4723: MiniMax-M4
+ * on the Flash-only minimax adapter is refused; the broker source in server/code-cli-broker also
+ * listing MiniMax-M4 is source evidence, not a deployed-broker confirmation).  Case-insensitive,
+ * matching the shared fetch boundary.
+ */
+export function codeCliModelAdmitted(family: "meta" | "minimax", wireModelId: string | undefined): boolean {
+  if (!wireModelId) return false;
+  const record = brokerCapabilityRecordFor(family, "code-cli");
+  return record.admittedModels.some((admitted) => admitted.trim().toLowerCase() === wireModelId.trim().toLowerCase());
+}
+
+/**
+ * The shared per-model capability for the route that would actually serve this model for this
+ * user (ST-4723): the ONE read-only source behind the mobile strategy-models payload, the web
+ * Strategy picker and the run-time refusal.  Admission comes only from the broker's reported
+ * set — readiness (a key, a ready Code CLI route) alone never produces "available"; a model id
+ * merged into this repo is source evidence, not proof a deployed broker accepts a turn.
+ */
+export function strategyModelCapability(model: string | undefined, userId: string = "local"): ModelCapability {
+  const trimmed = (model ?? "").trim();
+  const entry = catalogEntryFor(trimmed);
+  if (!entry) return "unknown"; // a hand-typed id with no catalog row: nothing vouches for it
+  const family = entry.provider;
+  if ((family === "meta" || family === "minimax") && llmRouteFor(family, userId) === "code-cli") {
+    return modelCapabilityFromBrokerRecord(brokerCapabilityRecordFor(family, "code-cli"), entry.nativeSlug);
+  }
+  if (family === "meta" && resolveMetaNative(trimmed, userId)) {
+    return modelCapabilityFromBrokerRecord(brokerCapabilityRecordFor(family, "native"), entry.nativeSlug);
+  }
+  if (family === "minimax" && minimaxDirectRoute(trimmed, userId)) {
+    return modelCapabilityFromBrokerRecord(brokerCapabilityRecordFor(family, "native"), entry.nativeSlug);
+  }
+  if (modelRequiresOpenRouter(trimmed) || resolveLlmCredential("openrouter", userId).key) {
+    return modelCapabilityFromBrokerRecord(brokerCapabilityRecordFor(family, "openrouter"), entry.openRouterSlug);
+  }
+  return modelCapabilityFromBrokerRecord(brokerCapabilityRecordFor(family, "native"), entry.nativeSlug);
 }
 
 /**
@@ -249,6 +299,13 @@ export function resolveLlmEndpoint(
     const cliModel = family === "meta" ? metaCodeCliModelSlug(rawModel) : nativeSlugFor(rawModel);
     // e.g. muse-glimmer-30b while Meta is on Code CLI: unavailable for this user, so failover skips it.
     if (!cliModel) throw new LlmModelUnavailableError(`${rawModel} is not supported by the Code CLI route`);
+    // ST-4723: the broker's reported set decides, not the CLI-shaped prefix.  MiniMax-M4 on the
+    // Flash-only minimax adapter is refused here (an LlmModelUnavailableError, so rotation and
+    // implicit failover skip it and no paid API fallback follows).
+    if (!codeCliModelAdmitted(family, cliModel)) {
+      const served = brokerCapabilityRecordFor(family, "code-cli").admittedModels.join(", ");
+      throw new LlmModelUnavailableError(`${rawModel} is not confirmed on the Code CLI route (the broker's reported set: ${served})`);
+    }
     return { provider: family, url: codeCliUrl(family, userId), key: "code-cli-no-provider-key",
       model: cliModel, keySource: "user", keyRef: "code-cli", transport: "chat-completions" };
   }

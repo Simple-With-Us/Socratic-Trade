@@ -19,7 +19,7 @@ import { isCodeCliOnlyModel } from "../llm-model-catalog";
 // Reuse the SAME model-family + OpenRouter-wire-id helpers the strategy engine's
 // resolveLlmEndpoint uses (llm-provider.ts), so the Coach's provider precedence and model-id
 // normalization can never drift from the engine's.  See llmForModel / chatProviderForModel below.
-import { llmModelFamily, normalizeOpenRouterModelId, nativeSlugFor, modelRequiresOpenRouter, resolveMetaNative, minimaxDirectRoute, META_MODEL_API_URL } from "../llm-provider";
+import { llmModelFamily, normalizeOpenRouterModelId, nativeSlugFor, modelRequiresOpenRouter, resolveMetaNative, minimaxDirectRoute, codeCliModelAdmitted, META_MODEL_API_URL } from "../llm-provider";
 import type { LlmReasoningEffort } from "../types";
 import { DISCLAIMER, SYSTEM_PROMPT } from "./prompt";
 import type { ChatLLM, Citation, LlmResult, LlmRunArgs, ToolCall } from "./types";
@@ -879,6 +879,12 @@ export function llmForModel(
   if ((cliFamily === "meta" || cliFamily === "minimax") && llmRouteFor(cliFamily, userId ?? "local") === "code-cli") {
     const url = codeCliUrl(cliFamily, userId ?? "local");
     const cliModel = nativeSlugFor(trimmed);
+    // ST-4723: the broker's reported set admits the model, or the chat path refuses it.  A native
+    // slug alone used to be enough here, which let MiniMax-M4 reach the Flash-only minimax Code
+    // CLI adapter; the strategy engine's resolveLlmEndpoint refuses the same ids (codeCliModelAdmitted),
+    // so the two paths can never drift.  Same offline degradation as the other unservable cases
+    // below — never a paid API fallback.
+    if (!codeCliModelAdmitted(cliFamily, cliModel)) return new MockLLM();
     // Explicit effort so the provider default (max on MiniMax-M3.1-Flash) never applies; undefined
     // for models with no documented effort (MiniMax-M3), which the broker then receives without one.
     const cliEffort = reasoningCapabilityForModel(cliModel)

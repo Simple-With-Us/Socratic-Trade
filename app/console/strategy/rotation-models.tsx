@@ -15,7 +15,7 @@
  *  the older words. */
 
 import { useState, type ReactNode } from "react";
-import { catalogEntryFor, displaySlugFor, isRetiredCatalogModel, isRotationOptInOnly } from "@/lib/llm-model-catalog";
+import { catalogEntryFor, displaySlugFor, isRetiredCatalogModel, isRotationOptInOnly, type ModelCapability } from "@/lib/llm-model-catalog";
 import { isModelRotationSentinel } from "@/lib/llm-reasoning";
 import { isCatalogPrimaryId, ownModelId } from "@/lib/model-own-id";
 import {
@@ -36,6 +36,7 @@ import {
 } from "@/lib/model-rotation-selection";
 import { MODEL_SET_METHOD_LABELS, MODEL_SET_ORDER_SENTENCE } from "@/lib/model-set-labels";
 import type { ModelSetRotationMode } from "@/lib/types";
+import { capabilityMark } from "../lib/model-credentials";
 import { CURATED_LLM_MODEL_GROUPS, CURATED_LLM_MODEL_IDS } from "../../ui/llm-model-catalog";
 import { SENTENCE_GAP } from "../lib/format";
 import { Btn, Segmented, TextInput } from "../ui/primitives";
@@ -300,6 +301,7 @@ export function RotationModelChecklist({
   everyModel,
   adding,
   noKey,
+  capability,
   optionLabel,
   children
 }: {
@@ -327,6 +329,10 @@ export function RotationModelChecklist({
   adding?: { onCancel: () => void };
   /** True for a model whose provider has no key (marked "No key" next to its tick). */
   noKey?: (model: string) => boolean;
+  /** The shared per-model capability (ST-4723): "unverified" and "unknown" rows carry the mark
+   *  both surfaces show, and stay selectable — an explicit opt-in is never hidden because the
+   *  broker has not confirmed the model. */
+  capability?: (model: string) => ModelCapability | undefined;
   /** A row's label (the Strategy page adds each model's cost per run and results). */
   optionLabel?: (catalogLabel: string, model: string) => string;
   /** Notes from the page about this team, shown under the rules. */
@@ -513,6 +519,7 @@ export function RotationModelChecklist({
                 const inputId = `${id}-${option.value}`;
                 const excluded = isRotationOptInOnly(option.value);
                 const checked = ticked.has(option.value);
+                const capabilityText = capabilityMark(capability?.(option.value));
                 return (
                   <label
                     key={option.value}
@@ -534,6 +541,14 @@ export function RotationModelChecklist({
                       {excluded && (
                         <span className="ml-1 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
                           (only when ticked)
+                        </span>
+                      )}
+                      {capabilityText && (
+                        <span
+                          className="ml-1 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]"
+                          title={`The route's broker has not confirmed this exact model.\u00A0 Choosing it is an explicit opt-in: it stays listed and selectable, and a run refuses it until the broker confirms it.`}
+                        >
+                          {capabilityText}
                         </span>
                       )}
                       {checked && noKeyMark(option.value)}

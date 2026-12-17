@@ -1,10 +1,64 @@
 import SwiftUI
 
+/// ST-4723: the shared per-model capability, decoded from the server's strategy-models catalog.
+/// The website renders the same three states from the same registry.  An unknown raw value (a
+/// newer server word this build does not know) decodes to nil and falls back to the legacy
+/// `available` behavior, so a payload can never crash a decode.
+enum StrategyModelCapability: String, Decodable {
+    case available
+    case unverified
+    case unknown
+}
+
 struct StrategyModelOption: Decodable, Identifiable {
     let id: String
     let label: String
     let provider: String
     let available: Bool
+    /// Nil on a server that predates the field (or an unrecognized value): the legacy
+    /// `available` boolean then drives selection exactly as before.
+    let capability: StrategyModelCapability?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, provider, available, capability
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        label = try values.decode(String.self, forKey: .label)
+        provider = try values.decode(String.self, forKey: .provider)
+        available = try values.decode(Bool.self, forKey: .available)
+        capability = try? values.decodeIfPresent(StrategyModelCapability.self, forKey: .capability)
+    }
+
+    /// Whether the owner can explicitly choose this model.  An unverified or unknown capability
+    /// never hides the explicit opt-in (owner ruling: unknown must not hide an explicit opt-in
+    /// solely because the broker cannot report capabilities); it stays selectable and flagged.
+    /// With no capability field (older server) the legacy boolean decides, unchanged.
+    var selectable: Bool {
+        guard let capability else { return available }
+        switch capability {
+        case .available: return available
+        case .unverified, .unknown: return true
+        }
+    }
+
+    /// The mark shown next to the label — the SAME words the website shows (ST-4723).  Nil for
+    /// "available" and for a server that sent no capability.
+    var capabilityMark: String? {
+        switch capability {
+        case .unverified: return "(unverified)"
+        case .unknown: return "(capability unknown)"
+        case .available, nil: return nil
+        }
+    }
+
+    /// The option row's text: the catalog label, then the capability mark when there is one.
+    var optionText: String {
+        guard let capabilityMark else { return label }
+        return "\(label) \(capabilityMark)"
+    }
 }
 
 /// One model entry a save left out (server `DroppedModelEntry`, mobile-strategy-model-contract).
@@ -282,7 +336,7 @@ private struct StrategyTeamModelSection: View {
                     .disabled(!inheritsGreen)
                 Text("Rotate Models").tag(StrategyModelValues.rotationID as String?)
                 ForEach(options) { option in
-                    Text(option.label).tag(option.id as String?).disabled(!option.available)
+                    Text(option.optionText).tag(option.id as String?).disabled(!option.selectable)
                 }
                 Text("Custom Model ID").tag(Self.customTag as String?)
             }
@@ -345,7 +399,7 @@ private struct StrategyModelListEditor: View {
             Section("Available Models") {
                 ForEach(options) { option in
                     let selected = (selection ?? []).contains(option.id)
-                    Toggle(option.label, isOn: Binding(
+                    Toggle(option.optionText, isOn: Binding(
                         get: { (selection ?? []).contains(option.id) },
                         set: { enabled in
                             var updated = selection ?? []
@@ -354,7 +408,7 @@ private struct StrategyModelListEditor: View {
                             selection = updated
                         }
                     ))
-                    .disabled(!option.available && !selected)
+                    .disabled(!option.selectable && !selected)
                 }
             }
         }

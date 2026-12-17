@@ -27,7 +27,7 @@ import {
 // Pure curated-model DATA (no legacy UI components) — the same catalog the rest
 // of the app offers, so the console review picker stays consistent with it.
 import { CURATED_LLM_MODEL_GROUPS, CURATED_LLM_MODEL_IDS, CUSTOM_MODEL_ID_SEED, ROTATE_ALL_MODELS_ID } from "../../ui/llm-model-catalog";
-import { isRetiredCatalogModel } from "@/lib/llm-model-catalog";
+import { isRetiredCatalogModel, type ModelCapability } from "@/lib/llm-model-catalog";
 import { isModelRotationSentinel } from "@/lib/llm-reasoning";
 import {
   ROTATION_SELECTION_MAX_ID_LENGTH,
@@ -97,7 +97,7 @@ import {
   type SeatModeView,
   type StrategySeat
 } from "./seat-mode";
-import { modelHasNoKey, useLlmProviderKeyStatus, type LlmProviderKeyStatus } from "../lib/model-credentials";
+import { capabilityMark, modelHasNoKey, useLlmProviderKeyStatus, type LlmProviderKeyStatus } from "../lib/model-credentials";
 import {
   droppedEntriesForOtherFields,
   droppedEntriesMoreFrom,
@@ -210,6 +210,7 @@ function ModelSelect({
   blankDisabled,
   notSetChoice,
   role,
+  capability,
   stats
 }: {
   id: string;
@@ -235,6 +236,9 @@ function ModelSelect({
    *  the placeholder is showing. */
   notSetChoice?: { value: string; label: string };
   role: "proposer" | "red-team";
+  /** The shared per-model capability (ST-4723): "unverified" and "unknown" options carry the mark
+   *  the phone shows, and stay selectable — an explicit opt-in is never hidden. */
+  capability?: (model: string) => ModelCapability | undefined;
   /** Per-seat average cost per run and closed-trade results; undefined while loading. */
   stats: ReadonlyMap<string, PickerModelStat> | undefined;
 }) {
@@ -278,11 +282,14 @@ function ModelSelect({
         )}
         {CURATED_LLM_MODEL_GROUPS.map((group) => (
           <optgroup key={group.provider} label={group.label}>
-            {group.options.map((option) => (
-              <option key={option.value} value={option.value}>
-                {pickerOptionLabel(option.label, option.value, seat, stats)}
-              </option>
-            ))}
+            {group.options.map((option) => {
+              const mark = capabilityMark(capability?.(option.value));
+              return (
+                <option key={option.value} value={option.value}>
+                  {pickerOptionLabel(option.label, option.value, seat, stats)}{mark ? ` ${mark}` : ""}
+                </option>
+              );
+            })}
           </optgroup>
         ))}
         <option value={CUSTOM_MODEL_OPTION}>Custom Model ID...</option>
@@ -383,13 +390,16 @@ function FallbackModelSelect({
   value,
   onChange,
   onCommit,
-  disabled
+  disabled,
+  capability
 }: {
   id: string;
   value: string;
   onChange: (val: string) => void;
   onCommit: () => void;
   disabled?: boolean;
+  /** The shared per-model capability (ST-4723): marks on the option rows. */
+  capability?: (model: string) => ModelCapability | undefined;
 }) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -449,6 +459,7 @@ function FallbackModelSelect({
               </div>
               {group.options.map((opt) => {
                 const checked = selectedSet.has(opt.value);
+                const mark = capabilityMark(capability?.(opt.value));
                 return (
                   <label
                     key={opt.value}
@@ -468,7 +479,7 @@ function FallbackModelSelect({
                       }}
                       className="rounded border border-[color:var(--con-line)] bg-[color:var(--con-surface)] text-[color:var(--con-accent)]"
                     />
-                    <span>{opt.value}</span>
+                    <span>{opt.value}{mark ? ` ${mark}` : ""}</span>
                   </label>
                 );
               })}
@@ -1115,6 +1126,7 @@ function AccountScopedStrategyPage() {
                     value={view.selectValue}
                     role={green ? "proposer" : "red-team"}
                     stats={pickerStats}
+                    capability={(model) => keyStatus.capabilities?.[model]}
                     allowBlank
                     blankDisabled={green}
                     blankLabel={green ? "Not set — choose a model" : "Not set (openings wait for your approval)"}
@@ -1214,6 +1226,7 @@ function AccountScopedStrategyPage() {
             everyModel={everyModelControl(seat, view, state)}
             adding={view.setNotSavedYet ? { onCancel: () => runSeatActionShowingRefusal(seat, { type: "cancel-add" }) } : undefined}
             noKey={(model) => modelHasNoKey(model, keyStatus.providers)}
+            capability={(model) => keyStatus.capabilities?.[model]}
             optionLabel={(catalogLabel, model) => pickerOptionLabel(catalogLabel, model, seat, pickerStats)}
           >
             {canRunNote && <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">{canRunNote}</p>}
@@ -1340,6 +1353,7 @@ function AccountScopedStrategyPage() {
                   onChange={(val) => setLocalFallbackModels(val)}
                   onCommit={commitFallbackModels}
                   disabled={autoSaveFallback.saving}
+                  capability={(model) => keyStatus.capabilities?.[model]}
                 />
               </div>
               <SaveStatus status={autoSaveFallback.status} />
@@ -1372,6 +1386,7 @@ function AccountScopedStrategyPage() {
                   onChange={(val) => setLocalRedTeamFallbackModels(val)}
                   onCommit={commitRedTeamFallbackModels}
                   disabled={autoSaveRedTeamFallback.saving}
+                  capability={(model) => keyStatus.capabilities?.[model]}
                 />
               </div>
               <SaveStatus status={autoSaveRedTeamFallback.status} />

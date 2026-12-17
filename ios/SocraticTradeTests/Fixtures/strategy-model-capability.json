@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "catalog": [
+    {
+      "id": "minimax-m3.1-flash",
+      "label": "minimax-m3.1-flash — fast low-cost MiniMax reasoning",
+      "provider": "minimax",
+      "available": true,
+      "capability": "available"
+    },
+    {
+      "id": "minimax-m4",
+      "label": "minimax-m4 — MiniMax M4",
+      "provider": "minimax",
+      "available": false,
+      "capability": "unverified"
+    },
+    {
+      "id": "minimax-m4-confirmed",
+      "label": "minimax-m4 — broker-reported set contains MiniMax-M4",
+      "provider": "minimax",
+      "available": true,
+      "capability": "available"
+    },
+    {
+      "id": "minimax-m4-unknown-broker",
+      "label": "minimax-m4 — broker cannot report capabilities",
+      "provider": "minimax",
+      "available": false,
+      "capability": "unknown"
+    },
+    {
+      "id": "legacy-no-capability",
+      "label": "legacy entry from a server before the capability field",
+      "provider": "openai",
+      "available": false
+    }
+  ]
+}

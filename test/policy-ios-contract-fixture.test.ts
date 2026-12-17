@@ -332,7 +332,9 @@ describe("shared web and iOS model settings contract (ST-4692, ST-4704)", () => 
     const read = await phone.route.GET(mobileRequest(phone.email, phone.accountId)).json();
     expect(Object.keys(read).sort()).toEqual(["accountId", "catalog", "revision", "settings"]);
     expect(Object.keys(read.settings).sort()).toEqual(MOBILE_SETTINGS_FIELDS);
-    for (const entry of read.catalog) expect(Object.keys(entry).sort()).toEqual(["available", "id", "label", "provider"]);
+    // ST-4723: `capability` ("available" | "unverified" | "unknown") joined the entry additively;
+    // the legacy `available` enablement boolean stays for older builds.
+    for (const entry of read.catalog) expect(Object.keys(entry).sort()).toEqual(["available", "capability", "id", "label", "provider"]);
     const reply = await phone.save({ llmRotationModels: ["gpt-6-luna", "my-lab/model-a"], llmFallbackModels: ["mistral-small-latest"] });
     expect(reply.status).toBe(200);
     const receipt = await reply.json();
