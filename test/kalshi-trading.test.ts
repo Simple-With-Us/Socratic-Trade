@@ -19,6 +19,12 @@ const order = {
   priceCents: 44
 };
 
+const LIVE_ENV = {
+  KALSHI_ENV: "demo",
+  KALSHI_API_KEY_ID: "key-id",
+  KALSHI_PRIVATE_KEY_PEM: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"
+};
+
 beforeAll(() => {
   process.env.DATABASE_URL = `file:${join(tmpdir(), `kalshi-trading-${randomUUID()}.db`)}`;
 });
@@ -39,47 +45,63 @@ describe("Kalshi trading kill switch", () => {
   });
 
   it("allows paper/dry-run when the sleeve is on and credentials exist, but not live", () => {
-    const env = {
-      KALSHI_ENV: "demo",
-      KALSHI_API_KEY_ID: "key-id",
-      KALSHI_PRIVATE_KEY_PEM: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"
-    };
-    const dry = evaluateKalshiOrderPolicy({ eventContractsEnabled: true }, env);
+    const dry = evaluateKalshiOrderPolicy({ eventContractsEnabled: true }, LIVE_ENV);
     expect(dry).toEqual({ allowed: true, live: false });
     const live = evaluateKalshiOrderPolicy(
       { eventContractsEnabled: true, kalshiLiveOrdersEnabled: true },
-      { ...env, KALSHI_LIVE_ORDERS: "on" }
+      { ...LIVE_ENV, KALSHI_LIVE_ORDERS: "on" }
     );
     expect(live).toEqual({ allowed: true, live: true });
   });
 
-  it("dry-runs a place without calling fetch when live is off", async () => {
-    const fetchImpl = vi.fn(async () => { throw new Error("network should not run"); }) as unknown as typeof fetch;
-    const result = await placeKalshiEventOrder({
+  it("refuses EVERY placement — Kalshi is information-only, even dry-run and even with credentials", async () => {
+    const fetchImpl = vi.fn(async () => {
+      throw new Error("network must never run");
+    }) as unknown as typeof fetch;
+
+    // Dry-run-shaped policy (live off).
+    const dry = await placeKalshiEventOrder({
       order,
       policy: { eventContractsEnabled: true },
-      env: {
-        KALSHI_ENV: "demo",
-        KALSHI_API_KEY_ID: "key-id",
-        KALSHI_PRIVATE_KEY_PEM: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"
-      },
+      env: LIVE_ENV,
       fetchImpl
     });
-    expect(result.status).toBe("dry_run");
-    expect(result.submitted?.ticker).toBe(order.ticker);
+    expect(dry.status).toBe("blocked");
+    expect(dry.reason).toMatch(/information-only/i);
+    expect(dry.orderId).toBeUndefined();
+    expect(dry.submitted).toBeUndefined();
+
+    // Even the fully-armed live path (env + policy both on) is refused at the source.
+    const live = await placeKalshiEventOrder({
+      order,
+      policy: { eventContractsEnabled: true, kalshiLiveOrdersEnabled: true },
+      env: { ...LIVE_ENV, KALSHI_LIVE_ORDERS: "on" },
+      fetchImpl
+    });
+    expect(live.status).toBe("blocked");
+    expect(live.reason).toMatch(/information-only/i);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("dry-runs cancel the same way", async () => {
+  it("refuses placement before input validation (a bad count is still just blocked)", async () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    const result = await placeKalshiEventOrder({
+      order: { ...order, count: 0 },
+      policy: { eventContractsEnabled: true },
+      env: LIVE_ENV,
+      fetchImpl
+    });
+    expect(result.status).toBe("blocked");
+    expect(result.reason).toMatch(/information-only/i);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("cancel stays available (risk-reducing) and dry-runs without fetch when live is off", async () => {
     const fetchImpl = vi.fn() as unknown as typeof fetch;
     const result = await cancelKalshiEventOrder({
       orderId: "ord-1",
       policy: { eventContractsEnabled: true },
-      env: {
-        KALSHI_ENV: "demo",
-        KALSHI_API_KEY_ID: "key-id",
-        KALSHI_PRIVATE_KEY_PEM: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"
-      },
+      env: LIVE_ENV,
       fetchImpl
     });
     expect(result.status).toBe("dry_run");

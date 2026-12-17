@@ -250,7 +250,9 @@ export function heldPositionFor(positions: EquityPosition[], symbol: string): He
     signedQuantity = matched === 1 ? quantity : signedQuantity + quantity;
     const value = Number(position.marketValue);
     if (Number.isFinite(value)) marketValue = matched === 1 ? value : marketValue + value;
-    if (position.marketValueSource === "cost_basis") marketValuePriced = false;
+    // Absent source = broker-reported/live price. Any non-quote marker ("cost_basis",
+    // "unknown") means the number is not a market price and must not size a dollar exit.
+    if (position.marketValueSource != null && position.marketValueSource !== "quote") marketValuePriced = false;
   }
   return { signedQuantity, marketValue, source: "broker", ...(marketValuePriced ? {} : { marketValuePriced: false }) };
 }

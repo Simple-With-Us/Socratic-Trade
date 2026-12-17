@@ -137,7 +137,7 @@ export const SHORTS: FieldDef[] = [
 
 export const OPTIONS: FieldDef[] = [
   { path: "optionsTradingEnabled", label: "Options trading", kind: "bool", looserWhen: "on", hint: `Place and cancel single-leg option orders.  ${ADVISORY_NOTE}` },
-  { path: "eventContractsEnabled", label: "Event contracts", kind: "bool", looserWhen: "on", hint: `Kalshi event-contract sleeve.  ${ADVISORY_NOTE}` },
+  { path: "eventContractsEnabled", label: "Event contracts", kind: "bool", looserWhen: "on", hint: `Kalshi event-contract sleeve (information-only: placement is disabled).  ${ADVISORY_NOTE}` },
   { path: "kalshiMacroEnabled", label: "Kalshi macro data", kind: "bool", hint: "Use Kalshi data for macro/industry/company outlook.  Does not require a Kalshi broker connection." }
 ];
 
@@ -283,7 +283,7 @@ export const TRIGGERS: FieldDef[] = [
 
 /** Per-account Kalshi event-contract settings */
 export const KALSHI_EVENT_DEFS: FieldDef[] = [
-  { path: "eventContractsEnabled", label: "Event contracts trading", kind: "bool", looserWhen: "on", hint: `Permits autonomous and proposed trading of binary event contracts on Kalshi.  ${ADVISORY_NOTE}` },
+  { path: "eventContractsEnabled", label: "Event contracts trading", kind: "bool", looserWhen: "on", hint: `Retained for history: Kalshi is an information-only venue (owner ruling, Dec 16, 2026), so this toggle can no longer permit order placement.  ${ADVISORY_NOTE}` },
   { path: "maxOrderNotional", label: "Max per order ($)", kind: "money", optional: true, looserWhen: "up", hint: "Maximum dollar spend on any single event-contract order." },
   { path: "maxDailyNotional", label: "Max daily spend ($)", kind: "money", optional: true, looserWhen: "up", hint: "Maximum cumulative dollar spend across all event contracts per calendar day." },
   { path: "maxDailyOrders", label: "Max opening orders per day", kind: "int", looserWhen: "up", hint: "Caps the maximum number of new Yes/No event contract positions opened per day." },
