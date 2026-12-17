@@ -42,6 +42,8 @@ import { loginProviderLabel } from "../lib/labels";
 import type { ConsoleStreamHealth } from "../lib/useConsoleData";
 import { useConsoleActions } from "../lib/useConsoleData";
 import { useAccountSwitch } from "../lib/use-account-switch";
+import { marketSessionTitle, marketSessionWords } from "../lib/session-labels";
+import { useNow } from "../lib/use-now";
 import { useDirtyActionGuard } from "../lib/useDirtyGuard";
 import type { ConsoleTheme } from "../lib/useConsoleTheme";
 import { sonnerToast } from "../lib/sonner-toast";
@@ -303,7 +305,11 @@ const STATE_TONE: Record<string, "pos" | "warn" | "neg" | "muted"> = {
 
 export function StateChip({ snapshot }: { snapshot: DashboardSnapshot }) {
   const [open, setOpen] = useState(false);
-  const info = withHaltCause(deriveStateInfo(snapshot.policy), snapshot.haltCause);
+  // The market window splits "Running" vs "Paused · market closed" off the WALL CLOCK, not
+  // off the snapshot — so it must re-evaluate on the shared 30s tick, or crossing 20:00/21:00
+  // ET with no incoming snapshot leaves the old word on screen (improvement report 5b).
+  const nowMs = useNow();
+  const info = withHaltCause(deriveStateInfo(snapshot.policy, new Date(nowMs)), snapshot.haltCause);
   // On phones the boxed single-line chip read as a second dropdown next to the
   // account selector and crowded the bar (owner report) — below sm it renders
   // unboxed with the state stacked over the authority in smaller type. Desktop
@@ -341,7 +347,10 @@ export function RunStateButton({ snapshot }: { snapshot: DashboardSnapshot }) {
   const [open, setOpen] = useState(false);
   const state = snapshot.policy.systemState;
   const isStartDirection = state === "halted" || state === "close_only";
-  const info = withHaltCause(deriveStateInfo(snapshot.policy), snapshot.haltCause);
+  // Same shared 30s tick as StateChip: this button's title reasons about the market window,
+  // so it must not rest on the market-open answer from whenever it last rendered.
+  const nowMs = useNow();
+  const info = withHaltCause(deriveStateInfo(snapshot.policy, new Date(nowMs)), snapshot.haltCause);
   const label = state === "halted" ? "Start Agent" : state === "close_only" ? "Resume Agent" : "Stop Agent";
   // ST-4720 (ST-4667 item 5): the phone web console shows this control icon-only below 640px,
   // and an icon alone does not say what it does.  From 390px it carries this one-frame word
@@ -1401,7 +1410,7 @@ export function FreshnessStrip({
         <span title={streamTitle}>{streamLabel}</span>
         {stream.lastEventAt && stream.lastEventType && <span>Push {stream.lastEventType} <Ago iso={stream.lastEventAt.toISOString()} /></span>}
         {scanAt && <span>Scan <Ago iso={scanAt} /></span>}
-        {snapshot.marketSession && <span>Market: {snapshot.marketSession}</span>}
+        {snapshot.marketSession && <span title={marketSessionTitle()}>Market: {marketSessionWords(snapshot.marketSession)}</span>}
         {nextRun && snapshot.policy.systemState === "active" && <span>Next run <Until iso={nextRun} /></span>}
         <span className="con-num flex min-w-32 items-center gap-2" title="Opening orders only. Exits never consume the daily cap.">
           <ShieldCheck size={12} />

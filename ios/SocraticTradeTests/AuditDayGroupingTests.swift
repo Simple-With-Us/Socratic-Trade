@@ -51,6 +51,21 @@ final class AuditDayGroupingTests: XCTestCase {
         XCTAssertEqual(centralGroups[1].items.map(\.id), ["b"])
     }
 
+    /// The DEFAULT calendar must be Central (owner ruling the web console pins in
+    /// app/console/lib/format.ts), not the device's zone: 03:00Z on Nov 24 is still Nov 23
+    /// in Chicago, so the default grouping splits these two rows even if the test device
+    /// runs in UTC or anywhere else.
+    func testDefaultCalendarIsCentralNotTheDeviceZone() throws {
+        let items = [
+            try item(id: "a", updatedAt: "2026-11-24T03:00:00.000Z"),
+            try item(id: "b", updatedAt: "2026-11-24T07:00:00.000Z")
+        ]
+        let groups = AuditDayGrouping.groups(items)
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertEqual(groups[0].items.map(\.id), ["a"])
+        XCTAssertEqual(groups[1].items.map(\.id), ["b"])
+    }
+
     func testUndatedItemsCollectIntoOneTrailingGroup() throws {
         let items = [
             try item(id: "a", updatedAt: ""),

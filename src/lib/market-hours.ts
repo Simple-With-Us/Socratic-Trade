@@ -111,6 +111,52 @@ export function currentTradeDateEt(now = new Date()): string {
   return etDateKey(dateParts);
 }
 
+/** One shared ET wall-clock formatter for the fill-loop helper below — the dashboard derives
+ *  the trade date for up to 500 fill rows per snapshot, and building an Intl.DateTimeFormat
+ *  per row measurably costs against that.  Fixed timeZone, so one instance is safe to reuse. */
+let etFillWallClockFormatter: Intl.DateTimeFormat | undefined;
+
+function etFillWallClock(date: Date): { parts: { year: number; month: number; day: number }; hour: number } {
+  if (!etFillWallClockFormatter) {
+    etFillWallClockFormatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      hour12: false,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit"
+    });
+  }
+  const parts = Object.fromEntries(etFillWallClockFormatter.formatToParts(date).map((p) => [p.type, p.value]));
+  return {
+    parts: {
+      year: parseInt(parts.year, 10),
+      month: parseInt(parts.month, 10),
+      day: parseInt(parts.day, 10)
+    },
+    // Some runtimes render midnight as "24" under hour12:false (the same edge
+    // currentMarketSession and currentTradeDateEt normalize).
+    hour: parseInt(parts.hour === "24" ? "0" : parts.hour, 10)
+  };
+}
+
+/**
+ * The broker TRADE DATE (ET calendar date, YYYY-MM-DD) for a FILL executed inside the
+ * overnight session, or undefined when the fill is not an overnight fill.  Same 23/5 rollover
+ * as currentTradeDateEt (mirrored in ios/SocraticTrade/NYSEMarketSession.swift): the
+ * 21:00–24:00 ET evening leg keys to the NEXT calendar day, the 00:00–04:00 ET after-midnight
+ * leg to the same calendar day.  Fills outside the overnight window return undefined — their
+ * trade date is just their own ET calendar day, so display surfaces show nothing rather than
+ * a redundant label.  Pure convention applied to the fill timestamp: whether a session
+ * actually existed at that instant is currentMarketSession's question, not this one.
+ */
+export function overnightFillTradeDateEt(filledAt: Date): string | undefined {
+  const { parts, hour } = etFillWallClock(filledAt);
+  if (hour >= 21) return etDateKey(addEtCalendarDays(parts, 1));
+  if (hour < 4) return etDateKey(parts);
+  return undefined;
+}
+
 // Returns true if a strategy run is allowed right now.
 // OWNER RULING (Jay, 2026-12-07, superseding the same-day first-pass guard): the whole point
 // of the 23/5 change is that automated execution runs overnight.  Under 23/5 there is no

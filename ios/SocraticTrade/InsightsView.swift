@@ -486,20 +486,24 @@ private struct InsightsBriefCard: View {
                     }
                 }
 
-                Text(brief)
-                    .font(.appBody)
-                    .fixedSize(horizontal: false, vertical: true)
+                // The brief names the current session, which follows the wall clock —
+                // re-evaluate on the shared 30s tick instead of freezing at body-render.
+                MarketClock30s { now in
+                    Text(brief(at: now))
+                        .font(.appBody)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
 
-    private var brief: String {
+    private func brief(at now: Date) -> String {
         let account = snapshot.readiness.activeConnectedAccount?.label ?? "No account"
         let state = snapshot.readiness.systemState.replacingOccurrences(of: "_", with: " ")
         let equity = AppFormat.money(snapshot.portfolio?.totalMarketValue)
         let n = snapshot.pendingProposals.count
         let pending = "\(n) pending proposal\(n == 1 ? "" : "s")"
-        return "\(account) is \(state) with \(equity) in equity, \(snapshot.positions.count) open position\(snapshot.positions.count == 1 ? "" : "s"), and \(pending).  Session: \(AppFormat.marketSessionBannerLabel(store.displayMarketSession(for: snapshot)))."
+        return "\(account) is \(state) with \(equity) in equity, \(snapshot.positions.count) open position\(snapshot.positions.count == 1 ? "" : "s"), and \(pending).  Session: \(AppFormat.marketSessionBannerLabel(store.displayMarketSession(for: snapshot, at: now)))."
     }
 }
 

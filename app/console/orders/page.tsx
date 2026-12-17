@@ -19,6 +19,7 @@ import { useConsoleActions, useConsoleSnapshot } from "../lib/useConsoleData";
 import { Ago, Btn, Card, Chip, Dash, Empty, SignedText, type ChipTone } from "../ui/primitives";
 import { OrderRowActions } from "./order-row-actions";
 import { SymbolButton } from "../ui/symbol-drilldown";
+import { SessionChip } from "../lib/session-labels";
 import { CancelOrderSheet } from "./cancel-sheet";
 import { ReplaceMarketSheet } from "./replace-market-sheet";
 import { DEEP_LINK_FOCUS_CLASS, readSymbolQuery, scrollDeepLinkTarget, symbolElementId } from "../lib/deep-link-focus";
@@ -578,6 +579,12 @@ function OpenOrderRow({ layout, row, quotes, positions, fallbackPrices, companyN
         </div>
       </div>
       <OrderRoleBadge order={order} />
+      {(view.tif || order.marketHours) && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {view.tif && <Chip tone="muted" title={tifTitle(order.timeInForce)}>{view.tif}</Chip>}
+          <SessionChip marketHours={order.marketHours} />
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-2 text-[length:var(--con-fs-sm)]">
         <div className="rounded-control bg-[color:var(--con-surface-2)] px-1.5 py-0.5" title="Order size as the broker holds it; partial fills shown underneath.">
           <div className="flex justify-between items-baseline gap-0.5">
@@ -735,7 +742,10 @@ function OpenOrderRow({ layout, row, quotes, positions, fallbackPrices, companyN
       >
         <OrderPriceInfo view={view} />
       </td>
-      <td title={tifTitle(order.timeInForce)}>{view.tif ?? <Dash />}</td>
+      <td>
+        <span title={tifTitle(order.timeInForce)}>{view.tif ?? <Dash />}</span>
+        <SessionChip marketHours={order.marketHours} className="ml-1.5" />
+      </td>
       <td className="whitespace-nowrap">
         <Ago iso={order.createdAt} />
         {row.stale && (
@@ -788,6 +798,7 @@ function FinishedOrderRow({ order, focused, layout }: { order: EquityOrder; focu
         <Chip tone={stateTone(order.state)} title="Final state the broker reported for this order.">
           {readableState(order.state)}
         </Chip>
+        <SessionChip marketHours={order.marketHours} />
       </div>
       <div className="grid grid-cols-2 gap-2 text-[length:var(--con-fs-sm)]">
         <div className="rounded-control bg-[color:var(--con-surface-2)] px-1.5 py-0.5" title={SIDE_TITLE[order.side] ?? "Order direction."}>
@@ -844,7 +855,10 @@ function FinishedOrderRow({ order, focused, layout }: { order: EquityOrder; focu
                         {SIDE_LABEL[order.side] ?? String(order.side).toUpperCase()}
                       </td>
                       <td title={TYPE_TITLE[String(order.type)] ?? "Order type."}>{orderTypeLabel(order.type)}</td>
-                      <td title={tifTitle(order.timeInForce)}>{tifLabel(order.timeInForce) ?? <Dash />}</td>
+                      <td>
+                        <span title={tifTitle(order.timeInForce)}>{tifLabel(order.timeInForce) ?? <Dash />}</span>
+                        <SessionChip marketHours={order.marketHours} className="ml-1.5" />
+                      </td>
                       <td className="num con-num" title="Order size as placed.">
                         {sizeText(order)}
                         {executedText(order) && (

@@ -44,29 +44,33 @@ struct GuardrailsView: View {
 
     @ViewBuilder
     private func authorityCard(_ snapshot: MobileSnapshot) -> some View {
-        let runState = store.deriveRunState(for: snapshot)
-        AppCard {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionHeading("Authority vs Run State")
-                HStack(spacing: 8) {
-                    StatusPill(
-                        AppFormat.strategyAuthorityLabel(snapshot.policy.strategyAuthority),
-                        color: AppPalette.accent,
-                        systemImage: "person.badge.shield.checkmark"
-                    )
-                    StatusPill(
-                        runState.rawValue,
-                        color: runState.pillColor,
-                        systemImage: runState.pillSystemImage
-                    )
+        // The run-state word classifies the wall clock — re-evaluate on the shared 30s
+        // tick so it never rests stale between snapshots.
+        MarketClock30s { now in
+            let runState = store.deriveRunState(for: snapshot, at: now)
+            AppCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionHeading("Authority vs Run State")
+                    HStack(spacing: 8) {
+                        StatusPill(
+                            AppFormat.strategyAuthorityLabel(snapshot.policy.strategyAuthority),
+                            color: AppPalette.accent,
+                            systemImage: "person.badge.shield.checkmark"
+                        )
+                        StatusPill(
+                            runState.rawValue,
+                            color: runState.pillColor,
+                            systemImage: runState.pillSystemImage
+                        )
+                    }
+                    Text(DeskCopy.authorityVersusRunState(
+                        authority: snapshot.policy.strategyAuthority,
+                        runState: runState
+                    ))
+                    .font(.appSubheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(DeskCopy.authorityVersusRunState(
-                    authority: snapshot.policy.strategyAuthority,
-                    runState: runState
-                ))
-                .font(.appSubheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

@@ -1,0 +1,35 @@
+{
+  "order": {
+    "id": "order-ovn-1",
+    "symbol": "AAPL",
+    "side": "buy",
+    "type": "limit",
+    "state": "open",
+    "quantity": 10,
+    "filledQuantity": 0,
+    "limitPrice": 181.25,
+    "timeInForce": "gtc",
+    "marketHours": "extended_hours",
+    "createdAt": "2026-01-16T02:30:00Z",
+    "updatedAt": "2026-01-16T02:30:00Z",
+    "clientOrderId": "app-ovn-1",
+    "orderClass": "simple",
+    "placedAgent": "alpaca"
+  },
+  "fill": {
+    "id": "fill-ovn-1",
+    "proposalId": "prop-ovn-1",
+    "accountNumber": "acct-1",
+    "source": "live",
+    "symbol": "AAPL",
+    "side": "buy",
+    "quantity": 10,
+    "price": 181.02,
+    "notional": 1810.2,
+    "status": "filled",
+    "brokerOrderId": "order-ovn-1",
+    "filledAt": "2026-01-16T02:31:00Z",
+    "marketHours": "extended_hours",
+    "tradeDateEt": "2026-01-16"
+  }
+}

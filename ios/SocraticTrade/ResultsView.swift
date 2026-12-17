@@ -242,9 +242,14 @@ private struct FillReceiptRow: View {
                     Text("\(AppFormat.number(fill.quantity)) @ \(AppFormat.money(fill.price))")
                         .font(.appSubheadline)
                         .foregroundStyle(.secondary)
-                    Text(AppFormat.dateTime(fill.filledAt))
+                    Text(AppFormat.dateTimeCentral(fill.filledAt))
                         .font(.appCaption2)
                         .foregroundStyle(.secondary)
+                    if let tradeDate = AppFormat.tradeDateLabel(fill.tradeDateEt) {
+                        Text("Trade date \(tradeDate)")
+                            .font(.appCaption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {

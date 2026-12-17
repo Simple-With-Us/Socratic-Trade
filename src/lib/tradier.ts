@@ -13,6 +13,7 @@ import type {
   EquityOrder,
   EquityPosition,
   ExecutedOrder,
+  MarketHours,
   OrderSide,
   OrderType,
   Portfolio,
@@ -1876,11 +1877,26 @@ export function mapTradierOrder(o: Record<string, unknown>): EquityOrder {
     limitPrice: optionalNumber(o.price),
     stopPrice: optionalNumber(o.stop_price),
     timeInForce: optionalString(o.duration),
+    marketHours: mapTradierMarketHoursRead(o.duration),
     createdAt: String(o.create_date),
     updatedAt: optionalString(o.transaction_date),
     clientOrderId: optionalString(o.tag),
     placedAgent: "tradier"
   };
+}
+
+/**
+ * Tradier's `duration` → our `MarketHours` vocabulary, so the placement-time
+ * `EquityOrderInput.marketHours` survives onto the snapshot's order rows.  Tradier expresses
+ * extended-session eligibility ONLY through the duration ("pre"/"post" — see durationFor
+ * above); anything else ("day"/"gtc"/…) fills in the regular session only, per Tradier's own
+ * order contract.  Unknown/absent durations stay undefined — no chip is invented.
+ */
+function mapTradierMarketHoursRead(duration: unknown): MarketHours | undefined {
+  const value = typeof duration === "string" ? duration.trim().toLowerCase() : "";
+  if (value === "pre" || value === "post") return "extended_hours";
+  if (value === "day" || value === "gtc") return "regular_hours";
+  return undefined;
 }
 
 // Join a Tradier error envelope ({ errors: { error: [...] | "msg" } }) into a single message.

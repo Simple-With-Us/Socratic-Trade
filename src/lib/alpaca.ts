@@ -1492,12 +1492,27 @@ export function mapAlpacaOrder(o: Record<string, unknown>): EquityOrder {
     limitPrice: optionalNumber(o.limit_price),
     stopPrice: optionalNumber(o.stop_price),
     timeInForce: o.time_in_force ? String(o.time_in_force) : undefined,
+    marketHours: mapAlpacaMarketHoursRead(o.extended_hours),
     createdAt: String(o.created_at),
     updatedAt: o.updated_at ? String(o.updated_at) : undefined,
     clientOrderId: o.client_order_id ? String(o.client_order_id) : undefined,
     orderClass: o.order_class ? String(o.order_class) : undefined,
     placedAgent: "alpaca"
   };
+}
+
+/**
+ * Alpaca's broker-reported `extended_hours` order flag → our `MarketHours` vocabulary, so the
+ * placement-time `EquityOrderInput.marketHours` survives onto the snapshot's order rows (the
+ * write path folds BOTH "extended_hours" and "all_day_hours" into `extended_hours: true` —
+ * see the order-options assembly above — so the read side cannot distinguish them and reports
+ * the wider "extended_hours").  Only an explicit boolean maps: absent/null (MCP passthrough
+ * gaps) stays undefined — display surfaces show no session chip rather than inventing one.
+ */
+function mapAlpacaMarketHoursRead(raw: unknown): MarketHours | undefined {
+  if (raw === true) return "extended_hours";
+  if (raw === false) return "regular_hours";
+  return undefined;
 }
 
 export function parseAlpacaPosition(p: Record<string, unknown>): EquityPosition {

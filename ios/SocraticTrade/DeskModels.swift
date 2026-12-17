@@ -1085,6 +1085,23 @@ enum DeskCopy {
         }
     }
 
+    /// One session-eligibility line for the orders desk, from the account's extended-hours
+    /// ORDER permission and the connected broker — the same two facts the web console's
+    /// Guardrails card names (overnightOrdersLine / getBrokerMarketHours).  Conditional
+    /// wording only: permission plus broker capability never promises a fill, and an unknown
+    /// policy (older snapshot) renders NO line rather than a guessed one.
+    static func orderSessionEligibilityLine(permitExtendedHours: Bool?, broker: String?) -> String? {
+        guard let permitExtendedHours else { return nil }
+        if !permitExtendedHours {
+            return "Overnight orders: off by policy — orders fill in the regular session only."
+        }
+        let overnight = overnightOrdersValue(broker: broker)
+        if overnight.hasPrefix("not offered") {
+            return "Overnight orders: not offered by this broker — orders fill in the regular session."
+        }
+        return "Overnight orders: \(overnight)."
+    }
+
     static func percentPoints(_ value: Double?) -> String {
         guard let value else { return "—" }
         return "\(value.formatted(.number.precision(.fractionLength(0...2))))%"

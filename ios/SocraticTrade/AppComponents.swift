@@ -332,11 +332,25 @@ enum AppFormat {
         return date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: central)) + " CT"
     }
 
-    /// Day header for grouped lists (Audit Log).  Device-local, matching the row
-    /// timestamps it groups; a group with no parseable date reads "Undated".
+    /// The broker TRADE DATE from the snapshot's `tradeDateEt` (ET calendar date, YYYY-MM-DD),
+    /// rendered as "Tue, Jan 16".  Parsed at fixed UTC noon so the ET calendar day itself
+    /// decides the label on every device.  Returns nil for absent/unparseable values —
+    /// callers render no trade-date line rather than an invented one.
+    static func tradeDateLabel(_ tradeDateEt: String?) -> String? {
+        let value = tradeDateEt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard value.count == 10, value.compactMap({ $0.isNumber || $0 == "-" ? $0 : nil }).count == 10 else { return nil }
+        guard let date = date("\(value)T12:00:00Z") else { return nil }
+        let et = TimeZone(identifier: "America/New_York") ?? .current
+        return date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: et))
+    }
+
+    /// Day header for grouped lists (Audit Log).  Central, matching the Central calendar
+    /// the day grouping uses (AuditDayGrouping.centralCalendar) and the CT row stamps the
+    /// fleet convention pins; a group with no parseable date reads "Undated".
     static func dayHeading(_ day: Date?) -> String {
         guard let day else { return "Undated" }
-        return day.formatted(date: .complete, time: .omitted)
+        let central = TimeZone(identifier: "America/Chicago") ?? .current
+        return day.formatted(Date.FormatStyle(date: .complete, time: .omitted, timeZone: central))
     }
 
     /// P/E display per the repo's P/E honesty convention (mirrors
@@ -688,6 +702,30 @@ struct StatusPill: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
         .background(color.opacity(0.12), in: Capsule())
+    }
+}
+
+/// One 30-second ticking clock for session/run-state labels — the SAME cadence the
+/// freshness banner's `TimelineView(.periodic(by: 30))` uses (SnapshotStatusBanner).
+///
+/// WHY: session and run-state words classify the wall clock (`NYSEMarketSession` /
+/// `deriveRunStateWord`), but a view evaluates them once per body render.  Crossing a
+/// session boundary (16:00 / 20:00 / 21:00 ET) with no incoming snapshot left the old word
+/// — "Market Open", "Running" — frozen on screen until the next snapshot.  Wrapping the
+/// label region in this clock re-evaluates it every 30 seconds whether or not data moves.
+struct MarketClock30s<Content: View>: View {
+    @State private var anchor = Date()
+
+    private let content: (Date) -> Content
+
+    init(@ViewBuilder content: @escaping (Date) -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: anchor, by: 30)) { context in
+            content(context.date)
+        }
     }
 }
 

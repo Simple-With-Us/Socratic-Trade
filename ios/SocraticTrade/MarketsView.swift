@@ -37,6 +37,8 @@ struct MarketsView: View {
                 // The account this snapshot was taken from, sent with every cancel as the
                 // server's stale-view guard (see OrderCancellation).
                 accountNumber: snapshot.readiness.selectedAccountNumber,
+                permitExtendedHours: snapshot.policy.permitExtendedHours,
+                broker: store.displayedActiveAccount(in: snapshot)?.broker,
                 presentedSymbol: $presentedSymbol,
                 focusedSymbol: focusedSymbol
             )
@@ -170,6 +172,11 @@ private struct PositionRow: View {
 private struct OrdersSection: View {
     let orders: [EquityOrder]
     let accountNumber: String?
+    /// The account's extended-hours ORDER permission and connected broker — the two facts
+    /// the session-eligibility line derives from (DeskCopy.orderSessionEligibilityLine).
+    /// An unknown policy (older snapshot) renders no line.
+    let permitExtendedHours: Bool?
+    let broker: String?
     @Binding var presentedSymbol: PresentedSymbol?
     var focusedSymbol: String? = nil
 
@@ -187,6 +194,8 @@ private struct OrdersSection: View {
                     OrderRow(
                         order: order,
                         accountNumber: accountNumber,
+                        permitExtendedHours: permitExtendedHours,
+                        broker: broker,
                         presentedSymbol: $presentedSymbol
                     )
                     // Per-order key: `.id(order.symbol)` collided when one symbol had two
@@ -211,6 +220,8 @@ private struct OrderRow: View {
 
     let order: EquityOrder
     let accountNumber: String?
+    let permitExtendedHours: Bool?
+    let broker: String?
     @Binding var presentedSymbol: PresentedSymbol?
 
     private var operationID: String { OrderCancellation.operationID(orderId: order.id) }
@@ -252,6 +263,28 @@ private struct OrderRow: View {
                     Text(AppFormat.dateTime(order.updatedAt ?? order.createdAt))
                         .font(.appCaption)
                         .foregroundStyle(.secondary)
+                }
+                // Session line: the TIF chip (same uppercase word the web orders table shows),
+                // the broker-reported session chip, and the policy x broker eligibility line.
+                // Each renders only when its fact exists — nothing is invented.
+                if tifLabel != nil || sessionChipLabel != nil || eligibilityLine != nil {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if tifLabel != nil || sessionChipLabel != nil {
+                            HStack(spacing: 7) {
+                                if let tifLabel {
+                                    StatusPill(tifLabel, color: AppPalette.accent)
+                                }
+                                if let sessionChipLabel {
+                                    StatusPill(sessionChipLabel, color: AppPalette.warning)
+                                }
+                            }
+                        }
+                        if let eligibilityLine {
+                            Text(eligibilityLine)
+                                .font(.appCaption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if showsCancel {
                     HStack {
@@ -324,6 +357,31 @@ private struct OrderRow: View {
         if let limit = order.limitPrice { values.append("@ \(AppFormat.money(limit))") }
         if let stop = order.stopPrice { values.append("stop \(AppFormat.money(stop))") }
         return values.joined(separator: " · ")
+    }
+
+    /// Uppercase TIF word, as the web orders table renders it; absent when the broker
+    /// reported none.
+    private var tifLabel: String? {
+        guard let tif = order.timeInForce?.trimmingCharacters(in: .whitespacesAndNewlines), !tif.isEmpty else { return nil }
+        return tif.uppercased()
+    }
+
+    /// Broker-reported session word: "Overnight" / "Regular".  Absent when the broker gave
+    /// no extended-hours signal — the app never invents a session.
+    private var sessionChipLabel: String? {
+        switch order.marketHours?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "extended_hours", "all_day_hours":
+            return "Overnight"
+        case "regular_hours":
+            return "Regular"
+        default:
+            return nil
+        }
+    }
+
+    /// Policy x broker eligibility words (DeskCopy, mirrors the web Guardrails overnight line).
+    private var eligibilityLine: String? {
+        DeskCopy.orderSessionEligibilityLine(permitExtendedHours: permitExtendedHours, broker: broker)
     }
 }
 

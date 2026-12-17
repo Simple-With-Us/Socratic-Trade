@@ -59,6 +59,7 @@ import { computeDayPnlInferredHint, isoDate } from "./cash-flows";
 import { fetchTradierTransferLedger } from "./tradier";
 import { recordBenchmarkState } from "./benchmark-state";
 import { fetchAlpacaDailyEquityHistory, fetchAlpacaNonTradeActivities } from "./alpaca-account-insights";
+import { enrichSnapshotFillRow } from "./fill-session-fields";
 import { centralTradingDayKey } from "./trading-day";
 import { getTaxSummary, overlayAccountTaxationType } from "./tax";
 import { getBrokerGateway } from "./broker";
@@ -1583,6 +1584,18 @@ async function computeDashboardSnapshot(userId: string = "local", currentUser?: 
     proposalFallbackCache.set(proposalId, resolved);
     return resolved;
   };
+
+  // Session + trade-date fields on the DISPLAY fill rows (performance.fills feeds both the
+  // console's fills tab and the phone's fill receipts).  The ledger stores neither: the
+  // placement-time session comes from the fill's linked proposal, and the broker trade date
+  // is derived from filledAt under the 23/5 rollover (src/lib/fill-session-fields.ts).
+  // The FIFO/P&L math above reads the UNenriched prefetched rows; only the display tail is
+  // rewritten here.
+  if (performance) {
+    performance.fills = performance.fills.map((fill) =>
+      enrichSnapshotFillRow(fill, fill.proposalId ? getProposalById(fill.proposalId)?.proposal : undefined)
+    );
+  }
 
   const symbolMetaBySymbol = buildSymbolMetaBySymbol({
     positions: displayPositions,

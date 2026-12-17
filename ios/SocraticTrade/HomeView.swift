@@ -216,10 +216,6 @@ private struct ReadyHomeHero: View {
         )
     }
 
-    /// Console-shared run-state word — market-aware, so this pill can never claim
-    /// "Running" while the console says "Paused · market closed".
-    private var runState: RunStateWord { store.deriveRunState(for: snapshot) }
-
     var body: some View {
         AppCard {
             VStack(alignment: .leading, spacing: 14) {
@@ -263,15 +259,21 @@ private struct ReadyHomeHero: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    VStack(alignment: .trailing, spacing: 6) {
-                        StatusPill(
-                            runState.rawValue,
-                            color: runState.pillColor,
-                            systemImage: runState.pillSystemImage
-                        )
-                        Text(AppFormat.strategyAuthorityLabel(snapshot.readiness.strategyAuthority))
-                            .font(.appCaption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                    // Session-adjacent pill on the shared 30s clock: the run-state word
+                    // classifies the wall clock, so it re-evaluates across session
+                    // boundaries even when no snapshot arrives.
+                    MarketClock30s { now in
+                        let tickedRunState = store.deriveRunState(for: snapshot, at: now)
+                        VStack(alignment: .trailing, spacing: 6) {
+                            StatusPill(
+                                tickedRunState.rawValue,
+                                color: tickedRunState.pillColor,
+                                systemImage: tickedRunState.pillSystemImage
+                            )
+                            Text(AppFormat.strategyAuthorityLabel(snapshot.readiness.strategyAuthority))
+                                .font(.appCaption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -435,46 +437,50 @@ private struct AgentOverviewCard: View {
     let snapshot: MobileSnapshot
     var showInlineReadiness: Bool = true
 
-    private var runState: RunStateWord { store.deriveRunState(for: snapshot) }
-
     var body: some View {
-        AppCard {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Socratic agent")
-                            .font(.appTitle2.weight(.bold))
-                        Text(snapshot.readiness.activeConnectedAccount?.label ?? "No active account")
-                            .font(.appSubheadline)
-                            .foregroundStyle(.secondary)
+        // The run-state pill and session line classify the WALL CLOCK, so the card
+        // re-evaluates them on the shared 30s tick instead of freezing at body-render
+        // until the next snapshot happens to land.
+        MarketClock30s { now in
+            let tickedRunState = store.deriveRunState(for: snapshot, at: now)
+            AppCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Socratic agent")
+                                .font(.appTitle2.weight(.bold))
+                            Text(snapshot.readiness.activeConnectedAccount?.label ?? "No active account")
+                                .font(.appSubheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        StatusPill(
+                            tickedRunState.rawValue,
+                            color: tickedRunState.pillColor,
+                            systemImage: tickedRunState.pillSystemImage
+                        )
                     }
-                    Spacer()
-                    StatusPill(
-                        runState.rawValue,
-                        color: runState.pillColor,
-                        systemImage: runState.pillSystemImage
-                    )
-                }
 
-                Divider()
+                    Divider()
 
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 20) {
-                        statusLabels
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 20) {
+                            statusLabels(now)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            statusLabels(now)
+                        }
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        statusLabels
-                    }
-                }
-                .font(.appCaption.weight(.medium))
-                .foregroundStyle(.secondary)
+                    .font(.appCaption.weight(.medium))
+                    .foregroundStyle(.secondary)
 
-                if showInlineReadiness, !snapshot.readiness.hasAccount || !snapshot.readiness.hasUniverse {
-                    HStack(alignment: .top, spacing: 9) {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .foregroundStyle(AppPalette.warning)
-                        Text(readinessMessage)
-                            .font(.appSubheadline)
+                    if showInlineReadiness, !snapshot.readiness.hasAccount || !snapshot.readiness.hasUniverse {
+                        HStack(alignment: .top, spacing: 9) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .foregroundStyle(AppPalette.warning)
+                            Text(readinessMessage)
+                                .font(.appSubheadline)
+                        }
                     }
                 }
             }
@@ -489,9 +495,9 @@ private struct AgentOverviewCard: View {
     }
 
     @ViewBuilder
-    private var statusLabels: some View {
+    private func statusLabels(_ now: Date) -> some View {
         Label(AppFormat.strategyAuthorityLabel(snapshot.readiness.strategyAuthority), systemImage: "person.badge.shield.checkmark")
-        Label(AppFormat.marketSessionBannerLabel(store.displayMarketSession(for: snapshot)), systemImage: "chart.line.uptrend.xyaxis")
+        Label(AppFormat.marketSessionBannerLabel(store.displayMarketSession(for: snapshot, at: now)), systemImage: "chart.line.uptrend.xyaxis")
     }
 }
 
@@ -509,17 +515,23 @@ private struct StrategyControlsCard: View {
         return ready && snapshot.pendingProposals.isEmpty
     }
 
-    private var plan: AgentControlPlan {
-        AgentControlPlan.from(
-            systemState: snapshot.readiness.systemState,
-            runState: store.deriveRunState(for: snapshot),
-            authority: snapshot.readiness.strategyAuthority,
-            snapshotStale: store.isSnapshotStale(),
-            ready: snapshot.readiness.hasAccount && snapshot.readiness.hasUniverse
-        )
+    var body: some View {
+        // The control plan's status words classify the wall clock, so the card re-evaluates
+        // them on the shared 30s tick — "Paused · market closed" flips back to "Running"
+        // without waiting for the next snapshot.
+        MarketClock30s { now in
+            let tickedPlan = AgentControlPlan.from(
+                systemState: snapshot.readiness.systemState,
+                runState: store.deriveRunState(for: snapshot, at: now),
+                authority: snapshot.readiness.strategyAuthority,
+                snapshotStale: store.isSnapshotStale(),
+                ready: snapshot.readiness.hasAccount && snapshot.readiness.hasUniverse
+            )
+            controlsCard(tickedPlan)
+        }
     }
 
-    var body: some View {
+    private func controlsCard(_ plan: AgentControlPlan) -> some View {
         AppCard {
             VStack(alignment: .leading, spacing: 14) {
                 SectionHeading("Agent Controls", subtitle: plan.statusTitle)
@@ -534,9 +546,9 @@ private struct StrategyControlsCard: View {
                 }
 
                 if plan.primary == .stop {
-                    stopButton
+                    stopButton(plan)
                     if plan.showStart {
-                        startButton
+                        startButton(plan)
                     }
                     if plan.showCloseOnly || plan.showWindDown {
                         DisclosureGroup("More Postures") {
@@ -549,7 +561,7 @@ private struct StrategyControlsCard: View {
                         .font(.appSubheadline.weight(.semibold))
                     }
                 } else if plan.showStart {
-                    startButton
+                    startButton(plan)
                     if let reason = plan.startDisabledReason, !plan.startEnabled {
                         Text(reason)
                             .font(.appCaption)
@@ -566,7 +578,7 @@ private struct StrategyControlsCard: View {
                         }
                     }
                     if plan.showStop {
-                        stopButton
+                        stopButton(plan)
                     }
                 } else {
                     ViewThatFits(in: .horizontal) {
@@ -580,7 +592,7 @@ private struct StrategyControlsCard: View {
                         }
                     }
                     if plan.showStop {
-                        stopButton
+                        stopButton(plan)
                     }
                 }
 
@@ -614,7 +626,7 @@ private struct StrategyControlsCard: View {
         }
     }
 
-    private var startButton: some View {
+    private func startButton(_ plan: AgentControlPlan) -> some View {
         CommandButton(
             plan.startLabel,
             systemImage: "play.fill",
@@ -626,7 +638,7 @@ private struct StrategyControlsCard: View {
         }
     }
 
-    private var stopButton: some View {
+    private func stopButton(_ plan: AgentControlPlan) -> some View {
         CommandButton(
             "Stop Agent",
             systemImage: "stop.fill",
