@@ -2,16 +2,21 @@
  * Kalshi broker gateway — implements the BrokerGateway interface for Kalshi
  * event-contract accounts (Demo and Live).
  *
+ * INFORMATION-ONLY VENUE (owner ruling 2026-12-16): Kalshi is used for market
+ * information only. Order placement is refused at this gateway before any
+ * broker network call — no synthesized order ids and no fabricated fills,
+ * ever. Existing connected accounts, positions, and orders keep rendering
+ * read-only from broker-truth fields only (unknown quantities/prices stay
+ * unknown). The information feeds (kalshi.ts, kalshi-macro.ts) are unaffected.
+ *
  * Translates portfolio balances, event-contract positions, orders, and market quotes
  * between Socratic-Trade standard account structures and Kalshi trade APIs.
  */
 
 import { audit, getConnectedAccount } from "./db";
 import {
-  getKalshiConfig,
   kalshiApiBase,
   kalshiAuthHeaders,
-  signKalshiRequest,
   type KalshiConfig,
   type KalshiEnv
 } from "./kalshi";
@@ -30,10 +35,17 @@ import type {
 import { selectObservedQuotePrice } from "./quote-observation";
 import { isLiveOrderState } from "./broker-side";
 import { BROKER_ORDER_PAGE_CAP, chunkBrokerSymbols, scopeBrokerOrders } from "./inflight-deadline";
-import { knownBrokerLimits, mergeAccountCapabilities } from "./venue-contract-pure";
+import { mergeAccountCapabilities } from "./venue-contract-pure";
 import { logError, logWarn, recordBrokerCall } from "./sentry-metrics";
 
 const REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * Owner ruling 2026-12-16: Kalshi is for market information, not trade
+ * execution. Every placement path must stop here, before any broker call.
+ */
+export const KALSHI_INFORMATION_ONLY_MESSAGE =
+  "Kalshi is an information-only venue (owner ruling, Dec 16, 2026).\u00A0 Order placement is disabled and no order was sent to Kalshi.";
 
 /**
  * Last contract price, then the two-sided mid.  A one-sided book and the
@@ -162,13 +174,14 @@ export class KalshiBrokerGateway implements BrokerGateway {
       "/portfolio/balance"
     );
 
+    // Broker truth only: cash is whatever Kalshi reports. When the read fails or is
+    // absent (including a keyless demo account), cash is unknown -> 0, never an
+    // invented practice balance (never-fabricate convention).
     let cash = 0;
     if (balanceData?.balance_dollars != null) {
       cash = parseFloat(balanceData.balance_dollars) || 0;
     } else if (balanceData?.balance != null) {
       cash = balanceData.balance / 100;
-    } else if (this.environment === "demo" && !this.config.keyId) {
-      cash = 10_000; // Standalone demo practice default
     }
 
     const positions = await this.getEquityPositions(accountNumber);
@@ -202,17 +215,24 @@ export class KalshiBrokerGateway implements BrokerGateway {
     return posData.market_positions
       .filter((p) => p.position !== 0)
       .map((p) => {
-        const exposure =
-          p.market_exposure_dollars != null
+        // Broker truth only: exposure (and the average cost derived from it) is
+        // reported by Kalshi. When the broker does not report an exposure the
+        // value is unknown — quantity still renders, price/value stay unknown
+        // (marketValueSource "unknown"), never a fabricated 0.5 or divided zero.
+        const exposureKnown = p.market_exposure_dollars != null || p.market_exposure != null;
+        const exposure = exposureKnown
+          ? p.market_exposure_dollars != null
             ? parseFloat(p.market_exposure_dollars) || 0
-            : (p.market_exposure ?? 0) / 100;
-        const avgCost = p.position !== 0 ? Math.abs(exposure / p.position) : 0.5;
+            : (p.market_exposure ?? 0) / 100
+          : 0;
+        const avgCost = exposureKnown && p.position !== 0 ? Math.abs(exposure / p.position) : 0;
 
         return {
           symbol: p.ticker,
           quantity: p.position,
           averageCost: avgCost,
           marketValue: exposure,
+          ...(exposureKnown ? {} : { marketValueSource: "unknown" as const }),
           sector: "Event Contracts",
           industry: "Kalshi"
         };
@@ -319,67 +339,48 @@ export class KalshiBrokerGateway implements BrokerGateway {
 
     return {
       estimatedNotional,
-      alerts: [],
+      alerts: [KALSHI_INFORMATION_ONLY_MESSAGE],
       raw: { count, estimatedPrice }
     };
   }
 
+  /**
+   * Refuse placement BEFORE any broker network call (owner ruling 2026-12-16).
+   * No order id is ever synthesized and no fill is ever fabricated: a refused
+   * placement produces no ExecutedOrder at all, so callers classify it as a
+   * blocked proposal and nothing consumes the daily cap.
+   */
   async placeEquityOrder(input: EquityOrderInput & { refId: string }): Promise<ExecutedOrder> {
-    const count = Math.max(1, Math.round(input.quantity ?? 1));
-    const side: "yes" | "no" = input.side === "short" || input.side === "cover" ? "no" : "yes";
-    const action: "buy" | "sell" = input.side === "buy" || input.side === "short" ? "buy" : "sell";
-    const type = input.type === "limit" ? "limit" : "market";
-
-    const body: Record<string, unknown> = {
-      ticker: input.symbol.trim().toUpperCase(),
-      side,
-      action,
-      count,
-      type,
-      client_order_id: input.refId
-    };
-
-    if (type === "limit" && input.limitPrice != null) {
-      const priceCents = Math.max(1, Math.min(99, Math.round(input.limitPrice * 100)));
-      if (side === "yes") body.yes_price = priceCents;
-      else body.no_price = priceCents;
-    }
-
-    const orderRes = await this.authenticatedFetch<{ order?: { order_id: string; status: string } }>(
-      "POST",
-      "/portfolio/orders",
-      body
-    );
-
-    const orderId = orderRes?.order?.order_id || `kalshi-${Date.now()}`;
-    const status = orderRes?.order?.status || "placed";
-
     audit(
-      "kalshi_order_placed",
+      "kalshi_order_placement_refused",
       {
-        orderId,
         refId: input.refId,
         ticker: input.symbol,
-        side,
-        action,
-        count,
-        status
+        side: input.side,
+        type: input.type,
+        reason: "information_only_venue"
       },
-      this.userId
+      this.userId,
+      this.connectedAccountId
     );
-
-    return {
-      orderId,
-      refId: input.refId,
-      state: status,
-      filledQuantity: count,
-      averagePrice: input.limitPrice ?? 0.5,
-      raw: orderRes
-    };
+    throw new Error(KALSHI_INFORMATION_ONLY_MESSAGE);
   }
 
   async cancelEquityOrder(_accountNumber: string, orderId: string): Promise<ExecutedOrder> {
-    await this.authenticatedFetch("DELETE", `/portfolio/orders/${encodeURIComponent(orderId)}`);
+    // Cancelling stays available (risk-reducing — leftover resting orders from
+    // before the halt), but the receipt is broker truth: a failed/unknown
+    // cancel is reported as failed, never as a fabricated "canceled".
+    const res = await this.authenticatedFetch<unknown>("DELETE", `/portfolio/orders/${encodeURIComponent(orderId)}`);
+
+    if (!res) {
+      audit("kalshi_order_cancel_failed", { orderId, reason: "request_failed_or_rejected" }, this.userId);
+      return {
+        orderId,
+        refId: crypto.randomUUID(),
+        state: "failed",
+        raw: { orderId, canceled: false }
+      };
+    }
 
     audit("kalshi_order_cancelled", { orderId }, this.userId);
 

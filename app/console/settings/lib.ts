@@ -184,21 +184,9 @@ export function connectTradierAccount(body: TradierConnectBody): Promise<{ ok: b
   });
 }
 
-export interface KalshiConnectBody {
-  label?: string;
-  apiKey: string;
-  apiSecret: string;
-  environment: "paper" | "live";
-  baseUrl?: string;
-}
-
-/** POST /api/connected-accounts {broker:"kalshi", ...}. Requires API Key ID (UUID) and RSA Private Key PEM. */
-export function connectKalshiAccount(body: KalshiConnectBody): Promise<{ ok: boolean }> {
-  return request<{ ok: boolean }>("/api/connected-accounts", {
-    method: "POST",
-    body: JSON.stringify({ broker: "kalshi", ...body })
-  });
-}
+// Kalshi connect removed (owner ruling 2026-12-16): Kalshi is an information-only venue and
+// cannot be newly connected for trading. Existing kalshi connected accounts keep rendering
+// read-only; the server refuses any new kalshi POST on /api/connected-accounts.
 
 export type ExtraBrokerId = "etoro" | "public" | "webull";
 

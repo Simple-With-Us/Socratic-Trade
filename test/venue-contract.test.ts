@@ -43,6 +43,18 @@ describe("venue contract", () => {
     expect(parked.promptLines.some((line) => /parked/i.test(line))).toBe(true);
   });
 
+  it("Kalshi is information-only: no order sides, placement-disabled prompt lines", () => {
+    const contract = deriveVenueContract(policy({ shortSellingEnabled: true }), {
+      broker: "kalshi",
+      capabilities: caps({ shortSelling: true, equityTrading: false })
+    });
+    expect(contract.sides).toEqual([]);
+    expect(contract.promptLines.some((line) => /information-only/i.test(line))).toBe(true);
+    expect(contract.promptLines.some((line) => /Do not propose any orders/i.test(line))).toBe(true);
+    // No trading invitation survives: the old "Propose Yes contracts" line is gone.
+    expect(contract.promptLines.some((line) => /Propose Yes contracts/i.test(line))).toBe(false);
+  });
+
   it("allows Public shorts only when execution is on and policy also enables them", () => {
     process.env.PUBLIC_EXECUTION_ENABLED = "on";
     const off = deriveVenueContract(policy({ shortSellingEnabled: false }), {

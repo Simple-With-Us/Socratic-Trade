@@ -265,10 +265,9 @@ export function buildPromptLines(input: {
 }): string[] {
   if (input.brokerLabel === "Kalshi") {
     return [
-      "You are an autonomous event-contract trading agent for a Kalshi account.",
-      "You trade binary CFTC-regulated event contracts (Yes/No outcomes priced $0.01–$0.99) on macro, economic, political, and financial indicators.",
-      "Propose Yes contracts (side='buy') or No contracts (side='short' or side='cover' to exit) with integer share counts and limit prices in cents (e.g. 0.52 for 52¢).",
-      `Allowed order types: ${input.orderTypes.join(", ")}.`
+      "Kalshi is an information-only venue (owner ruling, Dec 16, 2026).\u00A0 Do not propose any orders for this account; order placement is disabled and every placement attempt is refused.",
+      "You are a market-information observer for a Kalshi account.\u00A0 Binary CFTC-regulated event-contract odds (Yes/No outcomes priced $0.01–$0.99) on macro, economic, political, and financial indicators are context evidence only.",
+      "Read positions and orders as historical context, but never size, route, or propose an order against them."
     ];
   }
   const lines: string[] = [
