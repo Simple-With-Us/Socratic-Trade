@@ -5,6 +5,7 @@ import { ALPACA_ALLOWED_HOSTS, validateBrokerBaseUrl } from "@/lib/egress-guard"
 import { NextResponse } from "next/server";
 import crypto from "crypto";
 import { mergeAccountCapabilities } from "@/lib/venue-contract";
+import { ConnectedAccountSchema } from "@/lib/connected-account-schema";
 
 export const dynamic = "force-dynamic";
 
@@ -36,7 +37,11 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   try {
-    const body = await req.json();
+    const parsedBody = ConnectedAccountSchema.safeParse(await req.json());
+    if (!parsedBody.success) {
+      return new NextResponse("Invalid connected account payload.", { status: 400 });
+    }
+    const body = parsedBody.data;
     const userId = resolveRequestUserIdOrResponse(req);
     if (userId instanceof Response) return userId;
     if (body.broker === "test") {
