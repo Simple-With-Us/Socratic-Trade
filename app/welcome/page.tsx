@@ -21,7 +21,7 @@ export const metadata: Metadata = {
     url: "/welcome",
     title: "Socratic Trade",
     description:
-      "Market research, configured trading workflows, and decision records for review. Not investment advice.",
+      "Market research, configured trading workflows, and decision records for review.\u00A0 Not investment advice.",
     // summary_large_image with no image rendered every /welcome share blank
     // (report 2026-12-16 §6.2). Same asset as the root layout's share card.
     images: [{ url: "/og-image.png", width: 1200, height: 630, alt: "Socratic Trade" }]
@@ -29,7 +29,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary_large_image",
     title: "Socratic Trade",
-    description: "Market research and connected-account workflows with decision records for review. Not investment advice.",
+    description: "Market research and connected-account workflows with decision records for review.\u00A0 Not investment advice.",
     images: ["/og-image.png"]
   },
   robots:

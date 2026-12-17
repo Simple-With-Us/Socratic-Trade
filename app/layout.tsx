@@ -49,7 +49,7 @@ export const metadata: Metadata = {
     url: "/",
     title: "Socratic Trade",
     description:
-      "Autonomous market reasoning with visible theses, evidence, dissent, actions, and outcome learning. Not investment advice.",
+      "Autonomous market reasoning with visible theses, evidence, dissent, actions, and outcome learning.\u00A0 Not investment advice.",
     // summary_large_image needs an actual image — without one every link share
     // rendered blank (report 2026-12-16 §6.2). Derived from public/icon.png.
     images: [{ url: "/og-image.png", width: 1200, height: 630, alt: "Socratic Trade" }]
@@ -57,7 +57,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary_large_image",
     title: "Socratic Trade",
-    description: "Autonomous market reasoning with visible decisions and outcome learning. Not investment advice.",
+    description: "Autonomous market reasoning with visible decisions and outcome learning.\u00A0 Not investment advice.",
     images: ["/og-image.png"]
   },
   // Default = NOINDEX. Only allow indexing when explicitly opted in (the app is private by default).

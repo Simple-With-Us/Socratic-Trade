@@ -9,7 +9,7 @@ import Link from "next/link";
 import type { DashboardSnapshot, SymbolMeta } from "../../dashboard-types";
 import type { EquityPosition, OptionPosition } from "@/lib/types";
 import { deriveProtection, deriveUnmanagedShorts, grossExposure, grossExposureWeightPct, unmanagedShortNotice } from "../lib/derive";
-import { cx, fmtMoney, fmtPct, fmtQty, paperDelayNote, EM_DASH } from "../lib/format";
+import { cx, fmtMoney, fmtPct, fmtQty, paperDelayNote, EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { useIsDesktopConsole } from "../lib/use-media-query";
 import { Card, Dash, Empty, SignedText } from "../ui/primitives";
 import { SymbolButton } from "../ui/symbol-drilldown";
@@ -376,7 +376,7 @@ export const PositionsCard = memo(function PositionsCard({ snapshot }: { snapsho
                   <SortableTh id="value" sort={sort} onToggle={toggle} className="num" title="Current market value of the position.">
                     Value
                   </SortableTh>
-                  <SortableTh id="weight" sort={sort} onToggle={toggle} className="num" title="Share of gross exposure (absolute): this position's |market value| as a percent of the sum of |market value| across all open positions. Direction is carried by the SHORT tag, so shorts never show a negative weight.">
+                  <SortableTh id="weight" sort={sort} onToggle={toggle} className="num" title={"Share of gross exposure (absolute): this position's |market value| as a percent of the sum of |market value| across all open positions." + SENTENCE_GAP + "Direction is carried by the SHORT tag, so shorts never show a negative weight."}>
                     Weight
                   </SortableTh>
                   <SortableTh id="unrealized" sort={sort} onToggle={toggle} className="num" title="Market value minus cost basis — the gain or loss if you closed now.">

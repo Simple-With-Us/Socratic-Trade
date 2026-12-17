@@ -420,19 +420,19 @@ function OrdersPageInner() {
                       Symbol
                     </SortableTh>
                     <th title="Order direction: buy, sell, short, or cover.">Side</th>
-                    <th title="Order type.  Limit and stop-limit orders can sit unfilled and go stale; market orders execute immediately.">
+                    <th title={"Order type." + SENTENCE_GAP + "Limit and stop-limit orders can sit unfilled and go stale; market orders execute immediately."}>
                       Type
                     </th>
-                    <th className="num" title="Order size as the broker holds it: share quantity, or an approximate dollar amount for notional orders.  Partial fills show how much already executed.">
+                    <th className="num" title={"Order size as the broker holds it: share quantity, or an approximate dollar amount for notional orders." + SENTENCE_GAP + "Partial fills show how much already executed."}>
                       Size
                     </th>
-                    <SortableTh id="limitStop" sort={openSort} onToggle={toggleOpenSort} className="num" title="Resting limit price and/or stop trigger price the broker holds for this order.  '—' when the broker reported neither (e.g. a market order).">
+                    <SortableTh id="limitStop" sort={openSort} onToggle={toggleOpenSort} className="num" title={"Resting limit price and/or stop trigger price the broker holds for this order." + SENTENCE_GAP + "'—' when the broker reported neither (e.g. a market order)."}>
                       Limit / Stop
                     </SortableTh>
-                    <th className="num" title="Latest price this app has for the symbol: this account's OWN held mark (from the same snapshot as the order) when the symbol is currently held, else the most recent market scan (can be minutes old), else the durable per-symbol store's last-known price (age-tagged; can be hours or days old).  '—' only when none is available.  Where the order has a limit price, the gap between this price and the limit is shown underneath.">
+                    <th className="num" title={"Latest price this app has for the symbol: this account's OWN held mark (from the same snapshot as the order) when the symbol is currently held, else the most recent market scan (can be minutes old), else the durable per-symbol store's last-known price (age-tagged; can be hours or days old)." + SENTENCE_GAP + "'—' only when none is available." + SENTENCE_GAP + "Where the order has a limit price, the gap between this price and the limit is shown underneath."}>
                       Last price
                     </th>
-                    <th title="Time-in-force: how long the order stays working.  DAY/GFD expires at market close; GTC rests until cancelled.">
+                    <th title={"Time-in-force: how long the order stays working." + SENTENCE_GAP + "DAY/GFD expires at market close; GTC rests until cancelled."}>
                       TIF
                     </th>
                     <SortableTh
@@ -441,8 +441,8 @@ function OrdersPageInner() {
                       onToggle={toggleOpenSort}
                       title={
                         thresholdMinutes > 0
-                          ? `How long the order has been working.  Limit/stop-limit orders older than your ${thresholdMinutes}-minute policy threshold with an unfilled remainder are flagged stale.`
-                          : "How long the order has been working.  Stale-limit detection is disabled (policy stale threshold is 0)."
+                          ? `How long the order has been working.${SENTENCE_GAP}Limit/stop-limit orders older than your ${thresholdMinutes}-minute policy threshold with an unfilled remainder are flagged stale.`
+                          : "How long the order has been working." + SENTENCE_GAP + "Stale-limit detection is disabled (policy stale threshold is 0)."
                       }
                     >
                       Age
@@ -522,7 +522,7 @@ function OrdersPageInner() {
                     </SortableTh>
                     <th title="Order direction: buy, sell, short, or cover.">Side</th>
                     <th title="Order type as placed.">Type</th>
-                    <th title="Time-in-force as placed.  DAY/GFD expires at market close; GTC rests until cancelled.">TIF</th>
+                    <th title={"Time-in-force as placed." + SENTENCE_GAP + "DAY/GFD expires at market close; GTC rests until cancelled."}>TIF</th>
                     <SortableTh id="size" sort={historySort} onToggle={toggleHistorySort} className="num" title="Order size: share quantity or approximate dollar amount.">
                       Size
                     </SortableTh>
