@@ -499,6 +499,7 @@ describe("llmAuthHeaders", () => {
       model: "qwen/qwen3.8-max",
       systemPrompt: "Test",
       userContent: "Test",
+      maxOutputTokens: 1500,
       feature: "strategy-bear"
     });
     expect(body.trace).toMatchObject({
