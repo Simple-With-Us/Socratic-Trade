@@ -483,6 +483,31 @@ describe("toGeminiJsonSchema", () => {
 });
 
 describe("llmAuthHeaders", () => {
+  it("sends a stable app identity only to OpenRouter", () => {
+    const h = llmAuthHeaders({ provider: "openrouter", key: "k" });
+    expect(h).toMatchObject({
+      "HTTP-Referer": "https://socratictrade.com",
+      "X-OpenRouter-Title": "Socratic-Trade",
+      "X-Title": "Socratic-Trade",
+      "X-OpenRouter-App-Visibility": "hidden"
+    });
+    expect(llmAuthHeaders({ provider: "openai", key: "k" })).not.toHaveProperty("HTTP-Referer");
+  });
+
+  it("uses the existing normalized call category as the OpenRouter generation name", () => {
+    const body = buildLlmRequestBody({ provider: "openrouter", transport: "chat-completions" }, {
+      model: "qwen/qwen3.8-max",
+      systemPrompt: "Test",
+      userContent: "Test",
+      feature: "strategy-bear"
+    });
+    expect(body.trace).toMatchObject({
+      sourceApp: "socratic-trade",
+      service: "strategy",
+      feature: "green-team",
+      generation_name: "green-team"
+    });
+  });
   it("Anthropic uses x-api-key + anthropic-version, not Bearer", () => {
     const h = llmAuthHeaders({ provider: "anthropic", key: "sk-ant-123" });
     expect(h["x-api-key"]).toBe("sk-ant-123");
