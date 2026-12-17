@@ -36,7 +36,7 @@ import {
 } from "@/lib/proposal-price-review";
 import { resolveApprovalExecutionMode, toastForApproveResult, willPromptTypedApproval } from "../lib/approval-honesty";
 import { deriveReality, estimatedClosingPnl, isClosingOrder, positionMarkPrice, realityForMode } from "../lib/derive";
-import { fillMarketHoursTitle, SessionChip } from "../lib/session-labels";
+import { marketHoursTitle, SessionChip } from "../lib/session-labels";
 import { cx, fmtMoney, fmtNum, fmtPct, fmtQty, fmtSignedMoney, EM_DASH, SENTENCE_GAP } from "../lib/format";
 import { plainLabel, thesisTagLabel } from "../lib/labels";
 import { modelDisplayName } from "../lib/models";
@@ -564,7 +564,7 @@ export const ApprovalCard = memo(function ApprovalCard({
         </Chip>
         {/* Placement-time session of the proposed order (TradeProposal.marketHours).  Absent
             on legacy proposals renders nothing — no invented session. */}
-        <SessionChip marketHours={p.marketHours} title={fillMarketHoursTitle(p.marketHours)} />
+        <SessionChip marketHours={p.marketHours} title={marketHoursTitle(p.marketHours)} />
         {pendingShowsDelayedFallback(pending) && (
           <Chip tone="warn" title={delayedFallbackStampTitle()}>
             {delayedFallbackStampLabel()}
