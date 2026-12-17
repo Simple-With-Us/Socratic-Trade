@@ -14,6 +14,13 @@ struct NotificationEventSettings: Decodable {
 
     let revision: String
     let events: [Event]
+    /// The Settings → Delivery daily-digest switch (zc/4741-ios-parity-2) — deliberately NOT an
+    /// event in `events` above: `watchlist_digest` exists in the event vocabulary for label
+    /// consistency, but its on/off is the separate notification_prefs flag
+    /// (`notification_prefs.watchlist_digest_enabled`, src/lib/types.ts comment), which the
+    /// server adds to this receipt additively.  nil on an older server → the toggle renders off
+    /// and says so, never invented.
+    var watchlistDigestEnabled: Bool?
 
     func changes(for selection: Set<String>) -> [Change] {
         events.compactMap { event in
@@ -37,6 +44,8 @@ struct NotificationEventSettingsPage: View {
     @State private var webhookBusy = false
     @State private var webhookSaved = false
     @State private var webhookError: String?
+    @State private var digestBusy = false
+    @State private var digestError: String?
 
     private var changes: [NotificationEventSettings.Change] {
         settings?.changes(for: selection) ?? []
@@ -75,6 +84,7 @@ struct NotificationEventSettingsPage: View {
             }
             if busy { ProgressView() }
             if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+            digestSection
             webhookSection
         }
         .navigationTitle("Event Notifications")
@@ -132,6 +142,56 @@ struct NotificationEventSettingsPage: View {
     private func apply(_ value: NotificationEventSettings) {
         settings = value
         selection = Set(value.events.filter(\.enabled).map(\.id))
+    }
+
+    // MARK: - Daily Watchlist Digest
+
+    /// The web Settings → Delivery card's digest toggle (app/console/settings/delivery.tsx),
+    /// mirrored on the phone.  The flag lives in `notification_prefs`
+    /// (`watchlist_digest_enabled`) — deliberately OUTSIDE the policy and the event
+    /// vocabulary — and is written through the SAME `policy.patch` command the webhook edit
+    /// uses: the server's policy.patch bridge pops `watchlistDigestEnabled` out of the
+    /// notificationSettings subset and forwards it to the same `setNotifyPrefs` writer the
+    /// web's POST /api/notifications uses (src/lib/mobile-api.ts).  No second write path.
+    private var digestSection: some View {
+        Section {
+            Toggle("Daily Watchlist Digest", isOn: Binding(
+                get: { settings?.watchlistDigestEnabled ?? false },
+                set: { on in Task { await setDigestEnabled(on) } }
+            ))
+            .disabled(digestBusy || settings == nil)
+            if digestBusy { ProgressView() }
+            if let digestError { Text(digestError).foregroundStyle(.red) }
+        } header: {
+            Text("Delivery")
+        } footer: {
+            Text(digestFooterText)
+        }
+    }
+
+    private var digestFooterText: String {
+        if settings?.watchlistDigestEnabled == true {
+            return "Sends once a day, after US market close (3:15pm Central).\u{00A0} Covers every symbol on your watchlist using only data the app already collected."
+        }
+        return "Off — no digest is sent.\u{00A0} When on, it delivers through the channels set on the website's Settings → Delivery page."
+    }
+
+    @MainActor
+    private func setDigestEnabled(_ on: Bool) async {
+        guard !digestBusy, settings != nil, settings?.watchlistDigestEnabled != on else { return }
+        digestBusy = true
+        digestError = nil
+        defer { digestBusy = false }
+        let ok = await store.submit(
+            PolicyTightening.commandType,
+            payload: ["patch": ["notificationSettings": ["watchlistDigestEnabled": on]]],
+            operationID: PolicyTightening.operationID("watchlistDigestEnabled")
+        )
+        if ok {
+            settings?.watchlistDigestEnabled = on
+        } else {
+            digestError = store.error ?? "The digest setting was not accepted."
+        }
     }
 
     // MARK: - Webhook URL

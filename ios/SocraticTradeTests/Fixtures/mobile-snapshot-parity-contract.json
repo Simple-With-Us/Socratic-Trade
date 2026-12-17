@@ -1,0 +1,173 @@
+{
+  "policy": {
+    "systemState": "halted",
+    "strategyAuthority": "propose",
+    "accountNumber": null,
+    "connectedAccountId": null,
+    "includedIndices": [
+      "sp500"
+    ],
+    "additionalSymbols": [],
+    "blocklist": [],
+    "holdingHorizon": "swing",
+    "runCadenceMinutes": 60,
+    "runDuringExtendedHours": false,
+    "permitExtendedHours": false,
+    "maxOrderPctOfNav": 5,
+    "maxDailyPctOfNav": 20,
+    "maxDailyOrders": 10,
+    "requireTypedConfirmation": true,
+    "staleLimitOrderMinutes": 20,
+    "riskRules": {
+      "stopLossPct": 8,
+      "shortStopLossPct": 5,
+      "trailingStopPct": 3
+    }
+  },
+  "stopPlanBySymbol": {
+    "NVDA": {
+      "style": "atr",
+      "rationale": "Trail the runner"
+    },
+    "SOFI": {
+      "style": "none",
+      "rationale": "Deliberate lot sizing"
+    }
+  },
+  "notificationEvents": {
+    "revision": "bb2e1ee8f5c94f1917a02c69afc9dc91ebdb1514c7bd00cf9548347b9f206ac9",
+    "events": [
+      {
+        "id": "fill",
+        "label": "Order filled",
+        "enabled": true
+      },
+      {
+        "id": "block",
+        "label": "Trade blocked",
+        "enabled": true
+      },
+      {
+        "id": "run_failed",
+        "label": "Strategy Run Failed",
+        "enabled": true
+      },
+      {
+        "id": "pending_approval",
+        "label": "Awaiting your approval",
+        "enabled": true
+      },
+      {
+        "id": "kill_switch",
+        "label": "Kill switch",
+        "enabled": true
+      },
+      {
+        "id": "price_alert",
+        "label": "Price alert",
+        "enabled": true
+      },
+      {
+        "id": "proposal_withdrawn",
+        "label": "Proposal withdrawn",
+        "enabled": true
+      },
+      {
+        "id": "limit_order_stale",
+        "label": "Stale limit order",
+        "enabled": true
+      },
+      {
+        "id": "provider_degraded",
+        "label": "Data provider degraded",
+        "enabled": true
+      },
+      {
+        "id": "liveness_warning",
+        "label": "Liveness warning",
+        "enabled": true
+      },
+      {
+        "id": "budget_alert",
+        "label": "Budget alert",
+        "enabled": true
+      },
+      {
+        "id": "learning_review",
+        "label": "Learning review",
+        "enabled": true
+      },
+      {
+        "id": "deterministic_bear_veto",
+        "label": "Rule-based Bear Risk Check",
+        "enabled": true
+      },
+      {
+        "id": "red_team_veto_override_requested",
+        "label": "Red Team override requested",
+        "enabled": true
+      },
+      {
+        "id": "red_team_veto_overridden",
+        "label": "Red Team veto overridden",
+        "enabled": true
+      },
+      {
+        "id": "prompt_injection_suspected",
+        "label": "Prompt injection suspected",
+        "enabled": true
+      },
+      {
+        "id": "evidence_age_anomaly",
+        "label": "Evidence age anomaly",
+        "enabled": true
+      },
+      {
+        "id": "storage_warning",
+        "label": "Storage warning",
+        "enabled": true
+      },
+      {
+        "id": "autonomy_halted_on_boot",
+        "label": "Autonomy halted on boot",
+        "enabled": true
+      },
+      {
+        "id": "option_alert",
+        "label": "Option alert",
+        "enabled": true
+      },
+      {
+        "id": "earningscalls_entitlement_blocked",
+        "label": "EarningsCalls.dev plan entitlement blocked",
+        "enabled": true
+      },
+      {
+        "id": "roic_status_advisory",
+        "label": "ROIC.ai program status",
+        "enabled": true
+      },
+      {
+        "id": "risk_advisory",
+        "label": "Risk advisory",
+        "enabled": true
+      },
+      {
+        "id": "protective_exit_failing",
+        "label": "Protective exit failing",
+        "enabled": true
+      },
+      {
+        "id": "signal_health",
+        "label": "Signal health drift",
+        "enabled": true
+      },
+      {
+        "id": "lookahead_leak",
+        "label": "Lookahead leak suspected",
+        "enabled": true
+      }
+    ],
+    "watchlistDigestEnabled": true
+  }
+}

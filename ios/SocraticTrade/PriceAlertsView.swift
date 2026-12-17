@@ -154,10 +154,14 @@ struct PriceAlertsCard: View {
     }
 }
 
-private struct PriceAlertRow: View {
+/// One alert row, shared by the per-symbol card above and the cross-symbol Alerts section on
+/// Assets (MarketsView).  `showsSymbol` names the symbol for the cross-symbol list, where rows
+/// from different symbols sit together; the per-symbol card keeps the original compact shape.
+struct PriceAlertRow: View {
     @Environment(MobileStore.self) private var store
 
     let alert: PriceAlert
+    var showsSymbol: Bool = false
 
     private var deleteOperationID: String { "alert.delete:\(alert.id)" }
 
@@ -188,6 +192,11 @@ private struct PriceAlertRow: View {
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
+                        if showsSymbol {
+                            Text(alert.symbol)
+                                .font(.appSubheadline.weight(.bold))
+                                .foregroundStyle(Color.primary)
+                        }
                         Text(directionWord)
                             .font(.appSubheadline.weight(.semibold))
                             .foregroundStyle(Color.primary)

@@ -1,6 +1,7 @@
 import { getDashboardSnapshot } from "@/lib/dashboard";
 import { coalesceUserDashboardSnapshot } from "@/lib/dashboard-coalesce";
 import { buildMobileBrief, listMobileCommands, mobileControlCatalog, mobileReadiness } from "@/lib/mobile-api";
+import { mobileSnapshotPolicyProjection, mobileStopPlanProjection } from "@/lib/mobile-snapshot-contract";
 import { withMobileEquityCurveCompat } from "@/lib/mobile-equity-curve-compat";
 import { compactMobileMarketScan } from "@/lib/mobile-scan";
 import { boundMobileFills, withMobileFillsBound } from "@/lib/mobile-fills";
@@ -60,35 +61,21 @@ export async function GET(request: Request) {
     mobileBrief,
     catalog: mobileControlCatalog(),
     readiness,
-    policy: {
-      systemState: snapshot.policy.systemState,
-      strategyAuthority: snapshot.policy.strategyAuthority,
-      accountNumber: snapshot.policy.accountNumber ?? null,
-      connectedAccountId: snapshot.policy.connectedAccountId ?? null,
-      includedIndices: snapshot.policy.includedIndices,
-      additionalSymbols: snapshot.policy.additionalSymbols,
-      blocklist: snapshot.policy.blocklist ?? [],
-      holdingHorizon: snapshot.policy.holdingHorizon,
-      runCadenceMinutes: snapshot.policy.runCadenceMinutes,
-      // Lets iOS share the console's market-aware run-state vocabulary
-      // (deriveStateInfo): without it "active" outside market hours renders
-      // "Running" on the phone while the console says "Paused · market closed".
-      runDuringExtendedHours: snapshot.policy.runDuringExtendedHours,
-      // The pre/post ORDER permission, shown on the phone as its own Guardrails row,
-      // separate from scan hours (which the retired flag above no longer controls).
-      permitExtendedHours: snapshot.policy.permitExtendedHours,
-      maxOrderNotional: snapshot.policy.maxOrderNotional,
-      maxOrderPctOfNav: snapshot.policy.maxOrderPctOfNav,
-      maxDailyNotional: snapshot.policy.maxDailyNotional,
-      maxDailyPctOfNav: snapshot.policy.maxDailyPctOfNav,
-      maxDailyOrders: snapshot.policy.maxDailyOrders,
-      requireTypedConfirmation: snapshot.policy.requireTypedConfirmation !== false
-    },
+    // Same object the route has always shipped, now built by the exported projection in
+    // src/lib/mobile-snapshot-contract.ts so the iOS contract fixture (mobile-snapshot-parity
+    // fixture test) is generated from the mapper the live route actually runs. The projection
+    // ADDS `staleLimitOrderMinutes` and the compact `riskRules` stop trio (iOS replace-at-market
+    // + Protection parity); every pre-existing key keeps its exact value.
+    policy: mobileSnapshotPolicyProjection(snapshot.policy),
     marketSession: snapshot.marketSession,
     scheduler: snapshot.scheduler,
     portfolio: snapshot.portfolio,
     positions: snapshot.positions,
     orders: snapshot.orders.filter(o => isWorkingOrderState(o.state)),
+    // Additive (zc/4741-ios-parity-2): compact per-symbol stop plans (style + rationale) feeding
+    // the phone's Positions Protection line — the same map the console's deriveProtection reads.
+    // An older phone ignores the key; a missing/empty map just means no plan labels render.
+    stopPlanBySymbol: mobileStopPlanProjection(snapshot.stopPlanBySymbol),
     pendingProposals: snapshot.pendingProposals,
     dailyStats: snapshot.dailyStats,
     performance: withMobileEquityCurveCompat(withMobileFillsBound(snapshot.performance)),

@@ -4,7 +4,7 @@ import { z } from "zod";
 import { jsonError, parseRequestJson, resolveRequestUserIdOrApiError } from "@/lib/api-error";
 import { NOTIFICATION_EVENT_TYPE_LABELS } from "@/lib/dashboard-ui";
 import { invalidateDashboardSnapshotCache } from "@/lib/dashboard-snapshot-cache";
-import { audit, getDb, getUserSetting, setUserSetting } from "@/lib/db";
+import { audit, getDb, getNotifyPrefs, getUserSetting, setUserSetting } from "@/lib/db";
 import { peekPolicy } from "@/lib/db-profiles";
 import { DEFAULT_POLICY } from "@/lib/defaults";
 import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
@@ -40,7 +40,14 @@ function current(userId: string) {
 function receipt(userId: string, enabled: readonly string[]) {
   return {
     revision: createHash("sha256").update(JSON.stringify([userId, [...new Set(enabled)].sort()])).digest("hex"),
-    events: editable.map((id) => ({ id, label: NOTIFICATION_EVENT_TYPE_LABELS[id], enabled: enabled.includes(id) }))
+    events: editable.map((id) => ({ id, label: NOTIFICATION_EVENT_TYPE_LABELS[id], enabled: enabled.includes(id) })),
+    // Additive (zc/4741-ios-parity-2): the Settings → Delivery daily-digest switch, mirrored from
+    // the web's delivery card. `watchlist_digest` stays OUT of `events` on purpose — the member
+    // exists in the event vocabulary for label consistency, but its on/off is the separate
+    // notification_prefs flag (src/lib/types.ts comment), not an event toggle. The write path is
+    // the policy.patch bridge (normalizePolicyPatch → applyPolicyPatch → setNotifyPrefs), so the
+    // phone never gains a second delivery write path. An older phone ignores the extra key.
+    watchlistDigestEnabled: getNotifyPrefs(userId).watchlistDigestEnabled === true
   };
 }
 

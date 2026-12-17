@@ -16,6 +16,7 @@ import {
   setActiveConnectedAccount,
   setDataPoolConsent,
   setLegalNoticeConsent,
+  setNotifyPrefs,
   setPolicy,
   updateProposalStatus
 } from "./db";
@@ -1003,6 +1004,21 @@ function normalizePolicyPatch(raw: unknown): Partial<TradingPolicy> {
           next.webhookUrl = webhookUrl;
         }
       }
+      // BRIDGED, never stored in the policy (zc/4741-ios-parity-2): the daily watchlist digest's
+      // on/off switch is `notification_prefs.watchlist_digest_enabled` — read by
+      // watchlist-digest.ts through getNotifyPrefs and deliberately OUTSIDE the policy blob (see
+      // the type comment on the watchlist_digest NotificationEventType member). The phone's
+      // delivery screen sends it inside a `notificationSettings` patch so it rides the SAME
+      // policy.patch command as the webhook edit (one write path); applyPolicyPatch pops the key
+      // before the merge and forwards it to the same setNotifyPrefs writer the web's
+      // Settings → Delivery card uses. It must never persist into policy.notificationSettings —
+      // that would create a second state copy that could drift from the flag the digest reads.
+      if (settings.watchlistDigestEnabled !== undefined) {
+        if (typeof settings.watchlistDigestEnabled !== "boolean") {
+          throw new MobileCommandValidationError("watchlistDigestEnabled must be true or false.");
+        }
+        next.watchlistDigestEnabled = settings.watchlistDigestEnabled;
+      }
       if (settings.enabledEvents === null) {
         // An explicit null clears the subscriptions: the clear application in
         // applyPolicyPatch deletes the key from the merged settings and the
@@ -1547,14 +1563,26 @@ function applyPolicyPatch(
       { field, expected, actual }
     );
   }
+  // Bridged delivery pref (see normalizePolicyPatch): pop `watchlistDigestEnabled` out of the
+  // notificationSettings subset BEFORE anything merges, write it to the notification_prefs row
+  // through the same setter the web's POST /api/notifications uses, and leave the policy blob
+  // untouched — notification_prefs stays the digest's single source of truth, so a value the
+  // phone wrote can never disagree with the flag watchlist-digest.ts actually reads.
+  const notificationSettingsRecord = { ...(patch.notificationSettings ?? {}) } as Record<string, unknown>;
+  const bridgedDigestEnabled = notificationSettingsRecord.watchlistDigestEnabled;
+  delete notificationSettingsRecord.watchlistDigestEnabled;
+  const notificationSettingsPatch = notificationSettingsRecord as Partial<TradingPolicy["notificationSettings"]>;
+  if (typeof bridgedDigestEnabled === "boolean") {
+    setNotifyPrefs(userId, { watchlistDigestEnabled: bridgedDigestEnabled });
+  }
   const next: TradingPolicy = {
     ...current,
     ...patch,
     riskRules: { ...current.riskRules, ...(patch.riskRules ?? {}) },
     notificationSettings: {
       ...current.notificationSettings,
-      ...(patch.notificationSettings ?? {}),
-      enabledEvents: patch.notificationSettings?.enabledEvents ?? current.notificationSettings.enabledEvents
+      ...(notificationSettingsPatch ?? {}),
+      enabledEvents: notificationSettingsPatch?.enabledEvents ?? current.notificationSettings.enabledEvents
     },
     taxSettings: { ...DEFAULT_TAX_SETTINGS, ...(current.taxSettings ?? {}), ...(patch.taxSettings ?? {}) },
     tuning: { ...(current.tuning ?? {}), ...(patch.tuning ?? {}) },
@@ -1594,7 +1622,11 @@ function applyPolicyPatch(
   setPolicy(next, userId);
   audit(
     "mobile_policy_patch",
-    { fields: Object.keys(patch), ...(expectedCurrent ? { guardedFields: Object.keys(expectedCurrent) } : {}) },
+    {
+      fields: Object.keys(patch),
+      ...(typeof bridgedDigestEnabled === "boolean" ? { bridgedFields: ["notificationSettings.watchlistDigestEnabled"] } : {}),
+      ...(expectedCurrent ? { guardedFields: Object.keys(expectedCurrent) } : {})
+    },
     userId
   );
   return { ok: true, policy: getPolicy(userId) };

@@ -59,6 +59,11 @@ struct MobileSnapshot: Decodable {
     /// ST-4640: true when the ledger holds more fills than were sent (newest 50) — missing on
     /// older payloads, which decode false.
     let fillsTruncated: Bool
+    /// Compact per-symbol stop plans (zc/4741-ios-parity-2) feeding the Positions Protection
+    /// line — the phone-side projection of the dashboard snapshot's `stopPlanBySymbol`
+    /// (style + rationale only; see MobileStopPlan).  Missing on older payloads → empty map, and
+    /// a position with no plan entry simply falls through to the account-level rules.
+    let stopPlanBySymbol: [String: MobileStopPlan]
 
     /// 2026-09-20 MM comprehensive review (#3226): money-path collections (positions, orders,
     /// pendingProposals) are decoded per-item with per-item failures dropped + counted rather
@@ -104,6 +109,7 @@ struct MobileSnapshot: Decodable {
         case latestScan
         case weeklyMarketDigest
         case fillsTruncated
+        case stopPlanBySymbol
         case partialDataFlag = "partialData"
         case partialReason
     }
@@ -149,6 +155,8 @@ struct MobileSnapshot: Decodable {
         weeklyMarketDigest = (try? values.decodeIfPresent(WeeklyMarketDigest.self, forKey: .weeklyMarketDigest)) ?? nil
         // ST-4640: true when the ledger holds more fills than were sent (newest 50).
         fillsTruncated = (try? values.decodeIfPresent(Bool.self, forKey: .fillsTruncated)) ?? false
+        // try?: a malformed display-only map must not blank the whole snapshot.
+        stopPlanBySymbol = (try? values.decodeIfPresent([String: MobileStopPlan].self, forKey: .stopPlanBySymbol)) ?? [:]
 
         // 2026-09-20 MM (#3226) — money-path collections use per-item decoding.  A single
         // malformed position/order/pending-proposal drops that item (counted), the rest survive,
@@ -428,6 +436,33 @@ struct PolicySummary: Decodable {
     /// expiry countdown).  Not serialized by /api/mobile/snapshot today — nil on every current
     /// payload; decoded additively so the countdown renders the day the server ships it.
     let proposalExpiryMinutes: Int?
+    /// Stale-limit threshold in minutes (web `policy.staleLimitOrderMinutes`,
+    /// src/lib/defaults.ts default 15).  Additive (zc/4741-ios-parity-2) for the phone's
+    /// replace-at-market gate; nil on older payloads → the derivation falls back to the same 15
+    /// and, critically, a 0/negative still disables (mirrors app/console/orders/lib.ts).
+    let staleLimitOrderMinutes: Int?
+    /// Compact stop-rule projection (zc/4741-ios-parity-2): only the three percentages the
+    /// console's Protection derive reads (app/console/lib/derive.ts), served under
+    /// `policy.riskRules` by mobileSnapshotPolicyProjection.  nil on older payloads — with it
+    /// nil the Protection line stays ABSENT rather than guessing (unknown stays absent).
+    let riskRules: StopRules?
+
+    struct StopRules: Decodable {
+        let stopLossPct: Double?
+        let shortStopLossPct: Double?
+        let trailingStopPct: Double?
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            stopLossPct = try? values.decodeIfPresent(Double.self, forKey: .stopLossPct)
+            shortStopLossPct = try? values.decodeIfPresent(Double.self, forKey: .shortStopLossPct)
+            trailingStopPct = try? values.decodeIfPresent(Double.self, forKey: .trailingStopPct)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case stopLossPct, shortStopLossPct, trailingStopPct
+        }
+    }
 
     static let `default` = PolicySummary(
         systemState: "stopped",
@@ -447,11 +482,13 @@ struct PolicySummary: Decodable {
         requireTypedConfirmation: true,
         runDuringExtendedHours: false,
         permitExtendedHours: nil,
-        proposalExpiryMinutes: nil
+        proposalExpiryMinutes: nil,
+        staleLimitOrderMinutes: nil,
+        riskRules: nil
     )
 
     private enum CodingKeys: String, CodingKey {
-        case systemState, strategyAuthority, accountNumber, connectedAccountId, includedIndices, additionalSymbols, blocklist, holdingHorizon, runCadenceMinutes, maxOrderNotional, maxOrderPctOfNav, maxDailyNotional, maxDailyPctOfNav, maxDailyOrders, requireTypedConfirmation, runDuringExtendedHours, permitExtendedHours, proposalExpiryMinutes
+        case systemState, strategyAuthority, accountNumber, connectedAccountId, includedIndices, additionalSymbols, blocklist, holdingHorizon, runCadenceMinutes, maxOrderNotional, maxOrderPctOfNav, maxDailyNotional, maxDailyPctOfNav, maxDailyOrders, requireTypedConfirmation, runDuringExtendedHours, permitExtendedHours, proposalExpiryMinutes, staleLimitOrderMinutes, riskRules
     }
 
     init(
@@ -472,7 +509,9 @@ struct PolicySummary: Decodable {
         requireTypedConfirmation: Bool?,
         runDuringExtendedHours: Bool?,
         permitExtendedHours: Bool? = nil,
-        proposalExpiryMinutes: Int? = nil
+        proposalExpiryMinutes: Int? = nil,
+        staleLimitOrderMinutes: Int? = nil,
+        riskRules: StopRules? = nil
     ) {
         self.systemState = systemState
         self.strategyAuthority = strategyAuthority
@@ -492,6 +531,8 @@ struct PolicySummary: Decodable {
         self.runDuringExtendedHours = runDuringExtendedHours
         self.permitExtendedHours = permitExtendedHours
         self.proposalExpiryMinutes = proposalExpiryMinutes
+        self.staleLimitOrderMinutes = staleLimitOrderMinutes
+        self.riskRules = riskRules
     }
 
     init(from decoder: Decoder) throws {
@@ -514,6 +555,9 @@ struct PolicySummary: Decodable {
         runDuringExtendedHours = try? values.decodeIfPresent(Bool.self, forKey: .runDuringExtendedHours)
         permitExtendedHours = try? values.decodeIfPresent(Bool.self, forKey: .permitExtendedHours)
         proposalExpiryMinutes = try? values.decodeIfPresent(Int.self, forKey: .proposalExpiryMinutes)
+        // try?: display-only additions must never blank a whole policy decode.
+        staleLimitOrderMinutes = try? values.decodeIfPresent(Int.self, forKey: .staleLimitOrderMinutes)
+        riskRules = (try? values.decodeIfPresent(StopRules.self, forKey: .riskRules)) ?? nil
     }
 }
 
@@ -608,6 +652,33 @@ struct Position: Decodable, Identifiable, Equatable {
     let averageCost: Double?
     let sector: String?
     let industry: String?
+}
+
+/// Compact per-symbol stop plan from the mobile snapshot's `stopPlanBySymbol`
+/// (mobileStopPlanProjection, src/lib/mobile-snapshot-contract.ts) — the phone-side projection
+/// of the dashboard's PositionStopPlan for the Positions Protection line.  Only style +
+/// rationale survive the projection; the plan's basis-matching (avgCost/side) happened
+/// server-side (filterFullStopPlansByLiveBasis), so whatever arrives is the plan for THIS lot.
+/// `style` uses the server vocabulary: "fixed" | "atr" | "trailing" | "none" | "default"
+/// (StopPlanStyle).  An unknown style string renders as itself rather than a guessed word.
+struct MobileStopPlan: Decodable, Equatable {
+    let style: String?
+    let rationale: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case style, rationale
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        style = try? values.decodeIfPresent(String.self, forKey: .style)
+        rationale = try? values.decodeIfPresent(String.self, forKey: .rationale)
+    }
+
+    init(style: String?, rationale: String?) {
+        self.style = style
+        self.rationale = rationale
+    }
 }
 
 enum AccountMetrics {

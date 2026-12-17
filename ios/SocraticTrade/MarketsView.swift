@@ -31,7 +31,13 @@ struct MarketsView: View {
     var body: some View {
         SnapshotScaffold(scrollTarget: scrollTarget) { snapshot in
             ScanShortcutCard { selectedTab = .scan }
-            PositionsSection(positions: snapshot.positions, presentedItem: $presentedItem)
+            PositionsSection(
+                positions: snapshot.positions,
+                orders: snapshot.orders,
+                policy: snapshot.policy,
+                stopPlans: snapshot.stopPlanBySymbol,
+                presentedItem: $presentedItem
+            )
             OrdersSection(
                 orders: snapshot.orders,
                 // The account this snapshot was taken from, sent with every cancel as the
@@ -46,6 +52,7 @@ struct MarketsView: View {
                 presentedSymbol: $presentedSymbol,
                 focusedSymbol: focusedSymbol
             )
+            AlertsSection(alerts: snapshot.alerts)
         }
         .onChange(of: focusedSymbol) { _, symbol in
             if let symbol {
@@ -95,6 +102,9 @@ private struct ScanShortcutCard: View {
 
 private struct PositionsSection: View {
     let positions: [Position]
+    let orders: [EquityOrder]
+    let policy: PolicySummary
+    let stopPlans: [String: MobileStopPlan]
     @Binding var presentedItem: PresentedMarketItem?
 
     var body: some View {
@@ -108,7 +118,13 @@ private struct PositionsSection: View {
                 )
             } else {
                 ForEach(positions) { position in
-                    PositionRow(position: position, presentedItem: $presentedItem)
+                    PositionRow(
+                        position: position,
+                        orders: orders,
+                        policy: policy,
+                        stopPlan: stopPlans[position.symbol],
+                        presentedItem: $presentedItem
+                    )
                 }
             }
         }
@@ -117,7 +133,26 @@ private struct PositionsSection: View {
 
 private struct PositionRow: View {
     let position: Position
+    let orders: [EquityOrder]
+    let policy: PolicySummary
+    let stopPlan: MobileStopPlan?
     @Binding var presentedItem: PresentedMarketItem?
+
+    /// The console's per-position Protection derive (app/console/lib/derive.ts).  Nil means the
+    /// snapshot predates the additive riskRules projection AND neither a resting broker stop nor
+    /// a per-position plan can answer alone — the line stays absent rather than guessing.
+    private var protection: PositionProtection.Info? {
+        PositionProtection.derive(position: position, orders: orders, policy: policy, stopPlan: stopPlan)
+    }
+
+    private var protectionColor: Color {
+        guard let tone = protection?.tone else { return .secondary }
+        switch tone {
+        case .positive: return AppPalette.positive
+        case .warning: return AppPalette.warning
+        case .muted: return .secondary
+        }
+    }
 
     var body: some View {
         Button {
@@ -142,6 +177,26 @@ private struct PositionRow: View {
                                 .font(.appCaption)
                                 .foregroundStyle(.secondary)
                         }
+                        if let protection {
+                            HStack(spacing: 6) {
+                                Text("Protection:")
+                                    .font(.appCaption)
+                                    .foregroundStyle(.secondary)
+                                if let label = protection.label {
+                                    Text(label)
+                                        .font(.appCaption.weight(.semibold))
+                                        .foregroundStyle(protectionColor)
+                                } else {
+                                    // The console's honest "checked and unprotected" answer
+                                    // (deriveProtection label null → em dash), never a guess.
+                                    Text("—")
+                                        .font(.appCaption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("Protection: \(protection.detail)")
+                        }
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 5) {
@@ -162,8 +217,16 @@ private struct PositionRow: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("\(position.symbol) position, \(AppFormat.number(position.quantity)) \(AppFormat.positionQuantityUnit(position.quantity)), worth \(AppFormat.money(position.marketValue))")
+        .accessibilityLabel(protectionAccessibilityLabel)
         .accessibilityHint("Opens position and company details")
+    }
+
+    private var protectionAccessibilityLabel: String {
+        var label = "\(position.symbol) position, \(AppFormat.number(position.quantity)) \(AppFormat.positionQuantityUnit(position.quantity)), worth \(AppFormat.money(position.marketValue))"
+        if let protection {
+            label += ", \(protection.detail)"
+        }
+        return label
     }
 }
 
@@ -208,6 +271,7 @@ private struct OrdersSection: View {
 private struct OrderRow: View {
     @Environment(MobileStore.self) private var store
     @State private var confirmingCancel = false
+    @State private var showingReplaceSheet = false
 
     let order: EquityOrder
     let accountNumber: String?
@@ -224,6 +288,25 @@ private struct OrderRow: View {
 
     private var canCancel: Bool {
         !store.isBusy(operationID) && store.canSubmit(OrderCancellation.commandType)
+    }
+
+    private var replaceOperationID: String { OrderReplacement.operationID(orderId: order.id) }
+
+    /// Replace-at-market is offered ONLY where the server's own replacement precondition would
+    /// accept it right now (stale limit/stop-limit with an unfilled remainder — OrderReplacement
+    /// mirrors src/lib/stale-limit-orders.ts), on a deployment that advertises the command, and
+    /// only with an account number to send: the stale-view guard and the live confirmation both
+    /// verify against it server-side.  A nil policy field (older payload) falls back to the
+    /// shared 15-minute default, exactly like app/console/orders/lib.ts.
+    private var showsReplace: Bool {
+        let standing = store.snapshot?.policy.staleLimitOrderMinutes ?? OrderReplacement.defaultStaleLimitMinutes
+        guard OrderReplacement.isStale(order, policyStaleLimitOrderMinutes: standing) else { return false }
+        guard store.serverAdvertises(OrderReplacement.commandType) else { return false }
+        return !(accountNumber ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var canReplace: Bool {
+        !store.isBusy(replaceOperationID) && store.canSubmit(OrderReplacement.commandType)
     }
 
     private var statusColor: Color {
@@ -253,28 +336,52 @@ private struct OrderRow: View {
                         .font(.appCaption)
                         .foregroundStyle(.secondary)
                 }
-                if showsCancel {
-                    HStack {
+                if showsCancel || showsReplace {
+                    HStack(spacing: 8) {
                         Spacer()
-                        Button {
-                            AppHaptics.warning()
-                            confirmingCancel = true
-                        } label: {
-                            HStack(spacing: 7) {
-                                if store.isBusy(operationID) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Image(systemName: "xmark.circle")
+                        if showsReplace {
+                            Button {
+                                AppHaptics.warning()
+                                showingReplaceSheet = true
+                            } label: {
+                                HStack(spacing: 7) {
+                                    if store.isBusy(replaceOperationID) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                    }
+                                    Text("Replace at Market")
+                                        .fontWeight(.semibold)
                                 }
-                                Text("Cancel Order")
-                                    .fontWeight(.semibold)
+                                .frame(minHeight: 44)
                             }
-                            .frame(minHeight: 44)
+                            .buttonStyle(.bordered)
+                            .tint(AppPalette.warning)
+                            .disabled(!canReplace)
+                            .accessibilityLabel(replaceAccessibilityLabel)
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(!canCancel)
-                        .accessibilityLabel("Cancel \(order.symbol) \(order.side.lowercased()) order")
+                        if showsCancel {
+                            Button {
+                                AppHaptics.warning()
+                                confirmingCancel = true
+                            } label: {
+                                HStack(spacing: 7) {
+                                    if store.isBusy(operationID) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "xmark.circle")
+                                    }
+                                    Text("Cancel Order")
+                                        .fontWeight(.semibold)
+                                }
+                                .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!canCancel)
+                            .accessibilityLabel("Cancel \(order.symbol) \(order.side.lowercased()) order")
+                        }
                     }
                 }
             }
@@ -300,6 +407,13 @@ private struct OrderRow: View {
         } message: {
             Text(OrderCancellation.confirmationMessage(order))
         }
+        // The replace runs the web's stale-limit replace sheet: the facts, the honest "no price
+        // cap" sentence, and — on a live account — the same typed live confirmation, submitted
+        // through the SAME order.replace_at_market command the server's replacement state
+        // machine (and its idempotency/lease fencing) already owns.
+        .sheet(isPresented: $showingReplaceSheet) {
+            ReplaceAtMarketSheet(order: order, accountNumber: accountNumber)
+        }
     }
 
     private func cancelOrder() {
@@ -313,6 +427,15 @@ private struct OrderRow: View {
         }
     }
 
+    private var replaceAccessibilityLabel: String {
+        let remaining = OrderCancellation.remainingQuantity(order)
+        var label = "Replace stale \(order.symbol) \(order.side.lowercased()) order at market"
+        if let remaining {
+            label += ", \(AppFormat.number(remaining)) shares remain"
+        }
+        return label
+    }
+
     private var sideColor: Color {
         order.isLongSide ? AppPalette.positive : AppPalette.negative
     }
@@ -324,6 +447,239 @@ private struct OrderRow: View {
         if let limit = order.limitPrice { values.append("@ \(AppFormat.money(limit))") }
         if let stop = order.stopPrice { values.append("stop \(AppFormat.money(stop))") }
         return values.joined(separator: " · ")
+    }
+}
+
+/// The phone-side stale-limit replace sheet — the iOS counterpart of the console's
+/// ReplaceMarketSheet (app/console/orders/replace-market-sheet.tsx).  It restates exactly what
+/// the server will do (cancel the working limit order → re-check at the broker → submit only
+/// the remaining quantity as a market order, good-for-day, regular hours) and runs the same
+/// typed live-confirmation ritual on a live account: the typed words are the consent, the
+/// server is the authority, and a mismatch fails the command with the server's own reasons.
+private struct ReplaceAtMarketSheet: View {
+    @Environment(MobileStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    let order: EquityOrder
+    let accountNumber: String?
+
+    @State private var typedText = ""
+    @State private var submitError: String?
+
+    private var operationID: String { OrderReplacement.operationID(orderId: order.id) }
+
+    /// Unfilled remainder — exactly what the market replacement would submit (nil for a
+    /// dollar-based order, which can never reach this sheet: it is never stale-replaceable).
+    private var remaining: Double { OrderCancellation.remainingQuantity(order) ?? 0 }
+
+    private var busy: Bool { store.isBusy(operationID) }
+
+    /// Server semantics (deriveReality / deriveExecutionState): the ACTIVE account's
+    /// environment — anything that is not `paper` executes live.  Unknown is read as live, the
+    /// conservative direction: a typed confirmation on a paper account is simply ignored by the
+    /// server (assertMarketReplaceConfirmation returns early for non-live), while its absence
+    /// on a live account is a guaranteed refusal.
+    private var liveEnvironment: Bool {
+        let environment = store.snapshot?.readiness.activeConnectedAccount?.environment ?? ""
+        return environment.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "paper"
+    }
+
+    /// Owner preference mirrored from the web sheet: with typed confirmation off, a live
+    /// replace is one tap (the server honors the same flag via assertMarketReplaceConfirmation).
+    private var needsTyped: Bool {
+        OrderReplacement.needsTypedConfirmation(
+            liveEnvironment: liveEnvironment,
+            requireTypedConfirmation: store.snapshot?.policy.requireTypedConfirmation
+        )
+    }
+
+    private var expectedText: String { OrderReplacement.expectedConfirmationText(symbol: order.symbol) }
+
+    private var typedMatches: Bool { OrderReplacement.typedTextMatches(typedText, symbol: order.symbol) }
+
+    private var accountTail: String? {
+        let account = (accountNumber ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard account.count > 4 else { return account.isEmpty ? nil : account }
+        return String(account.suffix(4))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                facts
+                Text(OrderReplacement.explanationText(symbol: order.symbol, remaining: remaining))
+                    .font(.appSubheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let filled = order.filledQuantity, filled > 0, let quantity = order.quantity {
+                    Text(OrderReplacement.alreadyFilledNotice(filled: filled, quantity: quantity))
+                        .font(.appCaption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if liveEnvironment {
+                    liveSection
+                } else {
+                    Text(OrderReplacement.paperNoticeText())
+                        .font(.appCaption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let submitError {
+                    Text(submitError)
+                        .font(.appCaption)
+                        .foregroundStyle(AppPalette.negative)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                buttons
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AppPalette.background.ignoresSafeArea())
+            .navigationTitle(OrderReplacement.sheetTitle(symbol: order.symbol))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Keep It") { dismiss() }
+                        .disabled(busy)
+                }
+            }
+        }
+    }
+
+    private var facts: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            fact("Order", value: "\(order.side.uppercased()) \(AppFormat.orderTypeLabel(order.type))")
+            fact("Broker State", value: AppFormat.brokerStateLabel(order.state))
+            fact("Remaining", value: "\(AppFormat.number(remaining)) shares")
+            workingForFact
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppPalette.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var workingForFact: some View {
+        let age = OrderReplacement.ageMinutes(createdAt: order.createdAt)
+        let threshold = OrderReplacement.staleThresholdMinutes(
+            policyStaleLimitOrderMinutes: store.snapshot?.policy.staleLimitOrderMinutes
+        )
+        if let working = OrderReplacement.workingForText(minutes: age) {
+            fact("Working For", value: "\(working) (stale after \(threshold)m)")
+        }
+    }
+
+    private func fact(_ label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.appCaption)
+                .foregroundStyle(.secondary)
+                .frame(width: 110, alignment: .leading)
+            Text(value)
+                .font(.appSubheadline.monospacedDigit())
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var liveSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Brokerage Account")
+                    .font(.appCaption.weight(.semibold))
+                Text(OrderReplacement.liveNoticeText(
+                    side: order.side,
+                    symbol: order.symbol,
+                    remaining: remaining,
+                    accountTail: accountTail
+                ))
+                .font(.appSubheadline.monospacedDigit())
+                .fixedSize(horizontal: false, vertical: true)
+                Text(OrderReplacement.serverRecheckText())
+                    .font(.appCaption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if needsTyped {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Type Exactly: \(expectedText)")
+                        .font(.appCaption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    TextField(expectedText, text: $typedText)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .font(.system(.subheadline, design: .monospaced))
+                    Text("The words are the consent — the server re-verifies them and refuses any mismatch.")
+                        .font(.appCaption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppPalette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var buttons: some View {
+        VStack(spacing: 10) {
+            Button {
+                submit()
+            } label: {
+                HStack(spacing: 7) {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(needsTyped && !typedMatches ? "Type the Confirmation Phrase First" : "Replace at Market")
+                        .fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AppPalette.negative)
+            .disabled(busy || (needsTyped && !typedMatches))
+            Button {
+                dismiss()
+            } label: {
+                Text("Keep the Limit Order")
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .disabled(busy)
+        }
+    }
+
+    private func submit() {
+        guard !busy else { return }
+        AppHaptics.heavy()
+        submitError = nil
+        let withTyped = needsTyped
+        Task { @MainActor in
+            let ok = await store.submit(
+                OrderReplacement.commandType,
+                payload: OrderReplacement.payload(
+                    orderId: order.id,
+                    accountNumber: accountNumber,
+                    typedText: withTyped ? typedText : nil,
+                    remainingQuantity: withTyped ? remaining : nil
+                ),
+                operationID: operationID
+            )
+            if ok {
+                AppHaptics.success()
+                dismiss()
+            } else {
+                // The sheet stays open so the facts remain visible; the server's own refusal
+                // (stale-view guard, confirmation mismatch, lease busy) carries the message.
+                submitError = store.error ?? "The replacement was not accepted."
+            }
+        }
     }
 }
 
@@ -396,8 +752,7 @@ private struct WatchlistSection: View {
 
 private struct FlowSymbols: View {
     let items: [WatchlistItem]
-    @Binding var presentedSymbol: PresentedSymbol?
-    var focusedSymbol: String? = nil
+    @Binding var presentedSymbol: PresentedSymbol?var focusedSymbol: String? = nil
 
     var body: some View {
         // Content-sized wrap — do not use LazyVGrid(.adaptive(minimum: 92)).
@@ -516,3 +871,44 @@ private struct WatchlistChip: View {
     }
 }
 
+
+/// Cross-symbol price alerts — the phone-side counterpart of the web Watchlist page's Price
+/// Alerts card (app/console/watchlist/page.tsx), which lists EVERY alert with its status and a
+/// delete control.  The phone's per-symbol list already lived inside SymbolInfoSheet
+/// (PriceAlertsCard); this surface is the review/delete home across all symbols, reading the
+/// same `snapshot.alerts` the server already ships.  Deletion goes through the existing
+/// `alert.delete` mobile command (the same row component); creation stays per-symbol in the
+/// info sheet, where the live price context lives.  Alerts fire server-side, notify once, and
+/// never re-arm by themselves — the footer on the per-symbol card carries that sentence.
+private struct AlertsSection: View {
+    let alerts: [PriceAlert]
+
+    /// Armed rows first, newest first inside each group — mirrors PriceAlertsCard and the web
+    /// card's sort.
+    private var sorted: [PriceAlert] {
+        alerts.sorted { a, b in
+            if (a.status == "armed") != (b.status == "armed") { return a.status == "armed" }
+            return (a.createdAt ?? "") > (b.createdAt ?? "")
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            SectionHeading("Price Alerts", subtitle: "All symbols, armed first")
+            AppCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    if sorted.isEmpty {
+                        Text("No price alerts on any symbol.\u{00A0} Open a symbol's info sheet to add one.")
+                            .font(.appSubheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        ForEach(sorted) { alert in
+                            PriceAlertRow(alert: alert, showsSymbol: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
