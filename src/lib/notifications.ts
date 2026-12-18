@@ -285,7 +285,17 @@ function recentRepeatNotificationSent(
 // a delivered send's row is in notification_events (record() is synchronous), and a failed or
 // skipped send must not latch suppression, mirroring the status='sent'-only rule. The lease
 // this replaces was in-process, so an in-process reservation restores the same atomicity.
-const inFlightRepeatNotificationClaims = new Map<string, number>();
+// The map is pinned on globalThis (Kody rule: shared in-process buffers in Next.js bundles):
+// Next.js can bundle this module more than once, and a module-local map would split across
+// those copies — each bundle could claim the same fingerprint, bypassing the in-flight dedup
+// this map exists to provide.  Reuse the existing instance when one is already pinned.
+declare global {
+  // eslint-disable-next-line no-var
+  var __inFlightRepeatNotificationClaims: Map<string, number> | undefined;
+}
+const inFlightRepeatNotificationClaims =
+  globalThis.__inFlightRepeatNotificationClaims ??
+  (globalThis.__inFlightRepeatNotificationClaims = new Map<string, number>());
 
 function claimRepeatNotification(key: string, windowMs: number): boolean {
   const now = Date.now();
