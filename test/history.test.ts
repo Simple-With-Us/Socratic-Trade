@@ -2,10 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { tmpdir } from "os";
-import { clearHistoryCache, fetchDailyOHLC, HistoryProviderError, parseRoicStockPrices, parseStooqCsv, toBusinessDay } from "../src/lib/history";
+import {
+  clearHistoryCache,
+  fetchDailyOHLC,
+  historySharedMemoryCacheExpiresAtForTests,
+  HistoryProviderError,
+  isBarSeriesFresh,
+  parseRoicStockPrices,
+  parseStooqCsv,
+  STALE_SERIES_MEMORY_CACHE_MS,
+  toBusinessDay
+} from "../src/lib/history";
 import { recordProviderCall } from "../src/lib/usage-monitor-push";
 import { upsertHistoryCacheEod } from "../src/lib/history-cache";
-import { latestCompletedTradingSessionEtKey } from "../src/lib/market-hours";
+import { expiresAtRespectingMarketClose, latestCompletedTradingSessionEtKey } from "../src/lib/market-hours";
 import { clearMassiveRestBudgetForTests } from "../src/lib/market-signals/massive";
 import { clearMarketDataDemandsForTests, deleteInternalSetting, deleteUserApiKey, getDb, setDataPoolConsent, upsertConnectedAccount, upsertUserApiKey } from "../src/lib/db";
 import { subscribeDashboardEvents, type DashboardEvent } from "../src/lib/events";
@@ -130,6 +140,10 @@ describe("parseStooqCsv", () => {
 });
 
 describe("fetchDailyOHLC", () => {
+  /** After the 2026-06-17 ET close (fixtures end that session) — keeps canned June bars session-fresh. */
+  const JUNE_FIXTURE_NOW = Date.UTC(2026, 5, 17, 21, 0, 0);
+  const PEER_EOD_FETCH_OPTS = { skipAppATier: Boolean(1), usageLabel: "congress-read" as const, lookbackDays: 366 };
+
   const tradierBody = JSON.stringify({
     history: {
       day: [
@@ -152,8 +166,11 @@ describe("fetchDailyOHLC", () => {
     { date: "2026-06-17T00:00:00.000Z", open: 62, high: 64, low: 60, close: 60, volume: 4000, adjOpen: 31, adjHigh: 32, adjLow: 30, adjClose: 30, adjVolume: 8000 }
   ]);
 
-  const yahooBody = (n: number) => {
-    const timestamp = Array.from({ length: n }, (_, i) => Math.floor(Date.UTC(2025, 0, 1) / 1000) + i * 86_400);
+  const yahooBody = (n: number, endIsoDay = "2026-06-17") => {
+    const endMs = Date.parse(`${endIsoDay}T00:00:00Z`);
+    const timestamp = Array.from({ length: n }, (_, i) =>
+      Math.floor((endMs - (n - 1 - i) * 86_400_000) / 1000)
+    );
     const arr = (base: number) => Array.from({ length: n }, (_, i) => base + i);
     const quote = [{ open: arr(100), high: arr(101), low: arr(99), close: arr(100), volume: arr(1000) }];
     return JSON.stringify({ chart: { result: [{ timestamp, indicators: { quote } }] } });
@@ -168,7 +185,7 @@ describe("fetchDailyOHLC", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const bars = await fetchDailyOHLC("AAPL", Date.now(), undefined, { lookbackDays: 365 });
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW, undefined, { lookbackDays: 365 });
     expect(bars).not.toBeNull();
     expect(bars).toHaveLength(2);
     expect(bars![0]).toMatchObject({ time: "2026-06-16", close: 10.5, volume: 1000 });
@@ -201,7 +218,7 @@ describe("fetchDailyOHLC", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const bars = await fetchDailyOHLC("AAPL", Date.now(), undefined, { lookbackDays: 365 });
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW, undefined, { lookbackDays: 365 });
     expect(bars).not.toBeNull();
     expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({ Authorization: "Bearer tradier-ikey" });
   });
@@ -231,7 +248,7 @@ describe("fetchDailyOHLC", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const bars = await fetchDailyOHLC("AAPL", Date.now(), undefined, { lookbackDays: 365 });
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW, undefined, { lookbackDays: 365 });
     expect(bars).not.toBeNull();
     expect(bars).toHaveLength(2);
     expect(bars![0]).toMatchObject({ time: "2026-06-16", close: 10.5, volume: 1000 });
@@ -265,7 +282,7 @@ describe("fetchDailyOHLC", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const bars = await fetchDailyOHLC("AAPL");
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW);
     expect(bars).not.toBeNull();
     expect(bars).toHaveLength(2);
     expect(bars![0]).toMatchObject({ time: "2026-06-16", close: 40.5, volume: 5000 });
@@ -333,7 +350,7 @@ describe("fetchDailyOHLC", () => {
 
     // Non-deep lookback: on a deep (default 5y) request a short Tiingo stub is now
     // held as a candidate while later tiers try for fuller coverage (Cluster B H2).
-    const bars = await fetchDailyOHLC("AAPL", undefined, undefined, { lookbackDays: 365 });
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW, undefined, { lookbackDays: 365 });
     expect(bars).not.toBeNull();
     expect(bars).toHaveLength(2);
     expect(bars![0]).toMatchObject({ time: "2026-06-16", close: 30, volume: 3000 });
@@ -361,7 +378,7 @@ describe("fetchDailyOHLC", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const bars = await fetchDailyOHLC("AAPL");
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW);
     expect(bars).not.toBeNull();
     expect(bars![0]).toMatchObject({ close: 20.5 });
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("api.tiingo.com"))).toBe(false);
@@ -384,7 +401,7 @@ describe("fetchDailyOHLC", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const bars = await fetchDailyOHLC("AAPL", Date.UTC(2026, 5, 18));
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW);
     expect(bars).not.toBeNull();
     expect(bars!.length).toBe(60);
     const urls = fetchMock.mock.calls.map((call) => String(call[0]));
@@ -403,7 +420,7 @@ describe("fetchDailyOHLC", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const bars = await fetchDailyOHLC("AAPL");
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW);
     expect(bars).not.toBeNull();
     expect(bars![0]).toMatchObject({ close: 20.5 });
     const urls = fetchMock.mock.calls.map((call) => String(call[0]));
@@ -426,7 +443,7 @@ describe("fetchDailyOHLC", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const bars = await fetchDailyOHLC("AAPL");
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW);
     expect(bars).not.toBeNull();
     expect(bars![0]).toMatchObject({ close: 20.5 });
     // Fast-fail path: 1 initial + 1 retry (not the terminal-floor 4× budget).
@@ -442,7 +459,7 @@ describe("fetchDailyOHLC", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const bars = await fetchDailyOHLC("AAPL", Date.UTC(2026, 5, 18));
+    const bars = await fetchDailyOHLC("AAPL", JUNE_FIXTURE_NOW);
 
     expect(bars).not.toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -455,7 +472,7 @@ describe("fetchDailyOHLC", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const now = Date.UTC(2026, 5, 18);
+    const now = JUNE_FIXTURE_NOW;
     const first = await fetchDailyOHLC("AAPL", now);
     expect(first).not.toBeNull();
     expect(first!.length).toBe(60);
@@ -464,6 +481,132 @@ describe("fetchDailyOHLC", () => {
     const second = await fetchDailyOHLC("AAPL", now + 1000); // within TTL → cache hit
     expect(second).toBe(first);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("cascades past a stale broker series to Yahoo when Yahoo has the latest session (peer ADR/OTC)", async () => {
+    connectTradier("tradier-stale-adr");
+    const PEER_CLOCK = Date.UTC(2026, 6, 30, 21, 0, 0);
+    const latest = latestCompletedTradingSessionEtKey(PEER_CLOCK);
+    const oneBehind = new Date(Date.parse(`${latest}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const twoBehind = new Date(Date.parse(`${oneBehind}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const staleTradier = JSON.stringify({
+      history: {
+        day: [
+          { date: twoBehind, open: 1, high: 2, low: 0.5, close: 1.5, volume: 1000 },
+          { date: oneBehind, open: 1.5, high: 2.5, low: 1, close: 2, volume: 1100 }
+        ]
+      }
+    });
+    const freshYahoo = JSON.stringify({
+      chart: {
+        result: [
+          {
+            timestamp: [Date.parse(`${twoBehind}T00:00:00Z`) / 1000, Date.parse(`${oneBehind}T00:00:00Z`) / 1000, Date.parse(`${latest}T00:00:00Z`) / 1000],
+            indicators: {
+              quote: [
+                {
+                  open: [1, 1.5, 2],
+                  high: [2, 2.5, 3],
+                  low: [0.5, 1, 1.5],
+                  close: [1.5, 2, 2.5],
+                  volume: [1000, 1100, 1200]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("api.tradier.com")) return new Response(staleTradier, { status: 200 });
+      if (u.includes("query1.finance.yahoo.com")) return new Response(freshYahoo, { status: 200 });
+      return new Response("unexpected source", { status: 500 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const bars = await fetchDailyOHLC("AAIGF", PEER_CLOCK, undefined, PEER_EOD_FETCH_OPTS);
+    expect(bars).not.toBeNull();
+    expect(isBarSeriesFresh(bars, PEER_CLOCK)).toBeTruthy();
+    expect(toBusinessDay(bars![bars!.length - 1]!.time)).toBe(latest);
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("api.tradier.com"))).toBeTruthy();
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("query1.finance.yahoo.com"))).toBeTruthy();
+    const yahooIdx = fetchMock.mock.calls.findIndex((c) => String(c[0]).includes("query1.finance.yahoo.com"));
+    const tradierIdx = fetchMock.mock.calls.findIndex((c) => String(c[0]).includes("api.tradier.com"));
+    expect(yahooIdx).toBeGreaterThan(tradierIdx);
+  });
+
+  it("does not treat a stale in-memory series as a cache hit (peer retries re-walk the cascade)", async () => {
+    connectTradier("tradier-stale-cache");
+    const PEER_CLOCK = Date.UTC(2026, 6, 30, 21, 0, 0);
+    const latest = latestCompletedTradingSessionEtKey(PEER_CLOCK);
+    const oneBehind = new Date(Date.parse(`${latest}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const twoBehind = new Date(Date.parse(`${oneBehind}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const staleTradier = JSON.stringify({
+      history: {
+        day: [
+          { date: twoBehind, open: 1, high: 2, low: 0.5, close: 1.5, volume: 1000 },
+          { date: oneBehind, open: 1.5, high: 2.5, low: 1, close: 2, volume: 1100 }
+        ]
+      }
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes("api.tradier.com")) return new Response(staleTradier, { status: 200 });
+      return new Response("yahoo down", { status: 500 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchDailyOHLC("ADYEY", PEER_CLOCK, undefined, PEER_EOD_FETCH_OPTS);
+    const tradierCallsAfterFirst = fetchMock.mock.calls.filter((c) => String(c[0]).includes("api.tradier.com")).length;
+    await fetchDailyOHLC("ADYEY", PEER_CLOCK + 60_000, undefined, PEER_EOD_FETCH_OPTS);
+    const tradierCallsAfterSecond = fetchMock.mock.calls.filter((c) => String(c[0]).includes("api.tradier.com")).length;
+    expect(tradierCallsAfterSecond).toBeGreaterThan(tradierCallsAfterFirst);
+  });
+
+  it("uses a short in-memory TTL for stale live fallbacks and a session-aware TTL when fresh", async () => {
+    connectTradier("tradier-fresh-ttl");
+    const PEER_CLOCK = Date.UTC(2026, 6, 30, 21, 0, 0);
+    const latest = latestCompletedTradingSessionEtKey(PEER_CLOCK);
+    const oneBehind = new Date(Date.parse(`${latest}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const twoBehind = new Date(Date.parse(`${oneBehind}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const freshTradier = JSON.stringify({
+      history: {
+        day: [
+          { date: oneBehind, open: 10, high: 11, low: 9, close: 10.5, volume: 1000 },
+          { date: latest, open: 10.5, high: 12, low: 10, close: 11.8, volume: 2000 }
+        ]
+      }
+    });
+    const staleBody = JSON.stringify({
+      history: {
+        day: [
+          { date: twoBehind, open: 10, high: 11, low: 9, close: 10.5, volume: 1000 },
+          { date: oneBehind, open: 10.5, high: 12, low: 10, close: 11.0, volume: 2000 }
+        ]
+      }
+    });
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes("api.tradier.com")) return new Response(freshTradier, { status: 200 });
+      return new Response("yahoo down", { status: 500 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchDailyOHLC("ALIZY", PEER_CLOCK, undefined, { skipAppATier: Boolean(1), lookbackDays: 366 });
+    const freshExpiry = historySharedMemoryCacheExpiresAtForTests("ALIZY", 366);
+    expect(freshExpiry).toBeDefined();
+    expect(freshExpiry!).toBeGreaterThan(PEER_CLOCK + STALE_SERIES_MEMORY_CACHE_MS);
+    expect(freshExpiry!).toBe(expiresAtRespectingMarketClose(new Date(PEER_CLOCK), 30 * 60_000));
+
+    clearHistoryCache();
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).includes("api.tradier.com")) return new Response(staleBody, { status: 200 });
+      return new Response("yahoo down", { status: 500 });
+    });
+
+    await fetchDailyOHLC("ALIZY", PEER_CLOCK, undefined, { skipAppATier: Boolean(1), lookbackDays: 366 });
+    const staleExpiry = historySharedMemoryCacheExpiresAtForTests("ALIZY", 366);
+    expect(staleExpiry).toBe(PEER_CLOCK + STALE_SERIES_MEMORY_CACHE_MS);
   });
 
   it("does not serve a short-lookback in-memory hit for a later deep request (H1)", async () => {
@@ -583,7 +726,9 @@ describe("fetchDailyOHLC", () => {
 
   it("does not expire a Saturday-written cache entry before Monday's open (LANE A weekend-stable TTL)", async () => {
     const fetchMock = vi.fn(async (url: string) =>
-      String(url).includes("query1.finance.yahoo.com") ? new Response(yahooBody(60), { status: 200 }) : new Response("nope", { status: 404 })
+      String(url).includes("query1.finance.yahoo.com")
+        ? new Response(yahooBody(60, "2026-06-19"), { status: 200 })
+        : new Response("nope", { status: 404 })
     );
     vi.stubGlobal("fetch", fetchMock);
 
