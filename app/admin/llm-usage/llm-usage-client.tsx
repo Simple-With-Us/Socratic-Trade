@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { Btn, Card, Select, Segmented, Stat, Toggle } from "../../console/ui/primitives";
 import { llmUsageContextLabel } from "../../ui/llm-usage-labels";
 import { describeProbeNetworkError, describeProbeStatus, type ProbeErrorDescription } from "../lib/probe-error";
@@ -347,14 +347,25 @@ export function LlmUsageClient({
   const [data, setData] = useState<UsageData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ProbeErrorDescription | null>(null);
+  // A window/filter change starts a new request; a slow answer from an OLDER
+  // window must never render its spend under the control now selected (report
+  // 2026-12-16 §6.3 — the generation-ticket + abort contract the OpenRouter
+  // reconcile card in this directory already runs, openrouter-reconcile.tsx).
+  const fetchGenRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const fetchData = useCallback(async () => {
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    const gen = ++fetchGenRef.current;
     setLoading(true);
     setError(null);
     try {
       const params = new URLSearchParams({ sinceDays: String(days) });
       if (scope === "admin" && operatorOnly) params.set("operatorFundedOnly", "true");
-      const res = await fetch(`${endpoint}?${params}`);
+      const res = await fetch(`${endpoint}?${params}`, { cache: "no-store", signal: ac.signal });
+      if (gen !== fetchGenRef.current) return;
       if (!res.ok) {
         // "admin" scope hits requireAdmin-gated routes (a 403 means no admin identity);
         // "user" scope (/console/usage → /api/llm-usage) has no admin gate, so wording
@@ -362,15 +373,25 @@ export function LlmUsageClient({
         setError(describeProbeStatus(res.status, scope === "admin" ? "operator" : "generic"));
         return;
       }
-      setData(await res.json());
-    } catch {
+      const payload = (await res.json()) as UsageData;
+      if (gen !== fetchGenRef.current) return;
+      setData(payload);
+    } catch (err) {
+      // An abort means this request was replaced by a newer one — the newer
+      // answer decides what renders, so the stale one stays silent.
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (gen !== fetchGenRef.current) return;
       setError(describeProbeNetworkError());
     } finally {
-      setLoading(false);
+      // A superseded request never clears the loading state the newer request owns.
+      if (gen === fetchGenRef.current) setLoading(false);
     }
   }, [days, endpoint, operatorOnly, scope]);
 
-  useEffect(() => { fetchData(); }, [fetchData]);
+  useEffect(() => {
+    fetchData();
+    return () => abortRef.current?.abort();
+  }, [fetchData]);
 
   // Distinct accounts present in this window (incl. an "Unattributed" bucket) drive the filter.
   const accountOptions = data

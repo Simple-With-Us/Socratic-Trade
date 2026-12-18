@@ -27,6 +27,7 @@ import { z } from "zod";
 import type { LlmClassStatRow, LlmStatsRole, LlmStatsSlugCount } from "@/lib/llm-stats";
 import { SENTENCE_GAP } from "../../console/lib/format";
 import { Card, Segmented, Stat, Tooltip } from "../../console/ui/primitives";
+import { describeProbeNetworkError, describeProbeStatus } from "../lib/probe-error";
 import { Loader2, RefreshCw } from "lucide-react";
 
 export interface LlmStatsPayload {
@@ -342,7 +343,10 @@ export function LlmStatsClient() {
     const query = nextRole === "all" ? "" : `?role=${nextRole}`;
     fetch(`/api/admin/llm-stats${query}`, { cache: "no-store", signal: ac.signal })
       .then(async (res) => {
-        if (!res.ok) throw new Error(`LLM stats unavailable (HTTP ${res.status}).`);
+        // Remediation copy instead of a raw "HTTP 403" (report 2026-12-16 §6.4):
+        // describeProbeStatus keeps the status available for debugging elsewhere
+        // while the operator sees what to do about it.
+        if (!res.ok) throw new Error(describeProbeStatus(res.status).message);
         const payload = parseLlmStatsPayload(await res.json());
         // Shown as the page's error by the catch below, with no figures under it.
         if (!payload) throw new Error("LLM stats unavailable (the server's reply was not in the expected shape).");
@@ -351,7 +355,10 @@ export function LlmStatsClient() {
       .catch((err) => {
         // A request this page aborted was replaced by a newer one.
         if (err instanceof DOMException && err.name === "AbortError") return;
-        const message = (err instanceof Error ? err.message : String(err)).trim() || "LLM stats unavailable";
+        const message =
+          err instanceof TypeError
+            ? describeProbeNetworkError().message
+            : (err instanceof Error ? err.message : String(err)).trim() || describeProbeNetworkError().shortMessage;
         dispatch({ type: "failure", gen, message: /[.!?]$/.test(message) ? message : `${message}.` });
       });
   }, []);
@@ -404,7 +411,9 @@ export function LlmStatsClient() {
 
       {error && !loading && (
         <Card className="border-[color:var(--con-danger,#c00)] bg-[color:var(--con-danger-bg,#fdd)] p-3 text-[length:var(--con-fs-sm)]">
-          {error}
+          {/* The copy modules write owner two-space sentence gaps; JSX collapses
+              them, so the same replace the chip-title path uses keeps them visible. */}
+          {error.replace(/ {2}/g, SENTENCE_GAP)}
           {SENTENCE_GAP}
           {data ? "The figures below are the last ones that loaded for this seat." : `No figures are shown for ${llmStatsSeatNote(role).toLowerCase()} until they load.`}
         </Card>

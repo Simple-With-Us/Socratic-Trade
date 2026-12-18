@@ -511,9 +511,15 @@ function ControlSheet({
         </p>
       )}
       <p className="mb-4 text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">
-        {info.detail}
+        {/* The copy modules write owner two-space sentence gaps; JSX collapses
+            them, so render through the same replace the stateChipTitle path
+            (lib/derive.ts) uses — exactly as the cause line above does. */}
+        {info.detail.replace(/ {2}/g, SENTENCE_GAP)}
         {info.word === "Paused · market closed"
-          ? "  Stop Agent turns scheduled autonomy off.  The market being closed is not the same as the agent being stopped."
+          ? "  Stop Agent turns scheduled autonomy off.  The market being closed is not the same as the agent being stopped.".replace(
+              / {2}/g,
+              SENTENCE_GAP
+            )
           : ""}
       </p>
 

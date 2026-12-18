@@ -69,7 +69,9 @@ describe("the coach note form's outcome copy", () => {
 function readCoachForm(): string {
   const source = readFileSync(resolve(process.cwd(), "app/console/page.tsx"), "utf8");
   const start = source.indexOf("function CoachNoteForm(");
-  const end = source.indexOf("// PR trigger", start);
-  if (start < 0 || end < 0) throw new Error("could not slice CoachNoteForm");
-  return source.slice(start, end);
+  if (start < 0) throw new Error("could not slice CoachNoteForm");
+  // CoachNoteForm is the file's last function; the old "// PR trigger" slice
+  // end marker was stray end-of-file junk and is gone (report 2026-12-16
+  // dead-code sweep), so the slice now runs to the end of the file.
+  return source.slice(start);
 }

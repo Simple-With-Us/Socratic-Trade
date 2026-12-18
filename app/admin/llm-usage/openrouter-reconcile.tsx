@@ -38,10 +38,12 @@ export interface ReconcilePayload {
 
 const ENDPOINT = "/api/admin/openrouter-records";
 
+// Compact labels matching the window control on the same page
+// (WINDOW_OPTIONS in llm-usage-client.tsx) instead of a second style.
 const WINDOW_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "30", label: "30 Days" },
-  { value: "90", label: "90 Days" },
-  { value: "0", label: "All Time" }
+  { value: "30", label: "30d" },
+  { value: "90", label: "90d" },
+  { value: "0", label: "All time" }
 ];
 
 /** Below half a hundredth of a cent a figure is a rounding remainder, not money. */

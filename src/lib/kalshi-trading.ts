@@ -1,10 +1,12 @@
 /**
  * Kalshi event-contract trading — SEPARATE from equity BrokerGateway.
  *
- * Live Kalshi money is a kill switch that defaults OFF.  Paper/dry-run is
- * the only path unless BOTH `KALSHI_LIVE_ORDERS` (env) and
- * `policy.kalshiLiveOrdersEnabled` are on.  Demo credentials never hit prod
- * because the base URL is derived from KALSHI_ENV.
+ * INFORMATION-ONLY (owner ruling 2026-12-16): `placeKalshiEventOrder` is
+ * disabled at the source — it returns a blocked result before any policy
+ * evaluation, credential check, or network call, so no strategy path can
+ * trade through it. `cancelKalshiEventOrder` stays available (risk-reducing:
+ * it can still clean up leftover resting orders from before the halt).
+ * Kalshi remains a market-information source via kalshi.ts / kalshi-macro.ts.
  */
 
 import { audit } from "./db";
@@ -14,6 +16,13 @@ import {
   kalshiAuthHeaders,
   type KalshiConfig
 } from "./kalshi";
+
+/**
+ * Owner ruling 2026-12-16: Kalshi is for market information, not trade
+ * execution. Placement stops here, before any broker call.
+ */
+export const KALSHI_INFORMATION_ONLY_BLOCK_REASON =
+  "Kalshi is an information-only venue (owner ruling, Dec 16, 2026).\u00A0 Event-contract order placement is disabled and no order was sent to Kalshi.";
 
 export type KalshiContractSide = "yes" | "no";
 export type KalshiOrderAction = "buy" | "sell";
@@ -85,23 +94,6 @@ export function assertKalshiOrderInput(input: KalshiEventOrderInput): string | u
   return undefined;
 }
 
-function kalshiBodyFor(input: KalshiEventOrderInput): Record<string, unknown> {
-  const type = input.type ?? "limit";
-  const body: Record<string, unknown> = {
-    ticker: input.ticker.trim().toUpperCase(),
-    side: input.side,
-    action: input.action,
-    count: input.count,
-    type
-  };
-  if (input.clientOrderId) body.client_order_id = input.clientOrderId;
-  if (type === "limit" && input.priceCents != null) {
-    if (input.side === "yes") body.yes_price = input.priceCents;
-    else body.no_price = input.priceCents;
-  }
-  return body;
-}
-
 export async function kalshiSignedRequest(
   method: "GET" | "POST" | "DELETE",
   path: string,
@@ -148,43 +140,15 @@ export async function placeKalshiEventOrder(input: {
   env?: EnvMap;
   fetchImpl?: typeof fetch;
 }): Promise<KalshiOrderResult> {
-  const bad = assertKalshiOrderInput(input.order);
-  if (bad) return { status: "blocked", reason: bad };
-  const decision = evaluateKalshiOrderPolicy(input.policy, input.env ?? process.env);
-  if (!decision.allowed) return { status: "blocked", reason: decision.reason };
-  const submitted = kalshiBodyFor(input.order);
-  const clientOrderId = input.order.clientOrderId ?? `kalshi-${Date.now()}`;
-  submitted.client_order_id = clientOrderId;
-
-  if (!decision.live) {
-    audit(
-      "kalshi_order_dry_run",
-      { ticker: input.order.ticker, side: input.order.side, action: input.order.action, count: input.order.count, clientOrderId },
-      input.userId,
-      input.connectedAccountId
-    );
-    return { status: "dry_run", clientOrderId, submitted, reason: "Live Kalshi orders are off. This was a dry-run receipt only." };
-  }
-
-  const res = await kalshiSignedRequest("POST", "/portfolio/orders", {
-    body: submitted,
-    config: getKalshiConfig(input.env ? asProcessEnv(input.env) : undefined),
-    fetchImpl: input.fetchImpl
-  });
-  if (!res) return { status: "blocked", reason: "Kalshi order request failed (network or unconfigured)." };
-  if (!res.ok) {
-    return { status: "blocked", reason: `Kalshi rejected the order (HTTP ${res.status}).`, raw: res.body, submitted };
-  }
-  const body = res.body && typeof res.body === "object" ? (res.body as Record<string, unknown>) : {};
-  const order = (body.order && typeof body.order === "object" ? body.order : body) as Record<string, unknown>;
-  const orderId = typeof order.order_id === "string" ? order.order_id : typeof order.id === "string" ? order.id : undefined;
-  audit(
-    "kalshi_order_placed",
-    { ticker: input.order.ticker, orderId, clientOrderId, env: getKalshiConfig(input.env ? asProcessEnv(input.env) : undefined)?.env },
-    input.userId,
-    input.connectedAccountId
-  );
-  return { status: "live", orderId, clientOrderId, submitted, raw: res.body };
+  // Disabled at the source (owner ruling 2026-12-16): Kalshi is information-only.
+  // This returns before input validation, policy evaluation, credential checks, and
+  // any network call — no dry-run receipts, no synthesized client order ids, no
+  // broker submission. No strategy path can trade through this module.
+  void input;
+  return {
+    status: "blocked",
+    reason: KALSHI_INFORMATION_ONLY_BLOCK_REASON
+  };
 }
 
 export async function cancelKalshiEventOrder(input: {

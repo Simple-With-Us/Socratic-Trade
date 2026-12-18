@@ -66,7 +66,7 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     href: ADMIN_PATHS.llmStats,
-    label: "LLM Stats",
+    label: "LLM Stats by Model Class",
     desc: "Alias-aggregated LLM call stats: all-time and last-90d windows side by side.",
     icon: Gauge
   },
@@ -78,7 +78,7 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     href: ADMIN_PATHS.retrievalTelemetry,
-    label: "Retrieval Stages",
+    label: "Retrieval Telemetry",
     desc: "Which recall stage dropped the candidates, and how long each stage took.",
     icon: Activity
   },

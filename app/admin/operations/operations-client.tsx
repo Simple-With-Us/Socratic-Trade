@@ -9,7 +9,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { Card, Chip, RawNumInput, Toggle, Btn, type ChipTone } from "../../console/ui/primitives";
 import { resolveServerKnobNumberCommit } from "../../console/lib/number-commit";
-import { describeProbeStatus } from "../lib/probe-error";
+import { describeProbeNetworkError, describeProbeStatus } from "../lib/probe-error";
 
 interface ServerKnobRow {
   id: string;
@@ -70,13 +70,15 @@ export function OperationsClient() {
       const res = await fetch("/api/admin/server-knobs");
       if (!res.ok) {
         setData(null);
-        setError(describeProbeStatus(res.status).shortMessage);
+        // The full remediation sentence, not the truncated chip string — the
+        // banner under the heading has the room for it (report 2026-12-16 §6.4).
+        setError(describeProbeStatus(res.status).message);
         return;
       }
       setData((await res.json()) as ServerKnobsResponse);
     } catch {
       setData(null);
-      setError("Request failed");
+      setError(describeProbeNetworkError().message);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -98,12 +100,12 @@ export function OperationsClient() {
           body: JSON.stringify({ id, value })
         });
         if (!res.ok) {
-          setError(describeProbeStatus(res.status).shortMessage);
+          setError(describeProbeStatus(res.status).message);
           return;
         }
         setData((await res.json()) as ServerKnobsResponse);
       } catch {
-        setError("Request failed");
+        setError(describeProbeNetworkError().message);
       } finally {
         setBusyId(null);
       }
@@ -148,7 +150,7 @@ export function OperationsClient() {
           }}
         >
           <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-          {refreshing ? "Refreshing..." : "Refresh"}
+          {refreshing ? "Refreshing…" : "Refresh"}
         </Btn>
       </div>
 
@@ -158,7 +160,7 @@ export function OperationsClient() {
             <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
             <div>
               <span className="font-semibold">Could not load or save server knobs</span>
-              <p className="mt-1 text-[length:var(--con-fs-xs)] opacity-90">{error}</p>
+              <p className="mt-1 text-[length:var(--con-fs-xs)] opacity-90">{gap(error)}</p>
             </div>
           </div>
         </div>
@@ -166,7 +168,7 @@ export function OperationsClient() {
 
       {loading ? (
         <div className="py-20 text-center text-[length:var(--con-fs-sm)] text-[color:var(--con-muted)]">
-          Loading knobs...
+          Loading knobs…
         </div>
       ) : data ? (
         groupIds.map((groupId) => {
@@ -241,7 +243,7 @@ export function OperationsClient() {
                           onClick={() => void save(row.id, null)}
                           title="Clear the runtime override; fall back to Infisical/env (or the default)"
                         >
-                          reset
+                          Reset
                         </button>
                       )}
                     </div>

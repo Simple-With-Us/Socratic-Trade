@@ -45,14 +45,22 @@ export function AuditFeed({ groups }: { groups: UnifiedActivityGroup[] }) {
   const activeAccountId = snapshot ? activeConnectedAccount(snapshot)?.id : undefined;
   const multiAccount = (snapshot?.connectedAccounts.length ?? 0) > 1;
 
-  const { visible, system, hiddenOtherAccount } = useMemo(() => {
+  const { visible, system, hiddenOtherAccount, hiddenOlderCount } = useMemo(() => {
     const sorted = [...groups].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     const inScope = sorted.filter((g) => !g.connectedAccountId || g.connectedAccountId === activeAccountId);
     const hiddenOtherAccount = sorted.length - inScope.length;
+    const decision = inScope.filter((g) => !isOpsGroup(g));
+    const ops = inScope.filter(isOpsGroup);
+    // The 60/40 caps used to be silent: an active desk looked complete while
+    // older days were dropped. Count what did not fit so one honest line can
+    // say so (report 2026-12-16 §5); the full log stays behind Raw Events.
+    const visibleCount = Math.min(decision.length, 60);
+    const systemCount = Math.min(ops.length, 40);
     return {
-      visible: inScope.filter((g) => !isOpsGroup(g)).slice(0, 60),
-      system: inScope.filter(isOpsGroup).slice(0, 40),
-      hiddenOtherAccount
+      visible: decision.slice(0, 60),
+      system: ops.slice(0, 40),
+      hiddenOtherAccount,
+      hiddenOlderCount: decision.length - visibleCount + (ops.length - systemCount)
     };
   }, [groups, activeAccountId]);
 
@@ -65,6 +73,15 @@ export function AuditFeed({ groups }: { groups: UnifiedActivityGroup[] }) {
         <p className="text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
           {hiddenOtherAccount} event{hiddenOtherAccount === 1 ? "" : "s"} from your other accounts{" "}
           {hiddenOtherAccount === 1 ? "is" : "are"} not shown — switch the account scope to see them.
+        </p>
+      )}
+      {hiddenOlderCount > 0 && (
+        <p className="text-[length:var(--con-fs-xs)] leading-relaxed text-[color:var(--con-faint)]">
+          Showing the newest {visible.length} decision event{visible.length === 1 ? "" : "s"} and {system.length}{" "}
+          system event{system.length === 1 ? "" : "s"}
+          {SENTENCE_GAP}
+          {hiddenOlderCount} older event{hiddenOlderCount === 1 ? "" : "s"} stay
+          {hiddenOlderCount === 1 ? "s" : ""} in Raw Events.
         </p>
       )}
       <DayGroups
