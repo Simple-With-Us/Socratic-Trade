@@ -7,11 +7,13 @@ Recover the local regression test from commit `104a7965ab2d7c6533ed72a9f1319ccbe
 ## Changes Made
 
 - `test/usage-monitor-replay.test.ts` exercises 250 Qdrant groups, a later replay window, and a failed delivery followed by a retry.
-- `STATUS.md` records the recovery and its review status.
+- This rollout and ST-4743 record the recovery and its review status.
 
 ## Decisions and Trade-Offs
 
 The test uses the existing SQLite fixtures and a stubbed Usage Monitor receiver without adding dependencies.  It checks batch sizes, unique event identities, reuse of the failed attempt’s identities, and watermark movement after recovery.
+
+`STATUS.md` exceeds the relay’s full-file replay limit.  The guarded patch attempt returned an unknown outcome, and the branch readback showed that its head and tree still matched the test and rollout commit.  The rollout and Linear issue carry the status, following the documented AFC-623 precedent.
 
 ## Verification State
 
