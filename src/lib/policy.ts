@@ -1212,13 +1212,28 @@ function projectedSectorExposurePct(
   notional: number
 ): { sector: string; projectedPct: number; cap: number } | undefined {
   const symbol = normalizeSymbol(proposal.symbol);
+  // No sector cap can fire — no per-sector entries and no positive default cap — so the whole
+  // projection is moot: return before resolving (or querying) any sector at all (Kody review,
+  // PR #5614: the prefetch otherwise added a database round-trip to evaluations whose result
+  // was always discarded).
+  if (Object.keys(context.policy.sectorCaps).length === 0 && !(typeof context.policy.defaultSectorCapPct === "number" && context.policy.defaultSectorCapPct > 0)) {
+    return undefined;
+  }
   // ST-4741 (report 2.9): the filter below used to resolve EVERY position's sector with its own
   // imported_securities_ref query once position.sector and the market scan missed — one query per
   // held position per proposal evaluation on the money-path pre-trade gate. One IN(...) prefetch
   // covers the proposal symbol plus every held symbol up front; sectorForSymbol consults the map
   // instead of re-querying, keeping the identical resolution order (position.sector, market scan,
   // then this table).
-  const sectorPrefetch = sectorPrefetchForSymbols([symbol, ...context.positions.map((position) => normalizeSymbol(position.symbol))]);
+  // Kody review (PR #5614): prefetch only the symbols the two cheap local sources cannot
+  // resolve — when position.sector or the market scan already answers, the old code issued
+  // zero queries for that symbol. sectorForSymbol checks those local sources BEFORE the map,
+  // so a map covering exactly the locally-unresolved symbols is complete for every lookup.
+  const sectorPrefetch = sectorPrefetchForSymbols(
+    [symbol, ...context.positions.map((position) => normalizeSymbol(position.symbol))].filter(
+      (candidate) => !localSectorForSymbol(candidate, context.positions, context.marketScan)
+    )
+  );
   const sector = sectorForSymbol(symbol, context.positions, context.marketScan, sectorPrefetch);
   if (!sector) return undefined;
   const cap = sectorCapFor(context.policy, sector);
@@ -1310,26 +1325,38 @@ function riskRuleReason(proposal: TradeProposal, context: PolicyContext): string
 /** ST-4741 (report 2.9): batched sector lookup for projectedSectorExposurePct — one
  *  imported_securities_ref query for every symbol the sector-cap gate will resolve, instead of one
  *  per-position query. Same table and predicate as sectorForSymbol's per-symbol fallback, so the
- *  map holds exactly the rows that lookup would have returned. Empty on any DB error (tests,
- *  uninitialized DB) — sectorForSymbol then degrades to its old per-symbol path. */
-function sectorPrefetchForSymbols(symbols: string[]): Map<string, string> {
+ *  map holds exactly the rows that lookup would have returned. Undefined on any DB error
+ *  (tests, uninitialized DB) — sectorForSymbol then degrades to its old per-symbol path. */
+function sectorPrefetchForSymbols(symbols: string[]): Map<string, string> | undefined {
   const unique = [...new Set(symbols.filter((s) => typeof s === "string" && s.length > 0))];
   if (unique.length === 0) return new Map();
   try {
-    // Stay under SQLite's legacy host-parameter ceiling; real portfolios are far below this.
-    const batch = unique.slice(0, 900);
-    const placeholders = batch.map(() => "?").join(", ");
-    const rows = getDb()
-      .prepare(`SELECT ticker, sector FROM imported_securities_ref WHERE ticker IN (${placeholders}) AND sector IS NOT NULL`)
-      .all(...batch) as Array<{ ticker: string; sector: string }>;
-    return new Map(rows.map((row) => [row.ticker, row.sector]));
+    // Stay under SQLite's legacy host-parameter ceiling per query, but cover EVERY requested
+    // symbol: chunk the IN(...) lookup in batches of 900 and merge (Kody review, PR #5614 —
+    // truncating to the first 900 silently left later positions sectorless, and sectorForSymbol
+    // treats a supplied map as complete, so those positions dropped out of the projection).
+    const merged = new Map<string, string>();
+    for (let start = 0; start < unique.length; start += 900) {
+      const batch = unique.slice(start, start + 900);
+      const placeholders = batch.map(() => "?").join(", ");
+      const rows = getDb()
+        .prepare(`SELECT ticker, sector FROM imported_securities_ref WHERE ticker IN (${placeholders}) AND sector IS NOT NULL`)
+        .all(...batch) as Array<{ ticker: string; sector: string }>;
+      for (const row of rows) merged.set(row.ticker, row.sector);
+    }
+    return merged;
   } catch {
-    // DB query error or database not initialized (e.g. during tests)
-    return new Map();
+    // DB query error or database not initialized (e.g. during tests): return undefined — NOT
+    // an empty map — so sectorForSymbol falls back to its per-symbol lookup (Kody review,
+    // PR #5614: an empty Map is truthy and suppressed that fallback for every symbol).
+    return undefined;
   }
 }
 
-function sectorForSymbol(symbol: string, positions: EquityPosition[], marketScan?: MarketScan, sectorPrefetch?: Map<string, string>): string | undefined {
+/** The two cheap, query-free sector sources, in resolution order: the held position's own
+ *  sector, then the market scan. Shared by sectorForSymbol and by the prefetch filter in
+ *  projectedSectorExposurePct (which prefetches only symbols this cannot resolve). */
+function localSectorForSymbol(symbol: string, positions: EquityPosition[], marketScan?: MarketScan): string | undefined {
   const positionSector = positions.find((position) => normalizeSymbol(position.symbol) === symbol)?.sector;
   if (positionSector) return positionSector;
 
@@ -1337,6 +1364,13 @@ function sectorForSymbol(symbol: string, positions: EquityPosition[], marketScan
     const scanSector = marketScan.sectorBySymbol[symbol] ?? marketScan.quotesBySymbol[symbol]?.sector;
     if (scanSector) return scanSector;
   }
+
+  return undefined;
+}
+
+function sectorForSymbol(symbol: string, positions: EquityPosition[], marketScan?: MarketScan, sectorPrefetch?: Map<string, string>): string | undefined {
+  const localSector = localSectorForSymbol(symbol, positions, marketScan);
+  if (localSector) return localSector;
 
   // Fallback: the local SQLite imported_securities_ref table. With a prefetch map (the
   // sector-cap gate), the map WAS loaded from this same table for this exact symbol list, so a

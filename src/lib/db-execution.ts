@@ -99,7 +99,12 @@ function capWindowStats(
   scopedAccount: string,
   userId: string
 ): { orderCount: number; openingOrderCount: number; notional: number } {
-  const aggregate = getDb()
+  // Kody review (PR #5614): the aggregate and the legacy scan MUST share one snapshot — as
+  // two independent statements, a proposal committed between them (counting status, side set)
+  // matched NEITHER read and its notional silently dropped out of the caps. One transaction
+  // gives both reads the same consistent view of trade_proposals.
+  const { aggregate, rows } = getDb().transaction(() => {
+    const aggregate = getDb()
     .prepare(
       `SELECT COUNT(*) AS orderCount,
               COALESCE(SUM(CASE WHEN side IN ('buy', 'short') THEN 1 ELSE 0 END), 0) AS openingOrderCount,
@@ -116,9 +121,9 @@ function capWindowStats(
     )
     .get(cutoffIso, scopedAccount, userId) as { orderCount: number; openingOrderCount: number; notional: number };
 
-  // Legacy rows (side IS NULL): same JSON derivation the pre-column reader used, so their
-  // contribution is byte-identical to the old behavior.
-  const rows = getDb()
+    // Legacy rows (side IS NULL): same JSON derivation the pre-column reader used, so their
+    // contribution is byte-identical to the old behavior.
+    const rows = getDb()
     .prepare(
       `SELECT proposal, estimated_notional FROM trade_proposals
        WHERE datetime(coalesce(placed_at, created_at)) >= datetime(?)
@@ -126,6 +131,9 @@ function capWindowStats(
          AND side IS NULL`
     )
     .all(cutoffIso, scopedAccount, userId) as Array<{ proposal: string; estimated_notional: number | null }>;
+
+    return { aggregate, rows };
+  })();
 
   return rows.reduce(
     (acc, row) => {

@@ -2275,17 +2275,28 @@ async function escalateAgedPendingFills(p: {
   connectedAccountId?: string;
   candidates: Map<string, PendingFillEscalationCandidate>;
   positionsSnapshot: () => Promise<EquityPosition[] | null>;
-  /** ST-4741 (report 2.8): the pending list the calling pass already loaded. Every candidate id
-   *  comes from that list, and each candidate fill's raw was last written by this same pass, so
-   *  iterating this snapshot reads exactly the rows the old re-query returned — without a second
-   *  query per tick. */
+  /** ST-4741 (report 2.8): the pending list the calling pass already loaded — it supplies the
+   *  candidate set (every candidate id comes from it) without a second query per tick. The
+   *  fills' RAW is re-read inside before any write (Kody review, PR #5614): this same pass can
+   *  persist fresher raw for a candidate after the snapshot was loaded, and the snapshot copy
+   *  must never be the base of the pendingEscalation write. */
   pending: FillEvent[];
 }): Promise<void> {
   if (p.candidates.size === 0) return;
   try {
     const thresholdMinutes = pendingFillEscalationMinutes();
     const cutoffMs = Date.now() - thresholdMinutes * 60_000;
-    for (const fill of p.pending) {
+    // Kody review (PR #5614): re-read the pending rows so the pendingEscalation write below
+    // merges over the CURRENT database raw. The calling pass's keep-prior-truth branch may
+    // have just persisted a fresh reconciliation snapshot and maxBrokerFilledQuantity for a
+    // candidate fill after p.pending was loaded; spreading the stale snapshot raw would
+    // revert both and strip bookedExecutionTruth of its monotonic-quantity protection. The
+    // snapshot entry remains the fallback for a fill that has since left the pending list.
+    const freshById = new Map(
+      listPendingBrokerReconciliationFills(p.accountNumber, p.userId).map((fresh) => [fresh.id, fresh] as const)
+    );
+    for (const snapshotFill of p.pending) {
+      const fill = freshById.get(snapshotFill.id) ?? snapshotFill;
       const candidate = p.candidates.get(fill.id);
       if (!candidate) continue;
       const placedAtMs = Date.parse(fill.filledAt);
@@ -2355,9 +2366,13 @@ async function escalateAgedPendingFills(p: {
   }
 }
 /** ST-4741 (report 2.7): how long reconcilePlacementError waits for the broker's order listing to
- *  index a just-placed order. Lowered from a fixed 1000ms sleep to this delay plus ONE adaptive
- *  re-listing on absence (see the function) — the found path now waits 300ms instead of 1000ms. */
+ *  index a just-placed order. The fixed 1000ms sleep became a 300ms first look plus ONE adaptive
+ *  re-listing on absence (see the function) — the found path now waits 300ms instead of 1000ms.
+ *  Kody review (PR #5614): the re-listing wait is 700ms, not a second 300ms — an order the
+ *  broker indexes 600–1000ms after submission must still be observed before any not_placed
+ *  conclusion, so the total observation window stays at the old 1000ms. */
 export const PLACEMENT_RECONCILE_LIST_INDEX_DELAY_MS = 300;
+export const PLACEMENT_RECONCILE_LIST_INDEX_RETRY_DELAY_MS = 700;
 
 export async function reconcilePlacementError(p: {
   gateway: BrokerGateway;
@@ -2376,11 +2391,12 @@ export async function reconcilePlacementError(p: {
   // Wait a brief period to allow the broker's order list to index the new order
   // and prevent sub-millisecond races (where an accepted order isn't visible yet).
   // ST-4741 (report 2.7): the old single 1000ms sleep sat inside the placement error path and
-  // serialized the account behind it on every errored placement. The wait is now 300ms with ONE
-  // adaptive re-listing: absence after the first look takes a second 300ms wait and a fresh
-  // listing before ANY conclusion, so an accepted order whose listing entry lags can never resolve
-  // "not_placed" off a single fast negative — the race guard keeps its two-observations-over-time
-  // shape, just distributed as two short looks instead of one long sleep.
+  // serialized the account behind it on every errored placement. The wait is now a 300ms first
+  // look with ONE adaptive re-listing: absence after the first look takes a further 700ms wait
+  // and a fresh listing before ANY conclusion, so an accepted order whose listing entry lags
+  // can never resolve "not_placed" off a single fast negative — the race guard keeps its
+  // two-observations-over-time shape and its full 1000ms observation window (Kody review,
+  // PR #5614), just distributed as two looks instead of one long sleep.
   await new Promise((resolve) => setTimeout(resolve, PLACEMENT_RECONCILE_LIST_INDEX_DELAY_MS));
 
   let brokerOrders: EquityOrder[];
@@ -2395,8 +2411,9 @@ export async function reconcilePlacementError(p: {
   if (!matched) {
     // First look came back empty — exactly the indexing race this wait exists for. One adaptive
     // re-listing before any absent-from-list conclusion; a second getEquityOrders failure stays
-    // uncertain (unknown), never not_placed.
-    await new Promise((resolve) => setTimeout(resolve, PLACEMENT_RECONCILE_LIST_INDEX_DELAY_MS));
+    // uncertain (unknown), never not_placed. The 700ms retry wait keeps the last observation at
+    // t=1000ms, matching the pre-ST-4741 window (Kody review, PR #5614).
+    await new Promise((resolve) => setTimeout(resolve, PLACEMENT_RECONCILE_LIST_INDEX_RETRY_DELAY_MS));
     try {
       brokerOrders = await p.gateway.getEquityOrders(p.accountNumber);
     } catch {

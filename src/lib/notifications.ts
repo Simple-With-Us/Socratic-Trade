@@ -274,6 +274,27 @@ function recentRepeatNotificationSent(
   }
 }
 
+// ST-4741 follow-up (Kody review, PR #5614): in-flight repeat-dedup reservations. The repeat
+// dedup above is read-then-write — the sent row lands only when sendNotification's record()
+// runs at the END of delivery — and report 2.2's fire-and-forget path deliberately lets that
+// write escape the account-mutation lease, so two back-to-back sends with the same fingerprint
+// could both pass the sent-row check and both deliver. sendNotification therefore RESERVES
+// the fingerprint synchronously (before its first await) for the dedup window: a second send
+// of the same fingerprint while the first is still in flight is suppressed exactly as if the
+// sent row were already visible. The reservation is released when the send settles — by then
+// a delivered send's row is in notification_events (record() is synchronous), and a failed or
+// skipped send must not latch suppression, mirroring the status='sent'-only rule. The lease
+// this replaces was in-process, so an in-process reservation restores the same atomicity.
+const inFlightRepeatNotificationClaims = new Map<string, number>();
+
+function claimRepeatNotification(key: string, windowMs: number): boolean {
+  const now = Date.now();
+  const expiresAt = inFlightRepeatNotificationClaims.get(key);
+  if (expiresAt !== undefined && expiresAt > now) return false;
+  inFlightRepeatNotificationClaims.set(key, now + windowMs);
+  return true;
+}
+
 // The ntfy push channel (notify.ts's CHANNELS.push.send) carries the message TITLE as a raw HTTP
 // header value. The Fetch/Headers spec requires header values to be ByteString (Latin-1, code
 // points 0x00-0xFF) — anything outside that range throws `TypeError: Cannot convert argument to a
@@ -316,6 +337,26 @@ export async function sendNotification(
   },
   options: SendNotificationOptions = {}
 ): Promise<NotificationEvent> {
+  const claim: { key?: string } = {};
+  try {
+    return await sendNotificationClaimed(input, options, claim);
+  } finally {
+    // Release the in-flight repeat-dedup reservation (see claimRepeatNotification): delivery
+    // has settled, so a delivered send is now visible through its notification_events row and
+    // a failed/skipped one no longer suppresses a legitimate retry.
+    if (claim.key) inFlightRepeatNotificationClaims.delete(claim.key);
+  }
+}
+
+async function sendNotificationClaimed(
+  input: {
+    type: NotificationEventType;
+    title: string;
+    payload: unknown;
+  },
+  options: SendNotificationOptions = {},
+  claim: { key?: string } = {}
+): Promise<NotificationEvent> {
   assertNotificationActive(options);
   const userId = options.userId ?? "local";
   const policy = options.policy ?? getPolicy(userId);
@@ -334,10 +375,23 @@ export async function sendNotification(
   // blocks stay persisted via the run-proposal path; price-alert one-shot mark is unchanged.
   if (REPEAT_NOTIFICATION_DEDUP_TYPES.has(input.type)) {
     const fingerprint = repeatNotificationFingerprint({ ...input, title: input.title });
-    if (
-      fingerprint &&
-      recentRepeatNotificationSent(userId, connectedAccountId ?? "", fingerprint, repeatWindowMs(input.type))
-    ) {
+    const windowMs = repeatWindowMs(input.type);
+    let suppressRepeat = false;
+    if (fingerprint && recentRepeatNotificationSent(userId, connectedAccountId ?? "", fingerprint, windowMs)) {
+      suppressRepeat = true;
+    } else if (fingerprint) {
+      // No sent row yet: reserve the fingerprint BEFORE any delivery await so a concurrent
+      // back-to-back send of the same situation (the fire-and-forget lease escape) sees this
+      // send as already delivered instead of racing it. A failed claim means an identical
+      // send is in flight right now — suppress this one the same way.
+      const claimKey = `${userId}\u0000${connectedAccountId ?? ""}\u0000${fingerprint}`;
+      if (claimRepeatNotification(claimKey, windowMs)) {
+        claim.key = claimKey;
+      } else {
+        suppressRepeat = true;
+      }
+    }
+    if (suppressRepeat) {
       assertNotificationActive(options);
       const event: NotificationEvent = {
         id: crypto.randomUUID(),
