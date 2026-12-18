@@ -723,7 +723,7 @@ private struct AuditLogRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
-                    Text(AppFormat.dateTime(item.updatedAt))
+                    Text(AppFormat.dateTimeCentral(item.updatedAt))
                         .font(.appFootnote)
                         .foregroundStyle(.secondary)
                     if let account = item.accountLabel, !account.isEmpty {

@@ -1865,6 +1865,10 @@ export function executionsFromTradierRow(row: Record<string, unknown>): BrokerEx
 
 // Map a raw Tradier order object to our EquityOrder. State is stored RAW (broker-side.ts normalizes).
 export function mapTradierOrder(o: Record<string, unknown>): EquityOrder {
+  // Validate the raw row before indexing it: `duration` is read off the validated
+  // record only, never off the unvalidated boundary object.
+  const validatedRow = TradierOrderRowSchema.safeParse(o);
+  const duration = validatedRow.success ? validatedRow.data.duration : undefined;
   return {
     id: String(o.id),
     symbol: fromTradierSymbol(String(o.symbol)),
@@ -1876,8 +1880,8 @@ export function mapTradierOrder(o: Record<string, unknown>): EquityOrder {
     averagePrice: optionalNumber(o.avg_fill_price),
     limitPrice: optionalNumber(o.price),
     stopPrice: optionalNumber(o.stop_price),
-    timeInForce: optionalString(o.duration),
-    marketHours: mapTradierMarketHoursRead(o.duration),
+    timeInForce: optionalString(duration),
+    marketHours: mapTradierMarketHoursRead(duration),
     createdAt: String(o.create_date),
     updatedAt: optionalString(o.transaction_date),
     clientOrderId: optionalString(o.tag),

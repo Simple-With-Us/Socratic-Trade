@@ -1081,24 +1081,23 @@ enum DeskCopy {
         case "tradier":
             return "not offered — Tradier does not route overnight"
         default:
-            return "not offered by this broker"
+            return "not reported for this broker"
         }
     }
 
-    /// One session-eligibility line for the orders desk, from the account's extended-hours
-    /// ORDER permission and the connected broker — the same two facts the web console's
-    /// Guardrails card names (overnightOrdersLine / getBrokerMarketHours).  Conditional
-    /// wording only: permission plus broker capability never promises a fill, and an unknown
-    /// policy (older snapshot) renders NO line rather than a guessed one.
+    /// One session-eligibility line for the orders desk, from the connected broker — the
+    /// same fact the web console's Guardrails card names (overnightOrdersLine /
+    /// getBrokerMarketHours).  Conditional wording only: broker capability never promises
+    /// a fill, and an unknown policy (older snapshot) or an unknown broker renders NO line
+    /// rather than a guessed one.  `permitExtendedHours` serves only as that unknown-policy
+    /// guard: it is the pre/post `extended_hours` ORDER tag, NOT an overnight switch — the
+    /// `all_day_hours` (23/5 overnight) tag is not gated on it (src/lib/policy.ts, owner
+    /// ruling 2026-12-07), so its value must not turn this line into an overnight-off-by-policy
+    /// claim, and the broker-specific overnight value (e.g. Tradier's) is carried verbatim.
     static func orderSessionEligibilityLine(permitExtendedHours: Bool?, broker: String?) -> String? {
-        guard let permitExtendedHours else { return nil }
-        if !permitExtendedHours {
-            return "Overnight orders: off by policy — orders fill in the regular session only."
-        }
+        guard permitExtendedHours != nil else { return nil }
         let overnight = overnightOrdersValue(broker: broker)
-        if overnight.hasPrefix("not offered") {
-            return "Overnight orders: not offered by this broker — orders fill in the regular session."
-        }
+        if overnight.hasPrefix("not reported") { return nil }
         return "Overnight orders: \(overnight)."
     }
 
