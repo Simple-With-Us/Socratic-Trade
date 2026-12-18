@@ -297,12 +297,16 @@ const inFlightRepeatNotificationClaims =
   globalThis.__inFlightRepeatNotificationClaims ??
   (globalThis.__inFlightRepeatNotificationClaims = new Map<string, number>());
 
-function claimRepeatNotification(key: string, windowMs: number): boolean {
+function claimRepeatNotification(key: string, windowMs: number): number | undefined {
   const now = Date.now();
   const expiresAt = inFlightRepeatNotificationClaims.get(key);
-  if (expiresAt !== undefined && expiresAt > now) return false;
-  inFlightRepeatNotificationClaims.set(key, now + windowMs);
-  return true;
+  if (expiresAt !== undefined && expiresAt > now) return undefined;
+  const claimedExpiresAt = now + windowMs;
+  inFlightRepeatNotificationClaims.set(key, claimedExpiresAt);
+  // The expiry doubles as this claim's ownership token: a later claim of the same key can
+  // only succeed after this one expires, so its expiry is strictly later — the release path
+  // compares it before deleting and can never remove a newer send's reservation.
+  return claimedExpiresAt;
 }
 
 // The ntfy push channel (notify.ts's CHANNELS.push.send) carries the message TITLE as a raw HTTP
@@ -347,14 +351,22 @@ export async function sendNotification(
   },
   options: SendNotificationOptions = {}
 ): Promise<NotificationEvent> {
-  const claim: { key?: string } = {};
+  const claim: { key?: string; expiresAt?: number } = {};
   try {
     return await sendNotificationClaimed(input, options, claim);
   } finally {
     // Release the in-flight repeat-dedup reservation (see claimRepeatNotification): delivery
     // has settled, so a delivered send is now visible through its notification_events row and
-    // a failed/skipped one no longer suppresses a legitimate retry.
-    if (claim.key) inFlightRepeatNotificationClaims.delete(claim.key);
+    // a failed/skipped one no longer suppresses a legitimate retry.  Delete only if the map
+    // still holds THIS send's reservation — if it expired mid-delivery and a newer send has
+    // since claimed the same fingerprint, that reservation is the newer send's to release.
+    if (
+      claim.key &&
+      claim.expiresAt !== undefined &&
+      inFlightRepeatNotificationClaims.get(claim.key) === claim.expiresAt
+    ) {
+      inFlightRepeatNotificationClaims.delete(claim.key);
+    }
   }
 }
 
@@ -365,7 +377,7 @@ async function sendNotificationClaimed(
     payload: unknown;
   },
   options: SendNotificationOptions = {},
-  claim: { key?: string } = {}
+  claim: { key?: string; expiresAt?: number } = {}
 ): Promise<NotificationEvent> {
   assertNotificationActive(options);
   const userId = options.userId ?? "local";
@@ -395,8 +407,10 @@ async function sendNotificationClaimed(
       // send as already delivered instead of racing it. A failed claim means an identical
       // send is in flight right now — suppress this one the same way.
       const claimKey = `${userId}\u0000${connectedAccountId ?? ""}\u0000${fingerprint}`;
-      if (claimRepeatNotification(claimKey, windowMs)) {
+      const claimedExpiresAt = claimRepeatNotification(claimKey, windowMs);
+      if (claimedExpiresAt !== undefined) {
         claim.key = claimKey;
+        claim.expiresAt = claimedExpiresAt;
       } else {
         suppressRepeat = true;
       }
