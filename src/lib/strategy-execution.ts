@@ -39,7 +39,7 @@ import {
 } from "./finalized-sizing-review";
 import { currentMarketSession } from "./market-hours";
 import { normalizeSymbol } from "./money";
-import { sendNotification } from "./notifications";
+import { sendNotification, sendNotificationFireAndForget } from "./notifications";
 import { OperationLeaseOwnershipError } from "./operation-lease";
 import { recordFillFromProposal } from "./performance";
 import { estimateNotional, applyOpeningOrderHeadroom, evaluateTradeProposal } from "./policy";
@@ -1326,13 +1326,14 @@ export async function executeProposal(
             userId,
             policy.connectedAccountId
           );
-          await sendNotification(
+          sendNotificationFireAndForget(
             {
               type: "block",
               title: `${proposal.symbol} order blocked by protective state`,
               payload: { proposalId, proposal, reason: protectiveStateBlock, decision: blockedDecision }
             },
-            { policy, userId }
+            { policy, userId },
+            { proposalId, path: "approval" }
           );
           throw new ProposalApprovalRefusedError([protectiveStateBlock].join(" "));
         }
@@ -1399,13 +1400,14 @@ export async function executeProposal(
               policy.connectedAccountId
             );
             if (shouldAlertAccountActionRequired(userId, accountNumber)) {
-              await sendNotification(
+              sendNotificationFireAndForget(
                 {
                   type: "run_failed",
                   title: `${accountNumber} needs your action on Robinhood`,
                   payload: { proposalId, refId, reason: accountQuestionnaireReason, error: message, reconcile: "account_action_required" }
                 },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, path: "approval" }
               );
             }
             throw new ProposalApprovalRefusedError([accountQuestionnaireReason].join(" "));
@@ -1424,13 +1426,14 @@ export async function executeProposal(
               policy.connectedAccountId
             );
             if (shouldAlertBrokerMinimumOrderBlock(userId, accountNumber, proposal.symbol)) {
-              await sendNotification(
+              sendNotificationFireAndForget(
                 {
                   type: "block",
                   title: `${proposal.side.charAt(0).toUpperCase() + proposal.side.slice(1)} ${proposal.symbol} skipped (below broker minimum)`,
                   payload: { proposalId, decision: blockedDecision, review, proposal }
                 },
-                { policy, userId }
+                { policy, userId },
+                { proposalId, path: "approval" }
               );
             }
             throw new ProposalApprovalRefusedError([belowMinimumReason].join(" "));
@@ -1469,13 +1472,14 @@ export async function executeProposal(
               userId,
               policy.connectedAccountId
             );
-            await sendNotification(
+            sendNotificationFireAndForget(
               {
                 type: "run_failed",
                 title: `${sym} order not placed — position unverified (safe to retry)`,
                 payload: { proposalId, refId, error: message, reconcile: "not_placed" }
               },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, path: "approval" }
             );
             throw new ProposalApprovalRefusedError([message].join(" "));
           }
@@ -1490,13 +1494,14 @@ export async function executeProposal(
               userId,
               policy.connectedAccountId
             );
-            await sendNotification(
+            sendNotificationFireAndForget(
               {
                 type: "run_failed",
                 title: retryableExitStopReleaseTitle(sym, placeError.code),
                 payload: { proposalId, refId, error: message, code: placeError.code, reconcile: "not_placed" }
               },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, path: "approval" }
             );
             throw new ProposalApprovalRefusedError([message].join(" "));
           }
@@ -1513,13 +1518,14 @@ export async function executeProposal(
               userId,
               policy.connectedAccountId
             );
-            await sendNotification(
+            sendNotificationFireAndForget(
               {
                 type: "block",
                 title: `${sym} order blocked before submission`,
                 payload: { proposalId, refId, proposal, reason: message, decision: blockedDecision }
               },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, path: "approval" }
             );
             throw new ProposalApprovalRefusedError([message].join(" "));
           }
@@ -1535,13 +1541,14 @@ export async function executeProposal(
               userId,
               policy.connectedAccountId
             );
-            await sendNotification(
+            sendNotificationFireAndForget(
               {
                 type: "run_failed",
                 title: `${sym} order not placed — safe to retry`,
                 payload: { proposalId, refId, error: message, reconcile: "not_placed" }
               },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, path: "approval" }
             );
             throw new ProposalApprovalRefusedError([note].join(" "));
           }
@@ -1553,13 +1560,14 @@ export async function executeProposal(
               userId,
               policy.connectedAccountId
             );
-            await sendNotification(
+            sendNotificationFireAndForget(
               {
                 type: "run_failed",
                 title: `${sym} order rejected by broker`,
                 payload: { proposalId, refId, reason: message, reconcile: "rejected_by_broker" }
               },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, path: "approval" }
             );
             throw new ProposalApprovalRefusedError([message].join(" "));
           }
@@ -1576,9 +1584,10 @@ export async function executeProposal(
             const note = "Account mutation lease lost before submission — the order was never sent to the broker. Safe to retry.";
             updateProposalStatus(proposalId, "not_placed", undefined, review, review.estimatedNotional, userId, undefined, note);
             audit("order_not_placed_lease_lost", { proposalId, refId, symbol: sym, side: proposal.side, error: message, path: "approval" }, userId, policy.connectedAccountId);
-            await sendNotification(
+            sendNotificationFireAndForget(
               { type: "run_failed", title: `${sym} order not placed — mutation lease lost (safe to retry)`, payload: { proposalId, refId, error: message } },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, path: "approval" }
             );
             throw new ProposalApprovalRefusedError([note].join(" "));
           }
@@ -1611,9 +1620,10 @@ export async function executeProposal(
             auditWashSaleProceed(decision, { proposalId, symbol: sym, side: proposal.side, estimatedNotional: review.estimatedNotional, userId, connectedAccountId: policy.connectedAccountId });
             audit("order_placement_recovered_inline", { proposalId, refId, orderId: outcome.orderId, state: outcome.state, alreadyBooked: outcome.alreadyBooked, symbol: sym, side: proposal.side, path: "approval" }, userId, policy.connectedAccountId);
             resolveBrokerVerificationNotifications(userId, { proposalId, refId, resolution: "recovered" });
-            await sendNotification(
+            sendNotificationFireAndForget(
               { type: "fill", title: `${sym} order ${outcome.state} (recovered after placement error)`, payload: { proposalId, refId, fill: outcome.fill, reconcile: "recovered" } },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, path: "approval" }
             );
             emitDashboardEvent({ type: "order", userId, at: new Date().toISOString(), detail: { proposalId, orderId: outcome.orderId, symbol: sym } });
             return { status: fillStatus === "filled" ? "filled" : "placed", orderId: outcome.orderId, brokerState: outcome.state, fillStatus };
@@ -1622,9 +1632,10 @@ export async function executeProposal(
             const declinedMsg = `Broker declined the order (state: ${outcome.state}).`;
             updateProposalStatus(proposalId, "rejected_by_broker", outcome.orderId, review, review.estimatedNotional, userId, undefined, declinedMsg);
             audit("order_rejected_by_broker", { proposalId, refId, symbol: sym, side: proposal.side, orderId: outcome.orderId, brokerState: outcome.state, via: "inline_reconcile" }, userId, policy.connectedAccountId);
-            await sendNotification(
+            sendNotificationFireAndForget(
               { type: "run_failed", title: `${sym} order declined by broker (${outcome.state})`, payload: { proposalId, refId, orderId: outcome.orderId, state: outcome.state, reconcile: "declined" } },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, path: "approval" }
             );
             throw new ProposalApprovalRefusedError([declinedMsg].join(" "));
           }
@@ -1632,9 +1643,10 @@ export async function executeProposal(
             const note = "Broker reachable; no order carries our idempotency key — the order never reached the broker. Safe to retry.";
             updateProposalStatus(proposalId, "not_placed", undefined, review, review.estimatedNotional, userId, undefined, note);
             audit("order_confirmed_not_placed", { proposalId, refId, symbol: sym, side: proposal.side, error: message, path: "approval" }, userId, policy.connectedAccountId);
-            await sendNotification(
+            sendNotificationFireAndForget(
               { type: "run_failed", title: `${sym} order was NOT placed — safe to retry`, payload: { proposalId, refId, error: message, reconcile: "not_placed" } },
-              { policy, userId }
+              { policy, userId },
+              { proposalId, path: "approval" }
             );
             throw new ProposalApprovalRefusedError([`Order not placed (safe to retry): ${message}`].join(" "));
           }
@@ -1643,9 +1655,10 @@ export async function executeProposal(
           // not a refusal. (ST-4727 BA-01, review)
           updateProposalStatus(proposalId, "placing", undefined, review, review.estimatedNotional, userId, undefined, outcome.error);
           audit("order_placement_uncertain", { proposalId, refId, symbol: sym, side: proposal.side, estimatedNotional: review.estimatedNotional, error: outcome.error, brokerUnreachable: true }, userId, policy.connectedAccountId);
-          await sendNotification(
+          sendNotificationFireAndForget(
             { type: "run_failed", title: `${sym} order placement uncertain — verify with broker`, payload: { proposalId, refId, error: outcome.error, reconcile: "uncertain" } },
-            { policy, userId }
+            { policy, userId },
+            { proposalId, path: "approval" }
           );
           return { status: "uncertain", reasons: [`Order placement failed/uncertain: ${outcome.error}`] };
         }
@@ -1657,9 +1670,10 @@ export async function executeProposal(
           const message = `Broker declined the order (state: ${execution.state}).`;
           updateProposalStatus(proposalId, "rejected_by_broker", execution.orderId, review, review.estimatedNotional, userId, undefined, message);
           audit("order_rejected_by_broker", { proposalId, refId, symbol: proposal.symbol, side: proposal.side, orderId: execution.orderId, brokerState: execution.state }, userId, policy.connectedAccountId);
-          await sendNotification(
+          sendNotificationFireAndForget(
             { type: "run_failed", title: `${proposal.symbol} order declined by broker (${execution.state})`, payload: { proposalId, refId, orderId: execution.orderId, state: execution.state } },
-            { policy, userId }
+            { policy, userId },
+            { proposalId, path: "approval" }
           );
           throw new ProposalApprovalRefusedError([message].join(" "));
         }
@@ -1670,9 +1684,10 @@ export async function executeProposal(
           const message = `Broker returned ${execution.state} without an order id; keeping the idempotent intent pending until refId reconciliation confirms the order.`;
           updateProposalStatus(proposalId, "placing", undefined, review, review.estimatedNotional, userId, undefined, message);
           audit("order_placement_uncertain", { proposalId, refId, symbol: proposal.symbol, side: proposal.side, brokerState: execution.state, missingOrderId: true }, userId, policy.connectedAccountId);
-          await sendNotification(
+          sendNotificationFireAndForget(
             { type: "run_failed", title: `${proposal.symbol} order accepted without broker id — recovery pending`, payload: { proposalId, refId, state: execution.state, reconcile: "uncertain" } },
-            { policy, userId }
+            { policy, userId },
+            { proposalId, path: "approval" }
           );
           // Post-submit without an order id: the broker's answer is unknown, so the caller gets an
           // uncertain result instead of a throw that reads as an ordinary refusal. (ST-4727 BA-01)
@@ -1715,9 +1730,10 @@ export async function executeProposal(
           const message = `Broker confirmed order ${execution.orderId}, but its local fill receipt could not be committed: ${detail}`;
           updateProposalStatus(proposalId, "placing", execution.orderId, review, review.estimatedNotional, userId, undefined, message);
           audit("order_placement_uncertain", { proposalId, refId, orderId: execution.orderId, symbol: proposal.symbol, side: proposal.side, brokerState: execution.state, receiptPersistenceFailed: true, error: detail }, userId, policy.connectedAccountId);
-          await sendNotification(
+          sendNotificationFireAndForget(
             { type: "run_failed", title: `${proposal.symbol} broker order confirmed — local receipt recovery pending`, payload: { proposalId, refId, orderId: execution.orderId, state: execution.state, error: detail, reconcile: "uncertain" } },
-            { policy, userId }
+            { policy, userId },
+            { proposalId, path: "approval" }
           );
           // Post-submit receipt failure: the broker order exists, so the caller gets an uncertain
           // result carrying the order id instead of a throw that reads as a refusal. (ST-4727 BA-01)
@@ -1740,7 +1756,7 @@ export async function executeProposal(
           brokerState: execution.state,
           fillStatus
         }, userId, policy.connectedAccountId);
-        await sendNotification(
+        sendNotificationFireAndForget(
           {
             type: "fill",
             title: isRejectedOrCanceledState(execution.state) && hasBrokerReportedFill(execution)
@@ -1748,7 +1764,8 @@ export async function executeProposal(
               : `${proposal.side.charAt(0).toUpperCase() + proposal.side.slice(1)} ${proposal.symbol} ${execution.state}`,
             payload: { proposalId, fill }
           },
-          { policy, userId }
+          { policy, userId },
+          { proposalId, path: "approval" }
         );
         // Push so other open dashboards refresh immediately (the approving client refreshes via its
         // own response).
@@ -2068,7 +2085,16 @@ async function reconcilePendingReceipts(ctx: BrokerTruthContext): Promise<void> 
         // The broker reports execution growth but not a usable realized price (or reports a final
         // state with an unpriced cumulative quantity larger than the already-booked partial). Keep
         // the prior accounting truth and leave this receipt eligible for another reconciliation.
-        updateFillEvent(fill.id, { raw }, userId);
+        // ST-4741 (report 2.5): this branch used to rewrite the full raw blob every 60s tick even
+        // when nothing advanced (~1,440 identical writes/day per stuck fill in prod).
+        // reconciliationRaw spreads the stored raw and re-attaches the same broker snapshot, so a
+        // no-progress pass produces byte-identical JSON (JSON round-trip preserves key order) —
+        // skip the write unless the broker's truth actually changed.
+        const rawJson = JSON.stringify(raw);
+        const priorRawJson = fill.raw === undefined || fill.raw === null ? null : JSON.stringify(fill.raw);
+        if (rawJson !== priorRawJson) {
+          updateFillEvent(fill.id, { raw }, userId);
+        }
         // "Pending price" means executed-but-unpriced.  A LIVE order with nothing executed has no
         // price to wait for: it is simply still working (a resting GTC limit, or one whose cancel
         // Tradier has not confirmed yet and so reports as "pending").  Auditing those every pass
@@ -2105,9 +2131,24 @@ async function reconcilePendingReceipts(ctx: BrokerTruthContext): Promise<void> 
     // (order absent from the listing, or matched-terminal with unusable execution data) escalate.
     // When the listing call itself failed we cannot classify, so nothing escalates this pass — a
     // healthy working order must never be flagged just because the broker API hiccuped.
-    await escalateAgedPendingFills({ accountNumber, userId, connectedAccountId, candidates: escalationCandidates, positionsSnapshot });
+    // ST-4741 (report 2.8): reuse the pending list this pass already loaded — candidates only ever
+    // reference fills from that list, so re-querying it inside the escalation added one duplicate
+    // query per tick.
+    await escalateAgedPendingFills({ accountNumber, userId, connectedAccountId, candidates: escalationCandidates, positionsSnapshot, pending });
   } catch (error) {
     console.error("[reconciliation] failed to reconcile pending fills:", error);
+    // ST-4741 (report 2.6): the sibling sweep's broker-unreachable catch (reconcileStalePlacingIntents)
+    // records the failure to Sentry; this lane's whole-pass catch only reached the console, so a
+    // days-long reconcile outage stayed invisible outside this box. Same shape, endpoint names the
+    // lane; the broker is unknown because the failure may predate any single call.
+    const { logError, recordBrokerCall } = await import("./sentry-metrics");
+    recordBrokerCall("unknown", "reconcilePendingFills", 0, "failure");
+    logError("broker.call", {
+      broker: "unknown",
+      endpoint: "reconcilePendingFills",
+      accountNumber,
+      error: error instanceof Error ? error.message : String(error)
+    });
   }
 }
 
@@ -2234,12 +2275,28 @@ async function escalateAgedPendingFills(p: {
   connectedAccountId?: string;
   candidates: Map<string, PendingFillEscalationCandidate>;
   positionsSnapshot: () => Promise<EquityPosition[] | null>;
+  /** ST-4741 (report 2.8): the pending list the calling pass already loaded — it supplies the
+   *  candidate set (every candidate id comes from it) without a second query per tick. The
+   *  fills' RAW is re-read inside before any write (Kody review, PR #5614): this same pass can
+   *  persist fresher raw for a candidate after the snapshot was loaded, and the snapshot copy
+   *  must never be the base of the pendingEscalation write. */
+  pending: FillEvent[];
 }): Promise<void> {
   if (p.candidates.size === 0) return;
   try {
     const thresholdMinutes = pendingFillEscalationMinutes();
     const cutoffMs = Date.now() - thresholdMinutes * 60_000;
-    for (const fill of listPendingBrokerReconciliationFills(p.accountNumber, p.userId)) {
+    // Kody review (PR #5614): re-read the pending rows so the pendingEscalation write below
+    // merges over the CURRENT database raw. The calling pass's keep-prior-truth branch may
+    // have just persisted a fresh reconciliation snapshot and maxBrokerFilledQuantity for a
+    // candidate fill after p.pending was loaded; spreading the stale snapshot raw would
+    // revert both and strip bookedExecutionTruth of its monotonic-quantity protection. The
+    // snapshot entry remains the fallback for a fill that has since left the pending list.
+    const freshById = new Map(
+      listPendingBrokerReconciliationFills(p.accountNumber, p.userId).map((fresh) => [fresh.id, fresh] as const)
+    );
+    for (const snapshotFill of p.pending) {
+      const fill = freshById.get(snapshotFill.id) ?? snapshotFill;
       const candidate = p.candidates.get(fill.id);
       if (!candidate) continue;
       const placedAtMs = Date.parse(fill.filledAt);
@@ -2308,6 +2365,15 @@ async function escalateAgedPendingFills(p: {
     console.error("[reconciliation] pending-fill age escalation failed:", error);
   }
 }
+/** ST-4741 (report 2.7): how long reconcilePlacementError waits for the broker's order listing to
+ *  index a just-placed order. The fixed 1000ms sleep became a 300ms first look plus ONE adaptive
+ *  re-listing on absence (see the function) — the found path now waits 300ms instead of 1000ms.
+ *  Kody review (PR #5614): the re-listing wait is 700ms, not a second 300ms — an order the
+ *  broker indexes 600–1000ms after submission must still be observed before any not_placed
+ *  conclusion, so the total observation window stays at the old 1000ms. */
+export const PLACEMENT_RECONCILE_LIST_INDEX_DELAY_MS = 300;
+export const PLACEMENT_RECONCILE_LIST_INDEX_RETRY_DELAY_MS = 700;
+
 export async function reconcilePlacementError(p: {
   gateway: BrokerGateway;
   accountNumber: string;
@@ -2324,7 +2390,14 @@ export async function reconcilePlacementError(p: {
 }): Promise<PlacementReconcileOutcome> {
   // Wait a brief period to allow the broker's order list to index the new order
   // and prevent sub-millisecond races (where an accepted order isn't visible yet).
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  // ST-4741 (report 2.7): the old single 1000ms sleep sat inside the placement error path and
+  // serialized the account behind it on every errored placement. The wait is now a 300ms first
+  // look with ONE adaptive re-listing: absence after the first look takes a further 700ms wait
+  // and a fresh listing before ANY conclusion, so an accepted order whose listing entry lags
+  // can never resolve "not_placed" off a single fast negative — the race guard keeps its
+  // two-observations-over-time shape and its full 1000ms observation window (Kody review,
+  // PR #5614), just distributed as two looks instead of one long sleep.
+  await new Promise((resolve) => setTimeout(resolve, PLACEMENT_RECONCILE_LIST_INDEX_DELAY_MS));
 
   let brokerOrders: EquityOrder[];
   try {
@@ -2334,7 +2407,20 @@ export async function reconcilePlacementError(p: {
     return { kind: "uncertain", error: p.placeErrorMessage };
   }
   // Truthiness guard identical to the sweep's (:5249) so undefined === undefined can never false-match.
-  const matched = p.refId ? brokerOrders.find((o) => o.clientOrderId && o.clientOrderId === p.refId) : undefined;
+  let matched = p.refId ? brokerOrders.find((o) => o.clientOrderId && o.clientOrderId === p.refId) : undefined;
+  if (!matched) {
+    // First look came back empty — exactly the indexing race this wait exists for. One adaptive
+    // re-listing before any absent-from-list conclusion; a second getEquityOrders failure stays
+    // uncertain (unknown), never not_placed. The 700ms retry wait keeps the last observation at
+    // t=1000ms, matching the pre-ST-4741 window (Kody review, PR #5614).
+    await new Promise((resolve) => setTimeout(resolve, PLACEMENT_RECONCILE_LIST_INDEX_RETRY_DELAY_MS));
+    try {
+      brokerOrders = await p.gateway.getEquityOrders(p.accountNumber);
+    } catch {
+      return { kind: "uncertain", error: p.placeErrorMessage };
+    }
+    matched = p.refId ? brokerOrders.find((o) => o.clientOrderId && o.clientOrderId === p.refId) : undefined;
+  }
   if (!matched) {
     // Absent-from-list is only a SAFE not_placed conclusion when the broker's order list is
     // authoritative for recently-terminal orders (Alpaca pages status:"all"). If the adapter can't

@@ -24,9 +24,13 @@ vi.mock("../src/lib/vector-db", () => ({
 }));
 
 // Order-state assertions do not cover delivery; keep notification I/O out of this focused suite.
-vi.mock("../src/lib/notifications", () => ({
-  sendNotification: async () => ({ id: "test", status: "skipped" })
-}));
+vi.mock("../src/lib/notifications", () => {
+  const sendNotification = async () => ({ id: "test", status: "skipped" });
+  return {
+    sendNotification,
+    sendNotificationFireAndForget: (...args: Parameters<typeof sendNotification>) => { void sendNotification(...args).catch(() => {}); }
+  };
+});
 
 // The market scan inside executeProposal is incidental to what this file verifies (broker
 // order-state confirmation). Left unmocked it fans out to REAL Nasdaq-screener/Yahoo fetches

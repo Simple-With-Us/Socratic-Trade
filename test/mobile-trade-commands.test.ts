@@ -53,9 +53,13 @@ vi.mock("../src/lib/vector-db", () => ({
 }));
 
 // Notification I/O is incidental here (and the block/hold paths of executeProposal emit some).
-vi.mock("../src/lib/notifications", () => ({
-  sendNotification: async () => ({ id: "test", status: "skipped" })
-}));
+vi.mock("../src/lib/notifications", () => {
+  const sendNotification = async () => ({ id: "test", status: "skipped" });
+  return {
+    sendNotification,
+    sendNotificationFireAndForget: (...args: Parameters<typeof sendNotification>) => { void sendNotification(...args).catch(() => {}); }
+  };
+});
 
 vi.mock("../src/lib/approval-quote-scan", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/lib/approval-quote-scan")>();

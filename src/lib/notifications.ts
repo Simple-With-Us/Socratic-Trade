@@ -1,6 +1,7 @@
 import { audit, getNotifyPrefs, getPolicy, insertNotificationEvent, getDb, reserveOptionAlert, releaseOptionAlertReservation } from "./db";
 import { notify, type NotifyDispatchDeps } from "./notify";
 import { validateWebhookUrl, type HostResolver } from "./egress-guard";
+import { logError } from "./sentry-metrics";
 import type { NotificationEvent, NotificationEventType, NotifyChannelId, NotifyChannelResult, TradingPolicy, OptionPosition } from "./types";
 
 type Fetcher = typeof fetch;
@@ -216,7 +217,13 @@ export function repeatNotificationFingerprint(input: {
 
 /** True when an IDENTICAL situation already produced a DELIVERED notification within the window.
  *  Only status='sent' rows dedupe — a skipped/failed delivery must not suppress the next attempt
- *  (same rule as the option-alert dedupe). Read-only, never throws. */
+ *  (same rule as the option-alert dedupe). Read-only, never throws.
+ *
+ *  ST-4741 (migration 117): rows written since the fingerprint column carry the fingerprint at
+ *  insert, so their dedupe is ONE indexed seek (idx_notification_events_user_fingerprint). Rows
+ *  predating the column keep fingerprint NULL; they fall back to the old bounded re-derivation
+ *  scan (same LIMIT 200), whose created_at cutoff shrinks the legacy set to zero as the cooldown
+ *  windows pass — no backfill needed, and the fallback disappears on its own. */
 function recentRepeatNotificationSent(
   userId: string,
   connectedAccountId: string,
@@ -225,11 +232,22 @@ function recentRepeatNotificationSent(
 ): boolean {
   try {
     const cutoff = new Date(Date.now() - cooldownMs).toISOString();
-    const rows = getDb()
+    const db = getDb();
+    const fingerprintHit = db
+      .prepare(
+        `SELECT 1 FROM notification_events
+         WHERE user_id = ? AND COALESCE(connected_account_id, '') = ?
+           AND fingerprint = ? AND created_at > ? AND status = 'sent'
+         LIMIT 1`
+      )
+      .get(userId, connectedAccountId, fingerprint, cutoff);
+    if (fingerprintHit) return true;
+
+    const rows = db
       .prepare(
         `SELECT type, title, payload FROM notification_events
          WHERE user_id = ? AND COALESCE(connected_account_id, '') = ?
-           AND created_at > ? AND status = 'sent'
+           AND fingerprint IS NULL AND created_at > ? AND status = 'sent'
          ORDER BY rowid DESC LIMIT 200`
       )
       .all(userId, connectedAccountId, cutoff) as Array<{
@@ -254,6 +272,41 @@ function recentRepeatNotificationSent(
   } catch {
     return false; // dedup is best-effort; never block a notification on a DB hiccup
   }
+}
+
+// ST-4741 follow-up (Kody review, PR #5614): in-flight repeat-dedup reservations. The repeat
+// dedup above is read-then-write — the sent row lands only when sendNotification's record()
+// runs at the END of delivery — and report 2.2's fire-and-forget path deliberately lets that
+// write escape the account-mutation lease, so two back-to-back sends with the same fingerprint
+// could both pass the sent-row check and both deliver. sendNotification therefore RESERVES
+// the fingerprint synchronously (before its first await) for the dedup window: a second send
+// of the same fingerprint while the first is still in flight is suppressed exactly as if the
+// sent row were already visible. The reservation is released when the send settles — by then
+// a delivered send's row is in notification_events (record() is synchronous), and a failed or
+// skipped send must not latch suppression, mirroring the status='sent'-only rule. The lease
+// this replaces was in-process, so an in-process reservation restores the same atomicity.
+// The map is pinned on globalThis (Kody rule: shared in-process buffers in Next.js bundles):
+// Next.js can bundle this module more than once, and a module-local map would split across
+// those copies — each bundle could claim the same fingerprint, bypassing the in-flight dedup
+// this map exists to provide.  Reuse the existing instance when one is already pinned.
+declare global {
+  // eslint-disable-next-line no-var
+  var __inFlightRepeatNotificationClaims: Map<string, number> | undefined;
+}
+const inFlightRepeatNotificationClaims =
+  globalThis.__inFlightRepeatNotificationClaims ??
+  (globalThis.__inFlightRepeatNotificationClaims = new Map<string, number>());
+
+function claimRepeatNotification(key: string, windowMs: number): number | undefined {
+  const now = Date.now();
+  const expiresAt = inFlightRepeatNotificationClaims.get(key);
+  if (expiresAt !== undefined && expiresAt > now) return undefined;
+  const claimedExpiresAt = now + windowMs;
+  inFlightRepeatNotificationClaims.set(key, claimedExpiresAt);
+  // The expiry doubles as this claim's ownership token: a later claim of the same key can
+  // only succeed after this one expires, so its expiry is strictly later — the release path
+  // compares it before deleting and can never remove a newer send's reservation.
+  return claimedExpiresAt;
 }
 
 // The ntfy push channel (notify.ts's CHANNELS.push.send) carries the message TITLE as a raw HTTP
@@ -298,6 +351,34 @@ export async function sendNotification(
   },
   options: SendNotificationOptions = {}
 ): Promise<NotificationEvent> {
+  const claim: { key?: string; expiresAt?: number } = {};
+  try {
+    return await sendNotificationClaimed(input, options, claim);
+  } finally {
+    // Release the in-flight repeat-dedup reservation (see claimRepeatNotification): delivery
+    // has settled, so a delivered send is now visible through its notification_events row and
+    // a failed/skipped one no longer suppresses a legitimate retry.  Delete only if the map
+    // still holds THIS send's reservation — if it expired mid-delivery and a newer send has
+    // since claimed the same fingerprint, that reservation is the newer send's to release.
+    if (
+      claim.key &&
+      claim.expiresAt !== undefined &&
+      inFlightRepeatNotificationClaims.get(claim.key) === claim.expiresAt
+    ) {
+      inFlightRepeatNotificationClaims.delete(claim.key);
+    }
+  }
+}
+
+async function sendNotificationClaimed(
+  input: {
+    type: NotificationEventType;
+    title: string;
+    payload: unknown;
+  },
+  options: SendNotificationOptions = {},
+  claim: { key?: string; expiresAt?: number } = {}
+): Promise<NotificationEvent> {
   assertNotificationActive(options);
   const userId = options.userId ?? "local";
   const policy = options.policy ?? getPolicy(userId);
@@ -316,10 +397,25 @@ export async function sendNotification(
   // blocks stay persisted via the run-proposal path; price-alert one-shot mark is unchanged.
   if (REPEAT_NOTIFICATION_DEDUP_TYPES.has(input.type)) {
     const fingerprint = repeatNotificationFingerprint({ ...input, title: input.title });
-    if (
-      fingerprint &&
-      recentRepeatNotificationSent(userId, connectedAccountId ?? "", fingerprint, repeatWindowMs(input.type))
-    ) {
+    const windowMs = repeatWindowMs(input.type);
+    let suppressRepeat = false;
+    if (fingerprint && recentRepeatNotificationSent(userId, connectedAccountId ?? "", fingerprint, windowMs)) {
+      suppressRepeat = true;
+    } else if (fingerprint) {
+      // No sent row yet: reserve the fingerprint BEFORE any delivery await so a concurrent
+      // back-to-back send of the same situation (the fire-and-forget lease escape) sees this
+      // send as already delivered instead of racing it. A failed claim means an identical
+      // send is in flight right now — suppress this one the same way.
+      const claimKey = `${userId}\u0000${connectedAccountId ?? ""}\u0000${fingerprint}`;
+      const claimedExpiresAt = claimRepeatNotification(claimKey, windowMs);
+      if (claimedExpiresAt !== undefined) {
+        claim.key = claimKey;
+        claim.expiresAt = claimedExpiresAt;
+      } else {
+        suppressRepeat = true;
+      }
+    }
+    if (suppressRepeat) {
       assertNotificationActive(options);
       const event: NotificationEvent = {
         id: crypto.randomUUID(),
@@ -412,6 +508,29 @@ export async function sendNotification(
     connectedAccountId
   );
   return event;
+}
+
+/** ST-4741 (report 2.2): fire-and-forget delivery for callers whose durable state is already
+ *  committed and whose control flow does not read the delivery result — the executeProposal /
+ *  autonomous-lane mutation-lease callbacks. sendNotification awaits APNs plus a legacy webhook
+ *  POST with a 5s timeout; awaiting it inside the account-mutation lease serialized every
+ *  protective lane for that account for seconds on one slow webhook. The returned promise is
+ *  still tracked (never an unhandled rejection): a delivery failure is logged to Sentry with the
+ *  caller's context and does not touch the already-committed durable state. */
+export function sendNotificationFireAndForget(
+  input: { type: NotificationEventType; title: string; payload: unknown },
+  options: SendNotificationOptions = {},
+  context?: Record<string, unknown>
+): void {
+  void sendNotification(input, options).catch((error) => {
+    logError("notification.send", {
+      event: "notification_delivery_failed",
+      type: input.type,
+      title: input.title,
+      ...(context ?? {}),
+      error: error instanceof Error ? error.message : String(error)
+    });
+  });
 }
 
 /** Exercise policy.notificationSettings.webhookUrl (Discord embeds / legacy JSON). Used by Send test. */
@@ -894,6 +1013,12 @@ function record(
   connectedAccountId?: string
 ): NotificationEvent {
   const isSkippedInApp = DIRECT_NOTIFY_SKIP_SET.has(input.type);
+  // ST-4741 (migration 117): persist the repeat-dedup fingerprint at insert so the next send's
+  // dedupe is an indexed seek. Only dedup-eligible types carry one; other rows keep NULL and are
+  // simply never matched by the fingerprint lookup.
+  const fingerprint = REPEAT_NOTIFICATION_DEDUP_TYPES.has(input.type)
+    ? repeatNotificationFingerprint(input) ?? undefined
+    : undefined;
   const event: NotificationEvent = isSkippedInApp
     ? {
         id: crypto.randomUUID(),
@@ -914,7 +1039,8 @@ function record(
         status,
         webhookUrl: webhookUrl ? maskWebhookUrl(webhookUrl) : undefined,
         payload: input.payload,
-        error
+        error,
+        fingerprint
       });
 
   audit("notification", event, userId, connectedAccountId);

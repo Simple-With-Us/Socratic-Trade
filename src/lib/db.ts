@@ -4013,6 +4013,94 @@ const MIGRATIONS: Migration[] = [
       if (!tableExists(database, "trade_proposals")) return;
       database.exec("CREATE INDEX IF NOT EXISTS idx_trade_proposals_user_account_ref ON trade_proposals (user_id, account_number, ref_id)");
     }
+  },
+  {
+    // ST-4741 (report 2.7): repeat-notification dedup re-derived the fingerprint by JSON.parsing up
+    // to 200 delivered payloads before every send. Persist the already-computed fingerprint at
+    // insert time (db-notifications.ts insertNotificationEvent) and index it, so the dedup lookup
+    // becomes one indexed seek. Legacy rows keep fingerprint NULL and stay covered by a bounded
+    // fallback scan (see recentRepeatNotificationSent). Purely additive, idempotent.
+    version: 117,
+    name: "notification_events_fingerprint",
+    up: (database) => {
+      if (!tableExists(database, "notification_events")) return;
+      if (!columnExists(database, "notification_events", "fingerprint")) {
+        database.exec("ALTER TABLE notification_events ADD COLUMN fingerprint TEXT");
+      }
+      database.exec("CREATE INDEX IF NOT EXISTS idx_notification_events_user_fingerprint ON notification_events (user_id, fingerprint)");
+    }
+  },
+  {
+    // ST-4741 (report 2.3): daily-cap aggregates (dailyExecutionStats / notionalInLastMinutes)
+    // JSON.parsed every matching proposal blob of the window per call. Persist the side so the
+    // opening/closing split and the SUM become SQL. estimated_notional already exists (see the
+    // guarded ALTER in migrate()); only side is new here. The backfill mirrors the thesis-tag
+    // backfill precedent (json_extract, self-guarding WHERE). Legacy rows keep side NULL and are
+    // handled by the JSON fallback in the readers. Purely additive, idempotent.
+    version: 118,
+    name: "trade_proposals_side_column",
+    up: (database) => {
+      if (!tableExists(database, "trade_proposals")) return;
+      if (!columnExists(database, "trade_proposals", "side")) {
+        database.exec("ALTER TABLE trade_proposals ADD COLUMN side TEXT");
+      }
+      database.exec(
+        "UPDATE trade_proposals SET side = json_extract(proposal, '$.side') WHERE side IS NULL AND json_extract(proposal, '$.side') IS NOT NULL"
+      );
+    }
+  },
+  {
+    // ST-4741 (report 2.4): getRedTeamCriticFailureStats read 30 days of full proposal payloads
+    // per dashboard-snapshot compute and parsed each for redTeamVerdict. Stamp the verdict fields
+    // as columns at insert and aggregate in SQL. The raw model string is stored (readers keep the
+    // canonicalModelId normalization); failureKind is stored verbatim with the same
+    // empty->'unavailable' fallback applied at read. The backfill mirrors migration 118.
+    // json_extract IN (0,1) matches only JSON booleans (a TEXT 'true' never equals 0/1), the same
+    // values the JS reader accepted as `typeof verdict.available === "boolean"`. Purely additive,
+    // idempotent.
+    version: 119,
+    name: "trade_proposals_red_team_columns",
+    up: (database) => {
+      if (!tableExists(database, "trade_proposals")) return;
+      if (!columnExists(database, "trade_proposals", "red_team_available")) {
+        database.exec("ALTER TABLE trade_proposals ADD COLUMN red_team_available INTEGER");
+      }
+      if (!columnExists(database, "trade_proposals", "red_team_failure_kind")) {
+        database.exec("ALTER TABLE trade_proposals ADD COLUMN red_team_failure_kind TEXT");
+      }
+      if (!columnExists(database, "trade_proposals", "red_team_model")) {
+        database.exec("ALTER TABLE trade_proposals ADD COLUMN red_team_model TEXT");
+      }
+      database.exec(
+        `UPDATE trade_proposals SET
+           red_team_available = CASE WHEN json_extract(proposal, '$.redTeamVerdict.available') IN (0, 1)
+             THEN json_extract(proposal, '$.redTeamVerdict.available') ELSE NULL END,
+           red_team_failure_kind = CASE WHEN json_extract(proposal, '$.redTeamVerdict.available') IN (0, 1)
+             THEN json_extract(proposal, '$.redTeamVerdict.failureKind') ELSE NULL END,
+           red_team_model = CASE WHEN json_extract(proposal, '$.redTeamVerdict.available') IN (0, 1)
+             THEN json_extract(proposal, '$.redTeamVerdict.model') ELSE NULL END
+         WHERE json_extract(proposal, '$.redTeamVerdict.available') IN (0, 1)
+           AND (red_team_available IS NULL AND red_team_failure_kind IS NULL AND red_team_model IS NULL)`
+      );
+    }
+  },
+  {
+    // ST-4741 (report 2.8): the stale-running-run sweep liveness check ran
+    // json_extract(payload, '$.runId') = ? per audit row — a full-table JSON scan per candidate
+    // run. Stamp run_id as a real column at audit() write time and index (run_id, created_at) so
+    // the liveness check is an index seek. Rows written before this migration keep run_id NULL;
+    // they are excluded from the sweep's recent-activity check by created_at anyway (the check
+    // only counts activity since the boot floor), and the receipt's lastStep query degrades to
+    // null for at most one pre-migration run. Purely additive, idempotent.
+    version: 120,
+    name: "audit_events_run_id_column",
+    up: (database) => {
+      if (!tableExists(database, "audit_events")) return;
+      if (!columnExists(database, "audit_events", "run_id")) {
+        database.exec("ALTER TABLE audit_events ADD COLUMN run_id TEXT");
+      }
+      database.exec("CREATE INDEX IF NOT EXISTS idx_audit_events_run_created ON audit_events (run_id, created_at)");
+    }
   }
 ];
 
@@ -4344,12 +4432,28 @@ export const AUDIT_CHAIN_TIP_QUERY = `
  * tie the `market_scan_latest` tape to the `market_scan` audit row that announced it.
  * Existing callers ignore the return value; it was `void` before and stays source-compatible.
  */
+/** Run id stamped onto audit_events.run_id at write time (migration 120 / ST-4741): a cheap
+ *  property read off the payload object — never a JSON round trip. Non-object payloads and
+ *  payloads without a string runId stamp NULL, exactly like the pre-column rows. */
+function extractAuditRunId(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const runId = (payload as Record<string, unknown>).runId;
+  return typeof runId === "string" && runId ? runId : null;
+}
+
 export function audit(kind: string, payload: unknown, userId: string = "local", connectedAccountId?: string): string {
   const db = getDb();
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   const payloadJson = JSON.stringify(payload);
   const accountId = connectedAccountId ?? null;
+  // ST-4741 (migration 120): stamp the run id as a real column so the stale-run sweep's
+  // liveness check is an index seek instead of a per-row json_extract scan. The payload object
+  // already carries runId on every run-scoped audit call; extracting it here is a property read,
+  // not a parse. Rows written through the minimal fallback below (test schemas without the chain
+  // columns) keep run_id NULL — acceptable: that fallback only fires in tests that skipped
+  // migrations, and the sweep only counts activity in its own recency window.
+  const auditRunId = extractAuditRunId(payload);
 
   // The chain tip is the newest chained row of this user. The lookup is a single index seek,
   // not a scan: `idx_audit_events_user` carries rowid as the implicit trailing key of the
@@ -4386,9 +4490,9 @@ export function audit(kind: string, payload: unknown, userId: string = "local", 
   try {
     db.prepare(
       `INSERT INTO audit_events
-        (id, user_id, connected_account_id, created_at, kind, payload, chain_hash, prev_chain_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, userId, accountId, createdAt, kind, payloadJson, chainHash, prevHash === "GENESIS" ? null : prevHash);
+        (id, user_id, connected_account_id, created_at, kind, payload, chain_hash, prev_chain_hash, run_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, userId, accountId, createdAt, kind, payloadJson, chainHash, prevHash === "GENESIS" ? null : prevHash, auditRunId);
   } catch {
     // Fallback when chain columns are absent (tests that skipped migrations).
     db.prepare(

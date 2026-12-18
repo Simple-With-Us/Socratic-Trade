@@ -49,7 +49,10 @@ vi.mock("voyageai", () => ({
   })
 }));
 
-vi.mock("../src/lib/notifications", () => ({ sendNotification: mocks.sendNotification }));
+vi.mock("../src/lib/notifications", () => ({
+  sendNotification: mocks.sendNotification,
+  sendNotificationFireAndForget: (...args: Parameters<typeof mocks.sendNotification>) => { void Promise.resolve(mocks.sendNotification(...args)).catch(() => {}); }
+}));
 
 // Real @sentry/nextjs is never installed in the test env; this mock lets captureRagSentryMessage
 // take its normal (non-early-return) path so the rollup gate around it is actually exercised.

@@ -37,7 +37,10 @@ vi.mock("voyageai", () => ({
   })
 }));
 
-vi.mock("../src/lib/notifications", () => ({ sendNotification: vi.fn(async () => ({})) }));
+vi.mock("../src/lib/notifications", () => {
+  const sendNotification = vi.fn(async () => ({}));
+  return { sendNotification, sendNotificationFireAndForget: (...args: Parameters<typeof sendNotification>) => { void sendNotification(...args).catch(() => {}); } };
+});
 
 vi.mock("@sentry/nextjs", () => ({
   captureMessage: vi.fn(),
