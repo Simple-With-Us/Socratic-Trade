@@ -1,5 +1,3 @@
-"use client";
-
 /* ── app/ui/primitives.tsx ────────────────────────────────────────────────
  * The public/marketing renderer's primitive layer — deliberately distinct
  * from the console `con-*` system per the "two renderers, one brand core"

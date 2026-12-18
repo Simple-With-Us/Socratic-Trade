@@ -1,8 +1,8 @@
-## 2026-12-16 [ZC] ST-4741: backend reliability batch (report section 2, items 2.2-2.8)
+## 2026-12-16 [WISE] OpenRouter app attribution and feature tags
 
-**What.**  The 2026-12-16 improvement report's backend findings are landed in lane `zc-4741-backend-reliability`: four additive migrations (117-120) put the repeat-notification fingerprint, the trade side, the red-team verdict fields and the audit run_id into indexed columns (backfill choices documented per migration), the daily/notional caps and the red-team critic stats aggregate in SQL with the old JSON derivation kept as the fallback for pre-backfill rows, every notification inside an account-mutation lease is now fire-and-forget (17 sites in executeProposal, 15 in the autonomous lane; results never fed control flow), the pending-fill-reconcile lane escalates streak failures like its siblings, the reconcile pass skips the byte-identical raw rewrite of stuck fills and reuses its own pending list for escalation, reconcilePlacementError waits 300ms with one adaptive re-listing instead of a flat 1000ms, and the sector cap resolves all position sectors in one IN(...) query.  Rollout: `docs/rollouts/2026-12-16-zc-4741-backend-reliability.md`.
+**What.** The strategy, chat, embeddings, and rerank paths now share one OpenRouter app identity. The existing normalized request feature also labels the exported OpenRouter generation. No request, routing, or classifier settings change.
 
-**Next.**  Coordinator opens the PR; verify CI's full gates (tsc, vitest, build) on the pinned Node 26, then merge and let the deploy run migrations 117-120 at boot.
+**Next.** After review and deploy, verify app attribution and trace metadata on ordinary traffic. Activity rollups by Custom Classifier tag require a separately configured workspace classifier.
 
 ## 2026-12-08 [CLAUDE] Ops runs: a Red Team rejection is counted once
 
@@ -3590,11 +3590,11 @@ Rollout: \`docs/rollouts/2026-09-12-issue-3221-event-loop-stalls.md\`.
 ## 2026-09-12 ANTIGRAVITY — PR #3230 (Issue #3220: Tradier bracket orders & cancellation fixes — MERGED)
 
 Merged PR #3230 to address Issue #3220:
-1.  Emits primary entry order alongside bracket exit legs in \`getEquityOrders\` mapping while stripping the \`tag\` on exit legs to avoid false-positive error matching.
-2.  Flagged \`TradierBrokerGateway\` with \`ordersListIncludesTerminal = true\` to prevent \`uncertain\` order wedging in \`reconcilePlacementError\`.
-3.  Translated Tradier HTTP 200 validation envelopes as terminal errors.
-4.  Audited Alpaca MCP bracket sibling cancellations when REST credentials are not provided.
-5.  Triggered teardown of sibling bracket legs upon manual cancellation.
+1. Emits primary entry order alongside bracket exit legs in \`getEquityOrders\` mapping while stripping the \`tag\` on exit legs to avoid false-positive error matching.
+2. Flagged \`TradierBrokerGateway\` with \`ordersListIncludesTerminal = true\` to prevent \`uncertain\` order wedging in \`reconcilePlacementError\`.
+3. Translated Tradier HTTP 200 validation envelopes as terminal errors.
+4. Audited Alpaca MCP bracket sibling cancellations when REST credentials are not provided.
+5. Triggered teardown of sibling bracket legs upon manual cancellation.
 Rollout: \`docs/rollouts/2026-09-12-issue-3220-tradier-broker-fixes.md\`.
 ## 2026-09-18 CURSOR — Strict Infisical, no `.env.local` files (IN PR — verification deferred to CI `verify` ruleset)
 
@@ -6101,10 +6101,10 @@ Next action: owner updates TestFlight on the phone.  No code blockers.
 
 Four Monet leftovers.  Implementable one done; the rest stay owner-only.
 
-1.  TestFlight invite — OWNER ONLY.  Not uniformly INVITED: John (`jo…comcast.net`) is INSTALLED on all four apps; Jay (`ma…jays.services`) is INSTALLED on Congress.Trade.  Other testers still INVITED.  Did not accept.
-2.  Litestream Coolify rolling + B2 write keys — OWNER ONLY.  Did not flip deploy strategy or mint B2 keys.
-3.  Congress.Trade trial — already 2 weeks in user-facing copy (#1835).  Offer verified 14 days (Infisical `STRIPE_TRIAL_DAYS`, ASC intro `TWO_WEEKS`).  Stale runbook fixed on `grok/ct-trial-copy`.
-4.  ASC listings — EULA only on Socratic Trade; betaAppReviewDetails names/notes empty on CT + both Usage apps.  Documented; did not write ASC.
+1. TestFlight invite — OWNER ONLY.  Not uniformly INVITED: John (`jo…comcast.net`) is INSTALLED on all four apps; Jay (`ma…jays.services`) is INSTALLED on Congress.Trade.  Other testers still INVITED.  Did not accept.
+2. Litestream Coolify rolling + B2 write keys — OWNER ONLY.  Did not flip deploy strategy or mint B2 keys.
+3. Congress.Trade trial — already 2 weeks in user-facing copy (#1835).  Offer verified 14 days (Infisical `STRIPE_TRIAL_DAYS`, ASC intro `TWO_WEEKS`).  Stale runbook fixed on `grok/ct-trial-copy`.
+4. ASC listings — EULA only on Socratic Trade; betaAppReviewDetails names/notes empty on CT + both Usage apps.  Documented; did not write ASC.
 
 Monet merge table all MERGED: #2680 #2681 #2682 #2684 #2685 #2687 #2709 #2712.
 
@@ -6117,7 +6117,7 @@ Owner screenshot: GOOG iOS sheet showed $343.94 / +0.5% / volume / Alphabet, but
 
 Root cause (not a cosmetic dash):
 1. `fetchYahooFinanceQuote` already received `fiftyTwoWeekHigh=404.47` / `fiftyTwoWeekLow=197.46` on chart meta and **dropped them**.  `fastQuoteEnrichment` never mapped them.
-2.  PE/EPS/div/beta are not on the keyless chart.  They come from crumb-authed Yahoo quoteSummary inside the full cascade.  Wave A Yahoo can finish in 1–3s; the cascade then waits for paid/scarce providers; the 6s budget times out and discards the already-fetched fields.
+2. PE/EPS/div/beta are not on the keyless chart.  They come from crumb-authed Yahoo quoteSummary inside the full cascade.  Wave A Yahoo can finish in 1–3s; the cascade then waits for paid/scarce providers; the 6s budget times out and discards the already-fetched fields.
 3. `/api/quote` never read or wrote `symbol_field_latest`, so previously saved fundamentals stayed invisible and a successful open never updated the store.
 4. v7 `/finance/quote` is HTTP 401 without a crumb — not a keyless floor.
 
@@ -6396,10 +6396,10 @@ has been eating ST webhook deploys — verify the deploy lands, retrigger via AP
 
 Owner screenshot 8:06–8:44am CT plus 7d Uptime/Sentry.  Four distinct app bugs, not one outage.
 
-1.  Robinhood MCP option/historicals calls sent extra `symbol`/`symbols` (and legacy `span`) against `additionalProperties:false` schemas — GH #2576 / SOCRATIC-TRADE-K.
-2.  Pinecone upserts 2 bytes over the 40960 metadata cap (SOCRATIC-TRADE-1T).
-3.  OpenRouter embed 429 "engine overloaded" paged as both connection-failed and usage-limit (SOCRATIC-TRADE-1X).
-4.  CT senate scout 503 is a Mac-scout handshake false positive; server `pollSenate` via senate-relay is live.
+1. Robinhood MCP option/historicals calls sent extra `symbol`/`symbols` (and legacy `span`) against `additionalProperties:false` schemas — GH #2576 / SOCRATIC-TRADE-K.
+2. Pinecone upserts 2 bytes over the 40960 metadata cap (SOCRATIC-TRADE-1T).
+3. OpenRouter embed 429 "engine overloaded" paged as both connection-failed and usage-limit (SOCRATIC-TRADE-1X).
+4. CT senate scout 503 is a Mac-scout handshake false positive; server `pollSenate` via senate-relay is live.
 
 ST 503s pair with the keyword "OpenRouter credits low" monitor because that monitor hit the same `/api/health` URL and treated 5xx as down.  Allowed 4xx/5xx on that keyword monitor so only the credits substring pages.
 
@@ -6647,7 +6647,7 @@ freshness for levels 0/1/2/3/9.  Verified on the live container today: it repor
 `state: "unknown"` for ALL FIVE tiers on every health check - zero coverage, while presenting
 itself as a five-tier breakdown.  Two independent causes:
 
-1.  It read local `<statePath>/ltx/<level>/`, but litestream 0.5.12 keeps ONLY level 0 on disk
+1. It read local `<statePath>/ltx/<level>/`, but litestream 0.5.12 keeps ONLY level 0 on disk
    (`/app/data/.app.db-litestream/ltx/` has exactly one entry, `0`).  Levels 1/2/3/9 exist only
    in the B2 replica and could never be observed that way.
 2. `ltx/0` holds 1,078 files; the shared scan returned `null` past a 256-entry bound, so even
@@ -6823,11 +6823,11 @@ Rollout: `docs/rollouts/2026-08-12-order-cancel-command.md`.
 Owner Assets screenshot + follow-up.  Four bugs on one branch
 `grok/ios-watchlist-chip-wrap` (worktree `~/apps/trading-grok-watchlist-chips`):
 
-1.  Watchlist chips wrap mid-ticker — content-sized `WrappingHStack` (#2657).
-2.  Use-account looks dead, then snaps — keep Switching pill until snapshot.
-3.  Tradier Sandbox `$0` P&L — unrealized from positions; realized "—" without fills.
-4.  Admin Portal stuck — loading UI, cookie timeout, same-host subframe allow.
-5.  Alpaca Paper "won't switch" — activate now invalidates the dashboard snapshot cache.
+1. Watchlist chips wrap mid-ticker — content-sized `WrappingHStack` (#2657).
+2. Use-account looks dead, then snaps — keep Switching pill until snapshot.
+3. Tradier Sandbox `$0` P&L — unrealized from positions; realized "—" without fills.
+4. Admin Portal stuck — loading UI, cookie timeout, same-host subframe allow.
+5. Alpaca Paper "won't switch" — activate now invalidates the dashboard snapshot cache.
 
 Rollout: `docs/rollouts/2026-08-12-ios-watchlist-chip-wrap.md`.
 
@@ -7087,7 +7087,7 @@ values, so it should work unless UM's own Infisical has a stale explicit overrid
 
 **Branch `grok/ios-bell-badge-symbol`:** Assets toolbar used nonexistent SF Symbol
 `bell.badge.plus` (console: `No symbol named 'bell.badge.plus' found in system
-symbol set` — blank create-alert icon). Replaced with valid `bell.badge`.  Rest of
+symbol set` — blank create-alert icon). Replaced with valid `bell.badge`. Rest of
 the owner’s console dump (QUIC / `nw_connection_*` / PointerUI / “cannot add
 handler”) is system noise.  Rollout:
 `docs/rollouts/2026-08-10-ios-invalid-sf-symbol-bell-badge.md`.

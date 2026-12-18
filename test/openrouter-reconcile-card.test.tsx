@@ -177,7 +177,8 @@ describe("OpenRouter Reconciliation card", () => {
   it("opens with its title, window choices and Sync Now button", () => {
     const html = renderToStaticMarkup(<OpenRouterReconcile />);
     expect(html).toContain("OpenRouter Reconciliation");
-    for (const label of ["30 Days", "90 Days", "All Time", "Sync Now"]) expect(html).toContain(label);
+    // Compact labels, the same style as the usage page's own window control.
+    for (const label of ["30d", "90d", "All time", "Sync Now"]) expect(html).toContain(label);
     // Before the first answer: loading, and no table.
     expect(html).toContain("Loading…");
     expect(html).not.toContain("<table");

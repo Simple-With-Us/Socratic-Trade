@@ -983,7 +983,7 @@ function DataSourcesCard() {
                         </Chip>
                         {row.advanced && (
                           <Chip tone="muted" title="Advanced">
-                            adv
+                            Advanced
                           </Chip>
                         )}
                       </div>
@@ -1022,7 +1022,7 @@ function DataSourcesCard() {
                           onClick={() => void saveOne(row.id, null)}
                           title="Clear your override; fall back to env/default"
                         >
-                          reset
+                          Reset
                         </Btn>
                       )}
                     </div>

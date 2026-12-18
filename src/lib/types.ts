@@ -1050,9 +1050,11 @@ export interface EquityPosition {
   /**
    * Where `marketValue` came from when the broker does not report it directly. "cost_basis"
    * means no live quote priced the row (Tradier quote failure), so the value is entry price,
-   * not market price, and must not size a dollar exit. Absent = broker-reported/live.
+   * not market price, and must not size a dollar exit. "unknown" means the broker did not
+   * report a usable value at all (e.g. a Kalshi position with no market exposure) — the
+   * number is a placeholder zero, not a price, and must not size anything. Absent = broker-reported/live.
    */
-  marketValueSource?: "quote" | "cost_basis";
+  marketValueSource?: "quote" | "cost_basis" | "unknown";
   sector?: string;
   industry?: string;
 }

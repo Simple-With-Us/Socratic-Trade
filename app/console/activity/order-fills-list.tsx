@@ -32,11 +32,20 @@ export function OrderFillsList({ fills }: { fills: FillEvent[] }) {
     () => [...fills].sort((a, b) => new Date(b.filledAt).getTime() - new Date(a.filledAt).getTime()).slice(0, 100),
     [fills]
   );
+  // The cap used to be silent: a desk with more than 100 fills looked complete
+  // while everything older was dropped. One honest line, like the phone app's
+  // truncation sentence (report 2026-12-16 §5).
+  const capped = fills.length > sorted.length;
   return (
     <div className="flex flex-col gap-4">
       <p className="text-[length:var(--con-fs-sm)] leading-relaxed text-[color:var(--con-muted)]">
         Most recent executions.
       </p>
+      {capped && (
+        <p className="text-[length:var(--con-fs-xs)] leading-relaxed text-[color:var(--con-faint)]">
+          Showing the newest 100 of {fills.length} executions — older fills stay in the broker&apos;s history.
+        </p>
+      )}
     <DayGroups
       items={sorted}
       timestamp={(f) => f.filledAt}
