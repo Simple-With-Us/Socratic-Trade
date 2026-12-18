@@ -98,7 +98,11 @@ describe("robinhood historicals → consent pool", () => {
     const { fetchDailyOHLC, clearHistoryCache } = await import("../src/lib/history");
     clearHistoryCache();
 
-    const now = Date.now();
+    // Pin the clock to just after the 2026-06-19 ET close: the canned RH bars end that
+    // session, and the in-memory pool hit is only served for a session-fresh series
+    // (mirrors JUNE_FIXTURE_NOW in test/history.test.ts). Date.now() would make the
+    // June fixtures stale, so the pooled read would re-walk the cascade by design.
+    const now = Date.UTC(2026, 5, 19, 21, 0, 0);
     const barsA = await fetchDailyOHLC("AAAA", now, "u_a");
     expect(barsA?.map((bar) => bar.close)).toEqual([111.11, 222.22]);
     expect(mcpCalls()).toBe(1); // user A fetched RH bars

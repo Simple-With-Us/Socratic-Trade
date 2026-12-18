@@ -1,3 +1,9 @@
+## 2026-12-17 [GB-PUBLISHER] Peer EOD price cascade stale fallthrough
+
+**What.** `fetchDailyOHLC` no longer stops at the first live provider with ≥2 bars when that series lags the latest completed session; it keeps cascading (e.g. to Yahoo) and avoids pinning stale tails in memory until the next market close. Congress.Trade `GET /api/market/prices/{symbol}` should see fewer persistent 502 stale responses on ADR/OTC tickers when Yahoo has current closes.
+
+**Next.** Merge PR; GB-PUBLISHER handles fleet closeout. Rollout: `docs/rollouts/2026-12-17-gb-publisher-peer-eod-stale-cascade.md`.
+
 ## 2026-12-16 [WISE] OpenRouter app attribution and feature tags
 
 **What.** The strategy, chat, embeddings, and rerank paths now share one OpenRouter app identity. The existing normalized request feature also labels the exported OpenRouter generation. No request, routing, or classifier settings change.

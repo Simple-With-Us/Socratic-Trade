@@ -53,6 +53,8 @@ import { apiKeyFingerprint, twelveDataBodyHold } from "./data-providers";
 import { fetchHistoryCacheEod, upsertHistoryCacheEod } from "./history-cache";
 import { bestEffortSqliteWrite, isPeerReadUsageLabel, peerReadSqliteRetry } from "./sqlite-peer-read";
 const DEFAULT_TTL_MS = 30 * 60_000; // daily bars only move intraday on the last candle
+/** In-memory retention when a live provider returned ≥2 bars but not the latest completed session. */
+export const STALE_SERIES_MEMORY_CACHE_MS = 5 * 60_000;
 const cache = new Map<string, { expiresAt: number; bars: OHLCBar[] }>();
 const KEYED_HISTORY_SERVICES = ["massive", "roic", "marketstack", "tiingo", "twelvedata"] as const;
 /** Massive free aggregates stop at about two years. Longer requests skip that tier. */
@@ -262,6 +264,29 @@ export function isBarSeriesFresh(bars: OHLCBar[] | null, now: number = Date.now(
   return lastBarDay >= latestExpected;
 }
 
+function newestCompletedBarDay(bars: OHLCBar[]): string | undefined {
+  return toBusinessDay(bars[bars.length - 1]?.time);
+}
+
+/** Whether `next` reaches a strictly later session than `prev`. */
+function preferNewerBarSeries(next: OHLCBar[], prev: OHLCBar[]): boolean {
+  const nextDay = newestCompletedBarDay(next);
+  const prevDay = newestCompletedBarDay(prev);
+  if (!nextDay) return false;
+  if (!prevDay) return !!nextDay;
+  return nextDay > prevDay;
+}
+
+function historyMemoryCacheHit(
+  hit: { expiresAt: number; bars: OHLCBar[] } | undefined,
+  now: number
+): hit is { expiresAt: number; bars: OHLCBar[] } {
+  if (!hit || hit.expiresAt <= now) return false;
+  // A stale tail must not pin until the next market close — every caller should re-walk the
+  // cascade so a later tier (e.g. Yahoo on ADR/OTC symbols) can top up a short broker lag.
+  return isBarSeriesFresh(hit.bars, now);
+}
+
 /**
  * Merges historical bars with incoming fresh bars by date YYYY-MM-DD, sorting ascending.
  */
@@ -390,13 +415,13 @@ export async function fetchDailyOHLC(
   const consented = hasDataPoolConsent(userId ?? "local");
   if (!opts?.bypassMemoryCache) {
     const privateHit = cache.get(privateCacheKey);
-    if (privateHit && privateHit.expiresAt > now) return privateHit.bars;
+    if (historyMemoryCacheHit(privateHit, now)) return privateHit.bars;
     if (consented) {
       const poolHit = cache.get(poolCacheKey);
-      if (poolHit && poolHit.expiresAt > now) return poolHit.bars;
+      if (historyMemoryCacheHit(poolHit, now)) return poolHit.bars;
     }
     const sharedHit = cache.get(sharedCacheKey);
-    if (sharedHit && sharedHit.expiresAt > now) return sharedHit.bars;
+    if (historyMemoryCacheHit(sharedHit, now)) return sharedHit.bars;
   }
 
   // 1. Evaluate local SQLite history cache. Rows are permanent. A fresh series
@@ -554,7 +579,11 @@ export async function fetchDailyOHLC(
     }
     persistEodBarsToCache(symbol, finalBars);
     const cacheKey = source.scope === "private" ? privateCacheKey : source.scope === "pool" ? poolCacheKey : sharedCacheKey;
-    cache.set(cacheKey, { expiresAt: expiresAtRespectingMarketClose(new Date(now), historyTtlMs()), bars: finalBars });
+    const fresh = isBarSeriesFresh(finalBars, now);
+    const expiresAt = fresh
+      ? expiresAtRespectingMarketClose(new Date(now), historyTtlMs())
+      : now + STALE_SERIES_MEMORY_CACHE_MS;
+    cache.set(cacheKey, { expiresAt, bars: finalBars });
     if (source.scope === "shared") emitHistoryDemandFilled(symbol, now, peerRead);
     // Persist permanently (no row TTL) so a later deep request can serve history
     // without re-downloading bars that already reach startDate.
@@ -568,6 +597,8 @@ export async function fetchDailyOHLC(
   // (Cluster B H2): hold the first short series as a candidate and keep
   // cascading. It is returned only when no tier covers the requested start.
   let deepShortCandidate: { source: LiveSource; bars: OHLCBar[] } | undefined;
+  /** Live ≥2-bar series that lag the latest completed session — keep cascading for a fresher tier. */
+  let staleLiveCandidate: { source: LiveSource; bars: OHLCBar[] } | undefined;
   let sawConfirmedEmpty = false;
   let lastProviderError: HistoryProviderError | undefined;
   for (const source of sources) {
@@ -601,10 +632,17 @@ export async function fetchDailyOHLC(
         }
         continue;
       }
-      return acceptLiveBars(source, liveBars);
+      if (isBarSeriesFresh(liveBars, now)) {
+        return acceptLiveBars(source, liveBars);
+      }
+      if (staleLiveCandidate === undefined || preferNewerBarSeries(liveBars, staleLiveCandidate.bars)) {
+        staleLiveCandidate = { source, bars: liveBars };
+      }
+      continue;
     }
   }
   if (deepShortCandidate) return acceptLiveBars(deepShortCandidate.source, deepShortCandidate.bars);
+  if (staleLiveCandidate) return acceptLiveBars(staleLiveCandidate.source, staleLiveCandidate.bars);
 
   // Fallback if active providers hit errors or expired keys: audit warning and return the stale base
   // (local cache and/or stale import).  This is not a success: the peer reader must be able to tell
@@ -1346,6 +1384,16 @@ function numOrUndef(value: unknown): number | undefined {
 
 export function clearHistoryCache(): void {
   cache.clear();
+}
+
+/** @internal — test seam for shared-scope in-process cache expiry. */
+export function historySharedMemoryCacheExpiresAtForTests(
+  rawSymbol: string,
+  lookbackDays: number = DEFAULT_LOOKBACK_DAYS
+): number | undefined {
+  const symbol = normalizeSymbol(rawSymbol);
+  if (!symbol) return undefined;
+  return cache.get(historyCacheKey(symbol, undefined, "shared", lookbackDays))?.expiresAt;
 }
 
 /**
