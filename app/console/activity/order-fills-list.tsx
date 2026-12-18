@@ -6,6 +6,7 @@ import { realityForMode } from "../lib/derive";
 import { fmtMoney, fmtQty } from "../lib/format";
 import { feedStatusLabel } from "../lib/labels";
 import { Ago, Chip } from "../ui/primitives";
+import { fillMarketHoursTitle, SessionChip, tradeDateWeekdayLabel } from "../lib/session-labels";
 import { SymbolButton } from "../ui/symbol-drilldown";
 import { DayGroups } from "./day-groups";
 import { activityStatusTone } from "./status-tone";
@@ -66,6 +67,19 @@ export function OrderFillsList({ fills }: { fills: FillEvent[] }) {
             <Chip tone={r.tone} title={r.clarification}>
               {r.word}
             </Chip>
+            {/* Placement-time session of the order this fill came from, plus the broker
+                TRADE DATE when the fill executed inside the overnight session (the 21:00 ET
+                SIP rollover keys the evening leg to the NEXT ET calendar day) — the group
+                header above stays Central by owner ruling; this sub-label is the ET fact. */}
+            <SessionChip marketHours={f.marketHours} title={fillMarketHoursTitle(f.marketHours)} />
+            {tradeDateWeekdayLabel(f.tradeDateEt) && (
+              <span
+                className="text-[length:var(--con-fs-xs)] font-medium text-[color:var(--con-faint)]"
+                title={`Broker trade date ${f.tradeDateEt} (ET).  Fills executed in the overnight session book to the session's trade date, not the calendar day they printed.`}
+              >
+                Trade date {tradeDateWeekdayLabel(f.tradeDateEt)}
+              </span>
+            )}
             {f.status !== "filled" && (
               <Chip
                 tone={activityStatusTone(f.status)}

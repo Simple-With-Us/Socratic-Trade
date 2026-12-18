@@ -526,7 +526,7 @@ private struct FillDetailCard: View {
                     HStack {
                         StatusPill(fill.side.uppercased(), color: sideColor)
                         Spacer()
-                        Text(AppFormat.dateTime(fill.filledAt))
+                        Text(AppFormat.dateTimeCentral(fill.filledAt))
                             .font(.appCaption)
                             .foregroundStyle(.secondary)
                     }
@@ -535,6 +535,12 @@ private struct FillDetailCard: View {
                     LabeledContent("Notional", value: AppFormat.money(fill.notional))
                     if !fill.status.isEmpty {
                         LabeledContent("Status", value: fill.status.capitalized)
+                    }
+                    // Broker trade date: overnight-session fills book to the session's trade
+                    // date (the NEXT ET calendar day on the 21:00-24:00 leg), which differs
+                    // from the printed timestamp's calendar day.  Absent on day-session fills.
+                    if let tradeDate = AppFormat.tradeDateLabel(fill.tradeDateEt) {
+                        LabeledContent("Trade date", value: tradeDate)
                     }
                 }
             }

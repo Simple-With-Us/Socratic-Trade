@@ -1114,6 +1114,14 @@ export interface EquityOrder {
   /** Broker-reported time-in-force, raw (Alpaca "day"/"gtc"/"ioc"/…, Robinhood "gfd"/"gtc") —
    *  wider than our order-INPUT `TimeInForce` union, so it stays a string here. */
   timeInForce?: string;
+  /**
+   * The session this order may execute in, as the BROKER reports it (Alpaca's `extended_hours`
+   * order flag, Tradier's `pre`/`post` duration) — the placement-time `EquityOrderInput`
+   * `marketHours` echoed back on the broker's own row.  Absent when the broker gives no
+   * extended-hours signal (Robinhood) or the mapper could not read one: display surfaces show
+   * no chip rather than inventing a value.
+   */
+  marketHours?: MarketHours;
   createdAt: string;
   updatedAt?: string;
   placedAgent?: string;
@@ -3436,6 +3444,20 @@ export interface FillEvent {
   mae?: number;
   /** Max Favorable Excursion (%) persisted on this fill row by the post-mortem path; undefined until then. */
   mfe?: number;
+  /**
+   * The placement-time session of the order this fill came from (`TradeProposal.marketHours`),
+   * attached at snapshot build time from the fill's linked proposal.  Absent when no proposal
+   * is linked (protective stops, external orders) or the linked proposal predates the field.
+   */
+  marketHours?: MarketHours;
+  /**
+   * The broker TRADE DATE for a fill executed inside the overnight session (ET calendar date,
+   * YYYY-MM-DD, per the 23/5 rollover documented in src/lib/market-hours.ts / NYSEMarketSession.swift:
+   * the 21:00–24:00 ET leg keys to the NEXT calendar day, the 00:00–04:00 leg to the same day).
+   * Derived from `filledAt` at snapshot build time; undefined for fills outside the overnight
+   * window, where the trade date is simply the fill's own ET calendar day.
+   */
+  tradeDateEt?: string;
   filledAt: string;
 }
 

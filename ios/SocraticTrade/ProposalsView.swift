@@ -736,6 +736,12 @@ private struct ProposalCard: View {
                 presentedSymbol = PresentedSymbol(symbol: proposal.proposal.symbol)
             }
             StatusPill(proposal.proposal.side.uppercased(), color: sideColor)
+            // Time-in-force as placed, the same uppercase word the web orders table and
+            // approval card show; absent on payloads that omit it.
+            if let tif = proposal.proposal.timeInForce?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !tif.isEmpty {
+                StatusPill(tif.uppercased(), color: AppPalette.accent)
+            }
             Spacer()
             Text(AppFormat.money(proposal.estimatedNotional))
                 .font(.appHeadline)

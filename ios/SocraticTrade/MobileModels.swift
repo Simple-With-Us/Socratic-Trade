@@ -682,6 +682,10 @@ struct EquityOrder: Decodable, Identifiable {
     let limitPrice: Double?
     let stopPrice: Double?
     let timeInForce: String?
+    /// Placement-time session the broker reported on the order row (server
+    /// `EquityOrder.marketHours`: Alpaca's `extended_hours` flag, Tradier's `pre`/`post`
+    /// duration).  Absent on brokers without a signal (Robinhood) — render no chip.
+    let marketHours: String?
     let createdAt: String?
     let updatedAt: String?
 
@@ -1081,6 +1085,13 @@ struct FillEvent: Decodable, Identifiable, Equatable {
     let notional: Double
     let status: String
     let filledAt: String
+    /// Placement-time session of the order this fill came from (server attaches it from the
+    /// linked proposal at snapshot build; absent on stops/external orders — no chip).
+    let marketHours: String?
+    /// Broker TRADE DATE for a fill executed inside the overnight session (ET calendar date,
+    /// YYYY-MM-DD; the 21:00-24:00 ET leg keys to the NEXT day, 00:00-04:00 to the same day).
+    /// Absent outside the overnight window — render no trade-date line.
+    let tradeDateEt: String?
 
     /// True for buy/cover (long-side coloring), case-insensitive.
     var isLongSide: Bool { side.isLongOrderSide }

@@ -483,29 +483,32 @@ private struct SchedulerActivityCard: View {
     @Environment(MobileStore.self) private var store
     let snapshot: MobileSnapshot
 
-    private var runState: RunStateWord { store.deriveRunState(for: snapshot) }
-
     var body: some View {
-        AppCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("Scheduler")
-                        .font(.appHeadline)
-                    Spacer()
-                    StatusPill(
-                        runState.rawValue,
-                        color: runState.pillColor,
-                        systemImage: "timer"
+        // The run-state word classifies the wall clock — re-evaluate on the shared 30s
+        // tick so it never rests stale between snapshots.
+        MarketClock30s { now in
+            let tickedRunState = store.deriveRunState(for: snapshot, at: now)
+            AppCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("Scheduler")
+                            .font(.appHeadline)
+                        Spacer()
+                        StatusPill(
+                            tickedRunState.rawValue,
+                            color: tickedRunState.pillColor,
+                            systemImage: "timer"
+                        )
+                    }
+                    LabeledContent("Last Run", value: AppFormat.lastRun(snapshot.scheduler.lastRunAt))
+                    LabeledContent(
+                        "Next Run",
+                        value: AppFormat.nextRun(
+                            snapshot.scheduler.nextRunAt,
+                            autonomyActive: snapshot.policy.systemState == "active"
+                        )
                     )
                 }
-                LabeledContent("Last Run", value: AppFormat.lastRun(snapshot.scheduler.lastRunAt))
-                LabeledContent(
-                    "Next Run",
-                    value: AppFormat.nextRun(
-                        snapshot.scheduler.nextRunAt,
-                        autonomyActive: snapshot.policy.systemState == "active"
-                    )
-                )
             }
         }
     }
@@ -625,9 +628,14 @@ private struct FillActivityRow: View {
                     VStack(alignment: .trailing, spacing: 4) {
                         Text(AppFormat.money(fill.notional))
                             .font(.appTitle3.weight(.semibold))
-                        Text(AppFormat.dateTime(fill.filledAt))
+                        Text(AppFormat.dateTimeCentral(fill.filledAt))
                             .font(.appFootnote)
                             .foregroundStyle(.secondary)
+                        if let tradeDate = AppFormat.tradeDateLabel(fill.tradeDateEt) {
+                            Text("Trade date \(tradeDate)")
+                                .font(.appCaption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Image(systemName: "chevron.right")
                         .font(.appCaption.weight(.semibold))
@@ -715,7 +723,7 @@ private struct AuditLogRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
-                    Text(AppFormat.dateTime(item.updatedAt))
+                    Text(AppFormat.dateTimeCentral(item.updatedAt))
                         .font(.appFootnote)
                         .foregroundStyle(.secondary)
                     if let account = item.accountLabel, !account.isEmpty {

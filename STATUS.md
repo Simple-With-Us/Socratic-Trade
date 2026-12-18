@@ -1,14 +1,8 @@
-## 2026-12-17 [GB-PUBLISHER] Peer EOD price cascade stale fallthrough
+## 2026-12-16 [ZC] zc-4741: session and trade-date labels land end to end (server, web, iOS)
 
-**What.** `fetchDailyOHLC` no longer stops at the first live provider with ≥2 bars when that series lags the latest completed session; it keeps cascading (e.g. to Yahoo) and avoids pinning stale tails in memory until the next market close. Congress.Trade `GET /api/market/prices/{symbol}` should see fewer persistent 502 stale responses on ADR/OTC tickers when Yahoo has current closes.
+**What.  ** The session-labeling cluster of the Dec 16 improvement report is implemented in lane `zc-4741-session-trade-date` (branch `zc/4741-session-trade-date`, based on main `e7f292ad8`), one coherent slice.  The snapshot now carries what placement already knew: `mapAlpacaOrder` reads Alpaca's `extended_hours` flag and `mapTradierOrder` Tradier's pre/post duration into `EquityOrder.marketHours`; fill rows gain `marketHours` (from the linked proposal) and `tradeDateEt` (the broker trade date for overnight-window fills, derived from `filledAt` under the 23/5 rollover in `src/lib/market-hours.ts`, applied to `performance.fills` in `src/lib/dashboard.ts` via the new pure `src/lib/fill-session-fields.ts`).  The web console renders an Overnight/Regular session chip beside the TIF chip on orders rows, on the approval card, and on fill receipts with a "Trade date Tue" ET sub-label; `StateChip`/`RunStateButton` evaluate the market window on the shared 30s `useNow` clock; the FreshnessStrip prints session words instead of the raw enum.  iOS decodes the new fields (absent-tolerant), renders TIF + session pills and a policy x broker eligibility line on order rows, a TIF pill on proposal cards, Central-time fill receipts with a Trade date line, Central-calendar audit day grouping, and a shared `MarketClock30s` `TimelineView(.periodic(by: 30))` over the seven frozen session/run-state sites.  A two-sided contract fixture pins the wire shape: `test/snapshot-session-fields.test.ts` builds rows with the real mappers and pins `ios/SocraticTradeTests/Fixtures/order-fill-session-contract.json`, which the new `ios/SocraticTradeTests/SessionTradeDateContractTests.swift` decodes with the real Swift types.  Tests: 11 new vitest cases; Swift tests run on hosted `ios-build` (no local Swift build in this lane).  tsc/eslint clean; ~260 targeted vitest cases across 16 suites pass.  Rollout: `docs/rollouts/2026-12-16-zc-4741-session-trade-date.md`.
 
-**Next.** Merge PR; GB-PUBLISHER handles fleet closeout. Rollout: `docs/rollouts/2026-12-17-gb-publisher-peer-eod-stale-cascade.md`.
-
-## 2026-12-16 [WISE] OpenRouter app attribution and feature tags
-
-**What.** The strategy, chat, embeddings, and rerank paths now share one OpenRouter app identity. The existing normalized request feature also labels the exported OpenRouter generation. No request, routing, or classifier settings change.
-
-**Next.** After review and deploy, verify app attribution and trace metadata on ordinary traffic. Activity rollups by Custom Classifier tag require a separately configured workspace classifier.
+**Next.  ** The branch is pushed without a PR per the lane brief; a follow-up lane opens the PR (compact header) and drives `verify` plus hosted `ios-build` to green, then merges  -  merge auto-deploys.  First Swift compilation of these views happens in that iOS build.
 
 ## 2026-12-08 [CLAUDE] Ops runs: a Red Team rejection is counted once
 
