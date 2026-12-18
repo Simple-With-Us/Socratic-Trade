@@ -570,12 +570,13 @@ describe("enrichment cache consent gate", () => {
     expect(rows[0].ok).toBe(1);
   });
 
-  it("Tiingo budgets a scan to its hourly cap (3 requests/symbol) regardless of scan size", async () => {
+  it("Tiingo budgets a scan to its hourly cap (2 requests/symbol with the default news drop) regardless of scan size", async () => {
     const { TiingoEnrichmentProvider, clearEnrichmentCache, __resetTwelveDataWindowForTests } = await import("../src/lib/data-providers");
     clearEnrichmentCache();
     __resetTwelveDataWindowForTests();
     const prev = process.env.PROVIDER_QUOTA_TIINGO_PER_HOUR;
-    // 6 requests/hour ÷ 3 calls/symbol = 2 symbols may be queried this scan, whatever the scan size.
+    // 6 requests/hour ÷ 2 calls/symbol (news dropped by default since report item 4) = 3 symbols
+    // may be queried this scan, whatever the scan size.
     process.env.PROVIDER_QUOTA_TIINGO_PER_HOUR = "6";
 
     const queriedTickers = new Set<string>();
@@ -587,15 +588,15 @@ describe("enrichment cache consent gate", () => {
         return new Response(JSON.stringify([{ tngoLast: 100, prevClose: 99, volume: 1000 }]));
       }
       if (u.includes("/tiingo/daily/")) return new Response(JSON.stringify({ name: "Test Co" }));
-      return new Response(JSON.stringify([])); // news
+      return new Response(JSON.stringify([])); // news (never fetched with the default drop)
     });
 
     const symbols = Array.from({ length: 10 }, (_, i) => `TSYM${i}`);
     const provider = new TiingoEnrichmentProvider(`env-key-${randomUUID()}`, "env");
     const res = await provider.enrich(symbols);
 
-    // Only 2 symbols (6 requests) hit the network; the hourly cap held despite 10 candidates.
-    expect(queriedTickers.size).toBe(2);
+    // Only 3 symbols (6 requests) hit the network; the hourly cap held despite 10 candidates.
+    expect(queriedTickers.size).toBe(3);
     expect(queriedTickers.has("tsym0")).toBe(true); // best-first: the top-ranked symbols get the budget
     // Every candidate is still represented — queried ones enriched, deferred ones best-effort {}.
     for (const s of symbols) expect(res[s]).toBeDefined();
@@ -680,9 +681,11 @@ describe("enrichment cache consent gate", () => {
     expect(withoutNews.AAA?.headlines).toBeUndefined();
     expect(newsCalls).toBe(0);
 
-    // Scan 2 with news ENABLED must NOT be served the cached no-news row — it re-queries and gets headlines.
+    // Scan 2 with news ENABLED (explicit TIINGO_DROP_NEWS=off — the flag keeps its opt-out
+    // semantics; UNSET now also means dropped since report item 4) must NOT be served the cached
+    // no-news row — it re-queries under the other namespace and gets headlines.
     __resetTwelveDataWindowForTests();
-    delete process.env.TIINGO_DROP_NEWS;
+    process.env.TIINGO_DROP_NEWS = "off";
     const withNews = await new TiingoEnrichmentProvider(key, "env").enrich(["AAA"]);
     expect(newsCalls).toBe(1);                       // the news endpoint WAS hit (not a stale cache hit)
     expect(withNews.AAA?.headlines).toEqual(["Big news for AAA"]);
@@ -1040,10 +1043,22 @@ describe("Finnhub /calendar/earnings — daysToEarnings fallback (2026-08-02)", 
 
     it("parses symbol -> earliest report date from a real sample response", async () => {
       const { parseFinnhubEarningsCalendar } = await import("../src/lib/data-providers");
-      const bySymbol = parseFinnhubEarningsCalendar(REAL_SAMPLE);
+      const bySymbol = parseFinnhubEarningsCalendar(REAL_SAMPLE, Date.parse("2020-01-15T12:00:00Z"));
       // AAPL appears twice (two historical quarters) — keeps the EARLIEST reportDate.
       expect(bySymbol.size).toBe(1);
-      expect(bySymbol.get("AAPL")).toBe(Date.parse("2019-10-30T00:00:00Z"));
+      const entry = bySymbol.get("AAPL");
+      expect(entry?.next.reportDateMs).toBe(Date.parse("2019-10-30T00:00:00Z"));
+      // Fetched-but-dropped recovery (report item 2): the row's estimate/actual values survive.
+      expect(entry?.next.epsActual).toBe(3.03);
+      expect(entry?.next.epsEstimate).toBeCloseTo(2.8393, 4);
+      expect(entry?.next.revenueActual).toBe(64040000000);
+      expect(entry?.next.revenueEstimate).toBe(63032500000);
+      expect(entry?.next.quarter).toBe(4);
+      expect(entry?.next.year).toBe(2019);
+      // With now = 2020-01-15: the 2019-10-30 row is completed, the 2020-01-28 row is upcoming.
+      expect(entry?.upcoming?.reportDateMs).toBe(Date.parse("2020-01-28T00:00:00Z"));
+      expect(entry?.upcoming?.epsEstimate).toBeCloseTo(4.5474, 4);
+      expect(entry?.lastCompleted?.reportDateMs).toBe(Date.parse("2019-10-30T00:00:00Z"));
     });
 
     it("keeps the EARLIEST date when a symbol appears more than once, regardless of row order", async () => {
@@ -1054,7 +1069,39 @@ describe("Finnhub /calendar/earnings — daysToEarnings fallback (2026-08-02)", 
           { symbol: "MSFT", date: "2026-08-05" }
         ]
       });
-      expect(bySymbol.get("MSFT")).toBe(Date.parse("2026-08-05T00:00:00Z"));
+      expect(bySymbol.get("MSFT")?.next.reportDateMs).toBe(Date.parse("2026-08-05T00:00:00Z"));
+    });
+
+    it("separates the UPCOMING row from the earliest row when the window spans a completed report AND the next scheduled one (the estimate source)", async () => {
+      const { parseFinnhubEarningsCalendar } = await import("../src/lib/data-providers");
+      // The common real-world case: reported 2 weeks ago, next report in 2 weeks. `next` stays
+      // the earliest (completed) date exactly as daysToEarnings has always used; `upcoming` holds
+      // the future row whose estimate is "this Q".
+      const now = Date.parse("2026-08-10T12:00:00Z");
+      const bySymbol = parseFinnhubEarningsCalendar(
+        {
+          earningsCalendar: [
+            { symbol: "NVDA", date: "2026-08-28", epsEstimate: 1.2, revenueEstimate: 46000000000, quarter: 2, year: 2026 },
+            { symbol: "NVDA", date: "2026-07-29", epsActual: 1.04, epsEstimate: 0.96, revenueActual: 46700000000, quarter: 1, year: 2026 }
+          ]
+        },
+        now
+      );
+      const entry = bySymbol.get("NVDA");
+      expect(entry?.next.reportDateMs).toBe(Date.parse("2026-07-29T00:00:00Z"));
+      expect(entry?.upcoming?.reportDateMs).toBe(Date.parse("2026-08-28T00:00:00Z"));
+      expect(entry?.upcoming?.epsEstimate).toBe(1.2);
+      expect(entry?.lastCompleted?.epsActual).toBe(1.04);
+      expect(entry?.lastCompleted?.epsEstimate).toBe(0.96);
+    });
+
+    it("never sets lastCompleted without an epsActual (a surprise is never fabricated from a partial row)", async () => {
+      const { parseFinnhubEarningsCalendar } = await import("../src/lib/data-providers");
+      const bySymbol = parseFinnhubEarningsCalendar(
+        { earningsCalendar: [{ symbol: "TSLA", date: "2026-08-01", epsEstimate: 0.7 }] },
+        Date.parse("2026-08-10T12:00:00Z")
+      );
+      expect(bySymbol.get("TSLA")?.lastCompleted).toBeUndefined();
     });
 
     it("returns an empty map (never throws, never guesses) for malformed/unexpected shapes", async () => {
@@ -1127,6 +1174,79 @@ describe("Finnhub /calendar/earnings — daysToEarnings fallback (2026-08-02)", 
       expect(res.AAPL?.daysToEarnings).toBe(3);
       expect(res.MSFT?.daysToEarnings).toBe(9);
       expect(calendarCalls).toBe(1); // ONE market-wide pull, not one per symbol
+    });
+
+    it("surfaces epsEstimateThisQ / revenueEstimateThisQ / epsSurpriseLastQ from the SAME calendar pull (fetched-but-dropped recovery, report item 2)", async () => {
+      const { FinnhubEnrichmentProvider, clearEnrichmentCache } = await import("../src/lib/data-providers");
+      clearEnrichmentCache();
+
+      const upcomingDate = utcDateString(14);
+      // Finnhub's window is [now, now+30d], so the only COMPLETED row it can return is one dated
+      // TODAY that already carries an actual (same-day AM report) — exactly what the "completed"
+      // row convention treats as done (isCompletedEarningsRow).
+      const completedDate = utcDateString(0);
+      let calendarCalls = 0;
+      vi.stubGlobal("fetch", async (url: string) => {
+        const u = String(url);
+        if (u.includes("/calendar/earnings")) {
+          calendarCalls++;
+          return new Response(JSON.stringify({
+            earningsCalendar: [
+              { symbol: "NVDA", date: upcomingDate, epsEstimate: 1.2, revenueEstimate: 46000000000, quarter: 3, year: 2026 },
+              { symbol: "NVDA", date: completedDate, epsActual: 1.04, epsEstimate: 0.8, revenueActual: 46700000000, quarter: 2, year: 2026 }
+            ]
+          }));
+        }
+        return new Response(JSON.stringify({}));
+      });
+
+      const provider = new FinnhubEnrichmentProvider("test-key");
+      const res = await provider.enrich(["NVDA"]);
+      // Zero marginal requests: same ONE calendar call fills daysToEarnings AND the recovered fields.
+      expect(calendarCalls).toBe(1);
+      // daysToEarnings still rides the EARLIEST row (today's completed report → 0 days), the same
+      // semantics the parser has always had — only the ESTIMATE comes from the upcoming row.
+      expect(res.NVDA?.daysToEarnings).toBe(0);
+      // Estimates come from the UPCOMING row (a completed row's estimate is last quarter's).
+      expect(res.NVDA?.epsEstimateThisQ).toBe(1.2);
+      expect(res.NVDA?.revenueEstimateThisQ).toBe(46000000000);
+      // Surprise = (actual − estimate) / |estimate| × 100 = (1.04 − 0.8) / 0.8 × 100 = 30 (%), 1dp.
+      expect(res.NVDA?.epsSurpriseLastQ).toBe(30);
+    });
+
+    it("fills the recovered estimate fields from the warm shared calendar cache with ZERO extra calls, even when daysToEarnings is already covered", async () => {
+      const { FinnhubEnrichmentProvider, clearEnrichmentCache } = await import("../src/lib/data-providers");
+      clearEnrichmentCache();
+
+      const upcomingDate = utcDateString(10);
+      let calendarCalls = 0;
+      vi.stubGlobal("fetch", async (url: string) => {
+        const u = String(url);
+        if (u.includes("/calendar/earnings")) {
+          calendarCalls++;
+          return new Response(JSON.stringify({
+            earningsCalendar: [
+              { symbol: "NVDA", date: upcomingDate, epsEstimate: 1.2 },
+              { symbol: "MSFT", date: utcDateString(21), epsEstimate: 3.4 }
+            ]
+          }));
+        }
+        return new Response(JSON.stringify({}));
+      });
+
+      const provider = new FinnhubEnrichmentProvider("test-key");
+      // First call pulls the market-wide calendar once (NVDA's daysToEarnings gap triggers it).
+      await provider.enrich(["NVDA"]);
+      expect(calendarCalls).toBe(1);
+
+      // Second call: MSFT's daysToEarnings is covered upstream, so NO calendar fetch happens —
+      // yet MSFT's forward estimate still surfaces from the still-warm shared cache (report
+      // item 2's whole point: recovered data at zero marginal requests).
+      const context: EnrichmentContext = { coveredFields: { MSFT: new Set(["daysToEarnings"]) } };
+      const res = await provider.enrich(["MSFT"], context);
+      expect(calendarCalls).toBe(1);
+      expect(res.MSFT?.daysToEarnings).toBeUndefined(); // Finnhub added nothing — hint source owns it
+      expect(res.MSFT?.epsEstimateThisQ).toBe(3.4);
     });
 
     it("skips the calendar fetch entirely when the coveredFields hint already marks daysToEarnings covered", async () => {
@@ -1218,6 +1338,73 @@ describe("Finnhub /calendar/earnings — daysToEarnings fallback (2026-08-02)", 
       const res = await provider.enrich(["AAPL"]);
       expect(res.AAPL?.daysToEarnings).toBeUndefined();
     });
+  });
+});
+
+describe("Finnhub /quote coverage skip (improvement report item 9, Dec 2026)", () => {
+  /** UTC calendar-date string exactly `daysFromToday` days from "now"'s UTC midnight. */
+  function utcDateString(daysFromToday: number): string {
+    const truncatedToday = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+    return new Date(truncatedToday + daysFromToday * 86_400_000).toISOString().slice(0, 10);
+  }
+
+  beforeEach(async () => {
+    const { clearEnrichmentCache } = await import("../src/lib/data-providers");
+    clearEnrichmentCache();
+  });
+
+  function fetchStub(recordedUrls: string[], opts?: { quotePrice?: number }) {
+    return vi.stubGlobal("fetch", async (url: string) => {
+      const u = String(url);
+      recordedUrls.push(u);
+      if (u.includes("/quote?symbol=")) {
+        return new Response(JSON.stringify({ c: opts?.quotePrice ?? 222.5, pc: 220, o: 221, h: 224, l: 219 }));
+      }
+      if (u.includes("profile2")) return new Response(JSON.stringify({ name: "Apple Inc." }));
+      if (u.includes("/calendar/earnings")) {
+        return new Response(JSON.stringify({ earningsCalendar: [{ symbol: "AAPL", date: utcDateString(30) }] }));
+      }
+      return new Response(JSON.stringify({}));
+    });
+  }
+
+  it("skips the per-symbol /quote sub-call when coveredFields shows price already filled this run (4 calls instead of 5)", async () => {
+    const { FinnhubEnrichmentProvider } = await import("../src/lib/data-providers");
+    const urls: string[] = [];
+    fetchStub(urls);
+    const provider = new FinnhubEnrichmentProvider("test-key");
+    const context: EnrichmentContext = {
+      coveredFields: { AAPL: new Set(["price", "volume", "daysToEarnings"]) }
+    };
+    const res = await provider.enrich(["AAPL"], context);
+    expect(urls.some((u) => u.includes("/quote?symbol="))).toBe(false);
+    // The other sub-calls still ran and the row still populates.
+    expect(res.AAPL?.companyName).toBe("Apple Inc.");
+    expect(res.AAPL?.price).toBeUndefined(); // Finnhub added nothing — the hint source owns price
+  });
+
+  it("still fetches /quote when no coverage hint exists (skip self-disables)", async () => {
+    const { FinnhubEnrichmentProvider } = await import("../src/lib/data-providers");
+    const urls: string[] = [];
+    fetchStub(urls, { quotePrice: 222.5 });
+    const provider = new FinnhubEnrichmentProvider("test-key");
+    const res = await provider.enrich(["AAPL"]);
+    expect(urls.filter((u) => u.includes("/quote?symbol="))).toHaveLength(1);
+    expect(res.AAPL?.price).toBeCloseTo(222.5, 2);
+  });
+
+  it("also skips the /quote-only warm-cache refetch when price is covered (both paths)", async () => {
+    const { FinnhubEnrichmentProvider } = await import("../src/lib/data-providers");
+    const urls: string[] = [];
+    fetchStub(urls);
+    const provider = new FinnhubEnrichmentProvider("test-key");
+    const context: EnrichmentContext = { coveredFields: { AAPL: new Set(["price", "daysToEarnings"]) } };
+    // First call: main loop runs (fundamentals row cached), /quote skipped.
+    await provider.enrich(["AAPL"], context);
+    // Second call: fundamentals row is a cache HIT with no quote row — the quoteMisses path
+    // would historically fire /quote; with price covered it must stay skipped.
+    await provider.enrich(["AAPL"], context);
+    expect(urls.filter((u) => u.includes("/quote?symbol="))).toHaveLength(0);
   });
 });
 
@@ -1336,10 +1523,10 @@ describe("Alpha Vantage Warning Detection", () => {
   });
 
   describe("suppliesFields", () => {
-    it("declares exactly the fields it can supply (sentiment/headlines/daysToEarnings)", async () => {
+    it("declares exactly the fields it can supply (sentiment/headlines/daysToEarnings + the recovered forward EPS estimate)", async () => {
       const { AlphaVantageEnrichmentProvider } = await import("../src/lib/data-providers");
       const provider = new AlphaVantageEnrichmentProvider("test-key");
-      expect(provider.suppliesFields).toEqual(["sentiment", "headlines", "daysToEarnings"]);
+      expect(provider.suppliesFields).toEqual(["sentiment", "headlines", "daysToEarnings", "epsEstimateThisQ"]);
     });
   });
 
@@ -1354,16 +1541,25 @@ describe("Alpha Vantage Warning Detection", () => {
       "ADEA,ADEIA INCORPORATED,2026-08-03,2026-06-30,0.22,USD,post-market\n" +
       "BCC,\"BOISE CASCADE, L.L.C.\",2026-08-03,2026-06-30,1.23,USD,post-market\n";
 
-    it("parses symbol -> reportDate from a real market-wide CSV pull, handling a quoted comma in a company name", async () => {
+    it("parses symbol -> reportDate (+ the recovered `estimate` column) from a real market-wide CSV pull, handling a quoted comma in a company name", async () => {
       const { parseAlphaVantageEarningsCalendar } = await import("../src/lib/data-providers");
-      const bySymbol = parseAlphaVantageEarningsCalendar(REAL_CSV_SAMPLE);
+      // now = 2026-08-01: all three rows are upcoming, so `upcoming` == `next` and the estimate
+      // survives (report item 2: AV's calendar `estimate` column is the one free forward-EPS source).
+      const bySymbol = parseAlphaVantageEarningsCalendar(REAL_CSV_SAMPLE, Date.parse("2026-08-01T12:00:00Z"));
       expect(bySymbol.size).toBe(3);
-      expect(bySymbol.get("ABTC")).toBe(Date.parse("2026-08-03T00:00:00Z"));
-      expect(bySymbol.get("ADEA")).toBe(Date.parse("2026-08-03T00:00:00Z"));
+      expect(bySymbol.get("ABTC")?.next.reportDateMs).toBe(Date.parse("2026-08-03T00:00:00Z"));
+      expect(bySymbol.get("ADEA")?.next.reportDateMs).toBe(Date.parse("2026-08-03T00:00:00Z"));
       // BCC's row survives the embedded comma inside its quoted company name — if the parser
       // naively split on every comma, this row's columns would misalign and reportDate would
       // parse as garbage (or the row would be dropped) instead of landing on the correct date.
-      expect(bySymbol.get("BCC")).toBe(Date.parse("2026-08-03T00:00:00Z"));
+      expect(bySymbol.get("BCC")?.next.reportDateMs).toBe(Date.parse("2026-08-03T00:00:00Z"));
+      // The recovered estimate column (previously dropped on the floor):
+      expect(bySymbol.get("ADEA")?.upcoming?.epsEstimate).toBeCloseTo(0.22, 4);
+      expect(bySymbol.get("BCC")?.upcoming?.epsEstimate).toBeCloseTo(1.23, 4);
+      // ABTC's empty estimate cell stays undefined — never fabricated.
+      expect(bySymbol.get("ABTC")?.upcoming?.epsEstimate).toBeUndefined();
+      // AV's CSV carries no actuals — no surprise is ever produced from it.
+      expect(bySymbol.get("BCC")?.lastCompleted).toBeUndefined();
     });
 
     it("keeps the EARLIEST reportDate when a symbol appears more than once", async () => {
@@ -1372,8 +1568,21 @@ describe("Alpha Vantage Warning Detection", () => {
         "symbol,name,reportDate,fiscalDateEnding,estimate,currency,timeOfTheDay\n" +
         "AAPL,APPLE INC,2026-11-01,2026-09-30,1.50,USD,post-market\n" +
         "AAPL,APPLE INC,2026-08-05,2026-06-30,1.40,USD,post-market\n";
-      const bySymbol = parseAlphaVantageEarningsCalendar(csv);
-      expect(bySymbol.get("AAPL")).toBe(Date.parse("2026-08-05T00:00:00Z"));
+      const bySymbol = parseAlphaVantageEarningsCalendar(csv, Date.parse("2026-08-01T12:00:00Z"));
+      expect(bySymbol.get("AAPL")?.next.reportDateMs).toBe(Date.parse("2026-08-05T00:00:00Z"));
+    });
+
+    it("separates the UPCOMING row when the horizon spans a completed report AND the next scheduled one", async () => {
+      const { parseAlphaVantageEarningsCalendar } = await import("../src/lib/data-providers");
+      const csv =
+        "symbol,name,reportDate,fiscalDateEnding,estimate,currency,timeOfTheDay\n" +
+        "AAPL,APPLE INC,2026-08-28,2026-06-30,1.50,USD,post-market\n" +
+        "AAPL,APPLE INC,2026-07-29,2026-03-31,1.40,USD,post-market\n";
+      const bySymbol = parseAlphaVantageEarningsCalendar(csv, Date.parse("2026-08-10T12:00:00Z"));
+      expect(bySymbol.get("AAPL")?.next.reportDateMs).toBe(Date.parse("2026-07-29T00:00:00Z"));
+      // The estimate comes from the still-upcoming row, not the completed one:
+      expect(bySymbol.get("AAPL")?.upcoming?.reportDateMs).toBe(Date.parse("2026-08-28T00:00:00Z"));
+      expect(bySymbol.get("AAPL")?.upcoming?.epsEstimate).toBeCloseTo(1.50, 4);
     });
 
     it("returns an empty map (never throws) for a header-only CSV", async () => {
@@ -1513,6 +1722,68 @@ describe("Alpha Vantage Warning Detection", () => {
       // NEWS_SENTIMENT's own fields still came through — one field's failure doesn't blank the rest.
       expect(res.AAPL?.sentiment).toBeDefined();
       expect(res.AAPL?.headlines).toEqual(["AAPL headline"]);
+    });
+
+    it("surfaces epsEstimateThisQ from the SAME calendar pull's `estimate` column (fetched-but-dropped recovery, report item 2)", async () => {
+      const { AlphaVantageEnrichmentProvider, clearEnrichmentCache } = await import("../src/lib/data-providers");
+      clearEnrichmentCache();
+
+      const upcomingDate = utcDateString(9);
+      let calendarCalls = 0;
+      let sentimentCalls = 0;
+      vi.stubGlobal("fetch", async (url: string) => {
+        const u = String(url);
+        if (u.includes("function=EARNINGS_CALENDAR")) {
+          calendarCalls++;
+          return new Response(
+            "symbol,name,reportDate,fiscalDateEnding,estimate,currency,timeOfTheDay\n" +
+              `AAPL,APPLE INC,${upcomingDate},2026-06-30,1.50,USD,post-market\n`
+          );
+        }
+        sentimentCalls++;
+        return new Response(JSON.stringify({ feed: [] })); // valid, empty NEWS_SENTIMENT feed
+      });
+
+      const provider = new AlphaVantageEnrichmentProvider("test-key");
+      const res = await provider.enrich(["AAPL"]);
+      expect(calendarCalls).toBe(1); // ONE market-wide pull fills daysToEarnings AND the estimate
+      expect(res.AAPL?.daysToEarnings).toBe(9);
+      expect(res.AAPL?.epsEstimateThisQ).toBeCloseTo(1.50, 4);
+      // AV's CSV has no revenue/actuals — those recovered fields never come from AV.
+      expect(res.AAPL?.revenueEstimateThisQ).toBeUndefined();
+      expect(res.AAPL?.epsSurpriseLastQ).toBeUndefined();
+      expect(sentimentCalls).toBe(1); // the per-symbol NEWS_SENTIMENT call still ran (no hint)
+    });
+
+    it("calendar-only mode (report item 5): skips the per-symbol NEWS_SENTIMENT call when coveredFields shows sentiment+headlines covered, while the calendar still fills daysToEarnings", async () => {
+      const { AlphaVantageEnrichmentProvider, clearEnrichmentCache } = await import("../src/lib/data-providers");
+      clearEnrichmentCache();
+
+      const upcomingDate = utcDateString(6);
+      let calendarCalls = 0;
+      let sentimentCalls = 0;
+      vi.stubGlobal("fetch", async (url: string) => {
+        const u = String(url);
+        if (u.includes("function=EARNINGS_CALENDAR")) {
+          calendarCalls++;
+          return new Response(
+            "symbol,name,reportDate,fiscalDateEnding,estimate,currency,timeOfTheDay\n" +
+              `AAPL,APPLE INC,${upcomingDate},2026-06-30,1.50,USD,post-market\n`
+          );
+        }
+        sentimentCalls++;
+        throw new Error("NEWS_SENTIMENT must not be called — Alpaca news already covered sentiment/headlines");
+      });
+
+      const provider = new AlphaVantageEnrichmentProvider("test-key");
+      const context: EnrichmentContext = {
+        coveredFields: { AAPL: new Set(["sentiment", "headlines"]) }
+      };
+      const res = await provider.enrich(["AAPL"], context);
+      expect(sentimentCalls).toBe(0); // the 25/day budget is not spent on covered sentiment
+      expect(calendarCalls).toBe(1); // ...but the market-wide calendar still fills the gap
+      expect(res.AAPL?.daysToEarnings).toBe(6);
+      expect(res.AAPL?.epsEstimateThisQ).toBeCloseTo(1.50, 4);
     });
   });
 
@@ -2655,7 +2926,7 @@ describe("freshness-tier ordering — real-time Alpaca wins price-family fields"
 // AV supplies ONLY NEWS_SENTIMENT; when Alpaca news is configured it already covers that field,
 // so registering AV too would just burn its 25/day free cap for nothing (see the registration
 // site comment in getEnrichmentProvider).
-describe("Alpha Vantage deregistration when Alpaca news is configured", () => {
+describe("Alpha Vantage registration (calendar-only mode when Alpaca news is configured, report item 5)", () => {
   const originalAlphaVantageKey = process.env.ALPHAVANTAGE_API_KEY;
   const originalAlpacaKey = process.env.ALPACA_PAPER_API_KEY;
   const originalAlpacaSecret = process.env.ALPACA_PAPER_SECRET_KEY;
@@ -2680,7 +2951,7 @@ describe("Alpha Vantage deregistration when Alpaca news is configured", () => {
     expect(provider.name.split("+")).toContain("alpha-vantage");
   });
 
-  it("does not register alpha-vantage when Alpaca news is configured", () => {
+  it("ALSO registers alpha-vantage when Alpaca news is configured (calendar-only mode — the old gate forfeited the market-wide EARNINGS_CALENDAR with the whole 25/day budget)", () => {
     process.env.ALPACA_PAPER_API_KEY = "alpaca-key";
     // AlpacaNewsEnrichmentProvider only requires the API key (secret is optional) — mirror that
     // availability check here so this test doesn't accidentally depend on a stricter condition.
@@ -2688,7 +2959,11 @@ describe("Alpha Vantage deregistration when Alpaca news is configured", () => {
     const provider = getEnrichmentProvider();
     const order = provider.name.split("+");
     expect(order).toContain("alpaca-news");
-    expect(order).not.toContain("alpha-vantage");
+    // Dec 2026 cascade pass (report item 5): AV stays registered beside Alpaca news; its enrich()
+    // skips the per-symbol NEWS_SENTIMENT call for sentiment-covered symbols (coveredFields
+    // gate), so it costs at most its ONE market-wide calendar call/day.
+    expect(order).toContain("alpha-vantage");
+    expect(order.indexOf("alpha-vantage")).toBeGreaterThan(order.indexOf("alpaca-news"));
   });
 });
 

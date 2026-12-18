@@ -45,6 +45,9 @@ const HARD_DEFAULTS: Record<string, { perMin?: number; minIntervalMs?: number; c
   // low-concurrency requests succeed — gentle pacing, not parallel bursts.
   "yahoo-finance": { minIntervalMs: 400, concurrency: 2 },
   // Public Nasdaq.com JSON endpoints (no key) — gentle pacing to avoid 429 bursts.
+  // nasdaq-quote is ONE HTTP call per symbol since the Dec 2026 pruning (report item 3): the
+  // /summary and institutional-holdings sub-calls were removed — they duplicated Yahoo modules
+  // in the same wave and cost ~1,500 extra keyless calls per full scan.
   "nasdaq-quote": { minIntervalMs: 250, concurrency: 2 },
   "nasdaq-delayed-screener": { minIntervalMs: 250, concurrency: 2 },
   "congress-nasdaq-screener": { minIntervalMs: 250, concurrency: 2 },
@@ -319,10 +322,13 @@ const MONTH = 30 * DAY;
 // ~5/min + its 25/day key-pool exhaustion) are handled by the PACER above (minIntervalMs spacing) — it
 // covers EVERY symbol over time and is itself scan-size-agnostic, so they are deliberately NOT quota'd
 // here (a quota would needlessly drop coverage). Providers absent here are unlimited. A symbol may cost
-// >1 request (tiingo up to 3) — callers pass the request count, not the symbol count.
+// >1 request (tiingo up to 3 with news enabled, its default-dropped news call making the usual
+// cost 2) — callers pass the request count, not the symbol count.
 const RATE_QUOTAS: Record<string, RateWindow[]> = {
   twelvedata: [{ maxRequests: 8, windowMs: MINUTE }, { maxRequests: 800, windowMs: DAY }], // 1 credit/symbol
-  tiingo: [{ maxRequests: 50, windowMs: HOUR }, { maxRequests: 1000, windowMs: DAY }],     // up to 3 req/symbol
+  // iex + daily per symbol (2); the /tiingo/news third call 403s on the free key and is dropped
+  // by default since Dec 2026 (TIINGO_DROP_NEWS=off restores it — then 3 req/symbol).
+  tiingo: [{ maxRequests: 50, windowMs: HOUR }, { maxRequests: 1000, windowMs: DAY }],     // 2 req/symbol (3 with news)
   // Kept only for the dormant fmp-transcripts rights/budget machinery, which never opens a
   // socket to FMP (retired-direct-vendors blocks the host).  PROVIDER_QUOTA_FMP_PER_DAY can add a
   // day window via the generic env path in resolveProviderQuota.
