@@ -17,9 +17,6 @@
 //     (`kind = ? [AND user_id = ?] AND created_at` window), which only idx_audit_events_kind_created
 //     / idx_audit_events_kind_user_created can serve, then matched on json_extract(payload,
 //     '$.runId').  strategy_runs is read per user (idx_strategy_runs_user_started); llm_usage per
-ntError(row.kind, row.at, row.payload); AND created_at` window), which only idx_audit_events_kind_created
-//     / idx_audit_events_kind_user_created can serve, then matched on json_extract(payload,
-//     '$.runId').  strategy_runs is read per user (idx_strategy_runs_user_started); llm_usage per
 //     user and time window (idx_llm_usage_user) with the run_id filter on top (idx_llm_usage_run
 //     when the lane migration created it).  The llm-errors reads examine at most 20,000 rows in
 //     all: each statement's LIMIT bounds the rows it examines, and the budget is shared so a
