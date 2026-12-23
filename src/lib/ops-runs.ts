@@ -14,12 +14,10 @@
 //   - THIN SQL readers.  The production SQLite file is 16-24 GB and better-sqlite3 blocks the
 //     trading process's event loop, so every read is an index-served range with a row cap and says
 //     when it was cut (`truncated`).  Audit rows are read ONE KIND AT A TIME
-//     (`kind = ? [AND user_id = ?    if (!row.payload) continue;
-    // ST-4715: an approval-time Red re-review failure recorded after the run finished is a
-    // later, separate failure, not one of the run's own errors, so it never becomes the
-    // run's first error (the event still shows on the run timeline and the proposal).
-    if (row.kind === REREVIEW_KIND && run.finished_at && row.at > run.finished_at) continue;
-    const facts = auditEventError(row.kind, row.at, row.payload); AND created_at` window), which only idx_audit_events_kind_created
+//     (`kind = ? [AND user_id = ?] AND created_at` window), which only idx_audit_events_kind_created
+//     / idx_audit_events_kind_user_created can serve, then matched on json_extract(payload,
+//     '$.runId').  strategy_runs is read per user (idx_strategy_runs_user_started); llm_usage per
+ntError(row.kind, row.at, row.payload); AND created_at` window), which only idx_audit_events_kind_created
 //     / idx_audit_events_kind_user_created can serve, then matched on json_extract(payload,
 //     '$.runId').  strategy_runs is read per user (idx_strategy_runs_user_started); llm_usage per
 //     user and time window (idx_llm_usage_user) with the run_id filter on top (idx_llm_usage_run
