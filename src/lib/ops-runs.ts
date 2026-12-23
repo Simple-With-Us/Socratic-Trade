@@ -1140,7 +1140,11 @@ export function summarizeRunLlm(
       reviews: approve + approveAtHalf + reject + unavailable,
       verdicts: { approve, approveAtHalf, reject, unavailable },
       failovers: ofKind("red_team_llm_failover").length,
-      selfReviewSkips: ofKind("red_team_self_review_skipped").length,
+      selfReviewSkips: ofKind("red_team_self_review_skipped")    // ST-4715: an approval-time Red re-review failure recorded after the run finished is a
+    // later, separate failure, not one of the run's own errors, so it never becomes the
+    // run's first error (the event still shows on the run timeline and the proposal).
+    if (row.kind === REREVIEW_KIND && run.finished_at && row.at > run.finished_at) continue;
+.length,
       models: redModels.slice(0, OPS_ARRAY_CAP),
       ...(redServedFrom.chosen + redServedFrom.namedFallback > 0 ? { servedFrom: redServedFrom } : {})
     },
