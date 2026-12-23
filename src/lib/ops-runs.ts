@@ -1660,7 +1660,11 @@ function summarizeRunRow(
 ): OpsRunSummary {
   const startMs = Date.parse(run.started_at);
   const finishMs = run.finished_at ? Date.parse(run.finished_at) : Number.NaN;
-  const errors = collectRunErrors(run, audits, usage);
+  // ST-4715: a post-run approval-time Red re-review failure is a later, separate failure,
+  // so it is kept out of firstError; it still appears in the run detail's full error list.
+  const finishedAt = run.finished_at;
+  const firstErrorAudits = finishedAt ? audits.filter((row) => !(row.kind === REREVIEW_KIND && row.at > finishedAt)) : audits;
+  const errors = collectRunErrors(run, firstErrorAudits, usage);
   const first = errors[0];
   return {
     id: run.id,

@@ -60,6 +60,7 @@ const RUN5 = randomUUID();
 const RUN6 = randomUUID();
 const RUN7 = randomUUID();
 const RUN8 = randomUUID();
+const RUN9 = randomUUID();
 
 function auditAt(at: string, kind: string, payload: Record<string, unknown>, userId = USER_A, accountId: string | undefined = ACCOUNT_A): void {
   vi.setSystemTime(new Date(at));
@@ -304,6 +305,10 @@ beforeAll(async () => {
     status: "rejected_by_red_team",
     proposal: { symbol: "NVDA", side: "sell", tradeThesisTag: "momentum", rationale: "x".repeat(400_100) }
   });
+
+  // ── run9: an approval-time Red re-review failure recorded after the run finished (ST-4715) ──
+  insertRun({ id: RUN9, userId: USER_A, accountId: ACCOUNT_A, startedAt: "2026-11-26T18:00:00.000Z", finishedAt: "2026-11-26T18:05:00.000Z", status: "completed", summary: "clean run, later re-review failure" });
+  auditAt("2026-11-26T18:30:00.000Z", "red_team_rereview_after_broker_minimum", { runId: RUN9, symbol: "ABBV", side: "buy", available: false, timedOut: true, ownerApprovalReason: "Red re-review timed out at approval." });
 
   vi.setSystemTime(new Date(NOW));
   process.env.OPS_DIAGNOSTIC_TOKEN = TOKEN;
@@ -590,6 +595,15 @@ describe("GET /api/ops/runs: detail", () => {
     expect(body.run.proposals).toMatchObject({ total: 1, rejectedByRed: 1, other: 0 });
     // Its verdict object could not be read, so the reject comes from the stored status.
     expect(body.run.llm.red).toMatchObject({ reviews: 1, verdicts: { reject: 1 } });
+  });
+
+  it("keeps a post-run Red re-review failure out of the run's first error (ST-4715)", async () => {
+    const { body } = await get(`?runId=${RUN9}`);
+    expect(body.run.firstError).toBeNull();
+    // The failure is not hidden: the detail error list still carries it (ST-4692 read side).
+    expect(body.errors).toHaveLength(1);
+    expect(body.errors[0]).toMatchObject({ kind: "red_team_rereview_after_broker_minimum" });
+    expect((body.timeline as Array<{ kind: string }>).map((e) => e.kind)).toContain("red_team_rereview_after_broker_minimum");
   });
 
   it("answers an unknown run with 404", async () => {
