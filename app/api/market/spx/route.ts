@@ -15,7 +15,7 @@ export const dynamic = "force-dynamic";
 // for congress.trade (App A) cache-aside reads. Served as SPY daily bars (the benchmark convention the
 // consumer already uses). Auth: the same APP_B_INGEST_TOKEN bearer secret as
 // /api/admin/securities/import (middleware passes bearer requests through; verified strictly here).
-// No SPY bars is 200 { closes: [] }.  A stale SPY tail is 502 { ok: false, error: "stale" },
+// No SPY bars is 200 { closes: [] }.  A stale SPY tail is 409 { ok: false, error: "stale" } (409 avoids Cloudflare 502 body replacement),
 // because App A only falls back on non-200.  Closes are DESCENDING by date
 // (closes[0] = latest close). See src/lib/market-read.ts.
 export async function GET(req: Request) {
@@ -36,7 +36,7 @@ export async function GET(req: Request) {
     case "ok":
       return NextResponse.json({ closes: read.closes });
     case "stale":
-      return NextResponse.json({ ok: false, error: "stale" }, { status: 502 });
+      return NextResponse.json({ ok: false, error: "stale" }, { status: 409 });
     default: {
       const _exhaustive: never = read;
       return _exhaustive;

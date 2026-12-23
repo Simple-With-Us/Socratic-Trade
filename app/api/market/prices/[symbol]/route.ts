@@ -16,8 +16,9 @@ export const dynamic = "force-dynamic";
 // secret as /api/admin/securities/import (middleware passes bearer requests through unauthenticated;
 // verified strictly here, constant-time). An unknown symbol or a confirmed empty range is 200
 // { ticker, closes: [] }.  A short-lag stale tail (newest close behind the latest completed
-// session by <= TERMINAL_SERIES_AGE_DAYS in src/lib/market-read.ts) is 502
-// { ok: false, error: "stale" }.  A terminal series (delisted/acquired/halted; newest close
+// session by <= TERMINAL_SERIES_AGE_DAYS in src/lib/market-read.ts) is 409
+// { ok: false, error: "stale" } (409 instead of 502 so Cloudflare does not replace the JSON body
+// with plain-text "error code: 502").  A terminal series (delisted/acquired/halted; newest close
 // more than that threshold behind the latest session) is 200 with the closes in range and
 // currentPrice/currentPriceDate from the newest bar — App A computes staleness itself from
 // the price date and no next provider has newer bars.  App A treats 200-empty as "this source
@@ -42,7 +43,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ symbol: 
     case "ok":
       return NextResponse.json(read.series);
     case "stale":
-      return NextResponse.json({ ok: false, error: "stale" }, { status: 502 });
+      return NextResponse.json({ ok: false, error: "stale" }, { status: 409 });
     default: {
       const _exhaustive: never = read;
       return _exhaustive;

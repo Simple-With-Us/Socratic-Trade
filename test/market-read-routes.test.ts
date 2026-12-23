@@ -176,7 +176,7 @@ describe("fetchPriceSeries", () => {
     });
   });
 
-  it("marks a stale tail so the route can return 502 instead of an empty 200", async () => {
+  it("marks a stale tail so the route can return 409 instead of an empty 200", async () => {
     // Now is 2026-07-31 after the close, so the newest close (2026-07-30) is one
     // session behind the latest completed session — a short lag within the
     // terminal-series threshold, so it stays stale rather than terminal.
@@ -294,9 +294,9 @@ describe("GET /api/market/prices/[symbol]", () => {
     });
   });
 
-  it("502 when the newest close is behind the latest session", async () => {
+  it("409 when the newest close is behind the latest session", async () => {
     // One session behind the latest completed session — a short lag within the
-    // terminal-series threshold, so it still 502s for provider fallback.
+    // terminal-series threshold, so it still 409s for provider fallback.
     const latest = latestCompletedTradingSessionEtKey(Date.now());
     const newest = priorIsoDay(latest);
     const prior = priorIsoDay(newest);
@@ -305,7 +305,7 @@ describe("GET /api/market/prices/[symbol]", () => {
       authedRequest(`http://localhost/api/market/prices/AAPL?from=${prior}&to=${latest}`, TEST_TOKEN),
       ctx
     );
-    expect(res.status).toBe(502);
+    expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ ok: false, error: "stale" });
   });
 
@@ -313,7 +313,7 @@ describe("GET /api/market/prices/[symbol]", () => {
     const latest = latestCompletedTradingSessionEtKey(Date.now());
     const last = isoDaysBefore(latest, 365);
     const prior = isoDaysBefore(latest, 366);
-    // Control: a one-session lag at the same clock still 502s, so the stale gate
+    // Control: a one-session lag at the same clock still 409s, so the stale gate
     // is live and the 200 below comes from the terminal exemption.
     const lagNewest = priorIsoDay(latest);
     mockFetchDailyOHLC.mockResolvedValueOnce([bar(priorIsoDay(lagNewest), 10), bar(lagNewest, 11)]);
@@ -321,7 +321,7 @@ describe("GET /api/market/prices/[symbol]", () => {
       authedRequest(`http://localhost/api/market/prices/AAPL?from=${prior}&to=${latest}`, TEST_TOKEN),
       ctx
     );
-    expect(controlRes.status).toBe(502);
+    expect(controlRes.status).toBe(409);
     mockFetchDailyOHLC.mockResolvedValue([bar(prior, 10), bar(last, 11)]);
     const res = await pricesRoute(
       authedRequest(`http://localhost/api/market/prices/PXD?from=${prior}&to=${latest}`, TEST_TOKEN),
@@ -394,10 +394,10 @@ describe("GET /api/market/spx", () => {
     });
   });
 
-  it("502 when SPY ends before the latest session", async () => {
+  it("409 when SPY ends before the latest session", async () => {
     mockFetchDailyOHLC.mockResolvedValue([bar("2020-01-02", 1), bar("2020-01-03", 2)]);
     const res = await spxRoute(authedRequest(url, TEST_TOKEN));
-    expect(res.status).toBe(502);
+    expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ ok: false, error: "stale" });
   });
 
