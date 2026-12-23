@@ -597,11 +597,12 @@ describe("GET /api/ops/runs: detail", () => {
     expect(body.run.llm.red).toMatchObject({ reviews: 1, verdicts: { reject: 1 } });
   });
 
-  it("keeps a post-run Red re-review failure out of the run's errors (ST-4715)", async () => {
+  it("keeps a post-run Red re-review failure out of the run's first error (ST-4715)", async () => {
     const { body } = await get(`?runId=${RUN9}`);
     expect(body.run.firstError).toBeNull();
-    expect(body.errors).toEqual([]);
-    // The event itself is not hidden: it stays on the run timeline.
+    // The failure is not hidden: the detail error list still carries it (ST-4692 read side).
+    expect(body.errors).toHaveLength(1);
+    expect(body.errors[0]).toMatchObject({ kind: "red_team_rereview_after_broker_minimum" });
     expect((body.timeline as Array<{ kind: string }>).map((e) => e.kind)).toContain("red_team_rereview_after_broker_minimum");
   });
 
