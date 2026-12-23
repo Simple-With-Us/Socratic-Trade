@@ -12,15 +12,7 @@ const RUN9 = randomUUID();tabase.
  *         half, approved MSFT (held for a human) and rejected TSLA (audit only).  Two decoys: a
  *         run1 receipt 2.5 hours after the finish (outside its window) and a row under USER B that
  *         names run1's id (another user's data).
- *   run2  user A  it("keeps a post-run Red re-review failure out of the run's errors (ST-4715)", async () => {
-    const { body } = await get(`?runId=${RUN9}`);
-    expect(body.run.firstError).toBeNull();
-    expect(body.errors).toEqual([]);
-    // The event itself is not hidden: it stays on the run timeline.
-    expect((body.timeline as Array<{ kind: string }>).map((e) => e.kind)).toContain("red_team_rereview_after_broker_minimum");
-  });
-
-  it("answers an unknown run with 404", async () => {, failed 16:00-16:03, origin manual.  Red was unavailable (soft timeout), NVDA held
+ *   run2 () => {, failed 16:00-16:03, origin manual.  Red was unavailable (soft timeout), NVDA held
  *         for a human, the run summary is an HTML broker page with a fake key.
  *   run3  user A, completed 17:00-17:02.  Green failed over on a timeout; the abandoned attempt
  *         replied late at 17:12 and was metered ($0.05).
