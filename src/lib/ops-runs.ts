@@ -1169,6 +1169,10 @@ export function collectRunErrors(
   const errors: OpsRunError[] = [];
   for (const row of audits) {
     if (!row.payload) continue;
+    // ST-4715: an approval-time Red re-review failure recorded after the run finished is a
+    // later, separate failure, not one of the run's own errors, so it never becomes the
+    // run's first error (the event still shows on the run timeline and the proposal).
+    if (row.kind === REREVIEW_KIND && run.finished_at && row.at > run.finished_at) continue;
     const facts = auditEventError(row.kind, row.at, row.payload);
     if (!facts) continue;
     errors.push({ at: facts.at, source: "audit", kind: facts.kind, seat: facts.seat, model: facts.model, httpStatus: facts.httpStatus, message: facts.message });
