@@ -4,11 +4,7 @@ const RUN9 = randomUUID();tabase.
  *
  * Seeded runs (all times UTC, "now" = 2026-11-30 18:00):
  *   run1  user A, completed 15:00-15:04.  Green failed over (HTTP 402 with a provider detail that
- *         carries a fake key) from gpt-5.5 to mistral-large; Red failed over   // ── run9: an approval-time Red re-review failure recorded after the run finished (ST-4715) ──
-  insertRun({ id: RUN9, userId: USER_A, accountId: ACCOUNT_A, startedAt: "2026-11-26T18:00:00.000Z", finishedAt: "2026-11-26T18:05:00.000Z", status: "completed", summary: "clean run, later re-review failure" });
-  auditAt("2026-11-26T18:30:00.000Z", "red_team_rereview_after_broker_minimum", { runId: RUN9, symbol: "ABBV", side: "buy", available: false, timedOut: true, ownerApprovalReason: "Red re-review timed out at approval." });
-
-  vi.setSystemTime(new Date(NOW));once, approved AAPL at
+ *         carries a fake key) from gpt-5.5 to mistral-large; Red failed over e(NOW));once, approved AAPL at
  *         half, approved MSFT (held for a human) and rejected TSLA (audit only).  Two decoys: a
  *         run1 receipt 2.5 hours after the finish (outside its window) and a row under USER B that
  *         names run1's id (another user's data).
