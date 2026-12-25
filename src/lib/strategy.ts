@@ -6225,6 +6225,12 @@ interface ProposeTradesResult {
    *  that made no Green call). */
   greenSeatSelection?: SeatModelSelection;
   /**
+   * ST-4692 (Dec 23, 2026): what the Green step actually produced. A valid EMPTY proposal list
+   * (a hold) and no usable result at all (an unparseable reply, or one with no proposals list)
+   * are different, and the run's terminal status says which one it was.
+   */
+  greenOutcome?: "proposals" | "empty" | "no_valid_result";
+  /**
    * R7 — evidence context for the single Red Team review: the same structured candidate evidence
    * + macro/portfolio/scorecard context the Bull prompt carried, so the reviewer can fact-check
    * the strategist's claims. Threaded by the caller into every debateProposal call this run.

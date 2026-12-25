@@ -39,6 +39,10 @@ export interface LastRunPresentation {
   failed: boolean;
   /** Pre-decision skip — non-success, warn tone (not green "completed"). */
   skipped: boolean;
+  /** The run kept no proposal and the evidence it read was degraded or stale. */
+  degraded: boolean;
+  /** The run produced no usable strategy result at all. */
+  noResult: boolean;
   /** Chip / inline status word, e.g. "Skipped — LLM budget". */
   statusLabel: string;
   /** Full persisted summary for the `title` tooltip; undefined when the run recorded none. */
@@ -51,6 +55,11 @@ export function describeLastRun(run: Pick<StrategyRunRow, "status" | "summary">)
   const summary = run.summary?.trim() || undefined;
   const failed = run.status === "failed";
   const skipped = isStrategyRunSkipStatus(run.status);
+  // ST-4692: a run that kept no proposal is not a green "completed". A clean
+  // hold stays positive; a hold on degraded evidence is a warning; a run with
+  // no usable result reads as a failure of the step, not a success.
+  const degraded = run.status === "no_proposals_degraded";
+  const noResult = run.status === "no_valid_result";
   const skipClass = skipped ? classifyStrategyRunSkip(run.status, summary) : null;
   const statusLabel = strategyRunStatusLabel(run.status, summary);
 
@@ -69,6 +78,8 @@ export function describeLastRun(run: Pick<StrategyRunRow, "status" | "summary">)
   return {
     failed,
     skipped,
+    degraded,
+    noResult,
     statusLabel,
     title: summary,
     cause
