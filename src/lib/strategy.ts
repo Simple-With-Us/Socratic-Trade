@@ -190,7 +190,11 @@ import { stressScenario, type StressPositionInput } from "./stress-scenario";
 import { assertLivePreflight } from "./preflight-live-guard";
 import { startStrategyLockGuard, StrategyLockOwnershipLostError } from "./strategy-lock-guard";
 import { resolveStrategyRunOrigin } from "./strategy-run-origin";
-import type { StrategyRunFinishStatus } from "./strategy-run-status";
+import {
+  isStrategyRunFinishedEvaluation,
+  strategyRunEvidenceDegraded,
+  type StrategyRunFinishStatus
+} from "./strategy-run-status";
 import { checkLlmDailyBudget, checkMonthlyLlmSpendCeiling, releaseLlmReservation, reserveLlmRunBudget } from "./llm-budget";
 import {
   assertFmpTranscriptRightsGeneration,
@@ -674,6 +678,10 @@ export async function runStrategyOnce(
   // notes (chosen models that could not run, a named start, skipped fallbacks) reach the run
   // summary when no proposal card carries them.  Set after the Green call; read by every exit.
   let greenReceiptWithoutProposal: SeatModelSelection | undefined;
+  // ST-4692 (Dec 23, 2026): what the Green step actually produced.  A run that kept no proposal
+  // is not one thing: a valid EMPTY proposal list (a hold) and no usable result at all (a reply
+  // that could not be read) are different, and the run has to say which one it was.
+  let greenOutcome: "proposals" | "empty" | "no_valid_result" | undefined;
   const completedProposalResults: StrategyResult["proposals"] = [];
   let llmSteps: StrategyLlmStep[] = [];
   // W12: how far the run got (recorded on the strategy_run audit when it fails), and what is
@@ -3164,6 +3172,7 @@ export async function runStrategyOnce(
       );
       llmSteps = proposed.llmSteps;
       adversaryContext = proposed.adversaryContext;
+      greenOutcome = proposed.greenOutcome;
       if (proposed.proposals.length === 0) greenReceiptWithoutProposal = proposed.greenSeatSelection;
       // Only complete prompt evidence earns outcome attribution/usefulness credit. Truncated rows
       // remain valuable assembly telemetry, but must not be promoted into realized-return learning.
@@ -5744,8 +5753,38 @@ export async function runStrategyOnce(
     const tradeCount = placed + filled + proposed;
     // If LLM was suppressed mid-run (budget TOCTOU after scan) and nothing was proposed/placed
     // by the decision path, this is a skip — not a successful "evaluated 0 proposals" completion.
+    // ST-4692 (Dec 23, 2026): "completed" used to cover every ordinary close, so a run whose
+    // Green reply could not be read, a run that read its evidence on a degraded or stale
+    // retrieval, and a run that evaluated the market and deliberately chose nothing all looked
+    // the same on the API, the console and the iOS app.  They are distinct terminal statuses now.
+    // The Green step's own outcome and the health of the evidence this run read decide which.
+    const evidenceDegraded = strategyRunEvidenceDegraded({
+      retrievalStatuses: ragRetrievalStatusRows,
+      staleGather: gathered.usedLastGood
+    });
     const finishStatus: StrategyRunFinishStatus =
-      skipLlmDueToBudget && tradeCount === 0 && results.length === 0 ? "skipped_budget" : "completed";
+      skipLlmDueToBudget && tradeCount === 0 && results.length === 0
+        ? "skipped_budget"
+        : results.length > 0
+          ? "completed"
+          : greenOutcome === "no_valid_result"
+            ? "no_valid_result"
+            : greenOutcome === "proposals"
+              ? "completed"
+              : evidenceDegraded
+                ? "no_proposals_degraded"
+                : "no_proposals";
+    // The plain sentence for a run that kept no proposal.  It names what the Green step
+    // produced and that the Red Team was not called: a run with no proposal has nothing to
+    // review, so the summary must never read as if a review happened.
+    const noProposalNote =
+      finishStatus === "no_proposals"
+        ? "Green Team answered with no proposals after a full read of the market, so this run held: a deliberate hold, and the Red Team was not called because there was nothing to review."
+        : finishStatus === "no_proposals_degraded"
+          ? "Green Team answered with no proposals, but the evidence this run read was degraded or stale, so this hold is not a clean read of the market; the Red Team was not called because there was nothing to review."
+          : finishStatus === "no_valid_result"
+            ? "Green Team's reply could not be read as a strategy result, so this run produced no valid result; the Red Team was not called because there was nothing to review."
+            : "";
     let summary = skipLlmDueToBudget && finishStatus === "skipped_budget"
       ? [
           "Strategy run skipped — LLM/RAG budget or reservation blocked reasoning after risk maintenance.",
@@ -5755,10 +5794,12 @@ export async function runStrategyOnce(
           .filter(Boolean)
           .join(" ")
       : [
-          `Evaluated ${results.length} proposal(s).`,
-          skipLlmDueToBudget
-            ? "LLM proposal step was suppressed by budget (risk/expiry work still ran)."
-            : `${manualRun ? "Manual run" : "Scheduled run"} proposed ${tradeCount} Trade${tradeCount === 1 ? "" : "s"}.`,
+          noProposalNote ? "" : `Evaluated ${results.length} proposal(s).`,
+          noProposalNote
+            ? noProposalNote
+            : skipLlmDueToBudget
+              ? "LLM proposal step was suppressed by budget (risk/expiry work still ran)."
+              : `${manualRun ? "Manual run" : "Scheduled run"} proposed ${tradeCount} Trade${tradeCount === 1 ? "" : "s"}.`,
           placed > 0 ? `Placed: ${placed}.` : "",
           filled > 0 ? `Filled: ${filled}.` : "",
           formatAwaitingApprovalSummary(results),
@@ -5775,7 +5816,7 @@ export async function runStrategyOnce(
     // ST-4692 repair (S1): and, for a Green call that kept no proposal, what the Green chain did
     // not use (no proposal card carries those notes).
     const shownModelNotes = skipLlmDueToBudget ? [] : [...runModelNotes, ...greenTeamSummaryNotes(greenReceiptWithoutProposal)];
-    if (finishStatus === "completed" && shownModelNotes.length > 0) summary = appendModelNotes(summary, shownModelNotes);
+    if (isStrategyRunFinishedEvaluation(finishStatus) && shownModelNotes.length > 0) summary = appendModelNotes(summary, shownModelNotes);
 
     // Persist diversity result as an advisory audit event (no schema migration needed).
     // Account-attributed like strategy_run/signal_snapshot so the Activity feed can say
@@ -5801,8 +5842,8 @@ export async function runStrategyOnce(
       accountNumber: policy.accountNumber,
       llmSteps,
       rationaleDiversity,
-      ...(finishStatus === "completed" && shownModelNotes.length > 0 ? { modelNotes: [...shownModelNotes] } : {}),
-      ...(finishStatus === "completed" && !skipLlmDueToBudget && runDowngradeWithheld ? { downgradeWithheld: runDowngradeWithheld } : {})
+      ...(isStrategyRunFinishedEvaluation(finishStatus) && shownModelNotes.length > 0 ? { modelNotes: [...shownModelNotes] } : {}),
+      ...(isStrategyRunFinishedEvaluation(finishStatus) && !skipLlmDueToBudget && runDowngradeWithheld ? { downgradeWithheld: runDowngradeWithheld } : {})
     };
 
     // Phase 7: Async trigger post-mortem reflection. Skipped when LLM work was budget/reservation-suppressed
@@ -8475,6 +8516,15 @@ async function proposeTrades(input: {
     proposals: bullProposals,
     llmSteps,
     adversaryContext,
+    // ST-4692 (Dec 23, 2026): what the Green step produced.  A valid EMPTY proposal list is a
+    // model that chose no trades; a reply that could not be parsed, or that carried no proposals
+    // list at all, is no result - and the run says which one it was instead of closing as
+    // "completed" either way.
+    greenOutcome: bullResult.unparseable
+      ? ("no_valid_result" as const)
+      : sanitizedBullProposals.length > 0
+        ? ("proposals" as const)
+        : ("empty" as const),
     // ST-4692 repair (S1): the Green receipt this run stamps on its proposals, so a run that keeps
     // no proposal can still put the receipt's notes on its summary.
     greenSeatSelection: bullSeatSelection,
