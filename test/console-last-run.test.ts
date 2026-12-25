@@ -33,6 +33,8 @@ describe("console home last-run line", () => {
     expect(describeLastRun({ status: "failed", summary: "   " })).toEqual({
       failed: true,
       skipped: false,
+      degraded: false,
+      noResult: false,
       statusLabel: "Failed",
       title: undefined,
       cause: undefined
