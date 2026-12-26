@@ -574,6 +574,16 @@ describe("trading-liveness", () => {
     const noResult = liveness.computeAccountTradingLiveness(userId, accountId, "ST-4692 No-Result Account", now);
     expect(noResult.lastEvaluatedRunAgeSeconds).toBe(9 * 60);
     expect(noResult.lastCompletedRunAgeSeconds).toBe(399 * 60);
+
+    // Control (Kody): with a live failure streak, a newer no_valid_result
+    // neither breaks the streak (it does not drop to 0) nor extends it (the
+    // no_valid_result run is not itself a failure, so it does not rise to 2).
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "failed", startedAt: at(3), finishedAt: at(2), summary: "boom" });
+    const streaked = liveness.computeAccountTradingLiveness(userId, accountId, "ST-4692 No-Result Account", now);
+    expect(streaked.consecutiveFailedRuns).toBe(1);
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "no_valid_result", startedAt: at(1), finishedAt: at(0) });
+    const afterNoResult = liveness.computeAccountTradingLiveness(userId, accountId, "ST-4692 No-Result Account", now);
+    expect(afterNoResult.consecutiveFailedRuns).toBe(1);
   });
 
   it("includes an active account in the summary and surfaces its degraded state", async () => {
