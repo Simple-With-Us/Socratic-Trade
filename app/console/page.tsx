@@ -177,9 +177,9 @@ export default function ConsoleHomePage() {
           <span
             className={cx(
               "text-[length:var(--con-fs-xs)]",
-              lastRun.failed
+              lastRun.tone === "neg"
                 ? "text-[color:var(--con-neg)]"
-                : lastRun.skipped
+                : lastRun.tone === "warn"
                   ? "text-[color:var(--con-warn)]"
                   : "text-[color:var(--con-muted)]"
             )}
@@ -449,9 +449,7 @@ export default function ConsoleHomePage() {
               <Chip tone={state.tone === "warn" ? "warn" : state.tone === "neg" ? "neg" : state.tone === "muted" ? "muted" : "pos"}>{state.label}</Chip>
               {latestRow && lastRun && (
                 <Chip
-                  tone={
-                    lastRun.failed ? "neg" : lastRun.skipped ? "warn" : "muted"
-                  }
+                  tone={lastRun.tone}
                   title={lastRun.title}
                 >
                   latest {lastRun.statusLabel} · <Ago iso={latestRow.finishedAt ?? latestRow.startedAt} />
