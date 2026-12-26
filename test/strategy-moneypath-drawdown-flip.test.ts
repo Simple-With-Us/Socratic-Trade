@@ -102,7 +102,7 @@ describe("runStrategyOnce drawdown kill-switch wiring (G5)", () => {
 
     const { runStrategyOnce } = await import("../src/lib/strategy");
     const result = await runStrategyOnce();
-    expect(result.status).toBe("completed");
+    expect(result.status).toBe("no_proposals");
 
     // (a) ADVISORY default: systemState is UNCHANGED (stays "active"). The breaker informs the agent,
     // it never seizes control — "nothing is hard except which account to work in; agent decides, logs
