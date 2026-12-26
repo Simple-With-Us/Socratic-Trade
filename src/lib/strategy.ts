@@ -3,12 +3,7 @@ export * from "./strategy-execution";
 export * from "./strategy-risk";
 import {
   STRATEGY_GATHER_TIMEOUT_MESSAGE,
-  gatherPolicimport {
-  classifyGreenProposalOutcome,
-  isStrategyRunFinishedEvaluation,
-  strategyRunEvidenceDegraded,
-  type StrategyRunFinishStatus
-} from "./strategy-run-status";ce,
+  gatherPolicySlice,
   gatherStrategyMarket
 } from "./strategy-gather";
 import { isDelayedYahooFallbackQuote } from "./quote-delayed-fallback";
@@ -20,12 +15,7 @@ import { OperationLeaseOwnershipError } from "./operation-lease";
 import {
   acquireStrategyLock,
   audit,
-  claimProposalForE  let greenOutcome: "proposals" | "empty" | "no_valid_result" | "score_filtered" | undefined;
-  // The score-threshold reason, when every candidate scored below the policy's
-  // minimum and Green was never called (Jet review of ST-4692, Dec 25, 2026:
-  // that path must persist an explicit no-Green-call outcome and a truthful
-  // summary, not a default that says Green answered).
-  let scoreThresholdSkipReason: string | undefined;xecution,
+  claimProposalForExecution,
   dailyExecutionStats,
   finishStrategyRun,
   getConnectedAccount,
@@ -70,11 +60,7 @@ import { fetchMacroData, fetchMacroDataWithLiveVix, fetchLiveVix, pruneMacro, de
 import { compactMacroTrendsForPrompt, fetchMacroHistory } from "./macro-history";
 import { buildCandidateEvidence } from "./evidence";
 import { applyEvidenceBudget } from "./evidence-budget";
-imp      if (surviving.length === 0 && before > 0) {
-        skipLlmDueToScoreThreshold = true;
-        greenOutcome = "score_filtered";
-        const reason = `No candidates met minimum score threshold (${minScore}). ${before} candidates all scored below ${minScore}.`;
-        scoreThresholdSkipReason = reason;t { createEvidencePack, createEvidenceRef } from "./evidence-pack";
+import { createEvidencePack, createEvidenceRef } from "./evidence-pack";
 import { derivePromptRagConsumption, type PromptRagCandidate, type PromptRagConsumptionResult } from "./rag/evidence-consumption";
 import { summarizeSourceCoverage } from "./source-value";
 import { deriveExecutionState, fillSourceForExecutionMode, llmExecutionMode, llmModeClarification, type ExecutionAccount } from "./execution-mode";
@@ -131,41 +117,7 @@ import {
 import { materializeSkippedCandidateCounterfactuals, recordRejectedProposalCounterfactual } from "./counterfactual-learning";
 import { dynamicIndexUniversesForPolicy } from "./index-universes";
 import { normalizeSymbol } from "./money";
-import { freshPlacementBlockReason } from "./sy    // Status precedence (Jet review of ST-4692, Dec 25, 2026): a score-filtered
-    // run never called Green, so it closes as its own status before any
-    // Green-answer default can claim it; a run whose Green step produced
-    // proposals but retained none of them for a result or a Red Team review
-    // (greenOutcome "proposals" with zero result records) did NOT complete a
-    // review cycle, so it closes as no_valid_result, not "completed".
-    const finishStatus: StrategyRunFinishStatus =
-      skipLlmDueToBudget && tradeCount === 0 && results.length === 0
-        ? "skipped_budget"
-        : greenOutcome === "score_filtered"
-          ? "no_proposals_score_filtered"
-          : results.length > 0
-            ? "completed"
-            : greenOutcome === "no_valid_result"
-              ? "no_valid_result"
-              : greenOutcome === "proposals"
-                ? "no_valid_result"
-                : evidenceDegraded
-                  ? "no_proposals_degraded"
-                  : "no_proposals";
-    // The plain sentence for a run that kept no proposal.  It names what the Green step
-    // produced and that the Red Team was not called: a run with no proposal has nothing to
-    // review, so the summary must never read as if a review happened.
-    const noProposalNote =
-      finishStatus === "no_proposals"
-        ? "Green Team answered with no proposals after a full read of the market, so this run held: a deliberate hold, and the Red Team was not called because there was nothing to review."
-        : finishStatus === "no_proposals_degraded"
-          ? "Green Team answered with no proposals, but the evidence this run read was degraded or stale, so this hold is not a clean read of the market; the Red Team was not called because there was nothing to review."
-          : finishStatus === "no_proposals_score_filtered"
-            ? `Green Team was not called: ${scoreThresholdSkipReason ?? "every candidate scored below the minimum score threshold."} This run kept no proposals, and the Red Team was not called because there was nothing to review.`
-            : finishStatus === "no_valid_result" && greenOutcome === "proposals"
-              ? "Green Team proposed, but no proposal was retained through filtering for a Red Team review, so this run produced no reviewed result; the Red Team was not called because nothing was retained to review."
-              : finishStatus === "no_valid_result"
-                ? "Green Team's reply could not be read as a strategy result, so this run produced no valid result; the Red Team was not called because there was nothing to review."
-                : "";uard";
+import { freshPlacementBlockReason } from "./system-state-placement-guard";
 import { OrderValidationError } from "./types";
 import { sendNotification, sendNotificationFireAndForget } from "./notifications";
 import { notify } from "./notify";
@@ -215,21 +167,7 @@ import { getTaxSummary, getUserWashSaleLockProvenance, overlayAccountTaxationTyp
 import { getBrokerGateway } from "./broker";
 import {
   isRetryablePositionInvariantError,
-     // ST-4692 (Dec 23, 2026): what the Green step produced.  A valid EMPTY proposal list is a
-    // model that chose no trades; a reply that could not be parsed, or that carried no proposals
-    // list at all, is no result - and the run says which one it was instead of closing as
-    // "completed" either way.
-    // Jet review (Dec 25, 2026): classify from RAW validity + actual retained
-    // records, not sanitized length alone — a nonempty raw list sanitized to
-    // zero is not a legitimate empty list, and a valid list whose rows are all
-    // rejected by candidate filtering (or the deterministic veto) retained
-    // nothing for a Red Team review, so it is not "proposals" either.
-    greenOutcome: classifyGreenProposalOutcome({
-      unparseable: Boolean(bullResult.unparseable),
-      rawProposalCount: bullResult.proposals.length,
-      sanitizedProposalCount: sanitizedBullProposals.length,
-      retainedProposalCount: bullProposals.length
-    }),ricedShortDollarProposals,
+  holdUnpricedShortDollarProposals,
   normalizeExitSidesForHeldPositions,
   proposalSidesForHeldPositions,
   withPositionSides
@@ -253,6 +191,7 @@ import { assertLivePreflight } from "./preflight-live-guard";
 import { startStrategyLockGuard, StrategyLockOwnershipLostError } from "./strategy-lock-guard";
 import { resolveStrategyRunOrigin } from "./strategy-run-origin";
 import {
+  classifyGreenProposalOutcome,
   isStrategyRunFinishedEvaluation,
   strategyRunEvidenceDegraded,
   type StrategyRunFinishStatus
@@ -743,7 +682,12 @@ export async function runStrategyOnce(
   // ST-4692 (Dec 23, 2026): what the Green step actually produced.  A run that kept no proposal
   // is not one thing: a valid EMPTY proposal list (a hold) and no usable result at all (a reply
   // that could not be read) are different, and the run has to say which one it was.
-  let greenOutcome: "proposals" | "empty" | "no_valid_result" | undefined;
+  let greenOutcome: "proposals" | "empty" | "no_valid_result" | "score_filtered" | undefined;
+  // The score-threshold reason, when every candidate scored below the policy's
+  // minimum and Green was never called (Jet review of ST-4692, Dec 25, 2026:
+  // that path must persist an explicit no-Green-call outcome and a truthful
+  // summary, not a default that says Green answered).
+  let scoreThresholdSkipReason: string | undefined;
   const completedProposalResults: StrategyResult["proposals"] = [];
   let llmSteps: StrategyLlmStep[] = [];
   // W12: how far the run got (recorded on the strategy_run audit when it fails), and what is
@@ -2811,7 +2755,9 @@ export async function runStrategyOnce(
       const surviving = marketScan.topCandidates.filter((c) => c.score >= minScore);
       if (surviving.length === 0 && before > 0) {
         skipLlmDueToScoreThreshold = true;
+        greenOutcome = "score_filtered";
         const reason = `No candidates met minimum score threshold (${minScore}). ${before} candidates all scored below ${minScore}.`;
+        scoreThresholdSkipReason = reason;
         console.log(`[Strategy] ${reason}`);
         audit("run_skipped_score_threshold", { runId, userId, threshold: minScore, candidateCount: before, reason }, userId, connectedAccountId);
         marketScan.topCandidates = [];
@@ -5824,18 +5770,26 @@ export async function runStrategyOnce(
       retrievalStatuses: ragRetrievalStatusRows,
       staleGather: gathered.usedLastGood
     });
+    // Status precedence (Jet review of ST-4692, Dec 25, 2026): a score-filtered
+    // run never called Green, so it closes as its own status before any
+    // Green-answer default can claim it; a run whose Green step produced
+    // proposals but retained none of them for a result or a Red Team review
+    // (greenOutcome "proposals" with zero result records) did NOT complete a
+    // review cycle, so it closes as no_valid_result, not "completed".
     const finishStatus: StrategyRunFinishStatus =
       skipLlmDueToBudget && tradeCount === 0 && results.length === 0
         ? "skipped_budget"
-        : results.length > 0
-          ? "completed"
-          : greenOutcome === "no_valid_result"
-            ? "no_valid_result"
-            : greenOutcome === "proposals"
-              ? "completed"
-              : evidenceDegraded
-                ? "no_proposals_degraded"
-                : "no_proposals";
+        : greenOutcome === "score_filtered"
+          ? "no_proposals_score_filtered"
+          : results.length > 0
+            ? "completed"
+            : greenOutcome === "no_valid_result"
+              ? "no_valid_result"
+              : greenOutcome === "proposals"
+                ? "no_valid_result"
+                : evidenceDegraded
+                  ? "no_proposals_degraded"
+                  : "no_proposals";
     // The plain sentence for a run that kept no proposal.  It names what the Green step
     // produced and that the Red Team was not called: a run with no proposal has nothing to
     // review, so the summary must never read as if a review happened.
@@ -5844,9 +5798,13 @@ export async function runStrategyOnce(
         ? "Green Team answered with no proposals after a full read of the market, so this run held: a deliberate hold, and the Red Team was not called because there was nothing to review."
         : finishStatus === "no_proposals_degraded"
           ? "Green Team answered with no proposals, but the evidence this run read was degraded or stale, so this hold is not a clean read of the market; the Red Team was not called because there was nothing to review."
-          : finishStatus === "no_valid_result"
-            ? "Green Team's reply could not be read as a strategy result, so this run produced no valid result; the Red Team was not called because there was nothing to review."
-            : "";
+          : finishStatus === "no_proposals_score_filtered"
+            ? `Green Team was not called: ${scoreThresholdSkipReason ?? "every candidate scored below the minimum score threshold."} This run kept no proposals, and the Red Team was not called because there was nothing to review.`
+            : finishStatus === "no_valid_result" && greenOutcome === "proposals"
+              ? "Green Team proposed, but no proposal was retained through filtering for a Red Team review, so this run produced no reviewed result; the Red Team was not called because nothing was retained to review."
+              : finishStatus === "no_valid_result"
+                ? "Green Team's reply could not be read as a strategy result, so this run produced no valid result; the Red Team was not called because there was nothing to review."
+                : "";
     let summary = skipLlmDueToBudget && finishStatus === "skipped_budget"
       ? [
           "Strategy run skipped — LLM/RAG budget or reservation blocked reasoning after risk maintenance.",
@@ -8588,11 +8546,17 @@ async function proposeTrades(input: {
     // model that chose no trades; a reply that could not be parsed, or that carried no proposals
     // list at all, is no result - and the run says which one it was instead of closing as
     // "completed" either way.
-    greenOutcome: bullResult.unparseable
-      ? ("no_valid_result" as const)
-      : sanitizedBullProposals.length > 0
-        ? ("proposals" as const)
-        : ("empty" as const),
+    // Jet review (Dec 25, 2026): classify from RAW validity + actual retained
+    // records, not sanitized length alone — a nonempty raw list sanitized to
+    // zero is not a legitimate empty list, and a valid list whose rows are all
+    // rejected by candidate filtering (or the deterministic veto) retained
+    // nothing for a Red Team review, so it is not "proposals" either.
+    greenOutcome: classifyGreenProposalOutcome({
+      unparseable: Boolean(bullResult.unparseable),
+      rawProposalCount: bullResult.proposals.length,
+      sanitizedProposalCount: sanitizedBullProposals.length,
+      retainedProposalCount: bullProposals.length
+    }),
     // ST-4692 repair (S1): the Green receipt this run stamps on its proposals, so a run that keeps
     // no proposal can still put the receipt's notes on its summary.
     greenSeatSelection: bullSeatSelection,
