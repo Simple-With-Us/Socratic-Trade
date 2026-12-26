@@ -2,7 +2,26 @@ import { createHash } from "node:crypto";
 import { batchedHaltCauseKinds, haltCauseReadStatus } from "./autonomy-halt-cause";
 import { getDb, getInternalSetting, listConnectedAccounts, listUsers, peekPolicy } from "./db";
 import { isMarketOpen } from "./market-calendar";
+import {
+  isStrategyRunEvaluationSuccess,
+  STRATEGY_RUN_EVALUATION_SUCCESS_STATUSES,
+  STRATEGY_RUN_FINISHED_EVALUATION_STATUSES
+} from "./strategy-run-status";
 import type { SystemState } from "./types";
+
+/** SQL `IN (...)` list for every finished run status: a review cycle, a failure,
+ *  and every ST-4692 no-proposal terminal status.  Before ST-4692 those runs
+ *  were all written as 'completed', so a finished-run read that still selects
+ *  only ('completed', 'failed') silently misses every newly finished
+ *  evaluation (Jet review of ST-4692, Dec 25, 2026). */
+const FINISHED_RUN_STATUS_SQL = [
+  "'completed'",
+  "'failed'",
+  ...STRATEGY_RUN_FINISHED_EVALUATION_STATUSES.map((s) => `'${s}'`)
+].join(", ");
+
+/** SQL `IN (...)` list for finished evaluations that are not failures. */
+const EVALUATION_SUCCESS_STATUS_SQL = STRATEGY_RUN_EVALUATION_SUCCESS_STATUSES.map((s) => `'${s}'`).join(", ");
 
 /** Synthetic per-account episode key when `autonomy_fully_dark` pages with no degraded rows. */
 export const TRADING_LIVENESS_FLEET_DARK_ACCOUNT_KEY = "fleet:autonomy_fully_dark";
@@ -82,7 +101,7 @@ export function loadRecentFinishedRuns(userId: string, connectedAccountId: strin
   return getDb()
     .prepare(
       `SELECT status, started_at, summary FROM strategy_runs
-       WHERE user_id = ? AND connected_account_id = ? AND status IN ('completed', 'failed')
+       WHERE user_id = ? AND connected_account_id = ? AND status IN (${FINISHED_RUN_STATUS_SQL})
        ORDER BY started_at DESC LIMIT ?`
     )
     .all(userId, connectedAccountId, MAX_RUN_LOOKBACK) as FinishedStrategyRunRow[];
@@ -136,7 +155,14 @@ export function countLeadingFailedRuns(
       const startedMs = Date.parse(row.started_at ?? "");
       if (!Number.isFinite(startedMs) || startedMs <= cutoffMs) break;
     }
-    if (row.status === "completed") break;
+    // ST-4692: any finished evaluation that is not a failure (a review cycle, a
+    // clean or degraded hold, a score-filtered close) breaks the streak — those
+    // runs were 'completed' before the new statuses existed.  A
+    // 'no_valid_result' run neither breaks nor extends the streak: Green
+    // produced nothing usable, so it is not evidence of recovery, and it is not
+    // itself a 'failed' run either.
+    if (isStrategyRunEvaluationSuccess(row.status)) break;
+    if (row.status === "no_valid_result") continue;
     if (row.status !== "failed") break;
     consecutiveFailedRuns++;
   }
@@ -156,14 +182,18 @@ export function countLeadingHaltEligibleFailedRuns(
       const startedMs = Date.parse(row.started_at ?? "");
       if (!Number.isFinite(startedMs) || startedMs <= cutoffMs) break;
     }
-    if (row.status === "completed") break;
+    // Same ST-4692 walk as countLeadingFailedRuns: an evaluation success
+    // breaks the streak; 'no_valid_result' neither breaks nor extends it.
+    if (isStrategyRunEvaluationSuccess(row.status)) break;
+    if (row.status === "no_valid_result") continue;
     if (row.status !== "failed") break;
     if (strategyRunCountsTowardAutoHalt({ summary: row.summary })) consecutiveHaltEligibleFailures++;
   }
   return consecutiveHaltEligibleFailures;
 }
 
-/** True when any finished success or failure started strictly after `startedAfter`. */
+/** True when any finished run (a review cycle, a failure, or any ST-4692
+ *  no-proposal terminal status) started strictly after `startedAfter`. */
 export function hasFinishedRunStartedAfter(
   userId: string,
   connectedAccountId: string,
@@ -174,7 +204,7 @@ export function hasFinishedRunStartedAfter(
     const row = getDb()
       .prepare(
         `SELECT 1 AS ok FROM strategy_runs
-         WHERE user_id = ? AND connected_account_id = ? AND status IN ('completed', 'failed')
+         WHERE user_id = ? AND connected_account_id = ? AND status IN (${FINISHED_RUN_STATUS_SQL})
            AND started_at > ?
          LIMIT 1`
       )
@@ -201,10 +231,24 @@ export interface AccountTradingLiveness {
   userId: string;
   connectedAccountId: string;
   label: string;
-  /** ISO finished_at of the most recent status='completed' run, or null if none exists. */
+  /** ISO finished_at of the most recent status='completed' run, or null if none exists.
+   *  A completed run is a SUCCESS (a review cycle ran); it is not the same fact
+   *  as the most recent evaluation — see lastEvaluatedRunAt. */
   lastCompletedRunAt: string | null;
   /** Age of lastCompletedRunAt in seconds, or null when there is no completed run yet. */
   lastCompletedRunAgeSeconds: number | null;
+  /** ISO finished_at of the most recent finished evaluation that was not a
+   *  failure: 'completed', 'no_proposals', 'no_proposals_degraded' or
+   *  'no_proposals_score_filtered'.  Before ST-4692 every one of those runs was
+   *  written as 'completed', so this is the timestamp the stale check has
+   *  always effectively used; keeping it distinct from lastCompletedRunAt is
+   *  what stops a clean hold from reading as a stale success while still
+   *  proving the account is evaluating.  A 'no_valid_result' run does NOT
+   *  refresh it: Green produced nothing usable, so it is not a successful
+   *  evaluation. */
+  lastEvaluatedRunAt: string | null;
+  /** Age of lastEvaluatedRunAt in seconds, or null when no evaluation has finished. */
+  lastEvaluatedRunAgeSeconds: number | null;
   /** Failed runs, most-recent-first, before hitting a completed run (capped at MAX_RUN_LOOKBACK).
    *  Includes app-stall and mid-run-restart failures.  Alert, backoff, and `consecutive_failures`
    *  use this count. */
@@ -506,6 +550,18 @@ export function computeAccountTradingLiveness(
     ? Math.max(0, Math.round((now - new Date(lastCompletedRunAt).getTime()) / 1000))
     : null;
 
+  const lastEvaluated = db
+    .prepare(
+      `SELECT finished_at FROM strategy_runs
+       WHERE user_id = ? AND connected_account_id = ? AND status IN (${EVALUATION_SUCCESS_STATUS_SQL})
+       ORDER BY started_at DESC LIMIT 1`
+    )
+    .get(userId, connectedAccountId) as { finished_at: string | null } | undefined;
+  const lastEvaluatedRunAt = lastEvaluated?.finished_at ?? null;
+  const lastEvaluatedRunAgeSeconds = lastEvaluatedRunAt
+    ? Math.max(0, Math.round((now - new Date(lastEvaluatedRunAt).getTime()) / 1000))
+    : null;
+
   // Walk the most recent finished (non-'running') runs newest-first, counting a leading streak of
   // 'failed' rows until the first 'completed' row (or the lookback cap) breaks it.  A run still
   // 'running' is neither a success nor a failure yet, so it's excluded rather than resetting or
@@ -526,7 +582,7 @@ export function computeAccountTradingLiveness(
   // The newest failed run in the leading streak is the actionable WHY for alerts.
   // Only surface it while a streak is live (a completed newest run clears it).
   const newestFailed =
-    consecutiveFailedRuns > 0 && recentFinished[0]?.status === "failed" ? recentFinished[0] : null;
+    consecutiveFailedRuns > 0 ? (recentFinished.find((row) => row.status === "failed") ?? null) : null;
   const latestFailedRunSummary = newestFailed?.summary
     ? newestFailed.summary.replace(/\s+/g, " ").trim().slice(0, 240) || null
     : null;
@@ -538,10 +594,17 @@ export function computeAccountTradingLiveness(
   // Staleness only counts as degraded while the market is open — see the module docstring. A
   // stale run reported while the market is closed is expected (the scheduler isn't running), not
   // a signal a human needs to act on.
+  // ST-4692: staleness keys on the last EVALUATION, not only on the last
+  // 'completed' run.  Before the new statuses existed, a clean hold was a
+  // 'completed' run and refreshed this check; selecting only 'completed'
+  // would leave every hold-only account permanently "stale" even though it
+  // evaluates on cadence.  A 'no_valid_result' run does not refresh it (see
+  // lastEvaluatedRunAt), so an account whose Green step never produces a
+  // usable result still goes stale.
   if (
     marketOpen &&
-    lastCompletedRunAgeSeconds !== null &&
-    lastCompletedRunAgeSeconds > staleMinutes * 60
+    lastEvaluatedRunAgeSeconds !== null &&
+    lastEvaluatedRunAgeSeconds > staleMinutes * 60
   ) {
     degradedReasons.push("stale_last_completed_run");
   }
@@ -555,6 +618,8 @@ export function computeAccountTradingLiveness(
     label,
     lastCompletedRunAt,
     lastCompletedRunAgeSeconds,
+    lastEvaluatedRunAt,
+    lastEvaluatedRunAgeSeconds,
     consecutiveFailedRuns,
     consecutiveHaltEligibleFailures,
     latestFailedRunSummary,
