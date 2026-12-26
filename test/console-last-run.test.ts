@@ -35,6 +35,8 @@ describe("console home last-run line", () => {
       skipped: false,
       degraded: false,
       noResult: false,
+      scoreFiltered: false,
+      tone: "neg",
       statusLabel: "Failed",
       title: undefined,
       cause: undefined
@@ -96,6 +98,56 @@ describe("console home last-run line", () => {
         summary: "Broker health check failed: 503. Skipping strategy run to avoid consuming budget."
       }).statusLabel
     ).toBe("Skipped — broker unhealthy");
+  });
+});
+
+describe("console home consumes the ST-4692 degraded / no-result / score-filtered flags (Jet review)", () => {
+  it("tones a degraded hold as a warning and surfaces its cause inline", () => {
+    const d = describeLastRun({
+      status: "no_proposals_degraded",
+      summary: "Green Team answered with no proposals, but the evidence was degraded."
+    });
+    expect(d.degraded).toBe(true);
+    expect(d.tone).toBe("warn");
+    expect(d.statusLabel).toBe("No Proposals · Degraded");
+    expect(d.cause).toMatch(/degraded/);
+  });
+
+  it("tones a no-valid-result run as negative and surfaces its cause inline", () => {
+    const d = describeLastRun({
+      status: "no_valid_result",
+      summary: "Green Team's reply could not be read as a strategy result."
+    });
+    expect(d.noResult).toBe(true);
+    expect(d.tone).toBe("neg");
+    expect(d.statusLabel).toBe("No Valid Result");
+    expect(d.cause).toMatch(/could not be read/);
+  });
+
+  it("tones a score-filtered close as a warning — Green was never called", () => {
+    const d = describeLastRun({
+      status: "no_proposals_score_filtered",
+      summary: "Green Team was not called: No candidates met minimum score threshold (0.5)."
+    });
+    expect(d.scoreFiltered).toBe(true);
+    expect(d.tone).toBe("warn");
+    expect(d.statusLabel).toBe("No Proposals · Score Filtered");
+    expect(d.cause).toMatch(/was not called/);
+  });
+
+  it("keeps a clean hold and a completed run muted on Home, unlike Activity's positive chip", () => {
+    expect(describeLastRun({ status: "no_proposals", summary: "Held." }).tone).toBe("muted");
+    expect(describeLastRun({ status: "completed", summary: "Placed 1." }).tone).toBe("muted");
+    expect(describeLastRun({ status: "no_proposals", summary: "Held." }).cause).toBeUndefined();
+  });
+
+  it("the Home page itself renders lastRun.tone (the consumer, not only the helper)", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const page = await readFile(new URL("../app/console/page.tsx", import.meta.url), "utf8");
+    // Both Home spots (strategy-bar line and Run Cadence chip) consume the
+    // presentation tone that carries the degraded / noResult decisions.
+    expect(page).toContain("lastRun.tone");
+    expect(page).not.toContain('lastRun.failed ? "neg" : lastRun.skipped ? "warn" : "muted"');
   });
 });
 
