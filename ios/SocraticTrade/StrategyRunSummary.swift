@@ -24,6 +24,11 @@ enum StrategyRunSummary {
         case "running": return .accent
         case "skipped", "skipped_budget", "skipped_market_closed", "skipped_broker_unhealthy":
             return .warning
+        // ST-4692: a clean hold is positive, a hold on degraded evidence is a
+        // warning, and a run with no usable result reads as a failed step.
+        case "no_proposals_degraded": return .warning
+        case "no_proposals_score_filtered": return .warning
+        case "no_valid_result": return .negative
         default: return .positive
         }
     }
@@ -37,6 +42,10 @@ enum StrategyRunSummary {
         case "skipped_budget": return "Skipped · Budget"
         case "skipped_market_closed": return "Skipped · Market Closed"
         case "skipped_broker_unhealthy": return "Skipped · Broker"
+        case "no_proposals": return "No Proposals"
+        case "no_proposals_degraded": return "No Proposals · Degraded"
+        case "no_proposals_score_filtered": return "No Proposals · Score Filtered"
+        case "no_valid_result": return "No Valid Result"
         default: return "Completed"
         }
     }

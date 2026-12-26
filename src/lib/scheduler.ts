@@ -21,6 +21,7 @@ import { isEarningsCallsRefreshDue, refreshEarningsCallsTranscriptsIfDue } from 
 import { isRoicTranscriptRefreshDue, refreshRoicTranscriptsIfDue } from "./web-sources/roic-transcripts";
 import { runDailyLearningReviewIfDue } from "./learning-review";
 import { isRunAllowedNow } from "./market-hours";
+import { isStrategyRunFinishedEvaluation } from "./strategy-run-status";
 import { isRegularTradingHours, shouldDeferRagIngestDuringRth, sqliteYieldRetry, yieldIfDue } from "./sqlite-event-loop";
 import { serverKnobBool } from "./server-knobs";
 import { runProviderTierCheckIfDue } from "./provider-tier";
@@ -241,10 +242,14 @@ export function shouldReleaseSchedulerLeaseOnShutdown(event: "SIGTERM" | "SIGINT
   return (SCHEDULER_LEASE_RELEASE_EVENTS as readonly string[]).includes(event);
 }
 
-/** Auto-tuning is follow-on work for a successfully completed decision cycle only.
- *  Pure pre-decision skips (budget / market / broker) must not trigger tuning (UX PR-A1). */
+/** Auto-tuning is follow-on work for a finished evaluation only.
+ *  Pure pre-decision skips (budget / market / broker) must not trigger tuning (UX PR-A1).
+ *
+ *  ST-4692 (Dec 23, 2026): a run that kept no proposal - a clean hold, a hold on degraded
+ *  evidence, or no usable result at all - still evaluated the market, so it tunes exactly as
+ *  it did when every ordinary close was "completed".  A skip and a failure stay out. */
 export function shouldAutoTuneAfterStrategyRun(result: Pick<StrategyResult, "status">): boolean {
-  return result.status === "completed";
+  return isStrategyRunFinishedEvaluation(result.status);
 }
 
 /** Account-bound scheduler composition kept exportable for deterministic regression coverage. */

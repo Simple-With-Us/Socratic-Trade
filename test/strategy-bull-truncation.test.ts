@@ -111,8 +111,9 @@ describe("Bull truncation is not a silent no-op (Chat A item 5)", () => {
     const { runStrategyOnce } = await import("../src/lib/strategy");
     const result = await runStrategyOnce();
 
-    // The run completes (a truncated Bull is not a hard failure) but with zero proposals...
-    expect(result.status).toBe("completed");
+    // A truncated Bull is not a hard failure, but its reply could not be read as a
+    // strategy result — ST-4692: the run closes as no_valid_result, not "completed".
+    expect(result.status).toBe("no_valid_result");
     // ...and the truncation is recorded distinctly, not swallowed as a silent no-op.
     const runKinds = listAudit(500)
       .filter((e) => (e.payload as { runId?: string })?.runId === result.runId)
@@ -164,7 +165,8 @@ describe("MiniMax empty reasoning output", () => {
     const { runStrategyOnce } = await import("../src/lib/strategy");
     const result = await runStrategyOnce();
     expect(caps).toEqual([12_000, 24_000]);
-    expect(result.status).toBe("completed");
+    // The recovered reply is a valid EMPTY proposal list — ST-4692: a clean hold.
+    expect(result.status).toBe("no_proposals");
     const bull = result.llmSteps?.find((s) => s.step === "bull");
     expect(bull?.responseAttempts).toEqual([
       expect.objectContaining({ finishReason: "length", truncated: true, wireOutputCap: 12_000, completionTokens: 12_000 }),
@@ -218,7 +220,8 @@ describe("MiniMax empty reasoning output", () => {
     const { runStrategyOnce } = await import("../src/lib/strategy");
     const result = await runStrategyOnce();
     expect(caps).toEqual([12_000, 24_000]);
-    expect(result.status).toBe("completed");
+    // The fallback served a valid EMPTY proposal list — ST-4692: a clean hold.
+    expect(result.status).toBe("no_proposals");
     const hops = db.listAudit(5000).filter((e) => (e.payload as { runId?: string }).runId === result.runId && e.kind === "strategy_llm_failover");
     expect(hops).toHaveLength(1);
     expect(hops[0].payload).toMatchObject({ fromModel: "MiniMax-M3.1-Flash", fromProvider: "minimax", toModel: fallback.model, toProvider: fallback.provider, reason: "empty_truncated_response", truncated: true, wireOutputCap: 24_000 });

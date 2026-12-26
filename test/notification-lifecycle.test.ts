@@ -168,6 +168,49 @@ describe("auto-ack sweep", () => {
     expect(listNotificationEvents(userId).find((e) => e.id === event.id)?.acknowledgedAt).toBeTruthy();
   });
 
+  it("ST-4692 (Jet review): a run_failed alert is resolved by a later no-proposal evaluation, but not by a no_valid_result run", async () => {
+    const { insertNotificationEvent, insertStrategyRun, finishStrategyRun, sweepAutoAcknowledgeNotifications, listNotificationEvents } = await import(
+      "../src/lib/db"
+    );
+    const userId = `user-${randomUUID()}`;
+
+    for (const status of ["no_proposals", "no_proposals_degraded", "no_proposals_score_filtered"] as const) {
+      const connectedAccountId = randomUUID();
+      const event = insertNotificationEvent({
+        userId,
+        connectedAccountId,
+        type: "run_failed",
+        title: "Strategy run failed",
+        status: "skipped",
+        payload: { summary: "boom" }
+      });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const runId = randomUUID();
+      insertStrategyRun(runId, userId, connectedAccountId);
+      finishStrategyRun(runId, status, "later evaluation", userId);
+      expect(sweepAutoAcknowledgeNotifications(userId)).toBeGreaterThanOrEqual(1);
+      expect(listNotificationEvents(userId).find((e) => e.id === event.id)?.acknowledgedAt).toBeTruthy();
+    }
+
+    // A no_valid_result run produced nothing usable — it is not evidence the
+    // failure resolved, so the alert stays open.
+    const connectedAccountId = randomUUID();
+    const event = insertNotificationEvent({
+      userId,
+      connectedAccountId,
+      type: "run_failed",
+      title: "Strategy run failed",
+      status: "skipped",
+      payload: { summary: "boom" }
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const runId = randomUUID();
+    insertStrategyRun(runId, userId, connectedAccountId);
+    finishStrategyRun(runId, "no_valid_result", "no usable result", userId);
+    sweepAutoAcknowledgeNotifications(userId);
+    expect(listNotificationEvents(userId).find((e) => e.id === event.id)?.acknowledgedAt).toBeUndefined();
+  });
+
   it("leaves a run_failed alert unacknowledged when the account's latest run also failed", async () => {
     const { insertNotificationEvent, insertStrategyRun, finishStrategyRun, sweepAutoAcknowledgeNotifications, listNotificationEvents } = await import(
       "../src/lib/db"
