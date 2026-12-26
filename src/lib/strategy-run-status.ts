@@ -25,6 +25,12 @@
  * - `no_valid_result`       Green produced no usable result at all: an
  *                           unparseable reply, or one that carried no proposals
  *                           list.
+ * - `no_proposals_score_filtered` Green was never called at all: every scan
+ *                           candidate scored below the policy's minimum
+ *                           proposal score threshold, so the run kept no
+ *                           proposal by a deterministic pre-Green filter.  It
+ *                           must never be reported as a Green answer (Jet
+ *                           review of this PR, Dec 25, 2026).
  */
 
 /** Pre-decision skip class used for UI chips. */
@@ -49,7 +55,9 @@ export type StrategyRunNoProposalStatus =
   /** The same valid empty list, but the evidence was degraded or stale. */
   | "no_proposals_degraded"
   /** Green produced no usable result: an unparseable reply, or one with no list. */
-  | "no_valid_result";
+  | "no_valid_result"
+  /** Green was never called: every candidate scored below the minimum score threshold. */
+  | "no_proposals_score_filtered";
 
 /** All statuses finishStrategyRun may write. */
 export type StrategyRunFinishStatus =
@@ -74,8 +82,73 @@ const SKIP_STATUS_SET = new Set<string>(STRATEGY_RUN_SKIP_STATUSES);
 export const STRATEGY_RUN_NO_PROPOSAL_STATUSES: readonly StrategyRunNoProposalStatus[] = [
   "no_proposals",
   "no_proposals_degraded",
-  "no_valid_result"
+  "no_valid_result",
+  "no_proposals_score_filtered"
 ] as const;
+
+/**
+ * Terminal statuses that count as a finished EVALUATION for the consumers that
+ * used to select only `completed` (liveness finished-run reads, the watchdog's
+ * re-arm proof): the review cycle, every no-proposal evaluation, and the
+ * score-filtered close.  A pre-decision skip is not in this set, and neither is
+ * `failed` (callers that want failures add it explicitly).
+ */
+export const STRATEGY_RUN_FINISHED_EVALUATION_STATUSES: readonly string[] = [
+  ...STRATEGY_RUN_NO_PROPOSAL_STATUSES
+];
+
+/**
+ * Finished evaluations that are NOT failures: a review cycle, a clean hold, a
+ * degraded hold, or a score-filtered close.  These break a leading failed-run
+ * streak and resolve a prior run-failure alert, because the account evaluated
+ * again after the failure.  `no_valid_result` is deliberately NOT here: Green
+ * produced nothing usable, so that run is not evidence of recovery — it neither
+ * breaks a failure streak nor resolves a prior failure, and it does not
+ * refresh the last-evaluated timestamp.  It also does not COUNT as a failure:
+ * the streak walk skips it (see trading-liveness).
+ */
+export const STRATEGY_RUN_EVALUATION_SUCCESS_STATUSES: readonly string[] = [
+  "completed",
+  "no_proposals",
+  "no_proposals_degraded",
+  "no_proposals_score_filtered"
+] as const;
+
+const EVALUATION_SUCCESS_SET = new Set<string>(STRATEGY_RUN_EVALUATION_SUCCESS_STATUSES);
+
+/** True for a finished evaluation that is not a failure (see the set above). */
+export function isStrategyRunEvaluationSuccess(status: string | null | undefined): boolean {
+  if (!status) return false;
+  return EVALUATION_SUCCESS_SET.has(status);
+}
+
+/**
+ * What the Green step actually produced, classified from the RAW reply — never
+ * from the sanitized length alone (Jet review of this PR, Dec 25, 2026):
+ *
+ * - an unparseable reply, or one with no proposals list → `no_valid_result`
+ * - a valid list whose rows ALL fail sanitization → `no_valid_result`
+ *   (a nonempty raw list sanitized to zero is not a legitimate empty list)
+ * - a valid list whose rows are ALL rejected before retention (off-candidate
+ *   openings, deterministic vetoes) → `no_valid_result`
+ *   (Green proposed, but nothing was retained for a Red Team review)
+ * - a valid, genuinely EMPTY list → `empty` (a clean hold)
+ * - at least one retained proposal → `proposals`
+ */
+export type GreenProposalOutcome = "proposals" | "empty" | "no_valid_result";
+
+export function classifyGreenProposalOutcome(input: {
+  unparseable?: boolean;
+  rawProposalCount: number;
+  sanitizedProposalCount: number;
+  retainedProposalCount: number;
+}): GreenProposalOutcome {
+  if (input.unparseable) return "no_valid_result";
+  if (input.rawProposalCount <= 0) return "empty";
+  if (input.sanitizedProposalCount <= 0) return "no_valid_result";
+  if (input.retainedProposalCount <= 0) return "no_valid_result";
+  return "proposals";
+}
 
 const NO_PROPOSAL_STATUS_SET = new Set<string>(STRATEGY_RUN_NO_PROPOSAL_STATUSES);
 
@@ -89,6 +162,8 @@ export type StrategyRunOutcomeClass =
   | "empty_degraded"
   /** Green produced no usable result. */
   | "no_result"
+  /** Green was never called: every candidate scored below the minimum threshold. */
+  | "score_filtered"
   /** A pre-decision skip. */
   | "skip"
   | "failed"
@@ -102,6 +177,7 @@ export function strategyRunOutcomeClass(status: string | null | undefined): Stra
   if (status === "no_proposals") return "empty_healthy";
   if (status === "no_proposals_degraded") return "empty_degraded";
   if (status === "no_valid_result") return "no_result";
+  if (status === "no_proposals_score_filtered") return "score_filtered";
   if (status === "failed") return "failed";
   if (status === "running") return "running";
   if (isStrategyRunSkipStatus(status)) return "skip";
@@ -231,6 +307,7 @@ export function strategyRunStatusLabel(
   if (status === "no_proposals") return "No Proposals";
   if (status === "no_proposals_degraded") return "No Proposals \u00b7 Degraded";
   if (status === "no_valid_result") return "No Valid Result";
+  if (status === "no_proposals_score_filtered") return "No Proposals · Score Filtered";
 
   const skipClass = classifyStrategyRunSkip(status, summary);
   if (skipClass) return STRATEGY_RUN_SKIP_LABELS[skipClass];
