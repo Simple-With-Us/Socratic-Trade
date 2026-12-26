@@ -3,6 +3,7 @@ import "server-only";
 import crypto from "crypto";
 import { audit, getDb } from "./db";
 import { runSummaryWithoutNotes } from "./run-summary-notes";
+import { STRATEGY_RUN_EVALUATION_SUCCESS_STATUSES } from "./strategy-run-status";
 import type {
   NotificationEvent,
   NotificationEventType,
@@ -436,15 +437,23 @@ export function sweepAutoAcknowledgeNotifications(userId: string = "local"): num
       payload = {};
     }
     if (isBrokerVerificationRunFailed(row.title, payload)) continue;
-    const latestCompletedRun = db
+    // ST-4692: a prior failure is resolved by the account's latest finished
+    // evaluation that was not a failure — a review cycle ('completed'), a
+    // clean or degraded hold ('no_proposals' / 'no_proposals_degraded'), or a
+    // score-filtered close ('no_proposals_score_filtered').  Before the new
+    // statuses existed those runs were all 'completed', so selecting only
+    // 'completed' would leave the alert open forever for a hold-only account.
+    // A 'no_valid_result' run does NOT resolve it: Green produced nothing
+    // usable, so that run is not evidence of recovery.
+    const latestSuccessfulEvaluationRun = db
       .prepare(
         `SELECT started_at, finished_at FROM strategy_runs
-         WHERE user_id = ? AND connected_account_id = ? AND status = 'completed'
+         WHERE user_id = ? AND connected_account_id = ? AND status IN (${STRATEGY_RUN_EVALUATION_SUCCESS_STATUSES.map((s) => `'${s}'`).join(", ")})
          ORDER BY started_at DESC LIMIT 1`
       )
       .get(userId, row.connected_account_id) as { started_at: string; finished_at: string | null } | undefined;
-    if (latestCompletedRun) {
-      const resolvedAt = latestCompletedRun.finished_at ?? latestCompletedRun.started_at;
+    if (latestSuccessfulEvaluationRun) {
+      const resolvedAt = latestSuccessfulEvaluationRun.finished_at ?? latestSuccessfulEvaluationRun.started_at;
       if (resolvedAt > row.created_at) resolvedRunFailedIds.push(row.id);
     }
   }

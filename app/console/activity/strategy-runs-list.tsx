@@ -116,9 +116,15 @@ export function StrategyRunsList({
                     ? "neg"
                     : run.status === "running"
                       ? "accent"
-                      : isStrategyRunSkipStatus(run.status)
-                        ? "warn"
-                        : "pos"
+                      : run.status === "no_valid_result"
+                        ? "neg"
+                        : run.status === "no_proposals_degraded"
+                          ? "warn"
+                          : run.status === "no_proposals_score_filtered"
+                            ? "warn"
+                            : isStrategyRunSkipStatus(run.status)
+                              ? "warn"
+                              : "pos"
                 }
               >
                 {strategyRunStatusLabel(run.status, run.summary)}
@@ -139,6 +145,33 @@ export function StrategyRunsList({
               {run.status === "completed" && run.totalCount === 0 && (
                 <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
                   No candidate cleared the bar this run — deliberate hold after a full evaluation.
+                </p>
+              )}
+              {run.status === "no_proposals" && (
+                <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-faint)]">
+                  Green Team returned no proposals after a full read of the market — a deliberate hold.
+                  {SENTENCE_GAP}The Red Team was not called, because there was nothing to review.
+                </p>
+              )}
+              {run.status === "no_proposals_degraded" && (
+                <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">
+                  Green Team returned no proposals, but the evidence this run read was degraded or
+                  stale — this hold is not a clean read of the market.
+                  {SENTENCE_GAP}The Red Team was not called, because there was nothing to review.
+                </p>
+              )}
+              {run.status === "no_valid_result" && (
+                <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-neg)]">
+                  Green Team&apos;s reply could not be read as a strategy result — this run produced no
+                  valid result.
+                  {SENTENCE_GAP}The Red Team was not called, because there was nothing to review.
+                </p>
+              )}
+              {run.status === "no_proposals_score_filtered" && (
+                <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">
+                  Every candidate scored below the minimum score threshold, so the Green Team was
+                  not called and this run kept no proposals.
+                  {SENTENCE_GAP}The Red Team was not called, because there was nothing to review.
                 </p>
               )}
               {isStrategyRunSkipStatus(run.status) && (

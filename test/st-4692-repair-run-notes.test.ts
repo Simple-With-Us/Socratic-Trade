@@ -129,7 +129,7 @@ describe("S1: Green notes on a run that stores no proposal", () => {
     await setup({ llmModel: LLM_MODEL_ROTATION_SENTINEL, llmRotationModels: [RETIRED_A], llmFallbackModels: ["  ", NAMED_GREEN], redTeamLlmModel: FIXED_RED });
     const { runStrategyOnce } = await import("../src/lib/strategy");
     const result = await runStrategyOnce();
-    expect(result.status).toBe("completed");
+    expect(result.status).toBe("no_proposals");
     expect(result.proposals.length).toBe(0);
     expect(result.summary).toContain(`${GAP}Green Team: Served by one of the fallback models, not one of the chosen models.`);
     expect(result.summary).toContain(RETIRED_A);

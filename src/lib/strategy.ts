@@ -190,7 +190,12 @@ import { stressScenario, type StressPositionInput } from "./stress-scenario";
 import { assertLivePreflight } from "./preflight-live-guard";
 import { startStrategyLockGuard, StrategyLockOwnershipLostError } from "./strategy-lock-guard";
 import { resolveStrategyRunOrigin } from "./strategy-run-origin";
-import type { StrategyRunFinishStatus } from "./strategy-run-status";
+import {
+  classifyGreenProposalOutcome,
+  isStrategyRunFinishedEvaluation,
+  strategyRunEvidenceDegraded,
+  type StrategyRunFinishStatus
+} from "./strategy-run-status";
 import { checkLlmDailyBudget, checkMonthlyLlmSpendCeiling, releaseLlmReservation, reserveLlmRunBudget } from "./llm-budget";
 import {
   assertFmpTranscriptRightsGeneration,
@@ -674,6 +679,21 @@ export async function runStrategyOnce(
   // notes (chosen models that could not run, a named start, skipped fallbacks) reach the run
   // summary when no proposal card carries them.  Set after the Green call; read by every exit.
   let greenReceiptWithoutProposal: SeatModelSelection | undefined;
+  // ST-4692 (Dec 23, 2026): what the Green step actually produced.  A run that kept no proposal
+  // is not one thing: a valid EMPTY proposal list (a hold) and no usable result at all (a reply
+  // that could not be read) are different, and the run has to say which one it was.
+  let greenOutcome: "proposals" | "empty" | "no_valid_result" | "score_filtered" | undefined;
+  // The score-threshold reason, when every candidate scored below the policy's
+  // minimum and Green was never called (Jet review of ST-4692, Dec 25, 2026:
+  // that path must persist an explicit no-Green-call outcome and a truthful
+  // summary, not a default that says Green answered).
+  let scoreThresholdSkipReason: string | undefined;
+  // ST-4692: how many proposals the Red Team actually reviewed this run.  A run
+  // whose retained proposals were all reviewed (and vetoed) DID complete a
+  // review cycle even though it kept none of them, and the finish precedence
+  // below reads this to tell that apart from a run that retained nothing for
+  // a review at all.
+  let redReviewCount = 0;
   const completedProposalResults: StrategyResult["proposals"] = [];
   let llmSteps: StrategyLlmStep[] = [];
   // W12: how far the run got (recorded on the strategy_run audit when it fails), and what is
@@ -2741,7 +2761,9 @@ export async function runStrategyOnce(
       const surviving = marketScan.topCandidates.filter((c) => c.score >= minScore);
       if (surviving.length === 0 && before > 0) {
         skipLlmDueToScoreThreshold = true;
+        greenOutcome = "score_filtered";
         const reason = `No candidates met minimum score threshold (${minScore}). ${before} candidates all scored below ${minScore}.`;
+        scoreThresholdSkipReason = reason;
         console.log(`[Strategy] ${reason}`);
         audit("run_skipped_score_threshold", { runId, userId, threshold: minScore, candidateCount: before, reason }, userId, connectedAccountId);
         marketScan.topCandidates = [];
@@ -3164,6 +3186,7 @@ export async function runStrategyOnce(
       );
       llmSteps = proposed.llmSteps;
       adversaryContext = proposed.adversaryContext;
+      greenOutcome = proposed.greenOutcome;
       if (proposed.proposals.length === 0) greenReceiptWithoutProposal = proposed.greenSeatSelection;
       // Only complete prompt evidence earns outcome attribution/usefulness credit. Truncated rows
       // remain valuable assembly telemetry, but must not be promoted into realized-return learning.
@@ -3494,6 +3517,14 @@ export async function runStrategyOnce(
           ...redReviewSeatFacts
         });
         reviewResults.set(proposal, result);
+        // Only a SERVED verdict is a review that ran.  An unavailable
+        // fail-closed result (reviewer not configured, provider error) means
+        // Red never reviewed the proposal, and the local short-availability
+        // refusal in debateProposal also returns available with a reject
+        // verdict but no reviewer call and no serving model — neither may
+        // complete the cycle on its own.  A served review always carries
+        // the model that returned the verdict.
+        if (result.available && result.model) redReviewCount += 1;
       } catch (error) {
         // debateProposal's contract is to never throw, but a review that somehow does must still
         // fail CLOSED, not open.
@@ -5744,8 +5775,57 @@ export async function runStrategyOnce(
     const tradeCount = placed + filled + proposed;
     // If LLM was suppressed mid-run (budget TOCTOU after scan) and nothing was proposed/placed
     // by the decision path, this is a skip — not a successful "evaluated 0 proposals" completion.
+    // ST-4692 (Dec 23, 2026): "completed" used to cover every ordinary close, so a run whose
+    // Green reply could not be read, a run that read its evidence on a degraded or stale
+    // retrieval, and a run that evaluated the market and deliberately chose nothing all looked
+    // the same on the API, the console and the iOS app.  They are distinct terminal statuses now.
+    // The Green step's own outcome and the health of the evidence this run read decide which.
+    const evidenceDegraded = strategyRunEvidenceDegraded({
+      retrievalStatuses: ragRetrievalStatusRows,
+      staleGather: gathered.usedLastGood
+    });
+    // Status precedence (Jet review of ST-4692, Dec 25, 2026): a score-filtered
+    // run never called Green, so it closes as its own status before any
+    // Green-answer default can claim it; a run whose Green step produced
+    // proposals but retained none of them for a result or a Red Team review
+    // (greenOutcome "proposals" with zero result records) did NOT complete a
+    // review cycle, so it closes as no_valid_result, not "completed".  The
+    // exception is a run the Red Team actually reviewed: if every retained
+    // proposal was reviewed and vetoed, the review cycle DID run (Green
+    // proposed, Red reviewed), so the run closes as "completed" — the PR's
+    // own definition of that status — with zero kept proposals.  Classification
+    // therefore reads the actual review records, not the kept count alone.
     const finishStatus: StrategyRunFinishStatus =
-      skipLlmDueToBudget && tradeCount === 0 && results.length === 0 ? "skipped_budget" : "completed";
+      skipLlmDueToBudget && tradeCount === 0 && results.length === 0
+        ? "skipped_budget"
+        : greenOutcome === "score_filtered"
+          ? "no_proposals_score_filtered"
+          : results.length > 0
+            ? "completed"
+            : greenOutcome === "no_valid_result"
+              ? "no_valid_result"
+              : greenOutcome === "proposals" && redReviewCount > 0
+                ? "completed"
+                : greenOutcome === "proposals"
+                  ? "no_valid_result"
+                : evidenceDegraded
+                  ? "no_proposals_degraded"
+                  : "no_proposals";
+    // The plain sentence for a run that kept no proposal.  It names what the Green step
+    // produced and that the Red Team was not called: a run with no proposal has nothing to
+    // review, so the summary must never read as if a review happened.
+    const noProposalNote =
+      finishStatus === "no_proposals"
+        ? "Green Team answered with no proposals after a full read of the market, so this run held: a deliberate hold, and the Red Team was not called because there was nothing to review."
+        : finishStatus === "no_proposals_degraded"
+          ? "Green Team answered with no proposals, but the evidence this run read was degraded or stale, so this hold is not a clean read of the market; the Red Team was not called because there was nothing to review."
+          : finishStatus === "no_proposals_score_filtered"
+            ? `Green Team was not called: ${scoreThresholdSkipReason ?? "every candidate scored below the minimum score threshold."} This run kept no proposals, and the Red Team was not called because there was nothing to review.`
+            : finishStatus === "no_valid_result" && greenOutcome === "proposals"
+              ? "Green Team proposed, but no proposal was retained through filtering for a Red Team review, so this run produced no reviewed result; the Red Team was not called because nothing was retained to review."
+              : finishStatus === "no_valid_result"
+                ? "Green Team's reply could not be read as a strategy result, so this run produced no valid result; the Red Team was not called because there was nothing to review."
+                : "";
     let summary = skipLlmDueToBudget && finishStatus === "skipped_budget"
       ? [
           "Strategy run skipped — LLM/RAG budget or reservation blocked reasoning after risk maintenance.",
@@ -5755,10 +5835,12 @@ export async function runStrategyOnce(
           .filter(Boolean)
           .join(" ")
       : [
-          `Evaluated ${results.length} proposal(s).`,
-          skipLlmDueToBudget
-            ? "LLM proposal step was suppressed by budget (risk/expiry work still ran)."
-            : `${manualRun ? "Manual run" : "Scheduled run"} proposed ${tradeCount} Trade${tradeCount === 1 ? "" : "s"}.`,
+          noProposalNote ? "" : `Evaluated ${results.length} proposal(s).`,
+          noProposalNote
+            ? noProposalNote
+            : skipLlmDueToBudget
+              ? "LLM proposal step was suppressed by budget (risk/expiry work still ran)."
+              : `${manualRun ? "Manual run" : "Scheduled run"} proposed ${tradeCount} Trade${tradeCount === 1 ? "" : "s"}.`,
           placed > 0 ? `Placed: ${placed}.` : "",
           filled > 0 ? `Filled: ${filled}.` : "",
           formatAwaitingApprovalSummary(results),
@@ -5775,7 +5857,7 @@ export async function runStrategyOnce(
     // ST-4692 repair (S1): and, for a Green call that kept no proposal, what the Green chain did
     // not use (no proposal card carries those notes).
     const shownModelNotes = skipLlmDueToBudget ? [] : [...runModelNotes, ...greenTeamSummaryNotes(greenReceiptWithoutProposal)];
-    if (finishStatus === "completed" && shownModelNotes.length > 0) summary = appendModelNotes(summary, shownModelNotes);
+    if (isStrategyRunFinishedEvaluation(finishStatus) && shownModelNotes.length > 0) summary = appendModelNotes(summary, shownModelNotes);
 
     // Persist diversity result as an advisory audit event (no schema migration needed).
     // Account-attributed like strategy_run/signal_snapshot so the Activity feed can say
@@ -5801,8 +5883,8 @@ export async function runStrategyOnce(
       accountNumber: policy.accountNumber,
       llmSteps,
       rationaleDiversity,
-      ...(finishStatus === "completed" && shownModelNotes.length > 0 ? { modelNotes: [...shownModelNotes] } : {}),
-      ...(finishStatus === "completed" && !skipLlmDueToBudget && runDowngradeWithheld ? { downgradeWithheld: runDowngradeWithheld } : {})
+      ...(isStrategyRunFinishedEvaluation(finishStatus) && shownModelNotes.length > 0 ? { modelNotes: [...shownModelNotes] } : {}),
+      ...(isStrategyRunFinishedEvaluation(finishStatus) && !skipLlmDueToBudget && runDowngradeWithheld ? { downgradeWithheld: runDowngradeWithheld } : {})
     };
 
     // Phase 7: Async trigger post-mortem reflection. Skipped when LLM work was budget/reservation-suppressed
@@ -6183,6 +6265,12 @@ interface ProposeTradesResult {
   /** ST-4692 repair (S1): the Green receipt this call stamps on its proposals (absent on a path
    *  that made no Green call). */
   greenSeatSelection?: SeatModelSelection;
+  /**
+   * ST-4692 (Dec 23, 2026): what the Green step actually produced. A valid EMPTY proposal list
+   * (a hold) and no usable result at all (an unparseable reply, or one with no proposals list)
+   * are different, and the run's terminal status says which one it was.
+   */
+  greenOutcome?: "proposals" | "empty" | "no_valid_result";
   /**
    * R7 — evidence context for the single Red Team review: the same structured candidate evidence
    * + macro/portfolio/scorecard context the Bull prompt carried, so the reviewer can fact-check
@@ -8475,6 +8563,29 @@ async function proposeTrades(input: {
     proposals: bullProposals,
     llmSteps,
     adversaryContext,
+    // ST-4692 (Dec 23, 2026): what the Green step produced.  A valid EMPTY proposal list is a
+    // model that chose no trades; a reply that could not be parsed, or that carried no proposals
+    // list at all, is no result - and the run says which one it was instead of closing as
+    // "completed" either way.
+    // Jet review (Dec 25, 2026): classify from RAW validity + actual retained
+    // records, not sanitized length alone — a nonempty raw list sanitized to
+    // zero is not a legitimate empty list, and a valid list whose rows are all
+    // rejected by candidate filtering (or the deterministic veto) retained
+    // nothing for a Red Team review, so it is not "proposals" either.
+    greenOutcome: classifyGreenProposalOutcome({
+      // A serving reply that hit the output cap and yielded zero usable
+      // proposals is not a valid empty list either: the reply was cut off
+      // mid-answer, so what it would have proposed is unknowable — no valid
+      // result, not a deliberate hold.  (A truncated attempt that a retry or
+      // fallback then served cleanly does not set `truncated` on the serving
+      // result, so recovered runs keep their real outcome.)
+      unparseable:
+        Boolean(bullResult.unparseable) ||
+        (Boolean(bullResult.truncated) && sanitizedBullProposals.length === 0),
+      rawProposalCount: bullResult.proposals.length,
+      sanitizedProposalCount: sanitizedBullProposals.length,
+      retainedProposalCount: bullProposals.length
+    }),
     // ST-4692 repair (S1): the Green receipt this run stamps on its proposals, so a run that keeps
     // no proposal can still put the receipt's notes on its summary.
     greenSeatSelection: bullSeatSelection,

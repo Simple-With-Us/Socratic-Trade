@@ -236,6 +236,8 @@ describe("tradingLivenessSentryStateSignature", () => {
           label: "Sandbox",
           lastCompletedRunAt: null,
           lastCompletedRunAgeSeconds: 99_999,
+          lastEvaluatedRunAt: null,
+          lastEvaluatedRunAgeSeconds: null,
           consecutiveFailedRuns: 0,
           consecutiveHaltEligibleFailures: 0,
           latestFailedRunSummary: null,

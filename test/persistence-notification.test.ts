@@ -266,7 +266,7 @@ describe("persistence and notifications", () => {
       const before = listAudit(200).filter((event) => event.kind === "strategy_run").length;
       const result = await runStrategyOnce();
       const after = listAudit(200).filter((event) => event.kind === "strategy_run").length;
-      expect(result.status).toBe("completed");
+      expect(result.status).toBe("no_proposals");
       expect(after).toBe(before + 1);
     } finally {
       cleanupOpenAiKey?.();
@@ -443,7 +443,7 @@ describe("persistence and notifications", () => {
 
       const snapshotsBefore = listPortfolioSnapshots("TEST").length;
       const result = await runStrategyOnce();
-      expect(result.status).toBe("completed");
+      expect(result.status).toBe("no_proposals");
       // After the run, at least two snapshots must exist (pre-run + post-run).
       const snapshotsAfter = listPortfolioSnapshots("TEST");
       expect(snapshotsAfter.length).toBeGreaterThan(snapshotsBefore);

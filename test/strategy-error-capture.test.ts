@@ -297,7 +297,8 @@ describe("W4: a reply with no usable proposals list is recorded as such", () => 
 
     const result = await runStrategyOnce();
 
-    expect(result.status).toBe("completed");
+    // ST-4692: an unparseable Green reply is no valid result, not a completion.
+    expect(result.status).toBe("no_valid_result");
     expect(result.proposals).toEqual([]);
     const rows = await runAudits(result.runId, "strategy_bull_unparseable");
     expect(rows).toHaveLength(1);
@@ -319,7 +320,8 @@ describe("W4: a reply with no usable proposals list is recorded as such", () => 
 
     const result = await runStrategyOnce();
 
-    expect(result.status).toBe("completed");
+    // ST-4692: a reply with no proposals list is no valid result, not a completion.
+    expect(result.status).toBe("no_valid_result");
     const rows = await runAudits(result.runId, "strategy_bull_unparseable");
     expect(rows).toHaveLength(1);
     expect(rows[0]!.errorMessage).toBe("The reply parsed but carried no proposals list.");
@@ -339,7 +341,8 @@ describe("W4: a reply with no usable proposals list is recorded as such", () => 
 
     const result = await runStrategyOnce();
 
-    expect(result.status).toBe("completed");
+    // ST-4692: a repaired reply with no proposals list is no valid result.
+    expect(result.status).toBe("no_valid_result");
     expect(result.proposals).toEqual([]);
     const rows = await runAudits(result.runId, "strategy_bull_unparseable");
     expect(rows).toHaveLength(1);
@@ -356,7 +359,8 @@ describe("W4: a reply with no usable proposals list is recorded as such", () => 
 
     const result = await runStrategyOnce();
 
-    expect(result.status).toBe("completed");
+    // ST-4692: a valid EMPTY proposal list is a clean hold, not a completion.
+    expect(result.status).toBe("no_proposals");
     expect(await runAudits(result.runId, "strategy_bull_unparseable")).toEqual([]);
     const completed = (await runAudits(result.runId, "llm_step")).find((step) => step.status === "completed");
     expect(completed).not.toHaveProperty("reason");

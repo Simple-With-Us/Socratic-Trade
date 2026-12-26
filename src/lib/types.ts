@@ -3243,7 +3243,13 @@ export type StrategyRunStatus =
   | "skipped"
   | "skipped_budget"
   | "skipped_market_closed"
-  | "skipped_broker_unhealthy";
+  | "skipped_broker_unhealthy"
+  /** ST-4692: the run reached the Green step and kept no proposal. */
+  | "no_proposals"
+  | "no_proposals_degraded"
+  | "no_valid_result"
+  /** Green was never called: every candidate scored below the minimum threshold. */
+  | "no_proposals_score_filtered";
 
 export interface StrategyRun {
   id: string;

@@ -248,7 +248,11 @@ export const OPS_RUN_STATUSES: readonly string[] = [
   "skipped_budget",
   "skipped_market_closed",
   "skipped_broker_unhealthy",
-  "skipped"
+  "skipped",
+  "no_proposals",
+  "no_proposals_degraded",
+  "no_valid_result",
+  "no_proposals_score_filtered"
 ];
 
 const LESSON_ERROR_REASONS = new Set(["llm_error", "llm_empty", "unparseable_llm_response", "no_llm_key"]);
