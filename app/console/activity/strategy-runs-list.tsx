@@ -120,9 +120,11 @@ export function StrategyRunsList({
                         ? "neg"
                         : run.status === "no_proposals_degraded"
                           ? "warn"
-                          : isStrategyRunSkipStatus(run.status)
+                          : run.status === "no_proposals_score_filtered"
                             ? "warn"
-                            : "pos"
+                            : isStrategyRunSkipStatus(run.status)
+                              ? "warn"
+                              : "pos"
                 }
               >
                 {strategyRunStatusLabel(run.status, run.summary)}
@@ -162,6 +164,13 @@ export function StrategyRunsList({
                 <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-neg)]">
                   Green Team&apos;s reply could not be read as a strategy result — this run produced no
                   valid result.
+                  {SENTENCE_GAP}The Red Team was not called, because there was nothing to review.
+                </p>
+              )}
+              {run.status === "no_proposals_score_filtered" && (
+                <p className="mb-2 text-[length:var(--con-fs-xs)] text-[color:var(--con-warn)]">
+                  Every candidate scored below the minimum score threshold, so the Green Team was
+                  not called and this run kept no proposals.
                   {SENTENCE_GAP}The Red Team was not called, because there was nothing to review.
                 </p>
               )}
