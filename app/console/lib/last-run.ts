@@ -43,6 +43,17 @@ export interface LastRunPresentation {
   degraded: boolean;
   /** The run produced no usable strategy result at all. */
   noResult: boolean;
+  /** Green was never called: every candidate scored below the minimum threshold. */
+  scoreFiltered: boolean;
+  /**
+   * The tone BOTH Home surfaces render with (the strategy-bar line and the
+   * Run Cadence chip in app/console/page.tsx consume this field, so the
+   * presentation decision is made — and tested — here, not re-derived
+   * per surface): a failure or a no-result run is negative, a skip, a
+   * degraded hold and a score-filtered close are warnings, and everything
+   * else (a review cycle, a clean hold, a run in flight) stays muted.
+   */
+  tone: "neg" | "warn" | "muted";
   /** Chip / inline status word, e.g. "Skipped — LLM budget". */
   statusLabel: string;
   /** Full persisted summary for the `title` tooltip; undefined when the run recorded none. */
@@ -60,6 +71,7 @@ export function describeLastRun(run: Pick<StrategyRunRow, "status" | "summary">)
   // no usable result reads as a failure of the step, not a success.
   const degraded = run.status === "no_proposals_degraded";
   const noResult = run.status === "no_valid_result";
+  const scoreFiltered = run.status === "no_proposals_score_filtered";
   const skipClass = skipped ? classifyStrategyRunSkip(run.status, summary) : null;
   const statusLabel = strategyRunStatusLabel(run.status, summary);
 
@@ -67,19 +79,30 @@ export function describeLastRun(run: Pick<StrategyRunRow, "status" | "summary">)
   // - failures always (the reason is the whole point of the line)
   // - budget / broker skips: operator needs the why; market-closed already has a
   //   separate bar chip so echoing it is noise
-  // - completed: tooltip only
+  // - degraded holds, no-result runs and score-filtered closes: the summary
+  //   names the cause (degraded evidence, an unreadable Green reply, the score
+  //   threshold), and Home must not drop it the way it used to for these
+  //   statuses (Jet review of ST-4692, Dec 25, 2026)
+  // - completed / clean hold: tooltip only
   let cause: string | undefined;
   if (failed && summary) {
     cause = truncate(summary, LAST_RUN_CAUSE_CHARS);
   } else if (skipped && summary && skipClass !== "market_closed") {
     cause = truncate(summary, LAST_RUN_CAUSE_CHARS);
+  } else if ((degraded || noResult || scoreFiltered) && summary) {
+    cause = truncate(summary, LAST_RUN_CAUSE_CHARS);
   }
+
+  const tone: LastRunPresentation["tone"] =
+    failed || noResult ? "neg" : skipped || degraded || scoreFiltered ? "warn" : "muted";
 
   return {
     failed,
     skipped,
     degraded,
     noResult,
+    scoreFiltered,
+    tone,
     statusLabel,
     title: summary,
     cause
