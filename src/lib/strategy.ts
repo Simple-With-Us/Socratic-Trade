@@ -3517,7 +3517,10 @@ export async function runStrategyOnce(
           ...redReviewSeatFacts
         });
         reviewResults.set(proposal, result);
-        redReviewCount += 1;
+        // Only an AVAILABLE verdict is a review that ran: an unavailable
+        // fail-closed result (reviewer not configured, provider error) means
+        // Red never reviewed the proposal, so it must not complete the cycle.
+        if (result.available) redReviewCount += 1;
       } catch (error) {
         // debateProposal's contract is to never throw, but a review that somehow does must still
         // fail CLOSED, not open.
