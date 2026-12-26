@@ -3517,10 +3517,14 @@ export async function runStrategyOnce(
           ...redReviewSeatFacts
         });
         reviewResults.set(proposal, result);
-        // Only an AVAILABLE verdict is a review that ran: an unavailable
+        // Only a SERVED verdict is a review that ran.  An unavailable
         // fail-closed result (reviewer not configured, provider error) means
-        // Red never reviewed the proposal, so it must not complete the cycle.
-        if (result.available) redReviewCount += 1;
+        // Red never reviewed the proposal, and the local short-availability
+        // refusal in debateProposal also returns available with a reject
+        // verdict but no reviewer call and no serving model — neither may
+        // complete the cycle on its own.  A served review always carries
+        // the model that returned the verdict.
+        if (result.available && result.model) redReviewCount += 1;
       } catch (error) {
         // debateProposal's contract is to never throw, but a review that somehow does must still
         // fail CLOSED, not open.
