@@ -31,7 +31,17 @@ function insertRunAt(
   opts: {
     userId: string;
     connectedAccountId: string;
-    status: "completed" | "failed" | "skipped" | "skipped_budget" | "skipped_market_closed" | "skipped_broker_unhealthy";
+    status:
+      | "completed"
+      | "failed"
+      | "skipped"
+      | "skipped_budget"
+      | "skipped_market_closed"
+      | "skipped_broker_unhealthy"
+      | "no_proposals"
+      | "no_proposals_degraded"
+      | "no_valid_result"
+      | "no_proposals_score_filtered";
     startedAt: string;
     finishedAt: string;
     summary?: string;
@@ -500,6 +510,70 @@ describe("trading-liveness", () => {
     expect(result.degradedReasons).toContain("stale_last_completed_run");
     // Skips are neither failures nor completions — failure streak stays 0.
     expect(result.consecutiveFailedRuns).toBe(0);
+  });
+
+  it("ST-4692 (Jet review): a newer no-proposal evaluation breaks the failure streak and refreshes evaluation, not success", async () => {
+    process.env.TRADING_LIVENESS_STALE_MINUTES = "60";
+    process.env.TRADING_LIVENESS_MAX_CONSECUTIVE_FAILURES = "3";
+    const { db, liveness } = await load();
+    const { userId, accountId } = await makeAccount(db, "ST-4692 Fixture Account");
+    // Wednesday mid-session — market open so staleness is actionable.
+    const now = Date.parse("2026-07-15T18:00:00.000Z");
+    const at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+
+    // An old completed success, then a leading streak of three failures.
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "completed", startedAt: at(400), finishedAt: at(399) });
+    for (const m of [30, 20, 10]) {
+      insertRunAt(db, { userId, connectedAccountId: accountId, status: "failed", startedAt: at(m), finishedAt: at(m - 1), summary: "boom" });
+    }
+    const failing = liveness.computeAccountTradingLiveness(userId, accountId, "ST-4692 Fixture Account", now);
+    expect(failing.consecutiveFailedRuns).toBe(3);
+    expect(failing.degradedReasons).toContain("consecutive_failures");
+    expect(failing.degradedReasons).toContain("stale_last_completed_run");
+
+    // A newer clean hold: the account evaluated again.  The old failure streak
+    // must not remain leading, and the evaluation timestamp refreshes — while
+    // lastCompletedRunAt still says the last SUCCESS was the old completed run
+    // (evaluation is distinguished from success).
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "no_proposals", startedAt: at(5), finishedAt: at(4) });
+    const held = liveness.computeAccountTradingLiveness(userId, accountId, "ST-4692 Fixture Account", now);
+    expect(held.consecutiveFailedRuns).toBe(0);
+    expect(held.lastEvaluatedRunAgeSeconds).toBe(4 * 60);
+    expect(held.lastCompletedRunAgeSeconds).toBe(399 * 60);
+    expect(held.degraded).toBe(false);
+    // The re-arm proof also sees the newly finished evaluation.
+    expect(liveness.hasFinishedRunStartedAfter(userId, accountId, at(6))).toBe(true);
+  });
+
+  it("ST-4692 (Jet review): degraded and score-filtered evaluations break the streak; no_valid_result does not refresh evaluation", async () => {
+    process.env.TRADING_LIVENESS_STALE_MINUTES = "60";
+    const { db, liveness } = await load();
+    const { userId, accountId } = await makeAccount(db, "ST-4692 No-Result Account");
+    const now = Date.parse("2026-07-15T18:00:00.000Z");
+    const at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "completed", startedAt: at(400), finishedAt: at(399) });
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "failed", startedAt: at(30), finishedAt: at(29), summary: "boom" });
+    // A degraded hold is still an evaluation: it breaks the streak and refreshes.
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "no_proposals_degraded", startedAt: at(20), finishedAt: at(19) });
+    const degraded = liveness.computeAccountTradingLiveness(userId, accountId, "ST-4692 No-Result Account", now);
+    expect(degraded.consecutiveFailedRuns).toBe(0);
+    expect(degraded.lastEvaluatedRunAgeSeconds).toBe(19 * 60);
+
+    // A score-filtered close (Green never called) is also a finished evaluation.
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "failed", startedAt: at(15), finishedAt: at(14), summary: "boom" });
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "no_proposals_score_filtered", startedAt: at(10), finishedAt: at(9) });
+    const filtered = liveness.computeAccountTradingLiveness(userId, accountId, "ST-4692 No-Result Account", now);
+    expect(filtered.consecutiveFailedRuns).toBe(0);
+    expect(filtered.lastEvaluatedRunAgeSeconds).toBe(9 * 60);
+
+    // But a no_valid_result run is NOT a successful evaluation: it refreshes
+    // neither the evaluation timestamp nor the success timestamp, and the
+    // account still reads stale on the older evaluation.
+    insertRunAt(db, { userId, connectedAccountId: accountId, status: "no_valid_result", startedAt: at(5), finishedAt: at(4) });
+    const noResult = liveness.computeAccountTradingLiveness(userId, accountId, "ST-4692 No-Result Account", now);
+    expect(noResult.lastEvaluatedRunAgeSeconds).toBe(9 * 60);
+    expect(noResult.lastCompletedRunAgeSeconds).toBe(399 * 60);
   });
 
   it("includes an active account in the summary and surfaces its degraded state", async () => {
