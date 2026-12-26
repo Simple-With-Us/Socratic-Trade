@@ -12,6 +12,8 @@ import { describe, expect, it } from "vitest";
 
 import { shouldAutoTuneAfterStrategyRun } from "../src/lib/scheduler";
 import {
+  classifyGreenProposalOutcome,
+  isStrategyRunEvaluationSuccess,
   isStrategyRunFinishedEvaluation,
   isStrategyRunSkipStatus,
   strategyRunEvidenceDegraded,
@@ -19,7 +21,12 @@ import {
   strategyRunStatusLabel
 } from "../src/lib/strategy-run-status";
 
-const NO_PROPOSAL_STATUSES = ["no_proposals", "no_proposals_degraded", "no_valid_result"] as const;
+const NO_PROPOSAL_STATUSES = [
+  "no_proposals",
+  "no_proposals_degraded",
+  "no_valid_result",
+  "no_proposals_score_filtered"
+] as const;
 
 describe("ST-4692: the four states of a run that kept no proposal", () => {
   it("tells a completed review, a clean hold, a degraded hold and no result apart", () => {
@@ -74,6 +81,73 @@ describe("ST-4692: the evidence rule that separates a clean hold from a degraded
   it("calls a stale gather degraded, because the read was not current", () => {
     expect(strategyRunEvidenceDegraded({ staleGather: true })).toBe(true);
     expect(strategyRunEvidenceDegraded({ staleGather: true, retrievalStatuses: [{ status: "ok" }] })).toBe(true);
+  });
+});
+
+describe("ST-4692 (Jet review): the score-filter path never claims Green answered", () => {
+  it("is its own terminal status, outcome class and label", () => {
+    expect(strategyRunOutcomeClass("no_proposals_score_filtered")).toBe("score_filtered");
+    expect(strategyRunStatusLabel("no_proposals_score_filtered")).toBe("No Proposals · Score Filtered");
+    expect(isStrategyRunSkipStatus("no_proposals_score_filtered")).toBe(false);
+  });
+
+  it("counts as a finished evaluation, so auto-tune keeps its old behaviour", () => {
+    // Before the honest statuses existed this run closed as "completed" and
+    // tuned; the score filter is a market evaluation, not a pre-decision skip.
+    expect(isStrategyRunFinishedEvaluation("no_proposals_score_filtered")).toBe(true);
+    expect(shouldAutoTuneAfterStrategyRun({ status: "no_proposals_score_filtered" })).toBe(true);
+  });
+});
+
+describe("ST-4692 (Jet review): Green classification reads raw validity + retained records", () => {
+  it("a valid EMPTY list is a hold (empty), distinct from every failure to retain", () => {
+    expect(
+      classifyGreenProposalOutcome({ rawProposalCount: 0, sanitizedProposalCount: 0, retainedProposalCount: 0 })
+    ).toBe("empty");
+  });
+
+  it("a nonempty raw list sanitized to zero is no valid result, not a legitimate empty list", () => {
+    expect(
+      classifyGreenProposalOutcome({ rawProposalCount: 2, sanitizedProposalCount: 0, retainedProposalCount: 0 })
+    ).toBe("no_valid_result");
+  });
+
+  it("a valid list rejected by candidate filtering (all off-candidate) is no valid result", () => {
+    expect(
+      classifyGreenProposalOutcome({ rawProposalCount: 2, sanitizedProposalCount: 2, retainedProposalCount: 0 })
+    ).toBe("no_valid_result");
+  });
+
+  it("an unparseable reply is no valid result whatever the counts say", () => {
+    expect(
+      classifyGreenProposalOutcome({
+        unparseable: true,
+        rawProposalCount: 0,
+        sanitizedProposalCount: 0,
+        retainedProposalCount: 0
+      })
+    ).toBe("no_valid_result");
+  });
+
+  it("at least one retained proposal is a real Green answer (proposals)", () => {
+    expect(
+      classifyGreenProposalOutcome({ rawProposalCount: 3, sanitizedProposalCount: 2, retainedProposalCount: 1 })
+    ).toBe("proposals");
+  });
+});
+
+describe("ST-4692 (Jet review): evaluation success is distinct from a mere finish", () => {
+  it("holds, degraded holds, score-filtered closes and review cycles are evaluation successes", () => {
+    for (const status of ["completed", "no_proposals", "no_proposals_degraded", "no_proposals_score_filtered"]) {
+      expect(isStrategyRunEvaluationSuccess(status)).toBe(true);
+    }
+  });
+
+  it("no_valid_result is a finished evaluation but NOT an evaluation success", () => {
+    expect(isStrategyRunFinishedEvaluation("no_valid_result")).toBe(true);
+    expect(isStrategyRunEvaluationSuccess("no_valid_result")).toBe(false);
+    expect(isStrategyRunEvaluationSuccess("failed")).toBe(false);
+    expect(isStrategyRunEvaluationSuccess("skipped_budget")).toBe(false);
   });
 });
 
