@@ -145,7 +145,7 @@ describe("advisory drawdown-breaker notification (dedup per user/account/source/
     const { runStrategyOnce } = await import("../src/lib/strategy");
 
     const first = await runStrategyOnce();
-    expect(first.status).toBe("completed");
+    expect(first.status).toBe("no_proposals");
 
     const advisoriesAfterFirst = listNotificationEvents("local", 100).filter((e) => e.type === "risk_advisory");
     expect(advisoriesAfterFirst).toHaveLength(1);
@@ -155,7 +155,7 @@ describe("advisory drawdown-breaker notification (dedup per user/account/source/
     // Second run the same day: the breach is still evaluated (receipt + prompt context each run)
     // but the owner is NOT notified again.
     const second = await runStrategyOnce();
-    expect(second.status).toBe("completed");
+    expect(second.status).toBe("no_proposals");
 
     expect(listNotificationEvents("local", 100).filter((e) => e.type === "risk_advisory")).toHaveLength(1);
     const drawdownAudits = listAudit(500).filter((e) => e.kind === "policy_violation_drawdown");
@@ -202,7 +202,7 @@ describe("advisory drawdown-breaker notification (dedup per user/account/source/
 
     const { runStrategyOnce } = await import("../src/lib/strategy");
     const result = await runStrategyOnce();
-    expect(result.status).toBe("completed");
+    expect(result.status).toBe("no_proposals");
 
     const advisories = listNotificationEvents("local", 100).filter((e) => e.type === "risk_advisory");
     expect(advisories).toHaveLength(1);
