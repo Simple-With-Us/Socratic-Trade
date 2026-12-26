@@ -31,8 +31,12 @@ import {
 /** The inline cause is truncated to this many characters. Long enough for the
  *  common one-sentence failures ("Kill switch is active.") without pushing the
  *  spend/authority block off the right edge of the strategy bar. The full text
- *  always survives in the tooltip. */
-export const LAST_RUN_CAUSE_CHARS = 60;
+ *  always survives in the tooltip.  ST-4692: the no-proposal summaries name
+ *  their cause (degraded evidence, an unreadable reply, the score threshold)
+ *  only after an opening clause, so the limit has to reach that far or the
+ *  inline cause is cut off before it says anything — 60 chars stopped mid-
+ *  clause on the degraded-hold summary. */
+export const LAST_RUN_CAUSE_CHARS = 90;
 
 export interface LastRunPresentation {
   /** Tone the line negative (hard failure). */

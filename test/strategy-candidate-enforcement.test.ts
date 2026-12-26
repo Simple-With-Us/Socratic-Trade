@@ -160,7 +160,11 @@ describe("strict marketScan.topCandidates opening boundary", () => {
     const { runStrategyOnce } = await import("../src/lib/strategy");
     const result = await runStrategyOnce();
 
-    expect(result.status).toBe("completed");
+    // ST-4692 (Jet review): Green answered with a valid list, but candidate
+    // filtering rejected every opening before any Red Team review, so nothing
+    // was retained for a review cycle — the run closes as no_valid_result,
+    // not "completed" (the pre-ST-4692 status that covered every ordinary close).
+    expect(result.status).toBe("no_valid_result");
     expect(result.proposals).toEqual([]);
     const rejection = listAudit(500).find((entry) => entry.kind === "proposal_rejected_off_candidate_opening");
     expect(rejection?.payload).toMatchObject({ runId: result.runId, symbol: "MSFT", side: "buy", candidates: ["AAPL"] });

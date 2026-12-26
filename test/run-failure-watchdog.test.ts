@@ -255,7 +255,9 @@ describe("runFailureWatchdogTick", () => {
     database.prepare = ((sql: string) => {
       if (
         sql.includes("FROM strategy_runs") &&
-        sql.includes("status IN ('completed', 'failed')") &&
+        sql.includes(
+          "status IN ('completed', 'failed', 'no_proposals', 'no_proposals_degraded', 'no_valid_result', 'no_proposals_score_filtered')"
+        ) &&
         sql.includes("ORDER BY started_at DESC")
       ) {
         lookbacks += 1;
@@ -268,7 +270,10 @@ describe("runFailureWatchdogTick", () => {
       database.prepare = originalPrepare;
     }
 
-    // The liveness summary and both streak walks share one lookback.
+    // The liveness summary and both streak walks share one lookback.  The
+    // status set is the ST-4692 finished-run set (a review cycle, a failure,
+    // and every no-proposal terminal status), expanded from the pre-ST-4692
+    // ('completed', 'failed') list when those runs stopped writing 'completed'.
     // Historical failures stay behind the new re-arm cutoff, so this tick does not halt again.
     expect(lookbacks).toBe(1);
     expect(d.peekPolicy(USER, ACCT).systemState).toBe("active");

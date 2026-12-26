@@ -688,6 +688,12 @@ export async function runStrategyOnce(
   // that path must persist an explicit no-Green-call outcome and a truthful
   // summary, not a default that says Green answered).
   let scoreThresholdSkipReason: string | undefined;
+  // ST-4692: how many proposals the Red Team actually reviewed this run.  A run
+  // whose retained proposals were all reviewed (and vetoed) DID complete a
+  // review cycle even though it kept none of them, and the finish precedence
+  // below reads this to tell that apart from a run that retained nothing for
+  // a review at all.
+  let redReviewCount = 0;
   const completedProposalResults: StrategyResult["proposals"] = [];
   let llmSteps: StrategyLlmStep[] = [];
   // W12: how far the run got (recorded on the strategy_run audit when it fails), and what is
@@ -3511,6 +3517,7 @@ export async function runStrategyOnce(
           ...redReviewSeatFacts
         });
         reviewResults.set(proposal, result);
+        redReviewCount += 1;
       } catch (error) {
         // debateProposal's contract is to never throw, but a review that somehow does must still
         // fail CLOSED, not open.
@@ -5775,7 +5782,12 @@ export async function runStrategyOnce(
     // Green-answer default can claim it; a run whose Green step produced
     // proposals but retained none of them for a result or a Red Team review
     // (greenOutcome "proposals" with zero result records) did NOT complete a
-    // review cycle, so it closes as no_valid_result, not "completed".
+    // review cycle, so it closes as no_valid_result, not "completed".  The
+    // exception is a run the Red Team actually reviewed: if every retained
+    // proposal was reviewed and vetoed, the review cycle DID run (Green
+    // proposed, Red reviewed), so the run closes as "completed" — the PR's
+    // own definition of that status — with zero kept proposals.  Classification
+    // therefore reads the actual review records, not the kept count alone.
     const finishStatus: StrategyRunFinishStatus =
       skipLlmDueToBudget && tradeCount === 0 && results.length === 0
         ? "skipped_budget"
@@ -5785,8 +5797,10 @@ export async function runStrategyOnce(
             ? "completed"
             : greenOutcome === "no_valid_result"
               ? "no_valid_result"
-              : greenOutcome === "proposals"
-                ? "no_valid_result"
+              : greenOutcome === "proposals" && redReviewCount > 0
+                ? "completed"
+                : greenOutcome === "proposals"
+                  ? "no_valid_result"
                 : evidenceDegraded
                   ? "no_proposals_degraded"
                   : "no_proposals";
@@ -8552,7 +8566,15 @@ async function proposeTrades(input: {
     // rejected by candidate filtering (or the deterministic veto) retained
     // nothing for a Red Team review, so it is not "proposals" either.
     greenOutcome: classifyGreenProposalOutcome({
-      unparseable: Boolean(bullResult.unparseable),
+      // A serving reply that hit the output cap and yielded zero usable
+      // proposals is not a valid empty list either: the reply was cut off
+      // mid-answer, so what it would have proposed is unknowable — no valid
+      // result, not a deliberate hold.  (A truncated attempt that a retry or
+      // fallback then served cleanly does not set `truncated` on the serving
+      // result, so recovered runs keep their real outcome.)
+      unparseable:
+        Boolean(bullResult.unparseable) ||
+        (Boolean(bullResult.truncated) && sanitizedBullProposals.length === 0),
       rawProposalCount: bullResult.proposals.length,
       sanitizedProposalCount: sanitizedBullProposals.length,
       retainedProposalCount: bullProposals.length
