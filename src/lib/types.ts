@@ -54,7 +54,11 @@ export interface ModelSkipNote {
 /** Which kind of model served a team that draws from models (owner ruling 7, Dec 2, 2026): one of
  *  the team's chosen models, or one of its optional named fallbacks. */
 export type ModelServedFrom = "chosen" | "named-fallback";
-/** Bounds on the run-time notes of a seat receipt (`SeatModelSelection`): at most this many
+/** Bounds on the run-time notes of  | "no_proposals"
+  | "no_proposals_degraded"
+  | "no_valid_result"
+  /** Green was never called: every candidate scored below the minimum threshold. */
+  | "no_proposals_score_filtered"; seat receipt (`SeatModelSelection`): at most this many
  *  entries per list, a model id cut to this many characters, a reason cut to this many.
  *  ST-4692 r3 (W4): the reason bound fits the longest same-model reason
  *  (`sameModelRepeatReason`: "the same model as " + a 64-character id + ", so a run uses it once",
