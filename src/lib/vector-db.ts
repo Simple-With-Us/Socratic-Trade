@@ -7515,24 +7515,18 @@ async function reconcileManagedVectorRecordsUnlocked(
     is_versioned: number;
   }>;
   const commits = new Map(commitRows.map((row) => [row.id, row]));
-  // Read the occurrence ledger in rowid windows and yield between them. As one statement over
-  // millions of rows it held the serving event loop for 80-90 s (ST-4558). Later writes are
-  // still fenced by the per-commit CAS claim below.
-  const occurrencePage = database.prepare(`
+  const localRows = database.prepare(`
     SELECT o.vector_id, o.commit_id, o.content_version, o.tenant_scope,
            o.content_hash, o.symbol, o.source, o.accession, o.section, o.ordinal,
            o.receipt_state, c.state AS commit_state
     FROM chunk_occurrences o
-    CROSS JOIN vector_ingest_commits c ON c.id = o.commit_id
-    WHERE o.rowid > ? AND o.rowid <= ?
-      AND o.receipt_state IN ('pending','committed')
+    JOIN vector_ingest_commits c ON c.id = o.commit_id
+    WHERE o.receipt_state IN ('pending','committed')
       AND c.ledger_authority = ?
       AND c.provider_authority = ?
       AND c.vector_namespace = ?
       ${options.source === undefined ? "" : "AND c.source = ?"}
-  `);
-  const lastOccurrenceRow = database.prepare("SELECT MAX(rowid) AS last_row FROM chunk_occurrences");
-  type LocalOccurrenceRow = {
+  `).all(ledgerAuthority, providerAuthority, targetNamespace, ...(options.source === undefined ? [] : [options.source])) as Array<{
     vector_id: string;
     commit_id: string;
     content_version: string;
@@ -7545,26 +7539,7 @@ async function reconcileManagedVectorRecordsUnlocked(
     ordinal: number;
     receipt_state: string;
     commit_state: string;
-  };
-  const localRows: LocalOccurrenceRow[] = [];
-  for (
-    let after = 0;
-    after < Number((lastOccurrenceRow.get() as { last_row?: number | null } | undefined)?.last_row ?? 0);
-    after += RECONCILE_OCCURRENCE_ROWID_WINDOW
-  ) {
-    options.signal?.throwIfAborted();
-    assertVectorStoreLease(operationLeaseGuard);
-    const page = occurrencePage.all(
-      after,
-      after + RECONCILE_OCCURRENCE_ROWID_WINDOW,
-      ledgerAuthority,
-      providerAuthority,
-      targetNamespace,
-      ...(options.source === undefined ? [] : [options.source])
-    ) as LocalOccurrenceRow[];
-    for (const row of page) localRows.push(row);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
+  }>;
   const local = new Map(localRows.map((row) => [row.vector_id, row]));
   const localByCommit = new Map<string, typeof localRows>();
   for (const row of localRows) {
@@ -8327,8 +8302,6 @@ function lexicalCandidateMatchesOptions(
 
 const DEFAULT_MANAGED_VERSION_TOP_K_CAP = 1_000;
 const MAX_MANAGED_VERSION_TOP_K_CAP = 10_000;
-/** Occurrence rowids read per synchronous step of a reconcile. */
-const RECONCILE_OCCURRENCE_ROWID_WINDOW = 5_000;
 
 function managedVersionTopKCap(limit: number): number {
   const configured = Math.floor(numericEnv(
