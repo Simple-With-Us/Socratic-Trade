@@ -8322,7 +8322,8 @@ function managedVersionTopKCap(limit: number): number {
 export function managedVersionRejectedUpperBound(
   symbol: string,
   userId: string,
-  options?: RetrieveOptions
+  options?: RetrieveOptions,
+  maxCount: number = MAX_MANAGED_VERSION_TOP_K_CAP
 ): number {
   try {
     if (typeof dbModule.getDb !== "function") return 0;
@@ -8377,12 +8378,20 @@ export function managedVersionRejectedUpperBound(
       )`);
     }
 
+    // With no symbol to narrow on, the planner walked every occurrence of the tenant and held the
+    // event loop for 70-95 s (ST-4558). Superseded commits are few, so start from the commits.
+    // CROSS JOIN pins that order in SQLite; the result is the same as the inner join.
+    const from = options?.matchAllSymbols
+      ? "FROM vector_ingest_commits c CROSS JOIN chunk_occurrences o ON o.commit_id = c.id"
+      : "FROM chunk_occurrences o JOIN vector_ingest_commits c ON c.id = o.commit_id";
+    // The caller clamps the provider topK to maxCount, so counting past it changes nothing.
     const row = database.prepare(`
-      SELECT COUNT(*) AS rejected
-      FROM chunk_occurrences o
-      JOIN vector_ingest_commits c ON c.id = o.commit_id
-      WHERE ${conditions.join(" AND ")}
-    `).get(...bindings) as { rejected?: number } | undefined;
+      SELECT COUNT(*) AS rejected FROM (
+        SELECT 1 ${from}
+        WHERE ${conditions.join(" AND ")}
+        LIMIT ?
+      )
+    `).get(...bindings, maxCount) as { rejected?: number } | undefined;
     const rejected = Number(row?.rejected ?? 0);
     return Number.isFinite(rejected) && rejected > 0 ? Math.floor(rejected) : 0;
   } catch {
@@ -8824,8 +8833,8 @@ export async function retrieveContextDetailed(
     : options?.asOf || wantHybrid || wantCorpusWideLexical
       ? overFetchK(limit)
       : limit;
-  const rejectedVersionUpperBound = managedVersionRejectedUpperBound(symbol, userId, options);
   const managedTopKCap = managedVersionTopKCap(limit);
+  const rejectedVersionUpperBound = managedVersionRejectedUpperBound(symbol, userId, options, managedTopKCap);
   const requestedManagedFetchK = Math.max(baseFetchK, limit + rejectedVersionUpperBound);
   const fetchK = Math.min(managedTopKCap, requestedManagedFetchK);
   const managedTopKCapHit = requestedManagedFetchK > managedTopKCap;
