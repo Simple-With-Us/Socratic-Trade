@@ -977,6 +977,9 @@ function receiptLookupStatement(
         AND ${hasProvider ? "c.provider_authority = ?" : "(c.provider_authority IS NULL OR TRIM(c.provider_authority) = '')"}`
     : "";
   const placeholders = Array.from({ length: batchLength }, () => "?").join(",");
+  // CROSS JOIN keeps the occurrence ids as the outer loop. Without table statistics the planner
+  // drove unscoped lookups of 50 or more ids from every committed commit, holding the event loop
+  // for 80-90 s (ST-4558). The rows returned are the same as with an inner join.
   const statement: ReceiptStatement = database.prepare<unknown[]>(`
       SELECT o.vector_id, o.commit_id, o.content_version, o.tenant_scope,
              o.content_hash, o.symbol, o.source, o.accession, o.section, o.ordinal,
@@ -984,16 +987,16 @@ function receiptLookupStatement(
              c.retrieval_metadata_version, c.attempt_token, c.provider_authority,
              c.ledger_authority, c.vector_namespace
       FROM chunk_occurrences o
-      JOIN vector_ingest_commits c ON c.id = o.commit_id
+      CROSS JOIN vector_ingest_commits c ON c.id = o.commit_id
       ${parsedAsOf
-        ? `JOIN vector_document_versions v
+        ? `CROSS JOIN vector_document_versions v
             ON v.commit_id = c.id
             AND v.tenant_scope = c.tenant_scope
             AND v.source = c.source
             AND v.document_key = c.document_key
             AND v.valid_from <= ?
             AND (v.valid_to IS NULL OR v.valid_to > ?)`
-        : `JOIN vector_document_heads h
+        : `CROSS JOIN vector_document_heads h
             ON h.commit_id = c.id
             AND h.tenant_scope = c.tenant_scope
             AND h.source = c.source
