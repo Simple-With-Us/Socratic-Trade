@@ -7397,6 +7397,16 @@ async function reconcileManagedVectorRecordsUnlocked(
   const targetNamespace: "managed" | "fmp-transcripts" = options.source === "fmp-earnings-transcript"
     ? "fmp-transcripts"
     : "managed";
+  // The inventory and ledger reads below yield the event loop, so writers can move a commit while
+  // this pass runs. Stamp every commit first; claimForMutation refuses one that no longer matches.
+  type CommitStamp = { id: string; state: string; attempt_token: string | null; updated_at: string };
+  const stampOf = (row: CommitStamp): string => JSON.stringify([row.state, row.attempt_token, row.updated_at]);
+  const stampColumns = "SELECT id, state, attempt_token, updated_at FROM vector_ingest_commits";
+  const stampsBeforeInventory = new Map(
+    dryRun
+      ? []
+      : (dbModule.getDb().prepare(stampColumns).all() as CommitStamp[]).map((row) => [row.id, stampOf(row)])
+  );
   let providerRows: VectorMetadataInventoryRow[];
   try {
     // Kody 4701859474: stream the provider inventory into the ONE filtered accumulation the
@@ -7515,18 +7525,24 @@ async function reconcileManagedVectorRecordsUnlocked(
     is_versioned: number;
   }>;
   const commits = new Map(commitRows.map((row) => [row.id, row]));
-  const localRows = database.prepare(`
+  // Read the occurrence ledger in rowid windows and yield between them. As one statement over
+  // millions of rows it held the serving event loop for 80-90 s (ST-4558). A commit that
+  // changes while this runs is left for the next pass by claimForMutation.
+  const occurrencePage = database.prepare(`
     SELECT o.vector_id, o.commit_id, o.content_version, o.tenant_scope,
            o.content_hash, o.symbol, o.source, o.accession, o.section, o.ordinal,
            o.receipt_state, c.state AS commit_state
     FROM chunk_occurrences o
-    JOIN vector_ingest_commits c ON c.id = o.commit_id
-    WHERE o.receipt_state IN ('pending','committed')
+    CROSS JOIN vector_ingest_commits c ON c.id = o.commit_id
+    WHERE o.rowid > ? AND o.rowid <= ?
+      AND o.receipt_state IN ('pending','committed')
       AND c.ledger_authority = ?
       AND c.provider_authority = ?
       AND c.vector_namespace = ?
       ${options.source === undefined ? "" : "AND c.source = ?"}
-  `).all(ledgerAuthority, providerAuthority, targetNamespace, ...(options.source === undefined ? [] : [options.source])) as Array<{
+  `);
+  const lastOccurrenceRow = database.prepare("SELECT MAX(rowid) AS last_row FROM chunk_occurrences");
+  type LocalOccurrenceRow = {
     vector_id: string;
     commit_id: string;
     content_version: string;
@@ -7539,7 +7555,26 @@ async function reconcileManagedVectorRecordsUnlocked(
     ordinal: number;
     receipt_state: string;
     commit_state: string;
-  }>;
+  };
+  const localRows: LocalOccurrenceRow[] = [];
+  for (
+    let after = 0;
+    after < Number((lastOccurrenceRow.get() as { last_row?: number | null } | undefined)?.last_row ?? 0);
+    after += RECONCILE_OCCURRENCE_ROWID_WINDOW
+  ) {
+    options.signal?.throwIfAborted();
+    assertVectorStoreLease(operationLeaseGuard);
+    const page = occurrencePage.all(
+      after,
+      after + RECONCILE_OCCURRENCE_ROWID_WINDOW,
+      ledgerAuthority,
+      providerAuthority,
+      targetNamespace,
+      ...(options.source === undefined ? [] : [options.source])
+    ) as LocalOccurrenceRow[];
+    for (const row of page) localRows.push(row);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
   const local = new Map(localRows.map((row) => [row.vector_id, row]));
   const localByCommit = new Map<string, typeof localRows>();
   for (const row of localRows) {
@@ -7590,6 +7625,10 @@ async function reconcileManagedVectorRecordsUnlocked(
     assertVectorStoreLease(operationLeaseGuard);
     if (!commit.attempt_token) return undefined;
     if (dryRun) return commit.attempt_token;
+    // Changed or created since before the inventory: the rows compared above may be from two
+    // different moments, so no delete, promote or invalidate this pass (ST-4558).
+    const current = database.prepare(`${stampColumns} WHERE id = ?`).get(commit.id) as CommitStamp | undefined;
+    if (!current || stampOf(current) !== stampsBeforeInventory.get(commit.id)) return undefined;
     const token = `reconcile:${crypto.randomUUID()}`;
     const claimed = dbModule.claimVectorCommitForReconciliation(
       commit.id,
@@ -8302,6 +8341,8 @@ function lexicalCandidateMatchesOptions(
 
 const DEFAULT_MANAGED_VERSION_TOP_K_CAP = 1_000;
 const MAX_MANAGED_VERSION_TOP_K_CAP = 10_000;
+/** Occurrence rowids read per synchronous step of a reconcile. */
+const RECONCILE_OCCURRENCE_ROWID_WINDOW = 5_000;
 
 function managedVersionTopKCap(limit: number): number {
   const configured = Math.floor(numericEnv(

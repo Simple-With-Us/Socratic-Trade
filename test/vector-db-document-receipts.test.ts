@@ -789,6 +789,20 @@ describe("storeDocument receipt transaction", () => {
     expect(db.prepare("SELECT state FROM vector_ingest_commits WHERE id = ?").get(commitId))
       .toEqual({ state: "receipts_persisted" });
 
+    // A writer that moves the commit while the inventory is running defers it to the next pass.
+    mocks.listPaginated.mockImplementationOnce(async () => {
+      db.prepare("UPDATE vector_ingest_commits SET updated_at = ? WHERE id = ?")
+        .run("2026-07-14T12:30:00.000Z", commitId);
+      return { vectors: [{ id: vectorIdFor(1) }], pagination: {} };
+    });
+    expect(await reconcileManagedVectorRecords({ source, dryRun: false })).toMatchObject({
+      deleteIds: [],
+      invalidateCommitIds: [],
+      deleted: 0
+    });
+    expect(db.prepare("SELECT state FROM vector_ingest_commits WHERE id = ?").get(commitId))
+      .toEqual({ state: "receipts_persisted" });
+
     mocks.listPaginated.mockResolvedValue({
       vectors: [{ id: vectorIdFor(1) }, { id: vectorIdFor(2) }],
       pagination: {}
