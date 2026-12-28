@@ -949,6 +949,26 @@ describe("vector-db scope metadata", () => {
     });
   });
 
+  describe("managed-version rejected count (ST-4558)", () => {
+    it("bounds the count and starts an all-symbol count from the commits", async () => {
+      const sqls: string[] = [];
+      const get = vi.fn((..._args: unknown[]) => ({ rejected: 7 }));
+      mocks.getDb.mockReturnValue({
+        prepare: vi.fn((sql: string) => {
+          sqls.push(sql);
+          return { get };
+        })
+      });
+      const { managedVersionRejectedUpperBound } = await import("../src/lib/vector-db");
+
+      expect(managedVersionRejectedUpperBound("AAPL", "user-42", { matchAllSymbols: true }, 25)).toBe(7);
+
+      expect(sqls[0]).toContain("CROSS JOIN chunk_occurrences");
+      expect(sqls[0]).toContain("LIMIT ?");
+      expect(get.mock.calls[0].at(-1)).toBe(25);
+    });
+  });
+
   describe("matchToChunk — scope field propagation", () => {
     it("carries scope:'shared' from metadata into RetrievedChunk", async () => {
       const { matchToChunk } = await import("../src/lib/vector-db");
