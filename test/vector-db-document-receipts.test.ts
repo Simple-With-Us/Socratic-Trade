@@ -1014,6 +1014,24 @@ describe("storeDocument receipt transaction", () => {
     `).get(tenantScope, source, documentKey)).toEqual({ commit_id: corrected.commitId });
   });
 
+  it("drives receipt lookups from the requested occurrence ids (ST-4558)", async () => {
+    const { committedManagedVectorReceipts, getDb } = await import("../src/lib/db");
+    const database = getDb();
+    const ids = Array.from({ length: 60 }, (_, index) => `occ:test:plan:${index}`);
+    const prepare = vi.spyOn(database, "prepare");
+    committedManagedVectorReceipts(ids);
+    committedManagedVectorReceipts(ids, "2026-02-04T12:00:00.000Z");
+    const statements = prepare.mock.calls.map(([sql]) => String(sql)).filter((sql) => sql.includes("o.vector_id IN"));
+    prepare.mockRestore();
+
+    expect(statements).toHaveLength(2);
+    for (const sql of statements) {
+      const binds = (sql.match(/\?/g) ?? []).map(() => "2026-02-04T12:00:00.000Z");
+      const plan = database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...binds) as Array<{ detail: string }>;
+      expect(plan[0]?.detail).toMatch(/^SEARCH o /);
+    }
+  });
+
   it("chunks a maximum six-tier receipt lookup below SQLite bind limits", async () => {
     const {
       beginVectorCommit,
