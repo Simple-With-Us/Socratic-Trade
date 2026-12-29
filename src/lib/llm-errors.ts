@@ -295,7 +295,7 @@ const PROVIDER_DETAIL_BLOCK = /\[provider detail: .*\]/s;
 const INTERNAL_ERROR_PREFIX = "Internal error in the app (not a provider error): ";
 
 const ALREADY_HUMANIZED =
-  /^(?:OpenAI|Anthropic \(Claude\)|xAI \(Grok\)|Google \(Gemini\)|Mistral|DeepSeek|Moonshot AI \(Kimi\)|MiniMax|OpenRouter|the LLM) error\b|^(?:That model id isn't valid on |That model isn't available on your |Couldn't complete this model request\.|.+ had no compatible endpoint for this request\.|Internal error in the app \(not a provider error\): )/;
+  /^(?:OpenAI|Anthropic \(Claude\)|xAI \(Grok\)|Google \(Gemini\)|Mistral|DeepSeek|Moonshot AI \(Kimi\)|MiniMax|OpenRouter|the LLM) error\b|^(?:That model id isn't valid on |That model isn't available on your |Couldn't complete this model request\.|Your .+ key has reached its .*spending limit\.|.+ had no compatible endpoint for this request\.|Internal error in the app \(not a provider error\): )/;
 
 /** Text of a network failure.  Undici reports EVERY network failure as `TypeError: fetch failed`
  *  (and a cut body as `TypeError: terminated`), so a TypeError with this text is an outage, never
@@ -369,6 +369,16 @@ function humanizeLlmErrorWith(
 
   if (status === 401 || has("incorrect api key", "invalid_api_key", "invalid api key", "api key not valid", "unauthorized", "no auth credential", "authentication_error", "x-api-key"))
     return withDetail(`${provider} rejected the API key. Add or update the ${provider} key in Connections.`);
+
+  // OpenRouter answers a spent per-key limit with 403 "Key limit exceeded (daily limit)...".  That is
+  // money, not access: checked before the 403 branch so it is not reported as a model or region
+  // problem (PagerDuty #811).
+  if (has("key limit exceeded")) {
+    const period = s.match(/key limit exceeded \((daily|weekly|monthly|total) limit\)/)?.[1];
+    const limit = period ? `${period} spending limit` : "spending limit";
+    const next = period && period !== "total" ? "Raise the key's limit in OpenRouter, or wait for it to reset." : "Raise the key's limit in OpenRouter.";
+    return withDetail(`Your ${provider} key has reached its ${limit}.  ${next}`);
+  }
 
   if (status === 403 || has("permission", "do not have access", "does not have access", "not allowed", "forbidden", "unsupported_country", "region"))
     return withDetail(`Your ${provider} key doesn't have access to this model or region.  Pick a different model, or check your ${provider} plan.`);
