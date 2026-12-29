@@ -373,7 +373,7 @@ function humanizeLlmErrorWith(
   // OpenRouter answers a spent per-key limit with 403 "Key limit exceeded (daily limit)...".  That is
   // money, not access: checked before the 403 branch so it is not reported as a model or region
   // problem (PagerDuty #811).
-  if (has("key limit exceeded")) {
+  if (provider === "OpenRouter" && has("key limit exceeded")) {
     const period = s.match(/key limit exceeded \((daily|weekly|monthly|total) limit\)/)?.[1];
     const limit = period ? `${period} spending limit` : "spending limit";
     const next = period && period !== "total" ? "Raise the key's limit in OpenRouter, or wait for it to reset." : "Raise the key's limit in OpenRouter.";

@@ -246,6 +246,12 @@ describe("provider error detail (#4535)", () => {
     expect(out).not.toContain("reset");
   });
 
+  it("leaves the same words from another provider to the ordinary classification", () => {
+    const out = humanizeLlmError(body({ code: 403, message: "Key limit exceeded (daily limit)" }), { provider: "openai", status: 403 });
+    expect(out).toContain("doesn't have access to this model or region");
+    expect(out).not.toContain("OpenRouter");
+  });
+
   it("returns nothing extra when there is no status, model or body", () => {
     expect(describeProviderErrorDetail("", {})).toBe("");
     expect(humanizeLlmError("", { provider: "xai", status: 503 })).toContain("[provider detail: HTTP 503]");
