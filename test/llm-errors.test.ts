@@ -230,6 +230,28 @@ describe("provider error detail (#4535)", () => {
     expect(out).toContain("doesn't have access to this model or region");
   });
 
+  it("reports a spent OpenRouter key limit as a spending limit, not a model or region problem", () => {
+    const raw = body({ code: 403, message: "Key limit exceeded (daily limit). Manage it using https://openrouter.ai/workspaces/w/keys/k $4.05 of $4.00 used" });
+    const out = humanizeLlmError(raw, { provider: "openrouter", status: 403, model: "m/x" });
+    expect(out).toContain("has reached its daily spending limit");
+    expect(out).toContain("wait for it to reset");
+    expect(out).toContain("[provider detail: HTTP 403;");
+    expect(out).not.toContain("model or region");
+    expect(humanizeLlmError(out, { provider: "openrouter" })).toBe(out);
+  });
+
+  it("does not promise a reset for a total key limit", () => {
+    const out = humanizeLlmError(body({ code: 403, message: "Key limit exceeded (total limit)" }), { provider: "openrouter", status: 403 });
+    expect(out).toContain("has reached its total spending limit");
+    expect(out).not.toContain("reset");
+  });
+
+  it("leaves the same words from another provider to the ordinary classification", () => {
+    const out = humanizeLlmError(body({ code: 403, message: "Key limit exceeded (daily limit)" }), { provider: "openai", status: 403 });
+    expect(out).toContain("doesn't have access to this model or region");
+    expect(out).not.toContain("OpenRouter");
+  });
+
   it("returns nothing extra when there is no status, model or body", () => {
     expect(describeProviderErrorDetail("", {})).toBe("");
     expect(humanizeLlmError("", { provider: "xai", status: 503 })).toContain("[provider detail: HTTP 503]");
