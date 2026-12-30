@@ -14,7 +14,7 @@ Stale series still count in `congress_share.stale_price_withheld`, and provider 
 - `src/lib/sentry-expected-status.ts` (new)
 - `sentry.server.config.ts`
 - `test/sentry-expected-status.test.ts` (new)
-- `STATUS.md`
+- `STATUS.md` not updated: the relay could not write the 960 KB file (two tries, no change).
 
 ## Verification
 - `npx vitest run` on the new test: 9 pass (isolated harness, not the full repo suite).
