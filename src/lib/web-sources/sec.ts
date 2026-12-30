@@ -460,11 +460,15 @@ async function collectRecentForm4Dirs(now: number): Promise<Array<{ dir: string;
 async function scrapeForm4XmlDelta(now: number, bulkCovered: boolean): Promise<InsiderFiling[]> {
   const ua = secUserAgent();
   const cap = insiderXmlFilingCap();
-  let current = await collectRecentForm4Dirs(now);
+  const collected = await collectRecentForm4Dirs(now);
+  // Keep the full feed accession set for watchlist deduplication below:
+  // filtering saved filings out of that set would let the watchlist pass
+  // re-enqueue already-saved filings and count them against the cap.
+  const feedAccessions = new Set(collected.map((row) => row.accession));
   // Skip filings already saved so a multi-day page walk does not re-download
   // every award and grant on the next daily refresh.
   const { existsSync } = await import("node:fs");
-  current = current.filter((row) => !existsSync(form4WritePath(row.accession, "ownership.xml")));
+  let current = collected.filter((row) => !existsSync(form4WritePath(row.accession, "ownership.xml")));
   if (cap != null) current = current.slice(0, cap);
   const out = await fetchForm4FromDirs(current, ua);
 
@@ -480,7 +484,7 @@ async function scrapeForm4XmlDelta(now: number, bulkCovered: boolean): Promise<I
     return out;
   }
   const watch = allWatchlistSymbols().filter((symbol) => tickerCik[symbol]);
-  const seen = new Set(current.map((filing) => filing.accession));
+  const seen = new Set(feedAccessions);
   const extra: Array<{ dir: string; accession: string }> = [];
   for (const symbol of watch) {
     if (cap != null && current.length + extra.length >= cap) break;
