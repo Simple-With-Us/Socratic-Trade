@@ -403,14 +403,57 @@ function bulkToFiling(row: BulkInsiderFiling): InsiderFiling {
   };
 }
 
+
+/** Oldest <updated> timestamp in a current-filings atom page, in epoch ms. */
+export function oldestAtomUpdatedMs(atomXml: string): number | null {
+  const times = [...atomXml.matchAll(/<updated>([^<]+)<\/updated>/g)]
+    .map((m) => Date.parse(m[1] ?? ""))
+    .filter((n) => Number.isFinite(n));
+  if (times.length === 0) return null;
+  return Math.min(...times);
+}
+
+const FORM4_FEED_PAGE_SIZE = 100;
+/** 40 pages * 100 entries covers several days of Form 4 traffic, including a holiday weekend. */
+const FORM4_FEED_MAX_PAGES = 40;
+const FORM4_FEED_LOOKBACK_MS = 5 * 24 * 60 * 60_000;
+
+function currentForm4FeedUrl(start: number): string {
+  return SEC_BASE + "/cgi-bin/browse-edgar?action=getcurrent&type=4&company=&dateb=&owner=include&start=" + start + "&count=" + FORM4_FEED_PAGE_SIZE + "&output=atom";
+}
+
+async function collectRecentForm4Dirs(now: number): Promise<Array<{ dir: string; accession: string }>> {
+  const ua = secUserAgent();
+  const cutoff = now - FORM4_FEED_LOOKBACK_MS;
+  const seen = new Set<string>();
+  const out: Array<{ dir: string; accession: string }> = [];
+  for (let page = 0; page < FORM4_FEED_MAX_PAGES; page++) {
+    const start = page * FORM4_FEED_PAGE_SIZE;
+    let feed: string;
+    try {
+      feed = await politeFetchText(currentForm4FeedUrl(start), {
+        headers: { "user-agent": ua, accept: "application/atom+xml" }
+      });
+    } catch (error) {
+      if (page === 0) throw error;
+      break;
+    }
+    const rows = parseCurrentForm4Feed(feed);
+    for (const row of rows) {
+      if (seen.has(row.accession)) continue;
+      seen.add(row.accession);
+      out.push(row);
+    }
+    const oldest = oldestAtomUpdatedMs(feed);
+    if (rows.length === 0 || oldest == null || oldest < cutoff) break;
+  }
+  return out;
+}
+
 async function scrapeForm4XmlDelta(now: number, bulkCovered: boolean): Promise<InsiderFiling[]> {
   const ua = secUserAgent();
   const cap = insiderXmlFilingCap();
-  const feed = await politeFetchText(
-    `${SEC_BASE}/cgi-bin/browse-edgar?action=getcurrent&type=4&count=100&output=atom`,
-    { headers: { "user-agent": ua, accept: "application/atom+xml" } }
-  );
-  let current = parseCurrentForm4Feed(feed);
+  let current = await collectRecentForm4Dirs(now);
   if (cap != null) current = current.slice(0, cap);
   const out = await fetchForm4FromDirs(current, ua);
 

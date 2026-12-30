@@ -8,6 +8,7 @@ import {
   insiderXmlFilingCap,
   mergeInsiderByAccession,
   mergeInsiderFilings,
+  oldestAtomUpdatedMs,
   parseCurrentForm4Feed,
   parseForm4Xml,
   pickOwnershipXml,
@@ -496,5 +497,13 @@ describe("SEC user agent", () => {
     expect(ua.toLowerCase()).not.toContain("antigravity");
     expect(ua.length).toBeGreaterThan(8);
     if (!process.env.SEC_EDGAR_USER_AGENT) expect(ua).toContain("jay@socratic.trade");
+  });
+});
+
+describe("oldestAtomUpdatedMs", () => {
+  it("returns the oldest updated timestamp on a current-filings page", () => {
+    const atom = "<feed><updated>2026-12-29T20:00:00-05:00</updated><entry><updated>2026-12-29T18:00:00-05:00</updated></entry></feed>";
+    expect(oldestAtomUpdatedMs(atom)).toBe(Date.parse("2026-12-29T18:00:00-05:00"));
+    expect(oldestAtomUpdatedMs("<feed></feed>")).toBeNull();
   });
 });
