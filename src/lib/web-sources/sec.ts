@@ -12,6 +12,7 @@
 // captures the latest filings and merges them into a rolling window, so over time
 // the dataset covers whichever symbols insiders actually traded — never fabricated.
 
+import { z } from "zod";
 import { audit, getInternalSetting, listUsers, listWatchlistSymbols, setInternalSetting } from "../db";
 import { normalizeSymbol } from "../money";
 import { resolveSourceBool, resolveSourceNumber } from "../source-settings";
@@ -413,6 +414,11 @@ export function oldestAtomUpdatedMs(atomXml: string): number | null {
   return Math.min(...times);
 }
 
+const Form4FeedDirSchema = z.object({
+  dir: z.string().min(1),
+  accession: z.string().regex(/^\d{10}-\d{2}-\d{6}$/)
+});
+
 const FORM4_FEED_PAGE_SIZE = 100;
 /** 40 pages * 100 entries covers several days of Form 4 traffic, including a holiday weekend. */
 const FORM4_FEED_MAX_PAGES = 40;
@@ -435,10 +441,11 @@ async function collectRecentForm4Dirs(now: number): Promise<Array<{ dir: string;
         headers: { "user-agent": ua, accept: "application/atom+xml" }
       });
     } catch (error) {
-      if (page === 0) throw error;
-      break;
+      // A later page failing would otherwise look like a complete scrape and
+      // merge only the newest filings. Surface the error so the prior dataset stays.
+      throw error;
     }
-    const rows = parseCurrentForm4Feed(feed);
+    const rows = Form4FeedDirSchema.array().parse(parseCurrentForm4Feed(feed));
     for (const row of rows) {
       if (seen.has(row.accession)) continue;
       seen.add(row.accession);
@@ -454,6 +461,10 @@ async function scrapeForm4XmlDelta(now: number, bulkCovered: boolean): Promise<I
   const ua = secUserAgent();
   const cap = insiderXmlFilingCap();
   let current = await collectRecentForm4Dirs(now);
+  // Skip filings already saved so a multi-day page walk does not re-download
+  // every award and grant on the next daily refresh.
+  const { existsSync } = await import("node:fs");
+  current = current.filter((row) => !existsSync(form4WritePath(row.accession, "ownership.xml")));
   if (cap != null) current = current.slice(0, cap);
   const out = await fetchForm4FromDirs(current, ua);
 
