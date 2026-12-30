@@ -12,6 +12,7 @@
 // captures the latest filings and merges them into a rolling window, so over time
 // the dataset covers whichever symbols insiders actually traded — never fabricated.
 
+import { z } from "zod";
 import { audit, getInternalSetting, listUsers, listWatchlistSymbols, setInternalSetting } from "../db";
 import { normalizeSymbol } from "../money";
 import { resolveSourceBool, resolveSourceNumber } from "../source-settings";
@@ -403,16 +404,90 @@ function bulkToFiling(row: BulkInsiderFiling): InsiderFiling {
   };
 }
 
+
+/** Oldest <updated> timestamp in a current-filings atom page, in epoch ms. */
+export function oldestAtomUpdatedMs(atomXml: string): number | null {
+  const times = [...atomXml.matchAll(/<updated>([^<]+)<\/updated>/g)]
+    .map((m) => Date.parse(m[1] ?? ""))
+    .filter((n) => Number.isFinite(n));
+  if (times.length === 0) return null;
+  return Math.min(...times);
+}
+
+const Form4FeedDirSchema = z.object({
+  dir: z.string().min(1),
+  accession: z.string().regex(/^\d{10}-\d{2}-\d{6}$/)
+});
+
+const FORM4_FEED_PAGE_SIZE = 100;
+/** 40 pages * 100 entries covers several days of Form 4 traffic, including a holiday weekend. */
+const FORM4_FEED_MAX_PAGES = 40;
+const FORM4_FEED_LOOKBACK_MS = 5 * 24 * 60 * 60_000;
+
+function currentForm4FeedUrl(start: number): string {
+  return SEC_BASE + "/cgi-bin/browse-edgar?action=getcurrent&type=4&company=&dateb=&owner=include&start=" + start + "&count=" + FORM4_FEED_PAGE_SIZE + "&output=atom";
+}
+
+async function collectRecentForm4Dirs(now: number): Promise<Array<{ dir: string; accession: string }>> {
+  const ua = secUserAgent();
+  const cutoff = now - FORM4_FEED_LOOKBACK_MS;
+  const seen = new Set<string>();
+  const out: Array<{ dir: string; accession: string }> = [];
+  for (let page = 0; page < FORM4_FEED_MAX_PAGES; page++) {
+    const start = page * FORM4_FEED_PAGE_SIZE;
+    let feed: string;
+    try {
+      feed = await politeFetchText(currentForm4FeedUrl(start), {
+        headers: { "user-agent": ua, accept: "application/atom+xml" }
+      });
+    } catch (error) {
+      // A later page failing would otherwise look like a complete scrape and
+      // merge only the newest filings. Surface the error so the prior dataset stays.
+      throw error;
+    }
+    const rows = Form4FeedDirSchema.array().parse(parseCurrentForm4Feed(feed));
+    for (const row of rows) {
+      if (seen.has(row.accession)) continue;
+      seen.add(row.accession);
+      out.push(row);
+    }
+    const oldest = oldestAtomUpdatedMs(feed);
+    if (rows.length === 0 || oldest == null || oldest < cutoff) break;
+  }
+  return out;
+}
+
 async function scrapeForm4XmlDelta(now: number, bulkCovered: boolean): Promise<InsiderFiling[]> {
   const ua = secUserAgent();
   const cap = insiderXmlFilingCap();
-  const feed = await politeFetchText(
-    `${SEC_BASE}/cgi-bin/browse-edgar?action=getcurrent&type=4&count=100&output=atom`,
-    { headers: { "user-agent": ua, accept: "application/atom+xml" } }
-  );
-  let current = parseCurrentForm4Feed(feed);
+  const collected = await collectRecentForm4Dirs(now);
+  // Keep the full feed accession set for watchlist deduplication below:
+  // filtering saved filings out of that set would let the watchlist pass
+  // re-enqueue already-saved filings and count them against the cap.
+  const feedAccessions = new Set(collected.map((row) => row.accession));
+  // Avoid re-downloading saved filings on a multi-day page walk. The XML sidecar
+  // is written before the dataset, so recover any filing the dataset is missing.
+  const { existsSync, readFileSync } = await import("node:fs");
+  const committed = new Set((getInsiderDataset()?.filings ?? []).map((filing) => filing.accession));
+  const recovered: InsiderFiling[] = [];
+  const cutoff = now - windowDays() * 24 * 60 * 60_000;
+  let current = collected.filter((row) => {
+    if (committed.has(row.accession)) return false;
+    const savedPath = form4WritePath(row.accession, "ownership.xml");
+    if (!existsSync(savedPath)) return true;
+    let saved: string;
+    try {
+      saved = readFileSync(savedPath, "utf8");
+    } catch {
+      return true;
+    }
+    if (!saved.includes("</ownershipDocument>")) return true;
+    const filing = parseForm4Xml(saved, { accession: row.accession });
+    if (filing && Date.parse(filing.filedAt) >= cutoff) recovered.push(filing);
+    return false;
+  });
   if (cap != null) current = current.slice(0, cap);
-  const out = await fetchForm4FromDirs(current, ua);
+  const out = [...recovered, ...await fetchForm4FromDirs(current, ua)];
 
   // The watchlist pass fills the active quarter when that quarter's ZIP did
   // not download.  A previous-quarter ZIP is not coverage.  The pass is not
@@ -426,7 +501,7 @@ async function scrapeForm4XmlDelta(now: number, bulkCovered: boolean): Promise<I
     return out;
   }
   const watch = allWatchlistSymbols().filter((symbol) => tickerCik[symbol]);
-  const seen = new Set(current.map((filing) => filing.accession));
+  const seen = new Set(feedAccessions);
   const extra: Array<{ dir: string; accession: string }> = [];
   for (const symbol of watch) {
     if (cap != null && current.length + extra.length >= cap) break;

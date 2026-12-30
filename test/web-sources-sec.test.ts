@@ -8,6 +8,7 @@ import {
   insiderXmlFilingCap,
   mergeInsiderByAccession,
   mergeInsiderFilings,
+  oldestAtomUpdatedMs,
   parseCurrentForm4Feed,
   parseForm4Xml,
   pickOwnershipXml,
@@ -251,7 +252,60 @@ describe("refreshInsider (live flow, mocked fetch)", () => {
     expect(ds?.recordCount).toBe(1); // prior data preserved
   });
 
+  it("recovers saved Form 4 filings missing from the dataset without downloading them again", async () => {
+    const { getInsiderDataset } = await import("../src/lib/web-sources/sec");
+    const { form4WritePath, persistCorpusSnapshot } = await import("../src/lib/rag/corpus-layout");
+    const recoveredId = "0001234567-26-000071";
+    const ignoredId = "0001234567-26-000072";
+    const truncatedId = "0001234567-26-000073";
+    persistCorpusSnapshot(form4WritePath(recoveredId, "ownership.xml"), FORM4_BUY_XML);
+    persistCorpusSnapshot(form4WritePath(ignoredId, "ownership.xml"), FORM4_BUY_XML.replace("<transactionCode>P</transactionCode>", "<transactionCode>A</transactionCode>"));
+    persistCorpusSnapshot(form4WritePath(truncatedId, "ownership.xml"), FORM4_BUY_XML.slice(0, 80));
+    const downloaded: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      const u = String(url);
+      if (u.includes("action=getcurrent")) {
+        const entries = [recoveredId, ignoredId, truncatedId].map((id) =>
+          `<entry><link href="https://www.sec.gov/Archives/edgar/data/123/${id.replace(/-/g, "")}/${id}-index.htm"/></entry>`
+        ).join("");
+        return new Response(`<feed>${entries}</feed>`, { status: 200 });
+      }
+      if (u.endsWith("/index.json")) {
+        return new Response(JSON.stringify({ directory: { item: [{ name: "ownership.xml" }] } }), { status: 200 });
+      }
+      if (u.endsWith("ownership.xml")) {
+        downloaded.push(u);
+        return new Response(FORM4_BUY_XML, { status: 200 });
+      }
+      return new Response("nope", { status: 404 });
+    });
+
+    const first = await refreshInsider(Date.now(), true);
+    expect(first.ok).toBe(true);
+    expect(getInsiderDataset()?.filings.map((f) => f.accession).sort()).toEqual([recoveredId, truncatedId]);
+    expect(downloaded).toHaveLength(1);
+    expect(downloaded[0]).toContain(truncatedId.replace(/-/g, ""));
+
+    downloaded.length = 0;
+    const { setInternalSetting } = await import("../src/lib/db");
+    const ds = getInsiderDataset()!;
+    // Simulate a dataset that lost the filing after its XML sidecar was written.
+    setInternalSetting("webSource:insider:dataset", {
+      ...ds,
+      filings: ds.filings.filter((f) => f.accession !== recoveredId),
+      recordCount: 1
+    });
+    await refreshInsider(Date.now(), true);
+    expect(getInsiderDataset()?.filings.map((f) => f.accession).sort()).toEqual([recoveredId, truncatedId]);
+    expect(downloaded).toEqual([]);
+  });
+
   it("does not cap the atom feed unless WEB_SOURCE_INSIDER_MAX_FILINGS is set", async () => {
+    const { rmSync } = await import("node:fs");
+    const { form4WritePath } = await import("../src/lib/rag/corpus-layout");
+    for (const accession of ["0001234567-26-000001", "0001234567-26-000002"]) {
+      rmSync(form4WritePath(accession, "ownership.xml"), { force: true });
+    }
     delete process.env.WEB_SOURCE_INSIDER_MAX_FILINGS;
     expect(insiderXmlFilingCap()).toBeNull();
     process.env.WEB_SOURCE_INSIDER_MAX_FILINGS = "1";
@@ -496,5 +550,13 @@ describe("SEC user agent", () => {
     expect(ua.toLowerCase()).not.toContain("antigravity");
     expect(ua.length).toBeGreaterThan(8);
     if (!process.env.SEC_EDGAR_USER_AGENT) expect(ua).toContain("jay@socratic.trade");
+  });
+});
+
+describe("oldestAtomUpdatedMs", () => {
+  it("returns the oldest updated timestamp on a current-filings page", () => {
+    const atom = "<feed><updated>2026-12-29T20:00:00-05:00</updated><entry><updated>2026-12-29T18:00:00-05:00</updated></entry></feed>";
+    expect(oldestAtomUpdatedMs(atom)).toBe(Date.parse("2026-12-29T18:00:00-05:00"));
+    expect(oldestAtomUpdatedMs("<feed></feed>")).toBeNull();
   });
 });
