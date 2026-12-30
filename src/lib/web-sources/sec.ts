@@ -465,12 +465,29 @@ async function scrapeForm4XmlDelta(now: number, bulkCovered: boolean): Promise<I
   // filtering saved filings out of that set would let the watchlist pass
   // re-enqueue already-saved filings and count them against the cap.
   const feedAccessions = new Set(collected.map((row) => row.accession));
-  // Skip filings already saved so a multi-day page walk does not re-download
-  // every award and grant on the next daily refresh.
-  const { existsSync } = await import("node:fs");
-  let current = collected.filter((row) => !existsSync(form4WritePath(row.accession, "ownership.xml")));
+  // Avoid re-downloading saved filings on a multi-day page walk. The XML sidecar
+  // is written before the dataset, so recover any filing the dataset is missing.
+  const { existsSync, readFileSync } = await import("node:fs");
+  const committed = new Set((getInsiderDataset()?.filings ?? []).map((filing) => filing.accession));
+  const recovered: InsiderFiling[] = [];
+  const cutoff = now - windowDays() * 24 * 60 * 60_000;
+  let current = collected.filter((row) => {
+    if (committed.has(row.accession)) return false;
+    const savedPath = form4WritePath(row.accession, "ownership.xml");
+    if (!existsSync(savedPath)) return true;
+    let saved: string;
+    try {
+      saved = readFileSync(savedPath, "utf8");
+    } catch {
+      return true;
+    }
+    if (!saved.includes("</ownershipDocument>")) return true;
+    const filing = parseForm4Xml(saved, { accession: row.accession });
+    if (filing && Date.parse(filing.filedAt) >= cutoff) recovered.push(filing);
+    return false;
+  });
   if (cap != null) current = current.slice(0, cap);
-  const out = await fetchForm4FromDirs(current, ua);
+  const out = [...recovered, ...await fetchForm4FromDirs(current, ua)];
 
   // The watchlist pass fills the active quarter when that quarter's ZIP did
   // not download.  A previous-quarter ZIP is not coverage.  The pass is not
